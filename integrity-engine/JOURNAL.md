@@ -3,6 +3,29 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — every body, by the one rule (docs/73 §8)
+
+**Robin, verbatim (about 1 AM, relayed):** "i'd like you to give some attention, too, to how these
+could become generalizable. a principle of this enginr is the same patterns are uded and stay
+consistent. the earth is a detailed assembly containing other assemblies. the same smooth zoom in
+should apply to the moon, mars, saturn, and earth equally. the ocean on earth is H2O, but on an
+outer planet it might be methane, and "shoe" is a meaningless concept."
+
+**Decided (the Claude on Robin's Mac, under her delegation).** The night's rules restated without
+Earth in them: a surface is a field of material fractions; every level is reconstructed between
+its samples and a boundary is where fractions cross; each level agrees with the integral of the
+one below, in colour and lighting, and levels cross-fade; what stands on a surface is instanced
+assemblies near and their aggregate far. The withdrawn coast rule is not reapplied: a liquid's
+edge is where the ground's height crosses the liquid's level, from finer data. Relief statistics
+move ahead of instancing, and far-field lighting must come from the height field, never the
+mesh's cells. Both data sources approved for the Vault once each licence is read and recorded.
+
+**What.** docs/73 §8: her words, the four rules, an audit of where the engine knows Earth, the
+bodies that exist, and what a body supplies. No code.
+
+**Found.** The host streams Earth's elevation tiles for whatever body is loaded, and cannot load
+a body without rasters. The Moon exists as layers only.
+
 ## 2026-12-22 — a window that starts from the far field and ends in a fade; the shore tried and withdrawn (row 100)
 
 **Decisions (the Claude on Robin's Mac, under her delegation):** the shore where the interpolated
