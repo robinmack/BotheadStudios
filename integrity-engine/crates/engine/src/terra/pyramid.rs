@@ -678,6 +678,19 @@ impl Rect {
         }
     }
 
+    /// The texels of level `l` that hold any of these level-0 texels.
+    fn at_level(self, l: u32) -> Rect {
+        let (x, y) = (self.x >> l, self.y >> l);
+        let x1 = ((self.x as u64 + self.w as u64 + (1u64 << l) - 1) >> l) as u32;
+        let y1 = ((self.y as u64 + self.h as u64 + (1u64 << l) - 1) >> l) as u32;
+        Rect {
+            x,
+            y,
+            w: x1 - x,
+            h: y1 - y,
+        }
+    }
+
     /// The rect of these texels' parents, one level up.
     fn parent(self) -> Rect {
         let x = self.x / 2;
@@ -727,10 +740,28 @@ pub const BUILD_CHUNK: usize = 256;
 /// for upload ([`take_touched`](Self::take_touched)). Before a texel is built it holds what the globe
 /// holds there — the coarsest level's point sample, replicated down — so a window that has just
 /// opened draws what the globe drew and detail replaces it texel by texel; nothing is read unbuilt.
+/// The most texels of one level a piece of ground is sampled in before it is handed out.
+pub const PIECE_TEXELS: u64 = 4096;
+
 pub struct Build {
     pub pyramid: Pyramid,
     radius_m: f64,
-    queue: VecDeque<Rect>,
+    /// ★ **COARSE TO FINE, OVER THE WHOLE WINDOW** (docs/46 row 104). Ground waiting to be
+    /// sampled, as rects of level-0 texels, by the LEVEL it is to be sampled at next (the
+    /// index). A rect is sampled at a level's own texels, over that texel's footprint, and
+    /// then waits one level finer; the coarsest level with ground waiting is always worked
+    /// first. So every stage of a window is a complete, coarser picture, and detail arrives
+    /// everywhere in halving steps. (Ground was built at the finest level one rect at a time,
+    /// and a window looked at meanwhile showed straight edges where built met unbuilt.)
+    queues: Vec<VecDeque<Rect>>,
+    /// The rect in hand: the level it is being sampled at, the rect as queued, and its texels
+    /// at that level.
+    front: Option<(u32, Rect, Rect)>,
+    /// **The finest level that is complete over all the ground asked for**: what may be
+    /// looked at. Levels below it are part-way through being sampled.
+    shown: u32,
+    /// Whether any rect has been sampled whole at any level.
+    worked: bool,
     /// Progress through the front rect: rows completed, and texels completed in the current row.
     row: u32,
     col: u32,
@@ -742,8 +773,11 @@ pub struct Build {
     north_filled: usize,
     /// Heights along the current row so far, same layout; becomes `north` when the row completes.
     cur: Vec<f64>,
-    /// Level-0 texels written since the ancestors were last re-coarsened.
+    /// Texels of level `dirty_level` written since the ancestors were last re-coarsened.
     dirty: Rect,
+    dirty_level: u32,
+    /// Regions SAMPLED since the last [`take_sampled`](Self::take_sampled): `(level, rect)`.
+    sampled: Vec<(u32, Rect)>,
     /// Regions changed since the last [`take_touched`](Self::take_touched), one per level.
     touched: Vec<(u32, Rect)>,
 }
@@ -912,12 +946,19 @@ impl Filling {
     /// ready reaches it through here, so that work is not lost when this one opens. Rows this
     /// filling has not reached yet are asked again when it reaches them; asking twice is the
     /// same answer or a later one.
+    ///
+    /// Only the levels whose texel is wider than `changed_above_deg` are asked: a coarse pass
+    /// of the window drawn changes nothing a finer level of this one reads. (Asked at every
+    /// level, one coarse pass over the whole window was this whole window asked again: 0.4 s
+    /// in one frame, in the browser.)
+    #[allow(clippy::too_many_arguments)]
     pub fn reread(
         &mut self,
         lat_s: f64,
         lat_n: f64,
         lon_w: f64,
         lon_e: f64,
+        changed_above_deg: f64,
         unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
     ) {
         let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
@@ -926,6 +967,10 @@ impl Filling {
         for l in (0..self.levels.len()).rev() {
             let lw = self.window.at_level(l as u32);
             if l >= asked_from {
+                if lw.deg_per_texel()[1] * 0.999 <= changed_above_deg {
+                    above = None;
+                    continue;
+                }
                 above = lw.rect_covering_deg(lat_s, lat_n, lon_w, lon_e);
                 if let Some(r) = above {
                     for y in r.y..r.y + r.h {
@@ -960,7 +1005,10 @@ impl Filling {
                 levels: self.levels,
             },
             radius_m: self.radius_m,
-            queue: VecDeque::new(),
+            queues: (0..self.window.levels()).map(|_| VecDeque::new()).collect(),
+            front: None,
+            shown: self.window.levels() - 1,
+            worked: false,
             row: 0,
             col: 0,
             north: Vec::new(),
@@ -972,6 +1020,8 @@ impl Filling {
                 w: 0,
                 h: 0,
             },
+            dirty_level: 0,
+            sampled: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1134,42 +1184,128 @@ impl Build {
     }
 
     /// Ask for a rect of level-0 texels to be built (again, if it was). Clipped to the window.
+    /// It is sampled first at the level shown, so what is looked at there is right at once,
+    /// and then at each finer level in turn.
     pub fn enqueue(&mut self, rect: Rect) {
         let r = rect.clip(self.pyramid.window.w, self.pyramid.window.h);
         if !r.is_empty() {
-            self.queue.push_back(r);
+            let l = (self.shown as usize).min(self.queues.len() - 1);
+            self.queues[l].push_back(r);
         }
     }
 
     /// Whether any texel remains to be built.
     pub fn pending(&self) -> bool {
-        !self.queue.is_empty()
+        self.front.is_some() || self.queues.iter().any(|q| !q.is_empty())
     }
 
-    /// Texels still to build, over every rect queued.
+    /// The finest level that is complete over all the ground asked for.
+    pub fn shown(&self) -> u32 {
+        self.shown
+    }
+
+    /// Say which level a window that has just opened shows: the one its first picture was
+    /// complete at. Ground asked for from here is sampled from that level down.
+    pub fn set_shown(&mut self, level: u32) {
+        self.shown = level.min(self.pyramid.window.levels() - 1);
+    }
+
+    /// The coarsest level with ground waiting, the rect in hand included.
+    fn coarsest_waiting(&self) -> Option<u32> {
+        let queued = (0..self.queues.len())
+            .rev()
+            .find(|&l| !self.queues[l].is_empty())
+            .map(|l| l as u32);
+        queued.max(self.front.map(|f| f.0))
+    }
+
+    /// Samples still to take, over every rect waiting and every level it has yet to pass.
     pub fn remaining(&self) -> usize {
+        let at = |r: &Rect, l: u32| {
+            let t = r.at_level(l);
+            (t.w as usize) * (t.h as usize)
+        };
         let mut n = 0usize;
-        for (k, r) in self.queue.iter().enumerate() {
-            n += (r.w as usize) * (r.h as usize);
-            if k == 0 {
-                n -= (self.row as usize) * (r.w as usize) + self.col as usize;
+        for (q, rects) in self.queues.iter().enumerate() {
+            for r in rects {
+                n += (0..=q as u32).map(|l| at(r, l)).sum::<usize>();
             }
+        }
+        if let Some((q, r0, r)) = self.front {
+            n += (0..q).map(|l| at(&r0, l)).sum::<usize>();
+            n += (r.w as usize) * (r.h as usize)
+                - ((self.row as usize) * (r.w as usize) + self.col as usize);
         }
         n
     }
 
-    /// **Build until `stop()` says so or nothing is left.** `sample(lat, lon)` is the one surface
-    /// rule; `stop` is polled every [`BUILD_CHUNK`] samples. Returns the texels completed. Before it
-    /// returns, every ancestor of every texel written is re-coarsened.
+    /// **Build until `stop()` says so or nothing is left.** `sample(lat, lon, footprint_m)` is
+    /// the one surface rule, asked over the footprint of the texel being sampled; `stop` is
+    /// polled every [`BUILD_CHUNK`] samples. Returns the texels completed, of any level. Before
+    /// it returns, every ancestor of every texel written is re-coarsened.
     pub fn advance(
         &mut self,
-        sample: impl Fn(f64, f64) -> Sample,
+        sample: impl Fn(f64, f64, f64) -> Sample,
         mut stop: impl FnMut() -> bool,
     ) -> usize {
         let window = self.pyramid.window;
         let mut done = 0usize;
         let mut samples = 0usize;
-        'rects: while let Some(rect) = self.queue.front().copied() {
+        'rects: loop {
+            if self.front.is_none() {
+                let Some(q) = (0..self.queues.len())
+                    .rev()
+                    .find(|&l| !self.queues[l].is_empty())
+                else {
+                    break;
+                };
+                let r0 = self.queues[q].pop_front().expect("a rect waiting");
+                let lw = window.at_level(q as u32);
+                let rect = r0.at_level(q as u32).clip(lw.w, lw.h);
+                // ★ A piece is bounded (docs/46 row 104): it arrives whole, so its upload and
+                // re-coarsening land in one frame. A whole window's level in one piece was
+                // 30–44 ms of upload in a single frame of the browser descent. Halved along
+                // its longer side, on a boundary every coarser level shares, until it fits.
+                if u64::from(rect.w) * u64::from(rect.h) > PIECE_TEXELS {
+                    let step = 2u32 << q;
+                    let (a, b) = if r0.w >= r0.h {
+                        let cut = ((r0.x + r0.w / 2) / step * step).max(r0.x + 1);
+                        (
+                            Rect {
+                                w: cut - r0.x,
+                                ..r0
+                            },
+                            Rect {
+                                x: cut,
+                                w: r0.x + r0.w - cut,
+                                ..r0
+                            },
+                        )
+                    } else {
+                        let cut = ((r0.y + r0.h / 2) / step * step).max(r0.y + 1);
+                        (
+                            Rect {
+                                h: cut - r0.y,
+                                ..r0
+                            },
+                            Rect {
+                                y: cut,
+                                h: r0.y + r0.h - cut,
+                                ..r0
+                            },
+                        )
+                    };
+                    if !a.is_empty() && !b.is_empty() {
+                        self.queues[q].push_front(b);
+                        self.queues[q].push_front(a);
+                        continue;
+                    }
+                }
+                self.front = Some((q as u32, r0, rect));
+            }
+            let (q, r0, rect) = self.front.expect("a rect in hand");
+            let lw = window.at_level(q);
+            let foot = lw.texel_m(self.radius_m, 0)[1];
             let width = rect.w as usize;
             if self.row == 0 && self.col == 0 && self.north_filled < width + 1 {
                 // ★ Against the deadline, like every other sample. This row was sampled whole, with
@@ -1189,16 +1325,17 @@ impl Build {
                         }
                     }
                     let k = self.north_filled;
-                    let (la, lo) = window.centre_i(rect.x as i64 + k as i64, y);
-                    self.north[k] = sample(la, lo).height_m;
+                    let (la, lo) = lw.centre_i(rect.x as i64 + k as i64, y);
+                    self.north[k] = sample(la, lo, foot).height_m;
                     samples += 1;
                     self.north_filled += 1;
                 }
                 self.cur = vec![0.0; width + 1];
             }
+            self.dirty_level = q;
             while self.row < rect.h {
                 let y = rect.y + self.row;
-                let size = window.texel_m(self.radius_m, y);
+                let size = lw.texel_m(self.radius_m, y);
                 while self.col < rect.w {
                     if samples >= BUILD_CHUNK {
                         samples = 0;
@@ -1208,18 +1345,18 @@ impl Build {
                     }
                     let x = rect.x + self.col;
                     let c = self.col as usize;
-                    let (la, lo) = window.centre(x, y);
-                    let s = sample(la, lo);
+                    let (la, lo) = lw.centre(x, y);
+                    let s = sample(la, lo, foot);
                     samples += 1;
                     self.cur[c] = s.height_m;
-                    let l0 = &mut self.pyramid.levels[0];
-                    let i = l0.idx(x, y);
-                    l0.albedo[i] = s.albedo;
-                    l0.material[i] = s.material;
-                    l0.slope_var[i] = s.slope_var;
+                    let lev = &mut self.pyramid.levels[q as usize];
+                    let i = lev.idx(x, y);
+                    lev.albedo[i] = s.albedo;
+                    lev.material[i] = s.material;
+                    lev.slope_var[i] = s.slope_var;
                     // The texel west of this one now has its east neighbour: finish its gradient.
                     if c > 0 {
-                        Self::finish(l0, &self.cur, &self.north, x - 1, y, c - 1, size);
+                        Self::finish(lev, &self.cur, &self.north, x - 1, y, c - 1, size);
                         // ★ It changed NOW, so its ancestors are owed now: when the slice
                         // before stopped between the two, they were coarsened from the gradient
                         // it had then (docs/46 row 99).
@@ -1233,11 +1370,11 @@ impl Build {
                     self.col += 1;
                     if self.col == rect.w {
                         // One more height to the east, beyond the rect, for the last texel.
-                        let (la, lo) = window.centre_i(x as i64 + 1, y as i64);
-                        let east = sample(la, lo).height_m;
+                        let (la, lo) = lw.centre_i(x as i64 + 1, y as i64);
+                        let east = sample(la, lo, foot).height_m;
                         samples += 1;
                         self.cur[c + 1] = east;
-                        Self::finish(l0, &self.cur, &self.north, x, y, c, size);
+                        Self::finish(lev, &self.cur, &self.north, x, y, c, size);
                     }
                     done += 1;
                     self.dirty = self.dirty.union(Rect { x, y, w: 1, h: 1 });
@@ -1246,17 +1383,34 @@ impl Build {
                 self.row += 1;
                 self.col = 0;
             }
-            // The rect is complete: its ancestors now, so the next rect's region is its own and a
-            // slice that finishes one tile and starts another does not report (and upload) the box
-            // around both.
+            // The rect is complete at this level: its ancestors now, so the next rect's region
+            // is its own and a slice that finishes one tile and starts another does not report
+            // (and upload) the box around both. Then it waits one level finer.
             self.recoarsen();
-            self.queue.pop_front();
+            self.front = None;
+            self.worked = true;
+            if q > 0 {
+                self.queues[q as usize - 1].push_back(r0);
+            }
             self.row = 0;
             self.col = 0;
             self.north.clear();
             self.north_filled = 0;
         }
-        self.recoarsen();
+        // ★ A rect still in hand is NOT re-coarsened or handed out (docs/46 row 104): its
+        // level arrives whole, when its last row is sampled. Done at the end of every slice,
+        // the rows finished so far showed in the level being drawn as stripes across the piece.
+        if self.front.is_none() {
+            self.recoarsen();
+        }
+        // What may be looked at: one level above the coarsest with ground still waiting, and
+        // never coarser than it was. Only once ground HAS been sampled whole: a window nothing
+        // has been asked of yet (its tiles still landing) has no level finer than the one it
+        // opened at. (It went to the finest at once, and the ground asked for next was then
+        // sampled at the finest directly.)
+        if self.worked {
+            self.shown = self.shown.min(self.coarsest_waiting().map_or(0, |l| l + 1));
+        }
         done
     }
 
@@ -1277,7 +1431,7 @@ impl Build {
         l0.mean_slope[i] = [east as f32, up as f32];
     }
 
-    /// Re-coarsen the ancestors of every level-0 texel written since the last time, and record the
+    /// Re-coarsen the ancestors of every texel written since the last time, and record the
     /// regions changed.
     fn recoarsen(&mut self) {
         if self.dirty.is_empty() {
@@ -1285,8 +1439,9 @@ impl Build {
         }
         let window = self.pyramid.window;
         let mut r = self.dirty;
-        self.touched.push((0, r));
-        for l in 1..window.levels() {
+        self.touched.push((self.dirty_level, r));
+        self.sampled.push((self.dirty_level, r));
+        for l in self.dirty_level + 1..window.levels() {
             let coarse_w = window.at_level(l);
             r = r.parent().clip(coarse_w.w, coarse_w.h);
             if r.is_empty() {
@@ -1308,6 +1463,12 @@ impl Build {
             w: 0,
             h: 0,
         };
+    }
+
+    /// The regions SAMPLED since the last call, `(level, rect of that level)`, and forget them:
+    /// the ground a window being made ready must ask about again (docs/46 row 104).
+    pub fn take_sampled(&mut self) -> Vec<(u32, Rect)> {
+        std::mem::take(&mut self.sampled)
     }
 
     /// The regions changed since the last call, `(level, rect)`, finest first, and forget them. A
@@ -1545,6 +1706,11 @@ mod tests {
     }
 
     const R: f64 = 6.371e6;
+
+    /// A surface rule that does not look at the footprint it is asked over.
+    fn at3(f: impl Fn(f64, f64) -> Sample) -> impl Fn(f64, f64, f64) -> Sample {
+        move |la, lo, _| f(la, lo)
+    }
 
     /// A base grid with 4.9 km texels (the shipped grid is 19.5 km; this one keeps test windows
     /// small), subdivided eight times to ~600 m texels: four levels.
@@ -2097,11 +2263,14 @@ mod tests {
         );
         let mut b = Build::new(w, R, point_of(&kinds, &mats));
         b.enqueue(whole(&w));
-        let built = b.advance(sample_of(&kinds, &mats), || false);
+        let built = b.advance(at3(sample_of(&kinds, &mats)), || false);
         assert!(!b.pending());
+        // Coarse to fine: every texel of every level, once.
+        let every: u32 = (0..w.levels())
+            .map(|l| w.at_level(l).w * w.at_level(l).h)
+            .sum();
         assert_eq!(
-            built as u32,
-            w.w * w.h,
+            built as u32, every,
             "every texel of the window was built once"
         );
         let l0 = &b.pyramid.levels[0];
@@ -2151,6 +2320,180 @@ mod tests {
     /// ★ **The patch is the same patch however many slices built it.** Rects in any order, a
     /// deadline every few texels, the ancestors re-coarsened after every slice: the levels that
     /// result are bit-identical to one unbounded build, so a slow machine sees the same picture
+    /// ★ **A PIECE OF GROUND ARRIVES WHOLE AT EACH LEVEL** (docs/46 row 104). A rect built
+    /// part-way was re-coarsened and handed out for upload at the end of every slice, so its
+    /// finished rows showed in the level being drawn as stripes across the piece (seen in the
+    /// browser descent at 4 km). Ground is sampled in bounded pieces; until a piece's level
+    /// is complete nothing of it is handed out and no coarser level changes, and every texel
+    /// is handed out once.
+    #[test]
+    fn a_piece_of_ground_arrives_whole_at_each_level() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let w = data_step_window(-106.004, -105.996);
+        let sample = sample_of(&kinds, &mats);
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: w.w,
+            h: w.h,
+        };
+        let mut b = Build::new(w, R, point_of(&kinds, &mats));
+        b.set_shown(0);
+        b.enqueue(whole);
+        let mut level1 = b.pyramid.levels[1].mean_slope.clone();
+        let first = level1.clone();
+        let (mut polls, mut partial, mut handed) = (0, 0, 0u64);
+        while b.pending() {
+            let done = b.advance(
+                |la, lo, _| sample(la, lo),
+                || {
+                    polls += 1;
+                    polls % 2 == 0
+                },
+            );
+            let touched = b.take_touched();
+            if done > 0 && touched.is_empty() {
+                partial += 1;
+                assert!(
+                    b.pyramid.levels[1].mean_slope == level1,
+                    "a coarser level changed before the piece was whole"
+                );
+            }
+            level1 = b.pyramid.levels[1].mean_slope.clone();
+            for (l, r) in touched {
+                if l == 0 {
+                    assert!(u64::from(r.w) * u64::from(r.h) <= PIECE_TEXELS, "{r:?}");
+                    assert!(r.h > 1, "a piece is not a row: {r:?}");
+                    handed += u64::from(r.w) * u64::from(r.h);
+                }
+            }
+        }
+        assert!(partial > 3, "a piece must take several slices: {partial}");
+        assert_eq!(handed, u64::from(w.w) * u64::from(w.h), "all of it, once");
+        assert!(level1 != first);
+    }
+
+    /// ★★ **EVERY STAGE OF A WINDOW IS A COMPLETE, COARSER PICTURE** (docs/46 row 104). Ground
+    /// is sampled coarse to fine over the whole window: at every slice boundary the level
+    /// shown has no texel of the ground asked for left unsampled, each halving step arrives
+    /// for all of it at once, a tile that lands later is brought to the level shown before
+    /// anything finer is worked, and the window that results is the one built at once.
+    #[test]
+    fn a_window_is_built_coarse_to_fine_and_whole_at_every_stage() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let w = data_step_window(-106.004, -105.996);
+        let top = w.levels() - 1;
+        // Which texels of each level have been sampled: the surface rule is told the
+        // footprint, which names the level.
+        let seen: Vec<std::cell::RefCell<Vec<bool>>> = (0..=top)
+            .map(|l| {
+                let lw = w.at_level(l);
+                std::cell::RefCell::new(vec![false; (lw.w * lw.h) as usize])
+            })
+            .collect();
+        let inner = sample_of(&kinds, &mats);
+        let marking = |la: f64, lo: f64, foot: f64| {
+            let l = (0..=top)
+                .find(|&l| (w.at_level(l).texel_m(R, 0)[1] / foot - 1.0).abs() < 1e-9)
+                .expect("a footprint that is a level's texel");
+            let lw = w.at_level(l);
+            if lw.contains(la, lo) {
+                let (x, y) = lw.texel_at_level0(la, lo);
+                seen[l as usize].borrow_mut()[(y * lw.w + x) as usize] = true;
+            }
+            inner(la, lo)
+        };
+        let halves = [
+            Rect {
+                x: 0,
+                y: 0,
+                w: w.w / 2,
+                h: w.h,
+            },
+            Rect {
+                x: w.w / 2,
+                y: 0,
+                w: w.w - w.w / 2,
+                h: w.h,
+            },
+        ];
+        let mut b = Build::new(w, R, point_of(&kinds, &mats));
+        assert_eq!(b.shown(), top, "a window shows its coarsest level first");
+        b.advance(&marking, || false);
+        assert_eq!(
+            b.shown(),
+            top,
+            "and no finer one before any ground is asked for"
+        );
+        b.enqueue(halves[0]);
+        let covered = |l: u32, rects: &[Rect]| {
+            let lw = w.at_level(l);
+            let s = seen[l as usize].borrow();
+            rects.iter().all(|r| {
+                let t = r.at_level(l);
+                (t.y..(t.y + t.h).min(lw.h))
+                    .all(|y| (t.x..(t.x + t.w).min(lw.w)).all(|x| s[(y * lw.w + x) as usize]))
+            })
+        };
+        let mut asked = 1;
+        let mut polls = 0;
+        let mut steps = vec![b.shown()];
+        let mut slices = 0;
+        while b.pending() {
+            b.advance(&marking, || {
+                polls += 1;
+                polls % 3 == 0
+            });
+            slices += 1;
+            assert!(slices < 1_000_000, "the build does not terminate");
+            let shown = b.shown();
+            if shown != *steps.last().unwrap() {
+                steps.push(shown);
+            }
+            if shown < top || !b.pending() {
+                assert!(
+                    covered(shown, &halves[..asked]),
+                    "level {shown} is shown with ground asked for not sampled at it"
+                );
+            }
+            // The other half lands when the first is three levels down.
+            if asked == 1 && shown + 3 <= top {
+                b.enqueue(halves[1]);
+                asked = 2;
+                // The rect in hand, one level finer, is finished; nothing finer than that is
+                // begun until the new ground is at the level shown.
+                let before = seen[shown as usize - 2].borrow().clone();
+                while !covered(shown, &halves) {
+                    b.advance(&marking, || {
+                        polls += 1;
+                        polls % 3 == 0
+                    });
+                    assert!(
+                        *seen[shown as usize - 2].borrow() == before,
+                        "a finer level was begun before the new ground reached the level shown"
+                    );
+                }
+            }
+        }
+        assert_eq!(asked, 2);
+        // Down only, to the finest; the coarsest levels are a few texels and several fit in
+        // one slice, the fine ones arrive one halving step at a time.
+        assert!(steps.windows(2).all(|p| p[1] < p[0]), "{steps:?}");
+        assert!(steps.ends_with(&[2, 1, 0]), "{steps:?}");
+        let mut at_once = Build::new(w, R, point_of(&kinds, &mats));
+        at_once.set_shown(0);
+        at_once.enqueue(whole(&w));
+        at_once.advance(at3(sample_of(&kinds, &mats)), || false);
+        for l in 0..=top as usize {
+            assert!(
+                b.pyramid.levels[l] == at_once.pyramid.levels[l],
+                "level {l} is not the level built at once"
+            );
+        }
+    }
+
     /// ★ The north row of a rect is sampled against the deadline like every texel, and resumes.
     /// It was sampled whole with no look at the clock — 1,537 samples for a window-wide rect, three
     /// milliseconds past whatever the slice had left (docs/46 row 97, 2026-11-08).
@@ -2171,9 +2514,16 @@ mod tests {
             inner(la, lo)
         };
         let mut b = Build::new(w, R, point_of(&kinds, &mats));
+        // The finest level at once: its rows are the wide ones.
+        b.set_shown(0);
         b.enqueue(whole(&w));
-        let built = b.advance(&counted, || true);
-        assert_eq!(built, 0, "stopped inside the north row, before any texel");
+        let built = b.advance(at3(&counted), || true);
+        // (Since row 104 ground is sampled in bounded pieces, so the north row of one is
+        // shorter than a chunk and the first look at the clock falls among its texels.)
+        assert!(
+            built <= BUILD_CHUNK,
+            "stopped at the first look at the clock: {built}"
+        );
         assert!(
             calls.get() <= BUILD_CHUNK + 1,
             "{} samples before the first look at the clock",
@@ -2182,10 +2532,10 @@ mod tests {
         // It resumes where it stopped, a chunk a call, and finishes the same patch.
         let mut whole_build = Build::new(w, R, point_of(&kinds, &mats));
         whole_build.enqueue(whole(&w));
-        whole_build.advance(sample_of(&kinds, &mats), || false);
+        whole_build.advance(at3(sample_of(&kinds, &mats)), || false);
         let mut slices = 0usize;
         while b.pending() {
-            b.advance(&counted, || true);
+            b.advance(at3(&counted), || true);
             slices += 1;
             assert!(slices < 1_000_000, "the build never finishes");
         }
@@ -2249,7 +2599,7 @@ mod tests {
         let w = data_step_window(-106.004, -105.996);
         let mut whole_build = Build::new(w, R, point_of(&kinds, &mats));
         whole_build.enqueue(whole(&w));
-        whole_build.advance(sample_of(&kinds, &mats), || false);
+        whole_build.advance(at3(sample_of(&kinds, &mats)), || false);
 
         let mut sliced = Build::new(w, R, point_of(&kinds, &mats));
         // Rects of odd sizes, overlapping, out of order — what a tile patch arriving looks like.
@@ -2291,7 +2641,7 @@ mod tests {
         let mut slices = 0;
         while sliced.pending() {
             let mut calls = 0;
-            sliced.advance(sample_of(&kinds, &mats), || {
+            sliced.advance(at3(sample_of(&kinds, &mats)), || {
                 calls += 1;
                 calls > 2 // a few chunks per slice: many slices over the window
             });
@@ -2327,7 +2677,7 @@ mod tests {
         );
         let mut whole_build = Build::new(w, R, point_of(&kinds, &mats));
         whole_build.enqueue(whole(&w));
-        whole_build.advance(sample_of(&kinds, &mats), || false);
+        whole_build.advance(at3(sample_of(&kinds, &mats)), || false);
         // Where a slice stops depends on the rect's width (the north row is sampled first, on the
         // same counter), so both ends move: every parity of the stopping column is met.
         for (x0, e) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1), (2, 1), (3, 2)] {
@@ -2354,7 +2704,7 @@ mod tests {
             }
             let mut slices = 0;
             while sliced.pending() {
-                sliced.advance(sample_of(&kinds, &mats), || true); // stop at every chunk
+                sliced.advance(at3(sample_of(&kinds, &mats)), || true); // stop at every chunk
                 slices += 1;
                 assert!(slices < 1_000_000, "the build does not terminate");
             }
@@ -2445,7 +2795,7 @@ mod tests {
             });
             assert_eq!(whole, stop_after == usize::MAX);
             asks.set(0);
-            again.reread(s, n, wl, el, late);
+            again.reread(s, n, wl, el, 0.0, late);
             let reread_asks = asks.get();
             assert!(
                 reread_asks * 4 < whole_asks,
@@ -2461,6 +2811,23 @@ mod tests {
             }
             assert!(again.levels[0] != before.levels[0]);
         }
+        // A pass coarser than a level's texel changes nothing that level reads: with the
+        // change stated as above the third level's texel, only the levels wider than it ask.
+        let mut coarse = Filling::new(w, R);
+        assert!(coarse.advance(early, || false));
+        asks.set(0);
+        let third = w.at_level(3).deg_per_texel()[1];
+        coarse.reread(s, n, wl, el, third, late);
+        let coarse_asks = asks.get();
+        let coarse = coarse.finish().pyramid;
+        assert!(coarse_asks > 0, "the wider levels ask");
+        for l in 0..=3 {
+            assert!(coarse.levels[l] == before.levels[l], "level {l} was asked");
+        }
+        assert!(
+            coarse.levels[4] == at_once.levels[4],
+            "level 4 was not asked"
+        );
     }
 
     /// ★ **Before a texel is built, it shows what the far field shows there** (docs/46 row 100):
@@ -2529,7 +2896,7 @@ mod tests {
             h: 4,
         };
         b.enqueue(r);
-        b.advance(sample_of(&kinds, &mats), || false);
+        b.advance(at3(sample_of(&kinds, &mats)), || false);
         let touched = b.take_touched();
         assert!(
             touched.iter().any(|(l, t)| *l == 0
@@ -2578,7 +2945,7 @@ mod tests {
         let a = data_step_window(-106.09, -105.96);
         let mut old = Build::new(a, R, point_of(&kinds, &mats));
         old.enqueue(whole(&a));
-        old.advance(sample_of(&kinds, &mats), || false);
+        old.advance(at3(sample_of(&kinds, &mats)), || false);
         let b = data_step_window(-106.09 + base_deg, -105.96 + base_deg);
         assert_eq!(a.sub, b.sub);
         assert_eq!(

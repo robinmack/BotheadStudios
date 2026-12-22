@@ -102,7 +102,9 @@ if (!process.env.STILLS_ONLY) {
       const alt = TOP * Math.pow(BOTTOM / TOP, s);
       t.place_camera(LAT, LON, alt, 0.0, -1.5);
       const a = performance.now(); orig(); const ms = performance.now() - a;
-      window.__f.push([(now - start) / 1000, alt, ms, worstGap, window.__tiles ? window.__tiles() : -1]);
+      // Where the engine says the frame's time went (docs/46 row 104): [before, housekeeping, mesh, window build, after, slice given, level shown].
+      const ph = t.frame_phases ? Array.from(t.frame_phases()) : null;
+      window.__f.push([(now - start) / 1000, alt, ms, worstGap, window.__tiles ? window.__tiles() : -1, ph]);
       worstGap = 0;
     };
   }, { LAT, LON, TOP, BOTTOM, SECS });
@@ -128,9 +130,22 @@ if (!process.env.STILLS_ONLY) {
     const bad = q(r, .99) > FRAME_MS || (gapsMeasurable ? Math.max(...g) : Math.max(...r)) > GAP_MS; if (bad) broken++;
     console.log(`${bad ? '✗' : ' '} ${name.padEnd(20)} ${String(fr.length).padStart(5)}  ${q(r, .5).toFixed(2).padStart(9)} ${q(r, .99).toFixed(1).padStart(6)} ${Math.max(...r).toFixed(0).padStart(6)} | ${q(g, .5).toFixed(1).padStart(12)} ${q(g, .99).toFixed(0).padStart(6)} ${Math.max(...g).toFixed(0).padStart(6)} | ${String(g.filter((x) => x > 33).length).padStart(5)} ${String(g.filter((x) => x > 100).length).padStart(6)} | ${fr[fr.length - 1][4]}`);
   };
+  const named = (lo, hi) => `${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`;
   for (const [lo, hi] of bands) row(`${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`, f.filter((x) => x[1] >= lo && x[1] < hi));
   row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
+  // The window build's share of the frame, per band, and the slice it was given.
+  if (f.some((x) => x[5])) {
+    console.log('  altitude band        build share of render() | build ms p50   p99 | slice given p50   min | mesh ms p99 | level shown (first → last)');
+    for (const [lo, hi] of bands) {
+      const fr = f.filter((x) => x[1] >= lo && x[1] < hi && x[5]);
+      if (!fr.length) continue;
+      const b = fr.map((x) => x[5][3]), sl = fr.map((x) => x[5][5]), me = fr.map((x) => x[5][2]);
+      const share = 100 * b.reduce((a, c) => a + c, 0) / fr.reduce((a, c) => a + c[2], 0);
+      console.log(`  ${named(lo, hi).padEnd(20)} ${share.toFixed(0).padStart(22)}% | ${q(b, .5).toFixed(1).padStart(12)} ${q(b, .99).toFixed(1).padStart(5)} | ${q(sl, .5).toFixed(1).padStart(15)} ${Math.min(...sl).toFixed(1).padStart(5)} | ${q(me, .99).toFixed(1).padStart(11)} | ${fr[0][5][6]} → ${fr[fr.length - 1][5][6]}`);
+    }
+  }
   const slow = f.slice().sort((m, n) => n[2] - m[2]).slice(0, 8);
+  if (slow[0][5]) console.log('slowest render() calls, where the time went (before / housekeeping / mesh / window build / after; slice given): ' + slow.slice(0, 5).map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} = ${x[5].slice(0, 5).map((v) => v.toFixed(1)).join(' / ')}; ${x[5][5].toFixed(1)}; of 'before' (camera / plants / sun and sky / asking for tiles): ${x[5].slice(7, 11).map((v) => v.toFixed(1)).join(' / ')}`).join(' · '));
   console.log('slowest render() calls: ' + slow.map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} (+${x[0].toFixed(1)} s, ${x[4]} tiles)`).join(' · '));
   const worst = f.slice().sort((m, n) => n[3] - m[3]).slice(0, 8);
   console.log('worst frame gaps: ' + worst.map((x) => `${x[3].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(1) + ' km' : x[1].toFixed(0) + ' m'} (render ${x[2].toFixed(0)})`).join(' · '));
