@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Plants no longer stop the picture when they are rebuilt** (`docs/46` row 99): the build is
+  spread over 4–8 frames while the plants already drawn stay drawn. Worst frame below 30 km on
+  the descent: 174 → 46 ms.
 - **The first appearance window of a descent opens in a quarter of the time** (`docs/46` row 99;
   372 → 89 ms), and a plant build costs ~15% less (device buffers reused). Pictures unchanged.
 - **The surface mesh is built across frames** (`docs/46` row 99): the terrain no longer freezes

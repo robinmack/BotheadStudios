@@ -291,6 +291,16 @@ state — which is exactly why §5 does the in-place steps first.
   — now filled a slice a frame and bound when whole — and the segment mesh rebuilt in one frame,
   which is open. `web/rig/terra_zoom_descent.mjs` carries the bounds: 33.3 ms a frame, Robin's ("30 Hz is
   enough", 2026-12-21).
+- **What the 33.3 ms bound is, and what it is not** (Robin, 2026-12-22). Integrity is a proof of
+  concept for a new kind of engine — real physics and real materials interacting as they would in
+  the physical world — hoped to grow into an open-source platform over years, and expected to need
+  next-generation hardware to be used fully. 30 frames a second is adequate **on this workstation's
+  16 GB 5060**: a target for the proof of concept on this hardware, not a ceiling for the engine.
+  A better build than WASM, on Vulkan or something like it, is expected later and should bring
+  larger improvements. So **every frame over the bound is reported with which of two things it
+  is**: a cost in our own design or algorithm, or overhead from WASM and the browser that a native
+  build would likely remove. The first kind has priority. *The design is not bent to win back the
+  second kind.*
 - **A bake is a cache**, and this engine has been bitten by caches the model could not correct
   (`flora::Built`). Every level must be keyed on everything that changes the answer: season, damage,
   the tiles held.
