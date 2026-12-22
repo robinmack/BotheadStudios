@@ -252,9 +252,167 @@ pub fn micro_relief_stacked_m(
     relief
 }
 
+/// **The mean squared gradient of [`crate::world::value_noise`] at unit frequency**, both axes
+/// summed — a property of that one function, MEASURED from it (central differences over 128×128
+/// lattice cells) and not typed here, so it cannot drift from the lattice it describes. An octave
+/// of relief `2·amp·(noise − ½)` at wavelength `λ` therefore has slope variance
+/// `(2·amp/λ)² ×` this.
+pub fn value_noise_slope_power() -> f64 {
+    value_noise_slope_moments().0
+}
+
+/// **How far one rung's slopes follow the next rung's**: the mean of `∇n(u) · ∇n(2u)`, each
+/// gradient taken in its own argument — measured, like the power beside it. It is NOT zero. The
+/// rungs of the ladder are the same hashed lattice read at doubling frequencies, and adjacent
+/// rungs' gradients correlate at about 7% (found when the plain sum of rung variances fell 7%
+/// short of the generated relief's own slopes at two rungs and 9.5% at three, while one rung
+/// agreed). Rungs two apart add under 1%, inside the measurement, and are not carried.
+pub fn value_noise_slope_cross_power() -> f64 {
+    value_noise_slope_moments().1
+}
+
+fn value_noise_slope_moments() -> (f64, f64) {
+    static K: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        const CELLS: usize = 128;
+        const PER: usize = 8;
+        let h = 1.0 / 64.0_f32;
+        // The gradient of the noise read at `freq`, in its own argument `u = x·freq`.
+        let grad = |x: f32, z: f32, freq: f32| {
+            let n = |x: f32, z: f32| crate::world::value_noise(x, z, freq) as f64;
+            let d = 2.0 * (h * freq) as f64;
+            [
+                (n(x + h, z) - n(x - h, z)) / d,
+                (n(x, z + h) - n(x, z - h)) / d,
+            ]
+        };
+        let (mut own, mut cross) = (0.0, 0.0);
+        for j in 0..CELLS * PER {
+            for i in 0..CELLS * PER {
+                // Off both lattices' lines, where the interpolants' derivatives are continuous.
+                let x = (i as f32 + 0.37) / PER as f32;
+                let z = (j as f32 + 0.61) / PER as f32;
+                let a = grad(x, z, 1.0);
+                let b = grad(x, z, 2.0);
+                own += a[0] * a[0] + a[1] * a[1];
+                cross += a[0] * b[0] + a[1] * b[1];
+            }
+        }
+        let n = (CELLS * PER * CELLS * PER) as f64;
+        (own / n, cross / n)
+    })
+}
+
+/// **The slope variance of the relief [`micro_relief_stacked_m`] generates in its first `octaves`
+/// rungs** — the same ladder, the same amplitudes, the same weights, each rung's slope variance
+/// in place of its height (rise over run squared, both axes summed), plus what adjacent rungs
+/// share ([`value_noise_slope_cross_power`]).
+///
+/// This is what a level of detail needs to know about the ground it does NOT carry (docs/73 §8
+/// rule 3): a texel `T` across holds the mean slope of the rungs it resolves, and the rungs below
+/// it are roughness. That roughness is
+/// `relief_slope_variance(all the model's rungs) − relief_slope_variance(the rungs carried)`,
+/// which is the engine's own statement about this material on this slope — no constant of the
+/// renderer's. Pinned to the brute-force gradient of the generated relief itself by
+/// `the_slope_variance_of_generated_relief_is_the_variance_of_its_slopes`.
+#[allow(clippy::too_many_arguments)]
+pub fn relief_slope_variance(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if octaves <= 0.0 || base_feature_m <= 0.0 {
+        return 0.0;
+    }
+    if slope_fraction_coarse <= 0.0 && slope_fraction_fine <= 0.0 {
+        return 0.0;
+    }
+    let (k, cross) = value_noise_slope_moments();
+    let mut above = 0.0;
+    let whole = octaves.floor() as u32;
+    let frac = octaves - whole as f64;
+    let mut variance = 0.0;
+    for i in 0..=whole.min(24) {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
+            + believed
+                * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
+        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        let weight = if i == whole { frac } else { 1.0 };
+        let per_unit = 2.0 * amp * weight * unmeasured / wavelength;
+        variance += per_unit * per_unit * k + 2.0 * above * per_unit * cross;
+        above = per_unit;
+    }
+    variance
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ **THE SLOPE VARIANCE OF GENERATED RELIEF IS THE VARIANCE OF ITS SLOPES** (docs/73 §8 rule
+    /// 3; Law VII: pin the closed form to brute force). Differentiate the generated relief itself
+    /// over a field 64 of its coarsest wavelengths across and compare the mean squared gradient
+    /// with [`relief_slope_variance`], for a friction-held soil and a cohesion-held stone, at a
+    /// whole and a fractional rung count. The field holds 64² independent cells of the coarsest
+    /// rung, whose share of the variance is at most all of it, so the estimate's own standard
+    /// error is under 1/64·√2 ≈ 2.2%; the bound is four of those.
+    #[test]
+    fn the_slope_variance_of_generated_relief_is_the_variance_of_its_slopes() {
+        let base = 1024.0;
+        for (name, mu, h_crit) in [("soil", 0.67, 0.0), ("stone", 0.60, 400.0)] {
+            for octaves in [3.0, 4.5] {
+                let relief = |x: f64, z: f64| {
+                    micro_relief_stacked_m(x, z, base, octaves, mu, h_crit, 0.5, 0.5, &[])
+                };
+                // The finest rung present is base / 2^(floor+2) wide; step a sixteenth of it.
+                let finest = base / (1u64 << (octaves.floor() as u32 + 2)) as f64;
+                let h = finest / 16.0;
+                let span = 64.0 * base / 2.0;
+                let n = 1400usize;
+                let mut sum = 0.0;
+                for j in 0..n {
+                    for i in 0..n {
+                        // An irrational stride, so the samples do not sit on any rung's lattice.
+                        let x = 1000.0 + (i as f64 + 0.37) * span / n as f64;
+                        let z = 2000.0 + (j as f64 + 0.61) * span / n as f64;
+                        let gx = (relief(x + h, z) - relief(x - h, z)) / (2.0 * h);
+                        let gz = (relief(x, z + h) - relief(x, z - h)) / (2.0 * h);
+                        sum += gx * gx + gz * gz;
+                    }
+                }
+                let brute = sum / (n * n) as f64;
+                let law = relief_slope_variance(base, octaves, mu, h_crit, 0.5, 0.5, &[]);
+                println!("{name} at {octaves} rungs: brute {brute:.6}, law {law:.6}");
+                assert!(law > 0.0);
+                assert!(
+                    (brute - law).abs() <= 4.0 * 0.022 * law,
+                    "{name}, {octaves} rungs: the relief's own slopes have variance {brute:.6}, \
+                     the law says {law:.6}"
+                );
+            }
+        }
+        // No rungs, or flat ground: no roughness.
+        assert_eq!(
+            relief_slope_variance(base, 0.0, 0.67, 0.0, 0.5, 0.5, &[]),
+            0.0
+        );
+        assert_eq!(
+            relief_slope_variance(base, 4.0, 0.67, 0.0, 0.0, 0.0, &[]),
+            0.0
+        );
+    }
 
     /// ★★★ **A FADE BAND MUST NOT MOVE THE NOISE LATTICE** (docs/46 row 89). The old blend handed the
     /// relief law a base feature that varied with the fade weight, so the octave wavelengths varied
