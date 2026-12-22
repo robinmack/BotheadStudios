@@ -306,3 +306,81 @@ state — which is exactly why §5 does the in-place steps first.
   the tiles held.
 - **Two answers for the arrangement.** The texture's lattice and the instances' lattice must be one
   function or they will drift; `cell_unit` is already that function and must stay the only one.
+
+## 8. Every body, by the one rule (Robin, 2026-12-22)
+
+Robin, relayed by the Claude on her Mac, typed at about 1 AM and kept exactly as written (the relay
+reads "shoe" as "shore"):
+
+> i'd like you to give some attention, too, to how these could become generalizable. a principle of
+> this enginr is the same patterns are uded and stay consistent. the earth is a detailed assembly
+> containing other assemblies. the same smooth zoom in should apply to the moon, mars, saturn, and
+> earth equally. the ocean on earth is H2O, but on an outer planet it might be methane, and "shoe" is
+> a meaningless concept.
+
+The decisions of that night were given in Earth's words (coast, sea mask, land cover, plants). That
+was the wrong level, and the Claude on her Mac, deciding under her delegation, restated them. These
+four are the rules; Earth is one instance of each.
+
+1. **A body's surface is a field of material fractions.** Liquid H2O is one material among others,
+   not a mask. Nothing in the engine should know the word sea, land, coast or shore.
+2. **Any level of detail is reconstructed smoothly between its samples, for every material.** The
+   boundary between two materials is wherever their interpolated fractions cross. Where a liquid
+   lies, its edge is where the ground's height crosses the liquid's surface level. Earth's shore is
+   that rule applied to H2O and is not written anywhere.
+3. **Each level agrees with the integral of the level below it, in colour and in lighting, and
+   levels cross-fade; they never meet at an edge.** Lighting comes from the height field and its
+   slope statistics at that level, never from how the mesh happens to be cut.
+4. **What stands on a surface is an assembly placed by a rule and drawn as instances; beyond the
+   range where instances are drawn, the surface carries their aggregate.** Plants on Earth; rocks,
+   ice or anything else on any body.
+
+The order of work is unchanged. How each piece is built changes.
+
+### 8.1 Where the engine knows Earth today (audit, 2026-12-22)
+
+Found by reading what was merged that night and what it stands on. To be fixed as each piece is
+touched, not in a pass of its own.
+
+| Where | What it knows | The general statement |
+|---|---|---|
+| `Raster::land_at`, `Terra::landmask`, `mask_sea`, `ground_elev_from` | a one-bit land/sea mask bounds the ground to sea level | no mask: a height field and a liquid's surface level |
+| `world_def` `sea_level_m`, `terra::hydro` | one liquid, named the sea, at one level | a body's liquids, each a material with a surface level; none on an airless body |
+| `materials::index_of(.., "water")` at eight sites in `lib.rs` | the liquid is the material called water | the liquid is whichever material the body's data says |
+| `SurfaceHere::is_water`, `appearance_of`, `Terra::land_albedo` | two cases, water and land | one case: the fractions at the point |
+| `landcover_url`, `biome_mix`, IGBP classes | the fractions arrive as a class code translated by a table | the table is Earth's data (good); the name and the one-class-per-sample shape are Earth's |
+| `planet::is_land` | asks the mask | asks the fractions |
+| `flora`, `FLORA_ALT_M`, `plant_digests`, `pin_plant_season` | what stands on a surface is plants | assemblies placed by a rule (rule 4) |
+| `web/src/terra.ts` `TILE_URL` | **every body streams Earth's elevation tiles** | the tile source belongs to the body's definition; a body without one streams nothing |
+| `web/src/terra.ts` raster loading | assumes three rasters exist (`world.body ?? "earth"`, then reads `lm.w`) | a body supplies what it has |
+| `ballistics`, `surface_detail`, `world.rs`, `mesher.rs`, `pile.rs` | sea, seabed, land, sea-level air throughout | outside that night's work; listed so the count is known, not yet read |
+
+`GlobeLook`, the window fade, `samples_around` and the pyramid carry no Earth words.
+
+### 8.2 The bodies that exist, and a second descent
+
+`assets/bodies/` defines five: Earth, the Moon, proto-Earth, Theia and the Sun. Only Earth has a
+`surface` (rasters, a liquid level, a cover table). The Moon is layers and zero kilograms of air:
+it exists as a body in the space scenes (`one-moon`, `two-moons`, the giant impact) and has never
+been stood on. `earth-airless` is Earth with no air, not a second body.
+
+The descent rig already takes its site from the environment. To run it over the Moon it needs a
+world file, and the planet scene needs three things it lacks: a host that loads a body with no
+rasters; no Earth tiles streamed over another body; and a surface drawn from the body's own
+outermost layer when it supplies nothing else. That Moon would be honest and featureless, a
+basalt sphere under a black sky, which tests the levels and the lighting on a body with no liquid
+and nothing standing on it, and shows no relief because the engine holds none for it. Relief
+needs the Moon's own height field. Not started; it waits for a decision.
+
+### 8.3 What a body supplies
+
+So that Earth's sources are one instance and not a special path:
+
+| A body supplies | Earth's instance | Needed? |
+|---|---|---|
+| layers and air (mass, composition) | `assets/bodies/earth.json` | always |
+| a height field, with its datum and resolution | today a 19.5 km raster; GEBCO at 15 arc-seconds | optional: without it, the sphere |
+| finer height, streamed by necessity | terrarium tiles | optional |
+| liquids: material and surface level | H2O at 0 m | optional: none on the Moon |
+| surface material fractions, per sample | today a class code and a table; cover fractions at 100 m | optional: without it, the outermost layer's material |
+| what stands on it: assemblies and their placement rule | the cover table's species | optional |
