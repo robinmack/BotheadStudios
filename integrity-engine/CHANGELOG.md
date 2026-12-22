@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Land cover is no longer drawn as hard squares** (`docs/46` row 100): cover is interpolated
+  between its 19.5 km samples, the far field is magnified smoothly, and a newly opened detail
+  window starts smooth instead of as blocks. Coasts are softened but still stepped (open).
 - **Plants no longer stop the picture when they are rebuilt** (`docs/46` row 99): the build is
   spread over 4–8 frames while the plants already drawn stay drawn. Worst frame below 30 km on
   the descent: 174 → 46 ms.

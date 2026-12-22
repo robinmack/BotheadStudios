@@ -647,6 +647,11 @@ pub struct Build {
     touched: Vec<(u32, Rect)>,
 }
 
+/// How many of a window's finest levels show an unbuilt texel as a copy of its parent instead
+/// of a reconstruction between parents — see [`Build::new`]. A cost choice about a placeholder,
+/// not a property of the ground.
+const UNBUILT_COPIED_LEVELS: usize = 2;
+
 impl Build {
     /// A build over `window` with every texel showing the coarsest level: the base grid's point
     /// sample, `coarsest(lat, lon)` the colour and material there — the globe's own rule.
@@ -676,12 +681,62 @@ impl Build {
         for l in (0..top).rev() {
             let (fine, coarse) = levels.split_at_mut(l + 1);
             let (fine, coarse) = (&mut fine[l], &coarse[0]);
-            for y in 0..fine.h {
-                for x in 0..fine.w {
-                    let i = fine.idx(x, y);
-                    let j = coarse.idx(x / 2, y / 2);
-                    fine.albedo[i] = coarse.albedo[j];
-                    fine.material[i] = coarse.material[j];
+            // ★ A texel not yet built shows the level above it RECONSTRUCTED between that level's
+            // texel centres, not copied (docs/46 row 100): copied, a window that opens and is
+            // looked at before it is built is a grid of flat blocks, each a coarse texel drawn
+            // 2ⁿ fine texels wide. The material is an index and cannot be mixed; it stays the
+            // parent's.
+            // ★ The two FINEST levels are still copied, from a level that was reconstructed: a
+            // flat block is then 4 texels of the finest level wide and differs from the next by
+            // a thirty-second of the step between coarse texels, which is under what 8 bits
+            // show. Measured in the browser: reconstructing all 2.1 M texels of a window added
+            // 20–25 ms to the frame that opens it (51–66 ms, over the 50 ms bound); those two
+            // levels are fifteen sixteenths of them.
+            if l < UNBUILT_COPIED_LEVELS {
+                for y in 0..fine.h {
+                    for x in 0..fine.w {
+                        let i = fine.idx(x, y);
+                        let j = coarse.idx(x / 2, y / 2);
+                        fine.albedo[i] = coarse.albedo[j];
+                        fine.material[i] = coarse.material[j];
+                    }
+                }
+                continue;
+            }
+            // Each fine column's two coarse neighbours and the weight of the second, once.
+            let along = |n_fine: u32, n_coarse: u32| -> Vec<(usize, usize, f32)> {
+                let last = n_coarse as i64 - 1;
+                (0..n_fine)
+                    .map(|i| {
+                        // This texel's centre, in the coarse level's texel-centre coordinates.
+                        let c = (i as f32 + 0.5) * 0.5 - 0.5;
+                        let c0 = c.floor();
+                        (
+                            (c0 as i64).clamp(0, last) as usize,
+                            (c0 as i64 + 1).clamp(0, last) as usize,
+                            c - c0,
+                        )
+                    })
+                    .collect()
+            };
+            let (xs, ys) = (along(fine.w, coarse.w), along(fine.h, coarse.h));
+            let (fw, cw) = (fine.w as usize, coarse.w as usize);
+            for (y, &(ya, yb, ty)) in ys.iter().enumerate() {
+                let (above, below) = (
+                    &coarse.albedo[ya * cw..(ya + 1) * cw],
+                    &coarse.albedo[yb * cw..(yb + 1) * cw],
+                );
+                let parents = &coarse.material[(y / 2) * cw..(y / 2 + 1) * cw];
+                let out = &mut fine.albedo[y * fw..(y + 1) * fw];
+                let mats = &mut fine.material[y * fw..(y + 1) * fw];
+                for (x, &(xa, xb, tx)) in xs.iter().enumerate() {
+                    let (a, b, c, d) = (above[xa], above[xb], below[xa], below[xb]);
+                    for k in 0..3 {
+                        let top = a[k] + (b[k] - a[k]) * tx;
+                        let bot = c[k] + (d[k] - c[k]) * tx;
+                        out[x][k] = top + (bot - top) * ty;
+                    }
+                    mats[x] = parents[x / 2];
                 }
             }
         }
@@ -1946,12 +2001,14 @@ mod tests {
         }
     }
 
-    /// ★ **Before a texel is built, it shows what the globe shows** — the coarsest level's value,
-    /// which is the base grid's point sample (the globe's own rule), replicated down. So a window
-    /// that has just opened draws exactly what the globe drew there, and detail replaces it texel by
-    /// texel as the tiles are integrated; nothing is ever black, nothing is ever read unbuilt.
+    /// ★ **Before a texel is built, it shows what the globe shows** — the coarsest level, which is
+    /// the base grid's point sample (the globe's own rule), RECONSTRUCTED between its texel centres
+    /// (docs/46 row 100; it was replicated down, which drew each coarse texel as a flat block). So
+    /// an unbuilt texel's colour lies among the coarsest texels around it and is exactly its own
+    /// where they agree; its material is its coarsest texel's; nothing is ever black, nothing is
+    /// ever read unbuilt.
     #[test]
-    fn an_unbuilt_patch_shows_the_coarsest_level_everywhere() {
+    fn an_unbuilt_patch_shows_the_coarsest_level_reconstructed() {
         let mats = mats();
         let kinds = kinds(&mats);
         let w = data_step_window(-106.004, -105.996);
@@ -1968,10 +2025,24 @@ mod tests {
                     let (lat, lon) = lw.centre(x, y);
                     let (cx, cy) = b.pyramid.texel_at(top as u32, lat, lon).unwrap();
                     let c = coarsest.idx(cx, cy);
-                    assert_eq!(
-                        lev.albedo[i], coarsest.albedo[c],
-                        "level {l} texel ({x},{y})"
-                    );
+                    for k in 0..3 {
+                        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                        for ny in cy.saturating_sub(1)..=(cy + 1).min(coarsest_w.h - 1) {
+                            for nx in cx.saturating_sub(1)..=(cx + 1).min(coarsest_w.w - 1) {
+                                let v = coarsest.albedo[coarsest.idx(nx, ny)][k];
+                                lo = lo.min(v);
+                                hi = hi.max(v);
+                            }
+                        }
+                        let v = lev.albedo[i][k];
+                        assert!(
+                            v >= lo - 1e-5 && v <= hi + 1e-5,
+                            "level {l} texel ({x},{y}) channel {k}: {v} outside {lo}..{hi}"
+                        );
+                    }
+                    if l == top {
+                        assert_eq!(lev.albedo[i], coarsest.albedo[c]);
+                    }
                     assert_eq!(lev.material[i], coarsest.material[c]);
                     assert_eq!(lev.mean_slope[i], [0.0, 0.0]);
                     assert_eq!(lev.slope_var[i], 0.0);
