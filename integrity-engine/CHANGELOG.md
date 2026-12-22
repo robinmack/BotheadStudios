@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The first appearance window of a descent opens in a quarter of the time** (`docs/46` row 99;
+  372 → 89 ms), and a plant build costs ~15% less (device buffers reused). Pictures unchanged.
 - **The surface mesh is built across frames** (`docs/46` row 99): the terrain no longer freezes
   the picture when it refines; the coarser mesh stays on screen for a fraction of a second while
   the finer one is sampled. Between 30 and 1,000 km the zoom now holds 30 Hz. Below 30 km the

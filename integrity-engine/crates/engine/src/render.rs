@@ -183,6 +183,32 @@ pub(crate) fn make_buffer(
     buffer
 }
 
+/// **A mesh whose buffers are WRITTEN, not created with their contents** — so the next mesh of the
+/// same kind can be written into them again when it fits (docs/46 row 99: the plants' mesh is
+/// ~14 MB of vertices and ~7 MB of indices, and it was two new device buffers on every build).
+/// `index_count` starts at zero; the caller writes both buffers and sets it.
+pub(crate) fn make_reusable_mesh(
+    device: &wgpu::Device,
+    label: &str,
+    vertex_bytes: u64,
+    index_bytes: u64,
+) -> GpuMesh {
+    let buf = |size: u64, usage: wgpu::BufferUsages| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            // A copy's size must be a multiple of 4; an empty buffer is not a buffer.
+            size: size.max(4).next_multiple_of(4),
+            usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    };
+    GpuMesh {
+        vertex_buf: buf(vertex_bytes, wgpu::BufferUsages::VERTEX),
+        index_buf: buf(index_bytes, wgpu::BufferUsages::INDEX),
+        index_count: 0,
+    }
+}
+
 /// A GpuMesh whose vertex buffer is writable (VERTEX | COPY_DST) and pre-sized for `vert_capacity` vertices,
 /// with a fixed index buffer. For geometry rebuilt every frame (the ground cap) — write vertices, don't
 /// reallocate.
