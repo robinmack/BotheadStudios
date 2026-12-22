@@ -1215,21 +1215,23 @@ mod biome_material_tests {
 ///   * **step**   — let time pass, draw what is: `advance`, `render`
 ///   * **signal** — tell the universe something happened at a point: ★ DOES NOT EXIST YET
 ///
-/// `add_tile`/`tiles_wanted` are here as the pattern worth copying: the ENGINE decides what data it
-/// needs and the host merely performs the I/O. The decision never leaves the engine.
+/// `data_wanted`/`add_data` are here as the pattern worth copying: the ENGINE decides what data it
+/// needs AND WHERE IT IS SERVED, out of the body's own definition, and the host merely performs
+/// the I/O. The decision never leaves the engine. (They replaced `tiles_wanted`/`add_tile` on
+/// 2026-12-22, which left the tile set's URL in the host — Earth's, for any body.)
 pub(crate) const SCENE_API_ALLOWED: &[&str] = &[
-    "add_tile",
+    "add_data",
     "advance",
     "camera_follow",
     "camera_is_following",
     "camera_state",
     "clear_camera_pose",
+    "data_wanted",
     "load_world",
     "place_camera",
     "render",
     "resize",
     "set_camera_pose",
-    "tiles_wanted",
 ];
 
 /// **Every engine route a scene calls that it should not — declared, so the list can only shrink.**

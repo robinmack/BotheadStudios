@@ -154,16 +154,6 @@ pub fn body_surface_urls(id: &str) -> String {
     serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into())
 }
 
-/// Where a body's height pyramid is served from (docs/73 §8.3), or `""` for a body that declares
-/// none. The host streams from it the tiles the scene asks for; it knows nothing of which body.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn body_heights_url(id: &str) -> String {
-    crate::planet::body(id)
-        .surface
-        .and_then(|s| s.heights_url)
-        .unwrap_or_default()
-}
-
 /// **How a scene body maps to a DEFINED body** — the "instance of Luna / Terra" rule, and where the
 /// engine's refusal to override a scene lives. A scene declares WHICH body (its `profile`) and WHERE and
 /// how fast; the body's mass, radius and composition come from `assets/bodies/<id>.json`. These are free
@@ -7344,11 +7334,19 @@ mod app {
         /// The ground that height tiles changed and the picture has not caught up with,
         /// `(south, north, west, east)` degrees, with the frames since the last one landed and
         /// since the first.
-        heights_landed: Option<(f64, f64, f64, f64)>,
+        heights_landed: Vec<(f64, (f64, f64, f64, f64))>,
         heights_quiet_frames: u32,
         heights_waiting_frames: u32,
         /// Whether the far field was built from the height field's coarsest level yet.
         heights_in_far_field: bool,
+        /// Where this body's data is served from, by its definition: the height pyramid's
+        /// folder and the finer tile set's root. The host is told whole URLs and nothing else.
+        heights_url: Option<String>,
+        tiles_url: Option<String>,
+        /// Whether the pyramid's manifest was answered (read, or not there), and the height
+        /// tiles the server did not have, which are not asked for again.
+        heights_manifest_answered: bool,
+        heights_refused: std::collections::HashSet<crate::terra::heights::TileKey>,
         /// Where the eye was last frame, for [`heights_wanted`](Self::heights_wanted):
         /// latitude, longitude, altitude (m) and the angle one pixel subtends.
         heights_eye: (f64, f64, f64, f64),
@@ -8060,7 +8058,11 @@ mod app {
                 segment_verts: Vec::new(),
                 tiles: Default::default(),
                 heights: None,
-                heights_landed: None,
+                heights_landed: Vec::new(),
+                heights_url: None,
+                tiles_url: None,
+                heights_manifest_answered: false,
+                heights_refused: Default::default(),
                 heights_quiet_frames: 0,
                 heights_waiting_frames: 0,
                 heights_in_far_field: false,
@@ -8191,6 +8193,12 @@ mod app {
                 self.biome_mix = s.biome_mixtures(&self.mats);
                 self.sea_level_m = s.sea_level_m;
             }
+            // Where the body's own data is served, from the BODY's definition (docs/73 §8.3).
+            self.heights_url = body_surface.as_ref().and_then(|s| s.heights_url.clone());
+            self.tiles_url = body_surface.as_ref().and_then(|s| s.tiles_url.clone());
+            self.heights = None;
+            self.heights_manifest_answered = false;
+            self.heights_refused.clear();
             // The kinds of ground this world's pyramids integrate over: its classes' mixtures, then
             // open water. A new world is a new appearance, so both pyramids are built afresh.
             self.kinds =
@@ -9442,31 +9450,124 @@ mod app {
             }
         }
 
-        /// **The height tiles this view needs and does not hold**, `[[level,row,col],…]`, most
-        /// wanted first and at most twelve at a time: the coarsest level whole, then each finer
-        /// level out to where its texel is a pixel across (`terra::heights::Store::needed`).
-        /// Tiles half as far again are kept; the rest are let go. `[]` for a body with no field.
-        pub fn heights_wanted(&mut self) -> String {
-            let (lat, lon, alt_m, pixel_rad) = self.heights_eye;
-            let Some(store) = self.heights.as_mut() else {
-                return "[]".into();
-            };
-            let needed = store.needed(lat, lon, alt_m, pixel_rad);
-            let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
-            if store.keep_only(&keep) > 0 {
-                // What a tile let go of said, the level above says now.
-                self.heights_landed
-                    .get_or_insert((-90.0, 90.0, -180.0, 180.0));
+        /// **What this view needs fetched** — the one route by which measured data reaches a
+        /// scene (docs/65, docs/73 §8.3): `[{"id":…,"url":…,"as":"pixels"|"bytes"},…]`. The
+        /// engine decides what and from where, out of the body's own definition; the host
+        /// fetches each URL, decodes it as asked, and hands it back by its id through
+        /// [`add_data`](Self::add_data). It knows nothing of which body this is or what the
+        /// data means. An item stays listed until it is answered.
+        ///
+        /// Listed, a few at a time: the body's height pyramid (its manifest, then the coarsest
+        /// level whole, then each finer level out to where its texel is a pixel across —
+        /// `terra::heights::Store::needed`), and the finer tiles of the patch under the camera
+        /// (docs/46 row 27), alternately so neither waits on the other.
+        pub fn data_wanted(&mut self) -> String {
+            let mut heights: Vec<String> = Vec::new();
+            if let Some(root) = self.heights_url.clone() {
+                if !self.heights_manifest_answered {
+                    heights.push(format!(
+                        r#"{{"id":"height/manifest","url":"{root}/manifest.json","as":"bytes"}}"#
+                    ));
+                } else if let Some(store) = self.heights.as_mut() {
+                    let (lat, lon, alt_m, pixel_rad) = self.heights_eye;
+                    let needed = store.needed(lat, lon, alt_m, pixel_rad);
+                    // Held half as far again as asked for, so a tile at the edge of need is not
+                    // fetched and let go by turns. What is let go lay past where its texel is a
+                    // pixel: the level above already answers there to within one, and the picture
+                    // is not rebuilt for it.
+                    let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
+                    store.keep_only(&keep);
+                    for k in store
+                        .missing(&needed)
+                        .iter()
+                        .filter(|k| !self.heights_refused.contains(k))
+                        .take(12)
+                    {
+                        heights.push(format!(
+                            r#"{{"id":"height/{0}/{1}/{2}","url":"{root}/{0}/{1}/{2}.png","as":"pixels"}}"#,
+                            k.level, k.row, k.col
+                        ));
+                    }
+                }
+            }
+            let mut rings: Vec<String> = Vec::new();
+            let missing = self.tiles.missing();
+            match self.tiles_url.clone() {
+                Some(root) => {
+                    for t in missing.iter().take(16) {
+                        rings.push(format!(
+                            r#"{{"id":"ring/{0}/{1}/{2}","url":"{root}/{0}/{1}/{2}.png","as":"pixels"}}"#,
+                            t.z, t.x, t.y
+                        ));
+                    }
+                }
+                // A body with no finer set: every tile asked for is answered here, as not
+                // measured, so nothing waits on a stream that does not exist (docs/46 row 98).
+                None => {
+                    for t in missing {
+                        self.add_tile(t.z, t.x, t.y, &[0, 0, 0], 1);
+                    }
+                }
             }
             let mut out = String::from("[");
-            for (i, k) in store.missing(&needed).iter().take(12).enumerate() {
-                if i > 0 {
-                    out.push(',');
+            let (mut a, mut b) = (rings.into_iter(), heights.into_iter());
+            let mut first = true;
+            loop {
+                let (x, y) = (a.next(), b.next());
+                if x.is_none() && y.is_none() {
+                    break;
                 }
-                out.push_str(&format!("[{},{},{}]", k.level, k.row, k.col));
+                for item in [x, y].into_iter().flatten() {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str(&item);
+                }
             }
             out.push(']');
             out
+        }
+
+        /// **Hand back what [`data_wanted`](Self::data_wanted) asked for**, by its id: the
+        /// decoded pixels (three or four bytes each, `width` across) or the bytes as fetched
+        /// (`width` 0). EMPTY data says the fetch failed: the item is answered as not there,
+        /// and is not asked for again.
+        pub fn add_data(&mut self, id: &str, data: &[u8], width: u32) {
+            let mut part = id.split('/');
+            let kind = part.next().unwrap_or("");
+            let rest: Vec<&str> = part.collect();
+            let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+            match (kind, rest.as_slice(), nums.as_slice()) {
+                ("height", ["manifest"], _) => {
+                    self.heights_manifest_answered = true;
+                    if let Ok(json) = std::str::from_utf8(data) {
+                        if !data.is_empty() {
+                            self.set_heights_manifest(json);
+                        }
+                    }
+                }
+                ("height", _, &[level, row, col]) => {
+                    if data.is_empty() {
+                        self.heights_refused.insert(crate::terra::heights::TileKey {
+                            level,
+                            row,
+                            col,
+                        });
+                    } else {
+                        self.add_height_tile(level, row, col, data);
+                    }
+                }
+                ("ring", _, &[z, x, y]) => {
+                    if data.is_empty() || width == 0 {
+                        // The provider's own encoding of "no measurement" (docs/46 row 98).
+                        self.add_tile(z, x, y, &[0, 0, 0], 1);
+                    } else {
+                        self.add_tile(z, x, y, data, width);
+                    }
+                }
+                _ => log::warn!("add_data: nothing asked for `{id}`"),
+            }
         }
 
         /// Hand back a height tile: the decoded PNG's bytes, three or four to a texel.
@@ -9479,14 +9580,11 @@ mod app {
             if !store.insert(key, data, data.len() / n) {
                 return;
             }
-            let Some((s, n_, w, e)) = store.bounds_deg(key) else {
+            let (Some(bounds), Some(texel)) = (store.bounds_deg(key), store.texel_m(level)) else {
                 return;
             };
             // The picture follows once the stream pauses (`advance_heights`), not once a tile.
-            self.heights_landed = Some(match self.heights_landed {
-                Some((s0, n0, w0, e0)) => (s0.min(s), n0.max(n_), w0.min(w), e0.max(e)),
-                None => (s, n_, w, e),
-            });
+            self.heights_landed.push((texel, bounds));
             self.heights_quiet_frames = 0;
         }
 
@@ -9497,13 +9595,18 @@ mod app {
 
         /// **The picture catches up with the height field**: once no tile has landed for
         /// [`HEIGHTS_SETTLE_FRAMES`] frames (or [`HEIGHTS_WAIT_FRAMES`] have passed since the
-        /// first), the mesh is rebuilt and the window's texels over the changed ground are
-        /// queued again; the far field is rebuilt the first time the coarsest level is whole.
-        /// A burst of tiles costs one rebuild, not one each.
+        /// first), what the landed tiles changed is redrawn, and only that:
+        ///
+        /// - the far field, the first time the coarsest level is whole;
+        /// - the window's texels under each tile whose level is no finer than the window's own
+        ///   texel — a finer level does not enter a texel sampled over its footprint;
+        /// - the mesh, once.
+        ///
+        /// A burst of tiles costs one pass, not one each.
         fn advance_heights(&mut self) {
-            let Some((s, n, w, e)) = self.heights_landed else {
+            if self.heights_landed.is_empty() {
                 return;
-            };
+            }
             self.heights_quiet_frames += 1;
             self.heights_waiting_frames += 1;
             if self.heights_quiet_frames < HEIGHTS_SETTLE_FRAMES
@@ -9511,7 +9614,7 @@ mod app {
             {
                 return;
             }
-            self.heights_landed = None;
+            let landed = std::mem::take(&mut self.heights_landed);
             self.heights_waiting_frames = 0;
             self.invalidate_segment();
             if !self.heights_in_far_field
@@ -9520,21 +9623,26 @@ mod app {
                 self.appearance_globe_key = None;
             }
             if let Some(build) = self.appearance_build.as_mut() {
+                let footprint = build.pyramid.window.texel_m(self.planet_radius, 0)[1];
                 let lon = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
-                let whole = e - w >= 360.0;
-                let (w, e) = if whole {
-                    (-180.0, 180.0)
-                } else {
-                    (lon(w), lon(e))
-                };
-                if let Some(r) = build.pyramid.window.rect_covering_deg(s, n, w, e) {
-                    let x0 = r.x.saturating_sub(1);
-                    build.enqueue(crate::terra::pyramid::Rect {
-                        x: x0,
-                        y: r.y,
-                        w: r.w + (r.x - x0),
-                        h: r.h + 1,
-                    });
+                for (texel, (s, n, w, e)) in landed {
+                    if texel < footprint {
+                        continue;
+                    }
+                    let (w, e) = if e - w >= 360.0 {
+                        (-180.0, 180.0)
+                    } else {
+                        (lon(w), lon(e))
+                    };
+                    if let Some(r) = build.pyramid.window.rect_covering_deg(s, n, w, e) {
+                        let x0 = r.x.saturating_sub(1);
+                        build.enqueue(crate::terra::pyramid::Rect {
+                            x: x0,
+                            y: r.y,
+                            w: r.w + (r.x - x0),
+                            h: r.h + 1,
+                        });
+                    }
                 }
             }
         }
@@ -14677,19 +14785,33 @@ first undrawable member at {:?}",
         the_picture_moved_with_the_mesh(30_000.0, true);
     }
 
-    /// Feed a headless scene the height tiles its view asks for, from a folder written by
-    /// `tools/body-heights`, until it asks for no more. Returns how many it took.
+    /// Answer a headless scene's `data_wanted` the way the host does, from a folder written by
+    /// `tools/body-heights`, until it asks for no more of the height field. The finer tile set
+    /// is answered as not there (no network here). Returns how many height tiles it took.
     fn feed_body_heights(terra: &mut app::Terra, dir: &str) -> usize {
         let mut fed = 0;
         loop {
             terra.render().expect("a frame");
-            let wanted: Vec<[u32; 3]> =
-                serde_json::from_str(&terra.heights_wanted()).expect("a list of tiles");
-            if wanted.is_empty() {
-                break;
-            }
-            for [level, row, col] in wanted {
-                let path = format!("{dir}/{level}/{row}/{col}.png");
+            let wanted: Vec<serde_json::Value> =
+                serde_json::from_str(&terra.data_wanted()).expect("a list of items");
+            let mut heights = 0;
+            for item in wanted {
+                let (id, url, kind) = (
+                    item["id"].as_str().expect("an id"),
+                    item["url"].as_str().expect("a url"),
+                    item["as"].as_str().expect("a decoding"),
+                );
+                let Some(at) = url.find("/height/").filter(|_| id.starts_with("height/")) else {
+                    terra.add_data(id, &[], 0);
+                    continue;
+                };
+                heights += 1;
+                let path = format!("{dir}{}", &url[at + "/height".len()..]);
+                if kind == "bytes" {
+                    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                    terra.add_data(id, &bytes, 0);
+                    continue;
+                }
                 let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
                 let mut reader = png::Decoder::new(std::io::BufReader::new(file))
                     .read_info()
@@ -14697,8 +14819,11 @@ first undrawable member at {:?}",
                 let mut buf = vec![0; reader.output_buffer_size()];
                 let info = reader.next_frame(&mut buf).expect("a decoded tile");
                 buf.truncate(info.buffer_size());
-                terra.add_height_tile(level, row, col, &buf);
+                terra.add_data(id, &buf, info.width);
                 fed += 1;
+            }
+            if heights == 0 {
+                break;
             }
         }
         // Past the settle count, so the picture has caught up.
@@ -14757,9 +14882,6 @@ first undrawable member at {:?}",
         terra.render().expect("a frame");
         let before = terra.far_field_relief();
         let raster = terra.surface_probe(gun_lat, gun_lon);
-        let manifest =
-            std::fs::read_to_string(format!("{dir}/manifest.json")).expect("the tiles' manifest");
-        assert!(terra.set_heights_manifest(&manifest));
         let high = feed_body_heights(&mut terra, &dir);
         let after = terra.far_field_relief();
         println!(

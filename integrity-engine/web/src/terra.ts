@@ -3,7 +3,7 @@
 // an orbit camera (drag / wheel-zoom); the continuous fly camera (WASD + zoom + look) lands in Phase 4.
 
 import { report } from "./dev-log"; // FIRST — relay console/errors to the dev terminal before wasm loads
-import init, { Terra, body_heights_url, body_surface_urls } from "./wasm/engine.js";
+import init, { Terra, body_surface_urls } from "./wasm/engine.js";
 import "./scene-nav";
 import { createShareView } from "./share-view";
 import { createSimHud } from "./sim-hud";
@@ -105,96 +105,33 @@ async function main(): Promise<void> {
     report("info", `Terra world loaded: ${terra.world_name()}`);
     (window as unknown as { __terra?: Terra }).__terra = terra;
 
-    // **Elevation streamed by necessity** (docs/46 row 27). The engine says which tiles this view needs
-    // and never has more than a 3x3 patch outstanding; this only performs the I/O, which is the same split
-    // `load_world` already uses for the world's own rasters — the browser decodes PNGs, the engine decides
-    // what is worth decoding.
-    //
-    // Source: AWS Terrain Tiles (`terrarium`), global, unauthenticated, `Access-Control-Allow-Origin: *`.
-    // A 404 is not an error: it is the measured ladder running out of rungs, and generated relief takes
-    // over from there. Failures are remembered so a missing tile is not re-requested every frame.
-    const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
-    const tileInFlight = new Set<string>();
-    const tileFailed = new Set<string>();
-    let tilePump = 0;
-    function pumpTiles() {
-      // Two a frame is plenty to keep a patch filled while a camera moves, and it keeps a descent from
-      // opening dozens of sockets at once.
-      if (performance.now() - tilePump < 60) return;
-      tilePump = performance.now();
-      let wanted: number[][] = [];
+    // **Measured data, streamed by necessity** (docs/46 row 27, docs/73 §8.3). The engine says what this
+    // view needs and where each item is served, out of the body's own definition; this fetches, decodes
+    // as asked, and hands each back by its id. It knows nothing of which body this is, what a URL holds
+    // or what the bytes mean. A failed fetch is ANSWERED too, with nothing (docs/46 row 98): the engine
+    // waits on everything it asked for, and decides what a missing item means.
+    const dataInFlight = new Set<string>();
+    let dataPump = 0;
+    function pumpData() {
+      // A few a pass keeps a view filled while a camera moves without opening dozens of sockets at once.
+      if (performance.now() - dataPump < 60) return;
+      dataPump = performance.now();
+      let wanted: Array<{ id: string; url: string; as: string }> = [];
       try {
-        wanted = JSON.parse(terra.tiles_wanted());
+        wanted = JSON.parse(terra.data_wanted());
       } catch {
         return;
       }
       let started = 0;
-      for (const [z, x, y] of wanted) {
-        const key = `${z}/${x}/${y}`;
-        if (tileInFlight.has(key) || tileFailed.has(key)) continue;
-        if (started++ >= 2) break;
-        tileInFlight.add(key);
+      for (const item of wanted) {
+        if (dataInFlight.has(item.id)) continue;
+        if (started++ >= 4 || dataInFlight.size >= 8) break;
+        dataInFlight.add(item.id);
         (async () => {
           try {
-            const r = await fetch(`${TILE_URL}/${key}.png`);
+            const r = await fetch(item.url.startsWith("/") ? withBase(item.url) : item.url);
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            const bmp = await createImageBitmap(await r.blob());
-            const cv = new OffscreenCanvas(bmp.width, bmp.height);
-            const cx = cv.getContext("2d", { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
-            cx.drawImage(bmp, 0, 0);
-            const img = cx.getImageData(0, 0, bmp.width, bmp.height);
-            terra.add_tile(z, x, y, new Uint8Array(img.data.buffer.slice(0)), bmp.width);
-          } catch {
-            tileFailed.add(key); // no data here at this zoom; the generator covers it
-            // ANSWER the engine all the same (docs/46 row 98): one void pixel, the provider's own
-            // encoding of "no measurement". The appearance patch waits for every tile it asked for.
-            terra.add_tile(z, x, y, new Uint8Array([0, 0, 0, 255]), 1);
-          } finally {
-            tileInFlight.delete(key);
-          }
-        })();
-      }
-    }
-    (window as unknown as { __tiles?: () => number }).__tiles = () => terra.tile_count();
-
-    // **The body's own height field, streamed by distance** (docs/73 §8.3). The body's definition says
-    // where its pyramid is served; the engine reads the manifest and names the tiles this view needs
-    // (the coarsest level whole, finer levels out to where a texel is a pixel). This only fetches and
-    // decodes. Nothing here knows which body it is. A body that declares no pyramid, or a server
-    // that does not hold one, leaves the scene on what it had before.
-    const heightsUrl = body_heights_url(world.body ?? "earth");
-    const heightInFlight = new Set<string>();
-    const heightFailed = new Set<string>();
-    let heightsReady = false;
-    let heightPump = 0;
-    let pumpHeights: () => void = () => {};
-    if (heightsUrl) {
-      const root = heightsUrl.startsWith("/") ? withBase(heightsUrl) : base + heightsUrl;
-      fetch(`${root}/manifest.json`)
-        .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then((m) => {
-          heightsReady = terra.set_heights_manifest(m);
-          report("info", `height field: ${heightsReady ? "manifest read" : "manifest not readable"}`);
-        })
-        .catch((e) => report("info", `height field: none served (${String(e)})`));
-      pumpHeights = () => {
-        if (!heightsReady || performance.now() - heightPump < 60) return;
-        heightPump = performance.now();
-        let wanted: number[][] = [];
-        try {
-          wanted = JSON.parse(terra.heights_wanted());
-        } catch {
-          return;
-        }
-        for (const [level, row, col] of wanted) {
-          if (heightInFlight.size >= 4) break;
-          const key = `${level}/${row}/${col}`;
-          if (heightInFlight.has(key) || heightFailed.has(key)) continue;
-          heightInFlight.add(key);
-          (async () => {
-            try {
-              const r = await fetch(`${root}/${key}.png`);
-              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            if (item.as === "pixels") {
               // The bytes are numbers, not colours: no colour conversion, no premultiplication.
               const bmp = await createImageBitmap(await r.blob(), {
                 colorSpaceConversion: "none",
@@ -204,17 +141,19 @@ async function main(): Promise<void> {
               const cx = cv.getContext("2d", { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
               cx.drawImage(bmp, 0, 0);
               const img = cx.getImageData(0, 0, bmp.width, bmp.height);
-              terra.add_height_tile(level, row, col, new Uint8Array(img.data.buffer.slice(0)));
-            } catch {
-              heightFailed.add(key);
-            } finally {
-              heightInFlight.delete(key);
+              terra.add_data(item.id, new Uint8Array(img.data.buffer.slice(0)), bmp.width);
+            } else {
+              terra.add_data(item.id, new Uint8Array(await r.arrayBuffer()), 0);
             }
-          })();
-        }
-      };
+          } catch {
+            terra.add_data(item.id, new Uint8Array(0), 0);
+          } finally {
+            dataInFlight.delete(item.id);
+          }
+        })();
+      }
     }
-    (window as unknown as { __heights?: () => number }).__heights = () => terra.height_tile_count();
+    (window as unknown as { __tiles?: () => number }).__tiles = () => terra.tile_count();
 
     const stats = document.getElementById("stats");
     if (stats) stats.hidden = false;
@@ -527,8 +466,7 @@ async function main(): Promise<void> {
         if (walk !== 0 || right !== 0) terra.move_tangent(walk, right);
         if (climb !== 0) terra.zoom_alt(climb * 0.35); // ~4%/frame altitude change while held
       }
-      pumpTiles();
-      pumpHeights();
+      pumpData();
       try {
         terra.render();
       } catch (err) {

@@ -739,6 +739,11 @@ impl Store {
         Some((south.max(-90.0), north.min(90.0), west, east))
     }
 
+    /// A level's texel, metres north to south.
+    pub fn texel_m(&self, level: u32) -> Option<f64> {
+        self.info(level).map(|l| l.grid.texel_m(l.grid.h / 2)[1])
+    }
+
     /// The tiles of `needed` not yet held, in its order.
     pub fn missing(&self, needed: &[TileKey]) -> Vec<TileKey> {
         needed

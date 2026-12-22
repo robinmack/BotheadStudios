@@ -479,6 +479,11 @@ pub struct Surface {
     /// streams from it what the engine asks for. Without it the height field is the raster below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heights_url: Option<String>,
+    /// Where finer measured height is served from, as terrarium-encoded web-mercator tiles
+    /// (`<this>/<z>/<x>/<y>.png`), for a body that has such a set. The engine names the tiles a
+    /// view needs and the host fetches them; without it nothing finer than the pyramid is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiles_url: Option<String>,
     #[serde(default)]
     pub landmask_url: Option<String>,
     #[serde(default)]
