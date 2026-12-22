@@ -9,6 +9,11 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A patch window opens without freezing the frame** (`docs/46` row 99): its textures are filled
+  a slice a frame and shown when whole, and the sRGB encode no longer calls `powf` per channel
+  (bit-identical). Zooming in from space, the 0.8–1.2 s freezes above 1,000 km fall to ~0.1 s; the
+  mesh rebuild's freezes remain. New rig `terra_zoom_descent.mjs` measures the whole descent.
+  Fixed: a coarse patch texel could keep a stale roughness when a build slice stopped mid-row.
 - **The appearance patch is built once, after the tiles have landed** (`docs/46` row 98): the
   patch waits for every tile it asked for to be answered and smoothed, then integrates each texel
   once. Over 7 km of Kamchatka in the browser: 7.8 M texels and 54 s to a finished patch → 1.58 M

@@ -1019,6 +1019,19 @@ mod app {
         tail_ms: f64,
     }
 
+    /// **A patch window being opened on the device** (docs/46 row 99): its textures, not yet
+    /// bound, and the rects of each level still to be written — the coarsest level first. The
+    /// pyramid bound before it stays bound, with its own window, until this one is whole.
+    struct PatchOpening {
+        gpu: PyramidGpu,
+        todo: std::collections::VecDeque<(u32, crate::terra::pyramid::Rect)>,
+    }
+
+    /// How many texels of a level one piece of an opening window's first upload carries: small
+    /// enough that a piece is a fraction of a millisecond to encode, so the frame's slice is
+    /// overrun by at most one.
+    const PATCH_OPEN_CHUNK_TEXELS: u32 = 16_384;
+
     impl PyramidGpu {
         /// Upload a pyramid: one texture per quantity, each level written as a mip.
         fn upload(
@@ -1026,6 +1039,27 @@ mod app {
             queue: &wgpu::Queue,
             label: &str,
             p: &crate::terra::pyramid::Pyramid,
+        ) -> PyramidGpu {
+            Self::make(device, queue, label, p, true)
+        }
+
+        /// The textures for a pyramid, sized and EMPTY — to be filled rect by rect
+        /// (`write_rect`) over the frames that follow and bound only once whole (docs/46 row 99).
+        fn create(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+        ) -> PyramidGpu {
+            Self::make(device, queue, label, p, false)
+        }
+
+        fn make(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+            fill: bool,
         ) -> PyramidGpu {
             let levels = p.levels.len() as u32;
             let (w, h) = (p.levels[0].w, p.levels[0].h);
@@ -1048,7 +1082,7 @@ mod app {
             let look = mk("look", wgpu::TextureFormat::Rgba8UnormSrgb);
             let slope = mk("slope", wgpu::TextureFormat::Rg16Float);
             let mat = mk("material", wgpu::TextureFormat::R8Uint);
-            for (l, level) in p.levels.iter().enumerate() {
+            for (l, level) in p.levels.iter().enumerate().filter(|_| fill) {
                 let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
@@ -7168,6 +7202,9 @@ mod app {
         /// The tiles whose ground the build in hand has integrated or queued.
         appearance_tiles_built: std::collections::HashSet<crate::terra::tiles::TileId>,
         appearance_build_stats: PatchBuildStats,
+        /// The window `appearance_build` is over while its textures are still being filled; the
+        /// pyramid bound meanwhile is the one before it.
+        appearance_opening: Option<PatchOpening>,
         /// Frames of terrace smoothing since the mesh last followed it (`advance_tile_smoothing`).
         frames_since_tile_rebuild: u32,
         /// The day the globe pyramid's season was taken for.
@@ -7336,6 +7373,7 @@ mod app {
         pub fn appearance_pending(&self) -> bool {
             self.appearance_build.as_ref().is_some_and(|b| {
                 b.pending()
+                    || self.appearance_opening.is_some()
                     || !self.tiles.settled()
                     || self
                         .tiles
@@ -7387,7 +7425,9 @@ mod app {
             self.refresh_appearance();
             // A rig's stream has ended when it asks for this: what was not answered will not be.
             self.queue_landed_tiles(true);
-            while self.appearance_build.as_ref().is_some_and(|b| b.pending()) {
+            while self.appearance_opening.is_some()
+                || self.appearance_build.as_ref().is_some_and(|b| b.pending())
+            {
                 self.advance_appearance_patch(0.0);
             }
         }
@@ -7706,6 +7746,7 @@ mod app {
                 appearance_build_key: None,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_build_stats: PatchBuildStats::default(),
+                appearance_opening: None,
                 frames_since_tile_rebuild: 0,
                 appearance_globe_key: None,
                 appearance_cost: (0.0, 0, 0.0),
@@ -8307,6 +8348,7 @@ mod app {
                     Some(w) => self.open_appearance_patch(w, day),
                     None => {
                         self.appearance_build = None;
+                        self.appearance_opening = None;
                         self.appearance_tiles_built.clear();
                         self.appearance.patch = PyramidGpu::placeholder(&self.device, &self.queue);
                         self.appearance.rebind(&self.device);
@@ -8355,14 +8397,29 @@ mod app {
                 None => std::collections::HashSet::new(),
             };
             self.appearance_tiles_built = keep;
-            self.appearance.patch = PyramidGpu::upload(
+            // ★ The textures are made EMPTY and filled a slice a frame, the coarsest level
+            // first; the pyramid bound before stays bound until they are whole (docs/46 row 99).
+            // Encoding and uploading every level here was one frame of 0.35–0.8 s each time the
+            // window moved — eight times in a descent from space.
+            let gpu = PyramidGpu::create(
                 &self.device,
                 &self.queue,
                 "appearance-patch",
                 &build.pyramid,
             );
-            self.appearance.rebind(&self.device);
-            build.take_touched(); // uploaded whole just now
+            let mut todo = std::collections::VecDeque::new();
+            for l in (0..build.pyramid.levels.len()).rev() {
+                let (w, h) = (build.pyramid.levels[l].w, build.pyramid.levels[l].h);
+                let rows = (PATCH_OPEN_CHUNK_TEXELS / w.max(1)).max(1);
+                let mut y = 0;
+                while y < h {
+                    let hh = rows.min(h - y);
+                    todo.push_back((l as u32, crate::terra::pyramid::Rect { x: 0, y, w, h: hh }));
+                    y += hh;
+                }
+            }
+            self.appearance_opening = Some(PatchOpening { gpu, todo });
+            build.take_touched(); // every texel is in the opening's list
             self.appearance_build = Some(build);
             self.appearance_build_stats = PatchBuildStats {
                 opened_s: crate::clock::now_seconds(),
@@ -8483,6 +8540,35 @@ mod app {
                 return;
             };
             let t0 = crate::clock::now_seconds();
+            // The window's first upload, before any texel is built: pieces until the slice is
+            // spent, then the swap. A piece is encoded from the build as it stands NOW, so texels
+            // built meanwhile are in it.
+            if let Some(mut opening) = self.appearance_opening.take() {
+                let until = if slice_ms > 0.0 {
+                    t0 + slice_ms / 1000.0
+                } else {
+                    f64::INFINITY
+                };
+                while let Some((l, r)) = opening.todo.pop_front() {
+                    opening
+                        .gpu
+                        .write_rect(&self.queue, l, r, &build.pyramid.levels[l as usize]);
+                    if crate::clock::now_seconds() >= until {
+                        break;
+                    }
+                }
+                if opening.todo.is_empty() {
+                    self.appearance.patch = opening.gpu;
+                    self.appearance.rebind(&self.device);
+                } else {
+                    self.appearance_opening = Some(opening);
+                    self.appearance_build_stats.last_slice_ms =
+                        (crate::clock::now_seconds() - t0) * 1000.0;
+                    self.appearance_build_stats.last_slice_texels = 0;
+                    self.appearance_build = Some(build);
+                    return;
+                }
+            }
             let was_pending = build.pending();
             let mut stopped_at = f64::NAN;
             let done = if was_pending {

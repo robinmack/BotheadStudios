@@ -1,0 +1,95 @@
+// ★ THE ZOOM FROM SPACE TO THE GROUND, MEASURED (2026-12-21). Robin: "the ability to zoom in on Planet
+// Earth from space smoothly at a reasonable framerate with resolution/complexity improving as we get
+// closer, working within the confines of graphic power available."
+//
+// One continuous descent — altitude falls geometrically, a fixed time per decade — with render()
+// paced to ~60 Hz as a vsynced browser would (CLAUDE.md rule 4b: an uncapped rig invents stalls).
+// Every frame is recorded twice over: render() ms, and the gap between animation frames, which also
+// sees work OUTSIDE render (tile decode, add_tile, GC). A settled frame rate cannot see any of this:
+// the HUD read 227 fps at 7 km on the day this rig found 0.8–1.2 s freezes at eight altitudes and
+// ~3 fps between 30 km and 10 km.
+//
+// BOUNDS (exit 1 when broken). FRAME_MS = 16.7 is one refresh of a 60 Hz display and is PROVISIONAL —
+// what "a reasonable framerate" means is Robin's to set; GAP_MS = 50 is three such refreshes. In
+// every altitude band: p99 of render() <= FRAME_MS, and no frame gap over GAP_MS.
+//
+//   scripts/rig.sh terra_zoom_descent.mjs            # local build
+//   URL=https://integrity.bothead.net/terra.html scripts/rigshot.sh terra_zoom_descent.mjs
+//   NO_STILLS=1 skips the settled stills; STILLS_ONLY=1 takes only them. LAT/LON/TOP/BOTTOM/SECS.
+import { launch, PORT, OUT as RIG_OUT } from './_launch.mjs';
+const URL = process.env.URL || `http://127.0.0.1:${PORT}/terra.html`;
+const OUT = process.env.ZOOM_OUT || RIG_OUT;
+const FRAME_MS = +(process.env.FRAME_MS || 16.7), GAP_MS = +(process.env.GAP_MS || 50);
+let broken = 0;
+const [LAT, LON] = [+(process.env.LAT || 54.34), +(process.env.LON || 158.23)];
+const TOP = +(process.env.TOP || 2.0e7), BOTTOM = +(process.env.BOTTOM || 5), SECS = +(process.env.SECS || 66);
+const STILLS = (process.env.STILLS || '20000000,3000000,500000,100000,30000,7000,2000,500,100,20,5').split(',').map(Number);
+const b = await launch();
+const p = await b.newPage({ viewport: { width: 1280, height: 800 } });
+const t0 = Date.now();
+const log = [];
+p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 150)]); });
+p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`));
+await p.goto(URL, { waitUntil: 'load' });
+await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
+await p.waitForTimeout(10000);
+
+if (!process.env.STILLS_ONLY) {
+  await p.evaluate(({ LAT, LON, TOP }) => { const t = window.__terra; t.set_epoch_sun_over_lon(LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP });
+  await p.waitForTimeout(6000);
+  const tStart = Date.now();
+  await p.evaluate(({ LAT, LON, TOP, BOTTOM, SECS }) => {
+    const t = window.__terra;
+    const orig = t.render.bind(t);
+    window.__f = []; // [t_s, alt_m, render_ms, raf_gap_ms, tiles]
+    let last = 0, lastRaf = performance.now(), worstGap = 0;
+    const start = performance.now();
+    const tick = () => { const n = performance.now(); worstGap = Math.max(worstGap, n - lastRaf); lastRaf = n; requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+    t.render = () => {
+      const now = performance.now();
+      if (now - last < 16.6) return;
+      last = now;
+      const s = Math.min(1, (now - start) / (SECS * 1000));
+      const alt = TOP * Math.pow(BOTTOM / TOP, s);
+      t.place_camera(LAT, LON, alt, 0.0, -1.5);
+      const a = performance.now(); orig(); const ms = performance.now() - a;
+      window.__f.push([(now - start) / 1000, alt, ms, worstGap, window.__tiles ? window.__tiles() : -1]);
+      worstGap = 0;
+    };
+  }, { LAT, LON, TOP, BOTTOM, SECS });
+  await p.waitForTimeout((SECS + 25) * 1000);
+  const f = await p.evaluate(() => window.__f);
+  const q = (a, x) => a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN;
+  console.log(`descent ${TOP} m → ${BOTTOM} m in ${SECS} s over (${LAT}, ${LON}); ${f.length} paced frames`);
+  console.log('  altitude band        frames  render p50   p99    max |  frame gap p50   p99    max | >33ms >100ms | tiles');
+  const bands = [[1e7, 3e7], [1e6, 1e7], [1e5, 1e6], [3e4, 1e5], [1e4, 3e4], [3e3, 1e4], [1e3, 3e3], [300, 1e3], [100, 300], [30, 100], [5.01, 30]];
+  const row = (name, fr) => {
+    if (!fr.length) return;
+    const r = fr.map((x) => x[2]), g = fr.map((x) => x[3]);
+    const bad = q(r, .99) > FRAME_MS || Math.max(...g) > GAP_MS; if (bad) broken++;
+    console.log(`${bad ? '✗' : ' '} ${name.padEnd(20)} ${String(fr.length).padStart(5)}  ${q(r, .5).toFixed(2).padStart(9)} ${q(r, .99).toFixed(1).padStart(6)} ${Math.max(...r).toFixed(0).padStart(6)} | ${q(g, .5).toFixed(1).padStart(12)} ${q(g, .99).toFixed(0).padStart(6)} ${Math.max(...g).toFixed(0).padStart(6)} | ${String(g.filter((x) => x > 33).length).padStart(5)} ${String(g.filter((x) => x > 100).length).padStart(6)} | ${fr[fr.length - 1][4]}`);
+  };
+  for (const [lo, hi] of bands) row(`${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`, f.filter((x) => x[1] >= lo && x[1] < hi));
+  row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
+  const worst = f.slice().sort((m, n) => n[3] - m[3]).slice(0, 8);
+  console.log('worst frame gaps: ' + worst.map((x) => `${x[3].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(1) + ' km' : x[1].toFixed(0) + ' m'} (render ${x[2].toFixed(0)})`).join(' · '));
+  const off = (tStart - t0) / 1000;
+  for (const [t, line] of log) if (t > off) console.log(`  +${(t - off).toFixed(1)} s  ${line}`);
+  await p.screenshot({ path: `${OUT}/zoom-end-of-descent.png` });
+  await p.evaluate(() => { delete window.__terra.render; });
+}
+if (!process.env.NO_STILLS) {
+  await p.evaluate((LON) => window.__terra.set_epoch_sun_over_lon(LON), LON);
+  for (const alt of STILLS) {
+    await p.evaluate(({ LAT, LON, alt }) => window.__terra.place_camera(LAT, LON, alt, 0.0, -1.5), { LAT, LON, alt });
+    await p.waitForTimeout(alt < 60000 ? 22000 : 7000);
+    const name = `${OUT}/zoom-still-${String(Math.round(alt)).padStart(8, '0')}m.png`;
+    await p.screenshot({ path: name });
+    const hud = (await p.locator('#stats').innerText().catch(() => '')).replace(/\s+/g, ' ').slice(0, 110);
+    console.log(`still ${alt} m → ${name} | ${hud}`);
+  }
+}
+await b.close();
+if (broken) { console.log(`✗ ${broken} altitude band(s) over the bounds (render p99 <= ${FRAME_MS} ms, no gap > ${GAP_MS} ms)`); process.exit(1); }
+console.log(`✓ every band inside the bounds (render p99 <= ${FRAME_MS} ms, no gap > ${GAP_MS} ms)`);
