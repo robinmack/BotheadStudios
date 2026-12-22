@@ -130,6 +130,10 @@ struct GroundLook {
     slope  : vec2<f32>,
     // The texel read, metres on the ground (its north–south side): the pyramid's band limit here.
     texel_m : f32,
+    // How much of this answer is the detail window's (0 = the far field's alone, 1 = the window's),
+    // and the window's own texel at the level read, metres (0 where it does not answer).
+    window : f32,
+    window_texel_m : f32,
 };
 
 // The material texel under `uv` at level `l` of an integer pyramid — unfiltered, as a material index
@@ -169,6 +173,8 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
     out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
     out.slope = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
     out.texel_m = g_texel_n * exp2(lod_g);
+    out.window = 0.0;
+    out.window_texel_m = 0.0;
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -201,6 +207,8 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
                 out.sigma = mix(out.sigma, s.a * HALF_PI, w);
                 out.slope = mix(out.slope, p_slope_here, w);
                 out.texel_m = mix(out.texel_m, texel_n * exp2(l), w);
+                out.window = w;
+                out.window_texel_m = texel_n * exp2(l);
                 if (w > 0.5) {
                     out.mat = material_at(p_mat, uv, i32(round(l)));
                 }
@@ -330,7 +338,17 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     let n_pyr = normalize(up - east * sl.x - north * sl.y);
     let n_mesh = normalize(i.normal);
     let cell_m = max(i.rough, 1.0e-3);
-    let t = clamp(log2(g.texel_m / cell_m), 0.0, 1.0);
+    // ★ **A LEVEL IS LIT BY ITS OWN SLOPES; THE MESH NEVER LIGHTS THE FAR FIELD** (docs/73 §8 rule 3,
+    // docs/46 row 100 (f)). The mesh's normal counted wherever its cell was finer than the texel
+    // read — and past the window that is everywhere, because the far field's texel is the
+    // coarsest thing in the picture. But the mesh is a polar fan centred under the eye: its far
+    // cells are long wedges, their normals shaded the ground in rays along its spokes, and the
+    // rays turned with the camera. So the mesh's normal counts only as far as the answer is the
+    // detail window's (`g.window`), where the mesh is the finer statement of a shape both hold;
+    // everywhere else the level's own mean slope lights the ground and its slope variance
+    // roughens it. "Finer" is asked of the WINDOW's texel, not of the blend toward the far field's
+    // in the window's margin: there the blended texel is kilometres and every mesh cell passed.
+    let t = clamp(log2(max(g.window_texel_m, 1.0e-6) / cell_m), 0.0, 1.0) * g.window;
     let base_n = normalize(mix(n_pyr, n_mesh, t));
     return shade(i, g.albedo, g.mat, g.sigma, base_n);
 }

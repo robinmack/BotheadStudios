@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The rays in the far field during a descent are gone** (`docs/46` row 100 (f)): ground past
+  the detail window is lit from its own level's slopes, no longer from the mesh.
 - **A detail window starts from what the far field shows and fades into it at its edge**
   (`docs/46` row 100), so its colour no longer steps at a straight line. Dark relief patches with
   straight sides remain. The first window of a descent no longer costs a missed frame.
