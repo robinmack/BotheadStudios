@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the far field is lit by its own level, not by the mesh (row 100 (f))
+
+**What.** `fs_ground`: the mesh's normal counts only as far as the answer is the detail window's,
+and only where a mesh cell is finer than the WINDOW's texel. Past the window the level's mean
+slope lights the ground. One shader change; no engine code.
+
+**Why.** docs/73 §8 rule 3. The far field's texel is coarser than any mesh cell, so the mesh
+always won, and the mesh is a fan centred under the eye: rays along its spokes that turned with
+the camera.
+
+**Verified.** `the_far_field_does_not_move_when_the_mesh_does` (30 km): 2.545/255 → 0.267/255 on
+re-centring the mesh, against 0.267 with the mesh kept; fails on the old shader. Contact sheet:
+no rays in the stills at 20–30 s.
+
+**Tried and dropped.** Bounding the mesh's relief by the longer side of each cell: no change I
+could measure in the stills, so it is not in the tree.
+
+**Not done.** Slope variance below a level's own texel (the engine's relief statistics per
+material), for the far field and the window alike. Relief still ends at the straight sides of
+the streamed tiles' coverage.
+
 ## 2026-12-22 — every body, by the one rule (docs/73 §8)
 
 **Robin, verbatim (about 1 AM, relayed):** "i'd like you to give some attention, too, to how these

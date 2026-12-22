@@ -14404,6 +14404,25 @@ first undrawable member at {:?}",
     #[test]
     #[ignore]
     fn the_picture_does_not_move_when_the_camera_does() {
+        the_picture_moved_with_the_mesh(7_000.0, false);
+    }
+
+    /// ★ **THE FAR FIELD IS NOT LIT BY THE MESH** (docs/73 §8 rule 3, docs/46 row 100 (f)). The
+    /// same move from 30 km, where most of the frame lies past the detail window. There the
+    /// mesh's normal lit the ground — the far field's texel is coarser than any mesh cell, so the
+    /// mesh always counted as the finer statement — and the mesh is a fan centred under the eye:
+    /// re-centring it changed the slid-back picture by 2.545/255 (5.8 in the outermost band)
+    /// against 0.365 with the mesh kept, the rays Robin saw from 20–30 s of the descent. A level
+    /// lit by its own slopes cannot move with the mesh, so here the WHOLE frame is held to the
+    /// one-pixel bound the 7 km gate applies to its inner third. Measured after: 0.267 against
+    /// 0.267, one pixel being 0.179.
+    #[test]
+    #[ignore]
+    fn the_far_field_does_not_move_when_the_mesh_does() {
+        the_picture_moved_with_the_mesh(30_000.0, true);
+    }
+
+    fn the_picture_moved_with_the_mesh(alt_default: f64, whole_frame_to_one_pixel: bool) {
         const W: u32 = 1024;
         const H: u32 = 768;
         let env_f = |k: &str, d: f64| {
@@ -14415,7 +14434,7 @@ first undrawable member at {:?}",
         // Her pose: 7 km over Kamchatka, where a class boundary crosses the frame (docs/46 row 90).
         let lat = env_f("CAMERA_MOVE_LAT", 54.34);
         let lon = env_f("CAMERA_MOVE_LON", 158.23);
-        let alt = env_f("CAMERA_MOVE_ALT", 7_000.0);
+        let alt = env_f("CAMERA_MOVE_ALT", alt_default);
         let out = std::env::var("CAMERA_MOVE_OUT").unwrap_or_else(|_| "/tmp/camera-move".into());
         std::fs::create_dir_all(&out).expect("frame directory");
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
@@ -14631,6 +14650,14 @@ first undrawable member at {:?}",
              against {control:.3} with the mesh kept — more than its own height steps ({step_max_m:.1} \
              m, {swim_px:.1} px of swim at the corner) can account for (docs/46 row 91)"
         );
+        if whole_frame_to_one_pixel {
+            assert!(
+                aligned <= control + one_pixel,
+                "re-centring the mesh changed the slid-back picture by {aligned:.3}/255 per channel \
+                 against {control:.3} with the mesh kept, more than the frame's own one-pixel \
+                 difference of {one_pixel:.3}: the far field is lit by the mesh (docs/46 row 100 (f))"
+            );
+        }
     }
 
     /// ★★ **A PATCH TEXEL IS THE INTEGRAL OVER ITS OWN FOOTPRINT** — docs/73 §5 step 2's clause,
