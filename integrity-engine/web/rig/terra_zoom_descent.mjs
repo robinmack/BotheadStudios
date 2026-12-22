@@ -9,9 +9,11 @@
 // the HUD read 227 fps at 7 km on the day this rig found 0.8–1.2 s freezes at eight altitudes and
 // ~3 fps between 30 km and 10 km.
 //
-// BOUNDS (exit 1 when broken). FRAME_MS = 16.7 is one refresh of a 60 Hz display and is PROVISIONAL —
-// what "a reasonable framerate" means is Robin's to set; GAP_MS = 50 is three such refreshes. In
-// every altitude band: p99 of render() <= FRAME_MS, and no frame gap over GAP_MS.
+// BOUNDS (exit 1 when broken). FRAME_MS = 33.3 is ROBIN'S DECISION of 2026-12-21: asked whether 60 Hz
+// is what "a reasonable framerate" means, she said "30 Hz is enough". (It ran at a provisional 16.7
+// for one day.) GAP_MS = 50 is the rig author's, kept as it was: no single frame longer than one
+// and a half of hers. In every altitude band: p99 of render() <= FRAME_MS, and no frame gap over
+// GAP_MS — or, where the control below says this display cannot show gaps, no render() over it.
 //
 //   scripts/rig.sh terra_zoom_descent.mjs            # local build
 //   URL=https://integrity.bothead.net/terra.html scripts/rigshot.sh terra_zoom_descent.mjs
@@ -19,7 +21,7 @@
 import { launch, PORT, OUT as RIG_OUT } from './_launch.mjs';
 const URL = process.env.URL || `http://127.0.0.1:${PORT}/terra.html`;
 const OUT = process.env.ZOOM_OUT || RIG_OUT;
-const FRAME_MS = +(process.env.FRAME_MS || 16.7), GAP_MS = +(process.env.GAP_MS || 50);
+const FRAME_MS = +(process.env.FRAME_MS || 33.3), GAP_MS = +(process.env.GAP_MS || 50);
 let broken = 0;
 const [LAT, LON] = [+(process.env.LAT || 54.34), +(process.env.LON || 158.23)];
 const TOP = +(process.env.TOP || 2.0e7), BOTTOM = +(process.env.BOTTOM || 5), SECS = +(process.env.SECS || 66);
@@ -44,7 +46,7 @@ let controlGap = 0;
   const u = new globalThis.URL('/__control_canvas.html', URL).href;
   await c.route(u, (r) => r.fulfill({ contentType: 'text/html', body: CONTROL }));
   await c.goto(u, { waitUntil: 'load' });
-  await c.waitForTimeout(2000);
+  await c.waitForFunction(() => window.__g && window.__g.length > 30, { timeout: 60000 });
   await c.evaluate(() => { window.__g.length = 0; });
   await c.waitForTimeout(8000);
   const g = await c.evaluate(() => window.__g);

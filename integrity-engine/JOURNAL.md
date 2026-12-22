@@ -3,6 +3,21 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the bound is 30 Hz, and a vertex asks the rings once (row 99)
+
+**What.** Robin set the frame bound: *"30 Hz is enough"* — 33.3 ms, replacing the provisional
+16.7 in the descent rig. Then the cheaper per-vertex query, chosen before any scheduling change
+because it cuts the work whichever way the rest is scheduled: the surface rule walked the tile
+rings three times at one point and now walks them once (`TileStore::stack_at`), and a tile
+remembers which of its eight neighbours are held instead of asking the store per sample.
+
+**Verified.** Mesh digests identical at five altitudes. `a_tile_knows_which_neighbours_are_held`
+fails with the refresh on landing removed. Descent rig: mesh share 7.8 → 6.1 s; rebuild frames
+130 → 115 ms below 3 km, 300 → 215–260 ms between 30 and 3 km. **Eleven bands still over
+33.3 ms.** The profile has no single waste left in a rebuild, so the remainder is scheduling.
+★ Trap: the rig's control read `window.__g` before the control page's module had run; it now
+waits for the first frames instead of for two seconds.
+
 ## 2026-12-21 — the gaps no script was in belonged to the rig (row 99)
 
 **What.** Two entries below record 300–450 ms frames "with no script running", unattributed. Listed
