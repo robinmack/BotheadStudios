@@ -1,0 +1,64 @@
+{
+ "name": "The Moon",
+ "type": "planet",
+ "planet": {
+  "rotation_period_s": 2360591,
+  "profile": "moon"
+ },
+ "atmosphere": {
+  "profile": "rayleigh",
+  "mass_kg": 0.0,
+  "composition": [
+   [
+    "air",
+    1.0
+   ]
+  ]
+ },
+ "camera": {
+  "mode": "fly",
+  "lat": -43.3,
+  "lon": -11.4,
+  "alt_m": 3000000,
+  "look": {
+   "yaw": 0,
+   "pitch": -1.2
+  },
+  "min_alt_m": 2,
+  "max_alt_m": 40000000
+ },
+ "controls": {
+  "keys": [
+   {
+    "code": "KeyW",
+    "action": "forward"
+   },
+   {
+    "code": "KeyS",
+    "action": "back"
+   },
+   {
+    "code": "KeyA",
+    "action": "left"
+   },
+   {
+    "code": "KeyD",
+    "action": "right"
+   },
+   {
+    "code": "KeyR",
+    "action": "up"
+   },
+   {
+    "code": "KeyF",
+    "action": "down"
+   }
+  ]
+ },
+ "time": {
+  "rotation": false,
+  "scale": 1
+ },
+ "body": "moon",
+ "$comment": "A world PLACES the Moon; it does not define it. The Moon's layers and its height field live in assets/bodies/moon.json. It declares no air (0 kg), and the body supplies no cover map, no finer tile set and no liquid (docs/73 section 8.3). The camera starts over Tycho. Load it with terra.html?world=moon."
+}

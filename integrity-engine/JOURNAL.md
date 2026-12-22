@@ -3,6 +3,45 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the Moon descends through the same loader (row 102)
+
+**What.** `worlds/moon` and a `surface` entry in `moon.json` (`heights_url`, `dry`). A body
+with no rasters, no tile set, no cover map and no liquid loads in the host and the engine.
+Eight faults found by looking at its frames and fixed, each with a test run red first where a
+unit test could state it: the camera's horizon under the datum; the need reaching past the
+fade; a slope-continuous reconstruction of a level for light; the far field's polar slope; a window
+opened over tiles already held; the window sized by the view where there is no tile set; an
+unbuilt texel showing the far field's shape and the window before it; a window made ready
+over several frames (`pyramid::Filling`).
+`Encoding::var` reads a table (an answer: 371 → 299 ns).
+
+**Why.** Mac-Claude under Robin's delegation: the Moon's sheet is a first-class result and
+passes the same test. Robin: the same smooth zoom for the Moon, Mars, Saturn and Earth.
+
+**Verified.** Suite 731 passed, 61 skipped; `mod app` compiles. Gate
+`the_moon_descends_through_the_same_loader`: 18 tiles from 5,000 km and nothing else; Tycho's
+rim 4,660 m over its floor; nothing liquid; the ground basalt; the window's slope under the
+eye at 3 km 0.58 with no tile arriving; nothing left asked of the host. Browser, Moon descent:
+p99 ≤ 21.5 ms and no frame over 34 ms in any band (the rig's rule passes). Earth, three runs:
+p99 inside or under main's spread but for 3–10 km in one run (37.0 against 31.9–33.9); worst
+frames above 30 km 24–28 ms (main 29–45); one frame over 50 ms in each run lower down (53, 51,
+59; main one of 50), ours and not attributed (row 102, open 1). Suite 734 passed, 63 skipped;
+26 GPU gates of 26. Both sheets looked at: the Moon's has no straight edge between levels,
+four-texel cells on Tycho's east wall in one still, and is soft below 10 km; Earth's relief
+now meets the far field without a straight side, its cover is still blocks and its plants'
+rim still hard. **Two things I got wrong on the way and what showed it:** my gate looked exactly
+straight down, a singular pose near the ground, and I spent an hour on a black frame that was
+the gate's; and the rule I shipped the same night ("letting go of a tile redraws nothing")
+was false within 64 texels of the released tile, which the Moon showed as the eye under the
+ground at 30 m. A third: the native frames I judged the Moon by were taken after each build had
+finished; the browser's descent replaces the window before it does, and its first sheet was
+grey from 2,500 km down. A fourth: I made the smooth reconstruction the GROUND, and it put the yarr
+gun's site under the sea at the 1.85 km level; the picture gates caught it. It now serves light
+only and the ground is what it was. A fifth and sixth, both caught by looking at Earth's sheet
+before shipping: bars along the tile patch, which I attributed to the lighting offset and then
+to the far field's slopes, wrongly both times; switching one thing off at a time found the old
+window building strips while the next was made ready.
+
 ## 2026-12-22 — the scene reads the body's height field, through one data route (row 101)
 
 **What.** `terra::heights::Store`; `Terra::surface_over`; the far field's level built by

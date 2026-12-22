@@ -83,8 +83,11 @@ async function main(): Promise<void> {
     setStatus("Loading surface rasters…");
     // Earth's continents come from Earth's DEFINITION, not from this world file — the same rasters the
     // space and impact scenes load, so every scene shows one Earth.
+    // A body supplies what it has (docs/73 §8.3): one with no raster of a kind hands the engine
+    // none, and the engine draws it from what the body does supply.
     const urls: string[] = JSON.parse(body_surface_urls(world.body ?? "earth"));
-    const [lm, ev, lc] = await Promise.all(urls.map((u) => decode(u)));
+    const none = { data: new Uint8Array(0), w: 0, h: 0 };
+    const [lm, ev, lc] = await Promise.all([0, 1, 2].map((i) => (urls[i] ? decode(urls[i]) : none)));
     report("info", `rasters: land ${lm.w}x${lm.h}, elev ${ev.w}x${ev.h}, cover ${lc.w}x${lc.h}`);
 
     setStatus("Requesting GPU device…");

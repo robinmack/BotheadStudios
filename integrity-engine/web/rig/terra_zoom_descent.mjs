@@ -19,7 +19,11 @@
 //   URL=https://integrity.bothead.net/terra.html scripts/rigshot.sh terra_zoom_descent.mjs
 //   NO_STILLS=1 skips the settled stills; STILLS_ONLY=1 takes only them. LAT/LON/TOP/BOTTOM/SECS.
 import { launch, PORT, OUT as RIG_OUT } from './_launch.mjs';
-const URL = process.env.URL || `http://127.0.0.1:${PORT}/terra.html`;
+// WORLD=<name> loads another world file (e.g. WORLD=moon); SUN_EAST=<deg> puts the sun that far
+// east of the site instead of over it (a low light for a body whose picture is its relief).
+const WORLD = process.env.WORLD ? `?world=${process.env.WORLD}` : '';
+const URL = (process.env.URL || `http://127.0.0.1:${PORT}/terra.html`) + WORLD;
+const SUN_LON = (+(process.env.LON || 158.23)) + (+(process.env.SUN_EAST || 0));
 const OUT = process.env.ZOOM_OUT || RIG_OUT;
 const FRAME_MS = +(process.env.FRAME_MS || 33.3), GAP_MS = +(process.env.GAP_MS || 50);
 let broken = 0;
@@ -65,7 +69,7 @@ await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
 await p.waitForTimeout(10000);
 
 if (!process.env.STILLS_ONLY) {
-  await p.evaluate(({ LAT, LON, TOP }) => { const t = window.__terra; t.set_epoch_sun_over_lon(LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP });
+  await p.evaluate(({ LAT, LON, TOP, SUN_LON }) => { const t = window.__terra; t.set_epoch_sun_over_lon(SUN_LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP, SUN_LON });
   await p.waitForTimeout(6000);
   // CLIP=<file.webm>: film the canvas IN THE PAGE (captureStream → MediaRecorder), in real time, so
   // a freeze is a held picture of its true length. Not the screen: this headless display shows
@@ -126,6 +130,8 @@ if (!process.env.STILLS_ONLY) {
   };
   for (const [lo, hi] of bands) row(`${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`, f.filter((x) => x[1] >= lo && x[1] < hi));
   row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
+  const slow = f.slice().sort((m, n) => n[2] - m[2]).slice(0, 8);
+  console.log('slowest render() calls: ' + slow.map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} (+${x[0].toFixed(1)} s, ${x[4]} tiles)`).join(' · '));
   const worst = f.slice().sort((m, n) => n[3] - m[3]).slice(0, 8);
   console.log('worst frame gaps: ' + worst.map((x) => `${x[3].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(1) + ' km' : x[1].toFixed(0) + ' m'} (render ${x[2].toFixed(0)})`).join(' · '));
   // Gaps the engine did not spend: a long frame with a short render(). When they happen is the
@@ -138,7 +144,7 @@ if (!process.env.STILLS_ONLY) {
   await p.evaluate(() => { delete window.__terra.render; });
 }
 if (!process.env.NO_STILLS) {
-  await p.evaluate((LON) => window.__terra.set_epoch_sun_over_lon(LON), LON);
+  await p.evaluate((L) => window.__terra.set_epoch_sun_over_lon(L), SUN_LON);
   for (const alt of STILLS) {
     await p.evaluate(({ LAT, LON, alt }) => window.__terra.place_camera(LAT, LON, alt, 0.0, -1.5), { LAT, LON, alt });
     await p.waitForTimeout(alt < 60000 ? 22000 : 7000);

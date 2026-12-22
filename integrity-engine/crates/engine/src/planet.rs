@@ -311,8 +311,8 @@ impl LayeredBody {
     ///     afford one.
     ///   * **The skin comes from the body's surface at the site**: on land, one metre of biosphere
     ///     ("grass" - the landcover raster's per-biome answer at the site is the flagged refinement);
-    ///     over ocean there is no soil and the crust itself is the seabed. A body with no declared
-    ///     surface (the Moon, proto-Earth) has no skin at all.
+    ///     over ocean there is no soil and the crust itself is the seabed. A body that declares
+    ///     no cover map (the Moon, proto-Earth) has no skin at all.
     pub fn surface_strata(
         &self,
         lat_deg: f64,
@@ -332,7 +332,14 @@ impl LayeredBody {
         }
         bands.reverse();
         let mut strata: Vec<Stratum> = Vec::new();
-        if self.surface.is_some() && is_land(lat_deg, lon_deg) {
+        // The skin is what the body's COVER says stands on its land, so a body that declares
+        // no cover map has none: declaring a surface (a height field, say) is not declaring
+        // a biosphere. (`is_land` is still Earth's mask whatever the body; docs/73 §8.1.)
+        let has_cover = self
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.landcover_url.is_some());
+        if has_cover && is_land(lat_deg, lon_deg) {
             strata.push(Stratum {
                 material: "grass".into(),
                 thickness_m: Some(1),
@@ -809,7 +816,7 @@ mod surface_strata_tests {
         assert_eq!(
             m.surface_strata(45.0, -100.0)[0].material,
             m.layers.last().unwrap().material,
-            "an airless body with no surface data has no skin at all"
+            "a body that declares no cover has no skin at all"
         );
     }
 }

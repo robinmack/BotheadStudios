@@ -443,7 +443,8 @@ impl Pyramid {
 
     /// **The pyramid whose finest level is the height field's own sample per texel** — a body's
     /// far field, where the texel is the data's step. Its gradient is the forward difference to
-    /// the samples east (around the seam) and north of it, the rule [`Build`] applies to a window;
+    /// the samples east (around the seam; over one north–south step's worth of columns) and
+    /// north of it, the rule [`Build`] applies to a window;
     /// the northernmost row, with nothing north of it, has no northward gradient. Its roughness is
     /// what the sample says lies below its own step.
     pub fn from_samples(
@@ -466,9 +467,20 @@ impl Pyramid {
                 *height = s.height_m;
             }
             let size = window.texel_m(radius_m, y as u32);
+            // East over as many columns as span one north–south step: one column over most of
+            // the body, more toward a pole, where neighbouring columns are metres apart and
+            // their difference is the heights' rounding (`heights::Grid::east_stride`, the one
+            // rule and its declared excess; docs/46 rows 101, 102).
+            let stride = crate::terra::heights::Grid {
+                w: window.w,
+                h: window.h,
+                west_deg: -180.0,
+                radius_m,
+            }
+            .east_stride(y as u32) as usize;
             for x in 0..w {
                 let i = l0.idx(x as u32, y as u32);
-                let east = (cur[(x + 1) % w] - cur[x]) / size[0];
+                let east = (cur[(x + stride) % w] - cur[x]) / (stride as f64 * size[0]);
                 let up = north.get(x).map_or(0.0, |n| (n - cur[x]) / size[1]);
                 l0.mean_slope[i] = [east as f32, up as f32];
             }
@@ -548,6 +560,49 @@ impl Pyramid {
         out.material[o] = material;
     }
 
+    /// **What this pyramid shows at a point, for a texel `deg` degrees of latitude tall**
+    /// (docs/46 row 102): read between its texels' centres at the finest level whose texels
+    /// are no finer than that; `None` outside its window. A window opened on another grid
+    /// begins from this where the window before it covers: a descent replaces its window
+    /// faster than a window is built, and one that began again from the far field showed built
+    /// blocks beside the body's coarsest level, a straight edge between two levels of detail.
+    pub fn read(&self, lat: f64, lon: f64, deg: f64) -> Option<Unbuilt> {
+        if !self.window.contains(lat, lon) {
+            return None;
+        }
+        let top = self.levels.len() as u32 - 1;
+        let own = self.window.deg_per_texel()[1];
+        let l = ((deg * 0.999 / own).log2().ceil().max(0.0) as u32).min(top);
+        let (ow, from) = (self.window.at_level(l), &self.levels[l as usize]);
+        let dpt = ow.deg_per_texel();
+        let fx = (lon - ow.west_deg()).rem_euclid(360.0) / dpt[0] - 0.5;
+        let fy = (ow.north_deg() - lat) / dpt[1] - 0.5;
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+        let cx = |v: f64| (v as i64).clamp(0, ow.w as i64 - 1) as u32;
+        let cy = |v: f64| (v as i64).clamp(0, ow.h as i64 - 1) as u32;
+        let j = [
+            from.idx(cx(x0), cy(y0)),
+            from.idx(cx(x0 + 1.0), cy(y0)),
+            from.idx(cx(x0), cy(y0 + 1.0)),
+            from.idx(cx(x0 + 1.0), cy(y0 + 1.0)),
+        ];
+        let mix = |v: [f32; 4]| {
+            let (t, u) = (v[0] + (v[1] - v[0]) * tx, v[2] + (v[3] - v[2]) * tx);
+            t + (u - t) * ty
+        };
+        let albedo = |k: usize| mix(j.map(|i| from.albedo[i][k]));
+        let slope = |k: usize| mix(j.map(|i| from.mean_slope[i][k]));
+        // An index cannot be mixed: the texel the point is in.
+        let near = from.idx(cx((fx + 0.5).floor()), cy((fy + 0.5).floor()));
+        Some(Unbuilt {
+            albedo: [albedo(0), albedo(1), albedo(2)],
+            material: from.material[near],
+            mean_slope: [slope(0), slope(1)],
+            slope_var: mix(j.map(|i| from.slope_var[i])),
+        })
+    }
+
     /// The window of level `l`.
     pub fn level_window(&self, l: u32) -> Window {
         self.window.at_level(l)
@@ -564,6 +619,15 @@ impl Pyramid {
         let y = ((win.north_deg() - lat) / dpt[1]).floor() as u32;
         Some((x.min(win.w - 1), y.min(win.h - 1)))
     }
+}
+
+/// What a texel shows before it is built: the fields of a [`Level`] at one point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Unbuilt {
+    pub albedo: [f32; 3],
+    pub material: u16,
+    pub mean_slope: [f32; 2],
+    pub slope_var: f32,
 }
 
 /// A rectangle of texels of one level: `(x, y)` its north-west texel, `w × h` its size.
@@ -704,6 +768,131 @@ pub fn combine_slopes(kids: &[([f64; 2], f64, f64); 4]) -> ([f64; 2], f64) {
     (mean, var)
 }
 
+/// **A window being made ready to open, a slice a frame** (docs/46 row 102): every texel
+/// given what stood at its point before the window existed. `unbuilt(lat, lon, deg)` is
+/// asked for a texel `deg` degrees of latitude tall, colour AND shape: colour alone made a
+/// window not yet built flat ground in the far field's colours, and on a body whose picture
+/// is its relief that is a grey sheet for as long as the build takes.
+///
+/// It is a thing with progress because done whole it was one frame of 65 to 99 ms each time
+/// a descent's window changed (main's: 29 to 50), eight times from space to the ground. The
+/// window before stays bound, and goes on being built, until this one is whole.
+pub struct Filling {
+    window: Window,
+    radius_m: f64,
+    levels: Vec<Level>,
+    /// The level in hand, the coarsest first, and its next row.
+    l: usize,
+    y: u32,
+    whole: bool,
+}
+
+impl Filling {
+    pub fn new(window: Window, radius_m: f64) -> Filling {
+        let n = window.levels() as usize;
+        let levels = (0..n)
+            .map(|l| {
+                let w = window.at_level(l as u32);
+                Level::blank(w.w, w.h)
+            })
+            .collect();
+        Filling {
+            window,
+            radius_m,
+            levels,
+            l: n - 1,
+            y: 0,
+            whole: false,
+        }
+    }
+
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// Rows until `over()` says the slice is spent (asked after each row); whether the window
+    /// is whole. Every level but the [`UNBUILT_COPIED_LEVELS`] finest asks at each texel's
+    /// centre; those copy their parents.
+    pub fn advance(
+        &mut self,
+        unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
+        mut over: impl FnMut() -> bool,
+    ) -> bool {
+        fn spread<T: Copy>(fine: &mut [T], fw: usize, coarse: &[T], cw: usize, y: usize) {
+            let row = &mut fine[y * fw..(y + 1) * fw];
+            let from = &coarse[(y / 2) * cw..(y / 2) * cw + cw];
+            for (pair, v) in row.chunks_mut(2).zip(from) {
+                pair.fill(*v);
+            }
+        }
+        let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
+        while !self.whole {
+            let (l, y) = (self.l, self.y);
+            if l >= asked_from {
+                let lw = self.window.at_level(l as u32);
+                let deg = lw.deg_per_texel()[1];
+                let level = &mut self.levels[l];
+                for x in 0..lw.w {
+                    let (lat, lon) = lw.centre(x, y);
+                    let u = unbuilt(lat, lon, deg);
+                    let i = level.idx(x, y);
+                    level.albedo[i] = u.albedo;
+                    level.material[i] = u.material;
+                    level.mean_slope[i] = u.mean_slope;
+                    level.slope_var[i] = u.slope_var;
+                }
+            } else {
+                let (fine, coarse) = self.levels.split_at_mut(l + 1);
+                let (fine, coarse) = (&mut fine[l], &coarse[0]);
+                let (fw, cw, y) = (fine.w as usize, coarse.w as usize, y as usize);
+                spread(&mut fine.albedo, fw, &coarse.albedo, cw, y);
+                spread(&mut fine.material, fw, &coarse.material, cw, y);
+                spread(&mut fine.mean_slope, fw, &coarse.mean_slope, cw, y);
+                spread(&mut fine.slope_var, fw, &coarse.slope_var, cw, y);
+            }
+            self.y += 1;
+            if self.y >= self.levels[l].h {
+                self.y = 0;
+                if l == 0 {
+                    self.whole = true;
+                } else {
+                    self.l -= 1;
+                }
+            }
+            if over() {
+                break;
+            }
+        }
+        self.whole
+    }
+
+    /// The build over the window, nothing in it built yet. Call when [`advance`](Self::advance)
+    /// has said the window is whole.
+    pub fn finish(self) -> Build {
+        debug_assert!(self.whole, "a window opened before it was filled");
+        Build {
+            pyramid: Pyramid {
+                window: self.window,
+                levels: self.levels,
+            },
+            radius_m: self.radius_m,
+            queue: VecDeque::new(),
+            row: 0,
+            col: 0,
+            north: Vec::new(),
+            north_filled: 0,
+            cur: Vec::new(),
+            dirty: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            touched: Vec::new(),
+        }
+    }
+}
+
 /// How many of a window's finest levels show an unbuilt texel as a copy of its parent instead
 /// of asking what the far field shows at its own centre — see [`Build::new`]. A cost choice about
 /// a placeholder, not a property of the ground: those two levels are fifteen sixteenths of a
@@ -725,56 +914,27 @@ impl Build {
         radius_m: f64,
         unbuilt: impl Fn(f64, f64) -> ([f32; 3], u16),
     ) -> Build {
-        let n = window.levels() as usize;
-        let mut levels: Vec<Level> = (0..n)
-            .map(|l| {
-                let w = window.at_level(l as u32);
-                Level::blank(w.w, w.h)
-            })
-            .collect();
-        let top = n - 1;
-        let asked_from = UNBUILT_COPIED_LEVELS.min(top);
-        for l in (asked_from..=top).rev() {
-            let lw = window.at_level(l as u32);
-            for y in 0..lw.h {
-                for x in 0..lw.w {
-                    let (lat, lon) = lw.centre(x, y);
-                    let (albedo, material) = unbuilt(lat, lon);
-                    let i = levels[l].idx(x, y);
-                    levels[l].albedo[i] = albedo;
-                    levels[l].material[i] = material;
-                }
+        Build::new_showing(window, radius_m, |lat, lon, _| {
+            let (albedo, material) = unbuilt(lat, lon);
+            Unbuilt {
+                albedo,
+                material,
+                mean_slope: [0.0; 2],
+                slope_var: 0.0,
             }
-        }
-        for l in (0..asked_from).rev() {
-            let (fine, coarse) = levels.split_at_mut(l + 1);
-            let (fine, coarse) = (&mut fine[l], &coarse[0]);
-            for y in 0..fine.h {
-                for x in 0..fine.w {
-                    let i = fine.idx(x, y);
-                    let j = coarse.idx(x / 2, y / 2);
-                    fine.albedo[i] = coarse.albedo[j];
-                    fine.material[i] = coarse.material[j];
-                }
-            }
-        }
-        Build {
-            pyramid: Pyramid { window, levels },
-            radius_m,
-            queue: VecDeque::new(),
-            row: 0,
-            col: 0,
-            north: Vec::new(),
-            north_filled: 0,
-            cur: Vec::new(),
-            dirty: Rect {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            },
-            touched: Vec::new(),
-        }
+        })
+    }
+
+    /// [`new`](Self::new) with the unbuilt texel's SHAPE as well as its colour, in one go:
+    /// a [`Filling`] run to its end.
+    pub fn new_showing(
+        window: Window,
+        radius_m: f64,
+        unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
+    ) -> Build {
+        let mut f = Filling::new(window, radius_m);
+        f.advance(unbuilt, || false);
+        f.finish()
     }
 
     /// **Take over the texels this window shares with an older pyramid on the same grid.** The grid is
@@ -1894,6 +2054,48 @@ mod tests {
         );
     }
 
+    /// ★ **A FAR FIELD'S SLOPE NEAR A POLE IS THE GROUND'S, NOT THE ROUNDING'S** (docs/46 row
+    /// 102). In the row against a pole of a 1,440-column grid the columns are 16 m apart on the
+    /// Moon, and a height known to half a metre differenced between neighbours is a slope of
+    /// 0.03 that the ground does not have: a fan of light and dark spokes round the pole. The
+    /// eastward slope is taken over as many columns as span one north–south step
+    /// (`heights::Grid::east_stride`, the one rule), so a tilted plane through the pole keeps
+    /// its own slope in every row, within that rule's declared √(1 + sin(θ/2)).
+    #[test]
+    fn a_far_fields_slope_near_a_pole_is_the_grounds() {
+        let (w, h, radius) = (1440u32, 720u32, 1_737_400.0f64);
+        let tilt_m = 1_000.0; // a plane tilted 1 km over the radius: slope 5.8e-4 everywhere
+        let p = Pyramid::from_samples(Window::globe(w, h), radius, |lat, lon| {
+            let exact = tilt_m * lat.to_radians().cos() * lon.to_radians().cos();
+            Sample {
+                height_m: (exact / 0.5).round() * 0.5, // as a tile states it, to half a metre
+                albedo: [0.5; 3],
+                material: 0,
+                slope_var: 0.0,
+            }
+        });
+        let truth = tilt_m / radius;
+        let l0 = &p.levels[0];
+        let mut worst = (0.0f64, 0u32);
+        for y in 0..h {
+            for x in 0..w {
+                let s = l0.mean_slope[l0.idx(x, y)];
+                let m = (s[0] as f64).hypot(s[1] as f64);
+                if m > worst.0 {
+                    worst = (m, y);
+                }
+            }
+        }
+        // The rule's own excess at the pole (1.31), and the half-metre step over one texel.
+        let bound = truth * 1.31 + 0.5 / (std::f64::consts::PI * radius / h as f64);
+        assert!(
+            worst.0 <= bound,
+            "row {}: slope {:.5}, the plane's is {truth:.5} (bound {bound:.5})",
+            worst.1,
+            worst.0
+        );
+    }
+
     /// later, never a different picture (Law VIII's convergence clause, the one docs/46 row 95 broke).
     #[test]
     fn a_patch_built_in_slices_is_the_patch_built_at_once() {
@@ -2185,5 +2387,145 @@ mod tests {
         // A box beside the window names nothing.
         assert!(w.rect_covering_deg(41.0, 42.0, -106.0, -105.0).is_none());
         assert!(w.rect_covering_deg(39.0, 41.0, -100.0, -99.0).is_none());
+    }
+    /// docs/46 row 102: a window opened inside the one before it, on a finer grid, shows the
+    /// older window's texels until its own are built — not the far field's.
+    #[test]
+    fn a_finer_window_begins_from_the_window_before_it() {
+        let base = BaseGrid { w: 8, h: 4 };
+        let a = Window {
+            base,
+            sub: 64,
+            x0: 128,
+            y0: 64,
+            w: 128,
+            h: 64,
+            levels: 4,
+        };
+        let mut old = Build::new(a, R, |_, _| ([0.0; 3], 3));
+        for l in 0..4u32 {
+            let lw = a.at_level(l);
+            let level = &mut old.pyramid.levels[l as usize];
+            for y in 0..lw.h {
+                for x in 0..lw.w {
+                    let (lat, lon) = lw.centre(x, y);
+                    let i = level.idx(x, y);
+                    level.albedo[i] = [lon as f32, 0.0, 0.0];
+                    level.mean_slope[i] = [lat as f32, 0.0];
+                    level.slope_var[i] = 1.0;
+                }
+            }
+        }
+        // The middle half of that ground at twice the resolution.
+        let b = Window {
+            base,
+            sub: 128,
+            x0: 2 * 128 + 64,
+            y0: 2 * 64 + 32,
+            w: 128,
+            h: 64,
+            levels: 4,
+        };
+        let far = Unbuilt {
+            albedo: [9.0; 3],
+            material: 7,
+            mean_slope: [0.0; 2],
+            slope_var: 0.0,
+        };
+        let new = Build::new_showing(b, R, |lat, lon, deg| {
+            old.pyramid.read(lat, lon, deg).unwrap_or(far)
+        });
+        let dpt = b.deg_per_texel();
+        let level = &new.pyramid.levels[0];
+        for y in 0..b.h {
+            for x in 0..b.w {
+                let (lat, lon) = b.centre(x, y);
+                let i = level.idx(x, y);
+                assert!(
+                    (level.albedo[i][0] as f64 - lon).abs() <= 2.0 * dpt[0],
+                    "({x},{y}) shows {} where the window before showed {lon}",
+                    level.albedo[i][0]
+                );
+                assert!((level.mean_slope[i][0] as f64 - lat).abs() <= 2.0 * dpt[1]);
+                assert_eq!(level.slope_var[i], 1.0);
+                assert_eq!(level.material[i], 3);
+            }
+        }
+    }
+    /// What opening a window costs before any texel is built (`--ignored --nocapture`, release).
+    #[test]
+    #[ignore]
+    fn what_opening_a_window_costs() {
+        let base = BaseGrid { w: 8, h: 4 };
+        let w = Window {
+            base,
+            sub: 1 << 14,
+            x0: 40_000,
+            y0: 20_000,
+            w: 1536,
+            h: 1024,
+            levels: 8,
+        };
+        let u = Unbuilt {
+            albedo: [0.5; 3],
+            material: 1,
+            mean_slope: [0.1; 2],
+            slope_var: 0.2,
+        };
+        let t = std::time::Instant::now();
+        let old = Build::new_showing(w, R, |_, _, _| u);
+        let structure = t.elapsed();
+        let finer = Window {
+            sub: 1 << 15,
+            x0: 80_000 + 768,
+            y0: 40_000 + 512,
+            ..w
+        };
+        let t = std::time::Instant::now();
+        let new = Build::new_showing(finer, R, |la, lo, d| {
+            old.pyramid.read(la, lo, d).unwrap_or(u)
+        });
+        let reading = t.elapsed();
+        let t = std::time::Instant::now();
+        let blank: Vec<Level> = (0..8).map(|l| Level::blank(1536 >> l, 1024 >> l)).collect();
+        let alloc = t.elapsed();
+        println!(
+            "1536x1024: allocation {alloc:?}; with a constant answer {structure:?}; reading the window before {reading:?} ({} {})",
+            new.pyramid.levels[0].slope_var[5], blank.len()
+        );
+    }
+    /// docs/46 row 102: a window filled a few rows at a time is the window filled at once.
+    #[test]
+    fn a_window_filled_in_slices_is_the_window_filled_at_once() {
+        let w = Window {
+            base: BaseGrid { w: 8, h: 4 },
+            sub: 64,
+            x0: 128,
+            y0: 64,
+            w: 128,
+            h: 64,
+            levels: 4,
+        };
+        let u = |lat: f64, lon: f64, deg: f64| Unbuilt {
+            albedo: [lon as f32, lat as f32, deg as f32],
+            material: (lon.abs() as u16) % 5,
+            mean_slope: [lat as f32, lon as f32],
+            slope_var: deg as f32,
+        };
+        let whole = Build::new_showing(w, R, u);
+        let mut f = Filling::new(w, R);
+        let mut slices = 0;
+        loop {
+            let mut rows = 0;
+            slices += 1;
+            if f.advance(u, || {
+                rows += 1;
+                rows >= 3
+            }) {
+                break;
+            }
+        }
+        assert!(slices > 20, "{slices} slices");
+        assert_eq!(f.finish().pyramid.levels, whole.pyramid.levels);
     }
 }

@@ -12,6 +12,15 @@ because **we are our own first customers** and pin exact engine versions in our 
 - **A body's height field has one form, for any body** (`docs/46` row 101, `docs/73` §8.3):
   `terra::heights` and `tools/body-heights` turn a global grid of heights into levels of tiles
   with slope statistics. Built for Earth (GEBCO 2026) and the Moon (LOLA).
+- **The Moon can be descended to, from space to 5 m** (`terra.html?world=moon`, `docs/46`
+  row 102): real LOLA relief through the same loader as Earth's. A body may now supply a
+  height field and nothing else.
+- **Fixed: a black frame when the eye is below a body's datum** (land below sea level, a
+  crater floor), and the ground shifting under the eye when a far height tile was released.
+- **A height level is lit from a reconstruction with a continuous slope**: no stripe at each
+  sample when coarse heights are seen close. The ground itself is unchanged.
+- **A new detail window starts from the one before it** and is made ready over several
+  frames: no grey or blocky ground while it builds, and no long frame when it opens.
 - **The scene streams its body's height field by distance** and takes the liquid's edge from it.
   The host has one data route, `data_wanted` / `add_data`; `tiles_wanted` / `add_tile` are no
   longer called by it, and the tile set's address moved into the body's definition.

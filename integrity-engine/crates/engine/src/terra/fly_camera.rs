@@ -131,8 +131,19 @@ impl FlyCamera {
         let (eye, fwd, up_view) = self.view_basis(r_disp, ds, ground_disp);
         let (up, north, east) = self.frame();
         let alt_disp = (self.alt_m * ds).max(1e-9);
-        let h = (ground_disp + alt_disp).max(1e-9);
-        let horizon = (h * (h + 2.0 * r_disp)).sqrt();
+        // The horizon of the sphere through the LOWER of the body's datum and the ground under
+        // the eye. Over ground above the datum that is the datum's own horizon, as it always
+        // was. Over ground below it (a crater floor, a dry basin) the eye may itself be under
+        // the datum, where "height above the datum" is negative and this was zero: the far
+        // plane closed on the eye and the frame was empty (measured 2026-12-22, 300 m over
+        // Tycho's central peak, 684 m under the Moon's datum; docs/46 row 102).
+        //
+        // DECLARED short where ground lower still lies further off, or ground higher than the
+        // eye stands past this horizon: both are visible and neither is counted. The segment's
+        // extent (`segment::visible_angle`) has the same limit.
+        let r_ref = r_disp + ground_disp.min(0.0);
+        let h = (r_disp + ground_disp + alt_disp - r_ref).max(1e-9);
+        let horizon = (h * (h + 2.0 * r_ref)).sqrt();
         // FAR reaches just past the horizon (the farthest visible surface); not inflated beyond that (the old
         // `.max(near*1000)` was), so the depth range stays tight.
         let far = horizon * 1.4;
@@ -361,6 +372,39 @@ mod tests {
             fwd.dot(-eye.normalize()) > 0.99,
             "orbital forward looks down"
         );
+    }
+
+    /// **An eye below the datum sphere still sees the ground beneath it.** A crater's floor, a dry
+    /// basin: the ground stands kilometres under the body's reference radius, and an eye 300 m
+    /// over it is under that radius too. Its horizon is the horizon of the sphere through the
+    /// ground it stands over, and the far plane lies past the ground below.
+    #[test]
+    fn an_eye_below_the_datum_still_sees_the_ground_beneath_it() {
+        let (r_m, ds) = (1_737_000.0, 1.0 / 1_737_000.0);
+        let mut c = cam();
+        c.alt_m = 300.0;
+        c.pitch = -1.5;
+        let ground_m = -3_000.0;
+        let v = c.view(r_m * ds, ds, 1.5, ground_m * ds);
+        let want_m = (300.0f64 * (300.0 + 2.0 * (r_m + ground_m))).sqrt();
+        assert!(
+            (v.horizon / ds - want_m).abs() < 1.0,
+            "horizon {:.0} m, the sphere through the ground gives {want_m:.0} m",
+            v.horizon / ds
+        );
+        // The ground straight below, 300 m away, is inside the depth range.
+        let below = v
+            .vp_rel
+            .project_point3(glam::Vec3::new(0.0, 0.0, 0.0) + (-v.up * 300.0 * ds).as_vec3());
+        assert!(
+            below.z > 0.0 && below.z < 1.0,
+            "the ground beneath the eye is clipped: depth {}",
+            below.z
+        );
+        // Over ground above the datum nothing changes: the horizon is the datum sphere's.
+        let v = c.view(r_m * ds, ds, 1.5, 2_000.0 * ds);
+        let want_m = (2_300.0f64 * (2_300.0 + 2.0 * r_m)).sqrt();
+        assert!((v.horizon / ds - want_m).abs() < 1.0);
     }
 
     #[test]

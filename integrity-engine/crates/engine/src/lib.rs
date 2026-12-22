@@ -1094,12 +1094,55 @@ mod app {
         h: usize,
         albedo: Vec<[f32; 3]>,
         material: Vec<u16>,
+        /// Each texel's mean gradient (east, north) and the slope variance beneath it.
+        mean_slope: Vec<[f32; 2]>,
+        slope_var: Vec<f32>,
         /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics.
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         relief: (f64, f64),
     }
 
     impl GlobeLook {
+        /// The level's shape at a point: its mean gradient and slope variance, read between
+        /// its texels' centres as the device reads them.
+        fn shape_at(&self, lat: f64, lon: f64) -> ([f32; 2], f32) {
+            let mut u = (lon + 180.0) / 360.0;
+            u -= u.floor();
+            let v = ((90.0 - lat) / 180.0).clamp(0.0, 1.0);
+            let (cx, cy) = (u * self.w as f64 - 0.5, v * self.h as f64 - 0.5);
+            let (x0, y0) = (cx.floor(), cy.floor());
+            let (tx, ty) = ((cx - x0) as f32, (cy - y0) as f32);
+            let wrap = |x: i64| x.rem_euclid(self.w as i64) as usize;
+            let clamp = |y: i64| y.clamp(0, self.h as i64 - 1) as usize;
+            let (xa, xb) = (wrap(x0 as i64), wrap(x0 as i64 + 1));
+            let (ya, yb) = (clamp(y0 as i64), clamp(y0 as i64 + 1));
+            let mix = |a: f32, b: f32, c: f32, d: f32| {
+                let (top, bot) = (a + (b - a) * tx, c + (d - c) * tx);
+                top + (bot - top) * ty
+            };
+            let i = [
+                ya * self.w + xa,
+                ya * self.w + xb,
+                yb * self.w + xa,
+                yb * self.w + xb,
+            ];
+            let g = |k: usize| {
+                mix(
+                    self.mean_slope[i[0]][k],
+                    self.mean_slope[i[1]][k],
+                    self.mean_slope[i[2]][k],
+                    self.mean_slope[i[3]][k],
+                )
+            };
+            let var = mix(
+                self.slope_var[i[0]],
+                self.slope_var[i[1]],
+                self.slope_var[i[2]],
+                self.slope_var[i[3]],
+            );
+            ([g(0), g(1)], var)
+        }
+
         fn at(&self, lat: f64, lon: f64) -> ([f32; 3], u16) {
             let mut u = (lon + 180.0) / 360.0;
             u -= u.floor();
@@ -7038,6 +7081,11 @@ mod app {
         /// height field states it (rise over run squared, both axes summed); 0 under a liquid,
         /// and where a streamed ring measures the ground finer than the field does.
         pub slope_var_below: f64,
+        /// What to add to `height_m` to read the ground's SLOPE for light: the body's height
+        /// field reconstructed with a continuous slope, less the same samples as the ground
+        /// reads them (`heights::Answer::lit_m`). 0 under a liquid, and on a body with a
+        /// streamed tile set. Nothing stands on it (docs/46 row 102).
+        pub lit_offset_m: f64,
         /// The material at the surface: water, or the class's dominant land constituent.
         pub material: usize,
         /// The land-cover class under the point (whatever rests on it) — the index of its declared
@@ -7189,6 +7237,11 @@ mod app {
     /// and the most it waits while a stream keeps delivering (`Terra::advance_heights`). A
     /// rebuild is the mesh and the window's texels over the changed ground; a burst of tiles
     /// arrives over a few frames and should cost one.
+    /// How many tiles of a body's height field a scene fetches before it has an answer
+    /// everywhere: the finest level of at most this many is the one held whole, and the far
+    /// field's grid (`terra::heights::Store::holding_whole`). Earth's 29.6 km level and the
+    /// Moon's 7.6 km level are both eighteen.
+    const HEIGHTS_WHOLE_TILES: u32 = 32;
     const HEIGHTS_SETTLE_FRAMES: u32 = 6;
     const HEIGHTS_WAIT_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
@@ -7343,6 +7396,8 @@ mod app {
         /// folder and the finer tile set's root. The host is told whole URLs and nothing else.
         heights_url: Option<String>,
         tiles_url: Option<String>,
+        /// Whether a liquid rests on this body at all (its definition's `dry` says not).
+        has_liquid: bool,
         /// Whether the pyramid's manifest was answered (read, or not there), and the height
         /// tiles the server did not have, which are not asked for again.
         heights_manifest_answered: bool,
@@ -7434,8 +7489,13 @@ mod app {
         /// opens a new build (the lesson of `flora::Built`, docs/46 row 52). The tiles are not in
         /// the key: a tile landing adds work to the build in hand rather than replacing it.
         appearance_build_key: Option<(crate::terra::pyramid::Window, i64)>,
+        /// A window being made ready to open, and its day.
+        appearance_filling: Option<(crate::terra::pyramid::Filling, i64)>,
         /// The tiles whose ground the build in hand has integrated or queued.
         appearance_tiles_built: std::collections::HashSet<crate::terra::tiles::TileId>,
+        /// The ground of the window in hand that it did not take from the window before: work
+        /// for the body's height field if no ring tile measures ground there (docs/46 row 102).
+        appearance_field_todo: Vec<crate::terra::pyramid::Rect>,
         appearance_build_stats: PatchBuildStats,
         /// The window `appearance_build` is over while its textures are still being filled; the
         /// pyramid bound meanwhile is the one before it.
@@ -7608,6 +7668,10 @@ mod app {
         /// Whether the patch still has texels to build — queued, or owed: tiles held that it has
         /// not integrated because the stream has not settled yet (docs/46 row 98).
         pub fn appearance_pending(&self) -> bool {
+            // A window still being made ready is work in hand, whatever the one before holds.
+            if self.appearance_filling.is_some() {
+                return true;
+            }
             self.appearance_build.as_ref().is_some_and(|b| {
                 b.pending()
                     || self.appearance_opening.is_some()
@@ -7659,7 +7723,10 @@ mod app {
             if !self.surface_loaded {
                 return;
             }
+            // A window still being made ready is made ready whole, and opened.
+            let slice = std::mem::replace(&mut self.appearance_slice_ms, 0.0);
             self.refresh_appearance();
+            self.appearance_slice_ms = slice;
             // A rig's stream has ended when it asks for this: what was not answered will not be.
             self.queue_landed_tiles(true);
             while self.appearance_opening.is_some()
@@ -7981,7 +8048,9 @@ mod app {
                 kinds: Vec::new(),
                 appearance_build: None,
                 appearance_build_key: None,
+                appearance_filling: None,
                 appearance_tiles_built: std::collections::HashSet::new(),
+                appearance_field_todo: Vec::new(),
                 appearance_build_stats: PatchBuildStats::default(),
                 appearance_opening: None,
                 frames_since_tile_rebuild: 0,
@@ -8061,6 +8130,7 @@ mod app {
                 heights_landed: Vec::new(),
                 heights_url: None,
                 tiles_url: None,
+                has_liquid: true,
                 heights_manifest_answered: false,
                 heights_refused: Default::default(),
                 heights_quiet_frames: 0,
@@ -8196,6 +8266,21 @@ mod app {
             // Where the body's own data is served, from the BODY's definition (docs/73 §8.3).
             self.heights_url = body_surface.as_ref().and_then(|s| s.heights_url.clone());
             self.tiles_url = body_surface.as_ref().and_then(|s| s.tiles_url.clone());
+            self.has_liquid = !body_surface.as_ref().is_some_and(|s| s.dry);
+            // A body that declares no cover map is covered by its own outermost layer
+            // (docs/73 §8.3): class 1, the class a point has where no cover is loaded.
+            if self.landcover.is_none() && self.biome_mix.get(1).is_none_or(|m| m.is_empty()) {
+                if let Some(layer) = w
+                    .body
+                    .as_deref()
+                    .map(crate::planet::body)
+                    .and_then(|b| b.layers.last().cloned())
+                {
+                    let i = materials::index_of(&self.mats, &layer.material);
+                    self.biome_mix.resize(2, Vec::new());
+                    self.biome_mix[1] = vec![(i, 1.0)];
+                }
+            }
             self.heights = None;
             self.heights_manifest_answered = false;
             self.heights_refused.clear();
@@ -8750,8 +8835,17 @@ mod app {
             let key = window.map(|w| (w, day));
             if key != self.appearance_build_key {
                 match window {
-                    Some(w) => self.open_appearance_patch(w, day),
+                    Some(w) => {
+                        if !self.fill_appearance_patch(w, day) {
+                            // Not whole yet: the window before stays bound, and takes no new
+                            // work. Given the tiles that land meanwhile it built the first
+                            // rows of each before it was replaced, and the window after began
+                            // from those strips (seen as bars across Earth's descent).
+                            return;
+                        }
+                    }
                     None => {
+                        self.appearance_filling = None;
                         self.appearance_build = None;
                         self.appearance_opening = None;
                         self.appearance_tiles_built.clear();
@@ -8772,24 +8866,71 @@ mod app {
         /// world-anchored grid, in the same season — are adopted, and the tiles wholly inside that
         /// shared ground stay built. The device texture is the window's size from here on; slices
         /// write into it.
-        fn open_appearance_patch(&mut self, window: crate::terra::pyramid::Window, day: i64) {
-            let epoch = self.celestial_epoch_s();
+        /// **Make `window` ready to open, a slice this frame** (docs/46 row 102), and open it
+        /// when it is whole; whether it opened. An unbuilt texel shows what the far field shows
+        /// there, and where the window before this one covers, on another grid, ITS picture.
+        /// (Before the globe exists, the rule itself, at once.)
+        fn fill_appearance_patch(
+            &mut self,
+            window: crate::terra::pyramid::Window,
+            day: i64,
+        ) -> bool {
+            use crate::terra::pyramid::{Build, Filling, Unbuilt};
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
-            let old = self.appearance_build.take().map(|b| b.pyramid);
-            // An unbuilt texel shows what the far field shows there — the globe, read as the
-            // device reads it. (Before the globe exists, the rule itself.)
-            let mut build = match self.appearance_globe_look.as_ref() {
-                Some(far) => {
-                    crate::terra::pyramid::Build::new(window, self.planet_radius, |la, lo| {
-                        far.at(la, lo)
-                    })
-                }
-                None => crate::terra::pyramid::Build::new(
+            let Some(far) = self.appearance_globe_look.as_ref() else {
+                let epoch = self.celestial_epoch_s();
+                let build = Build::new(
                     window,
                     self.planet_radius,
                     self.appearance_point_by_row(epoch),
-                ),
+                );
+                self.appearance_filling = None;
+                self.open_appearance_patch(build, same_day);
+                return true;
             };
+            let mut filling = match self.appearance_filling.take() {
+                Some((f, d)) if d == day && f.window() == window => f,
+                _ => Filling::new(window, self.planet_radius),
+            };
+            let before = self
+                .appearance_build
+                .as_ref()
+                .map(|b| &b.pyramid)
+                .filter(|p| {
+                    same_day && (p.window.base != window.base || p.window.sub != window.sub)
+                });
+            let slice_ms = self.appearance_slice_ms;
+            let until = crate::clock::now_seconds() + slice_ms / 1000.0;
+            let whole = filling.advance(
+                |la, lo, deg| {
+                    before.and_then(|p| p.read(la, lo, deg)).unwrap_or_else(|| {
+                        let (albedo, material) = far.at(la, lo);
+                        let (mean_slope, slope_var) = far.shape_at(la, lo);
+                        Unbuilt {
+                            albedo,
+                            material,
+                            mean_slope,
+                            slope_var,
+                        }
+                    })
+                },
+                || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
+            );
+            if whole {
+                self.open_appearance_patch(filling.finish(), same_day);
+            } else {
+                self.appearance_filling = Some((filling, day));
+            }
+            whole
+        }
+
+        fn open_appearance_patch(
+            &mut self,
+            mut build: crate::terra::pyramid::Build,
+            same_day: bool,
+        ) {
+            let window = build.pyramid.window;
+            let old = self.appearance_build.take().map(|b| b.pyramid);
             let shared = match (&old, same_day) {
                 (Some(p), true) => build.adopt(p),
                 _ => None,
@@ -8812,6 +8953,16 @@ mod app {
                 None => std::collections::HashSet::new(),
             };
             self.appearance_tiles_built = keep;
+            let whole = crate::terra::pyramid::Rect {
+                x: 0,
+                y: 0,
+                w: window.w,
+                h: window.h,
+            };
+            self.appearance_field_todo = match shared {
+                Some(r) => rect_minus(whole, r),
+                None => vec![whole],
+            };
             // ★ The textures are made EMPTY and filled a slice a frame, the coarsest level
             // first; the pyramid bound before stays bound until they are whole (docs/46 row 99).
             // Encoding and uploading every level here was one frame of 0.35–0.8 s each time the
@@ -8863,11 +9014,49 @@ mod app {
             if !now && !self.tiles.settled() {
                 return;
             }
+            // ★ **Where no ring tile measures ground, the height field is the ground** (docs/46
+            // row 102). A texel is built under a measuring tile, or when a height tile lands on
+            // it. A window that opens over height tiles ALREADY held, on a body with no tile
+            // set (every ring tile void), met neither: it kept the far field's first answer,
+            // with no slope, for as long as it stood (measured 2026-12-22: the Moon from
+            // 100 km down, flat). So the new ground of such a window is queued from the field.
+            let field_todo = std::mem::take(&mut self.appearance_field_todo);
+            let held = self.tiles.held_nearest_first();
             let Some(build) = self.appearance_build.as_mut() else {
                 return;
             };
+            if held.is_empty() && self.heights.is_some() {
+                // In blocks, the middle of the window first: the eye is over it, and a window
+                // a descent replaces before it is whole has at least built what is looked at.
+                const BLOCK: u32 = 128;
+                let (cx, cy) = (
+                    build.pyramid.window.w as f64 / 2.0,
+                    build.pyramid.window.h as f64 / 2.0,
+                );
+                let mut blocks = Vec::new();
+                for r in field_todo {
+                    let mut y = r.y;
+                    while y < r.y + r.h {
+                        let h = BLOCK.min(r.y + r.h - y);
+                        let mut x = r.x;
+                        while x < r.x + r.w {
+                            let w = BLOCK.min(r.x + r.w - x);
+                            blocks.push(crate::terra::pyramid::Rect { x, y, w, h });
+                            x += w;
+                        }
+                        y += h;
+                    }
+                }
+                let far = |b: &crate::terra::pyramid::Rect| {
+                    (b.x as f64 + b.w as f64 / 2.0 - cx).hypot(b.y as f64 + b.h as f64 / 2.0 - cy)
+                };
+                blocks.sort_by(|a, b| far(a).total_cmp(&far(b)));
+                for b in blocks {
+                    build.enqueue(b);
+                }
+            }
             let window = build.pyramid.window;
-            for id in self.tiles.held_nearest_first() {
+            for id in held {
                 if self.appearance_tiles_built.contains(&id) {
                     continue;
                 }
@@ -9006,7 +9195,7 @@ mod app {
                         let s = self.surface_over(la, lo, None, Some(footprint));
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
-                            height_m: s.height_m,
+                            height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
                             slope_var: s.slope_var_below as f32,
@@ -9103,12 +9292,17 @@ mod app {
         fn patch_window(&self) -> Option<crate::terra::pyramid::Window> {
             let (lat, _, z, _) = self.tiles.want()?;
             let (lat_s, lat_n, lon_w, lon_e) = self.tiles.patch_bounds_deg()?;
-            let lc = self.landcover.as_ref()?;
-            let base = crate::terra::pyramid::BaseGrid {
-                w: lc.w as u32,
-                h: lc.h as u32,
+            let (w, h) = self.appearance_grid()?;
+            let base = crate::terra::pyramid::BaseGrid { w, h };
+            // The scheme states a tile pixel's ground size on its own sphere. With a tile set,
+            // that statement is the data's and is kept as it is; without one, the pixel is
+            // sized on THIS body (docs/73 §8.1).
+            let on_body = if self.tiles_url.is_some() {
+                1.0
+            } else {
+                self.planet_radius / crate::terra::tiles::SCHEME_RADIUS_M
             };
-            let target_m = crate::terra::tiles::pixel_ground_m(z, lat, 256);
+            let target_m = crate::terra::tiles::pixel_ground_m(z, lat, 256) * on_body;
             Some(crate::terra::pyramid::Window::covering(
                 base,
                 lat_s,
@@ -9121,16 +9315,25 @@ mod app {
             ))
         }
 
+        /// The grid the far field is sampled on: the cover map's own where the body has one,
+        /// otherwise the grid of its height field's whole level, otherwise none.
+        fn appearance_grid(&self) -> Option<(u32, u32)> {
+            match (self.landcover.as_ref(), self.heights.as_ref()) {
+                (Some(r), _) => Some((r.w as u32, r.h as u32)),
+                (None, Some(h)) if h.covers_the_body() => {
+                    Some((h.whole_grid().w, h.whole_grid().h))
+                }
+                _ => None,
+            }
+        }
+
         /// **Build the globe pyramid**: the land-cover raster's own grid, one point per texel by the
         /// one surface rule — water where the level is above the raster's ground, otherwise the
         /// class's mixture in the season at that latitude — and every coarser level by combination.
         /// The season and each class's colour in it are computed once per row, since both depend on
         /// the latitude alone.
         fn build_appearance_globe(&mut self, day: i64) {
-            let (w, h) = self
-                .landcover
-                .as_ref()
-                .map_or((2, 1), |r| (r.w as u32, r.h as u32));
+            let (w, h) = self.appearance_grid().unwrap_or((2, 1));
             let window = crate::terra::pyramid::Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
@@ -9147,7 +9350,7 @@ mod app {
                         let s = self.surface_over(lat, lon, None, Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
                         crate::terra::pyramid::Sample {
-                            height_m: s.height_m,
+                            height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
                             slope_var: s.slope_var_below as f32,
@@ -9162,6 +9365,8 @@ mod app {
                 h: p.levels[0].h as usize,
                 albedo: p.levels[0].albedo.clone(),
                 material: p.levels[0].material.clone(),
+                mean_slope: p.levels[0].mean_slope.clone(),
+                slope_var: p.levels[0].slope_var.clone(),
                 relief: {
                     let l = &p.levels[0];
                     let n = l.mean_slope.len().max(1) as f64;
@@ -9439,7 +9644,10 @@ mod app {
         pub fn set_heights_manifest(&mut self, json: &str) -> bool {
             match crate::terra::heights::Manifest::parse(json) {
                 Ok(m) => {
-                    self.heights = Some(crate::terra::heights::Store::new(m));
+                    self.heights = Some(crate::terra::heights::Store::holding_whole(
+                        m,
+                        HEIGHTS_WHOLE_TILES,
+                    ));
                     self.heights_in_far_field = false;
                     true
                 }
@@ -10191,15 +10399,38 @@ mod app {
             // sizes everything else — and the patch is a bounded 3x3 that follows the camera, so a descent
             // walks the ladder down instead of downloading a planet. Costs nothing until a host answers.
             {
-                let want_m = self.detail.camera_grain_radius(alt_m.max(1e-3));
-                let z = crate::terra::tiles::zoom_for_ground_size(want_m, self.fly.lat, 256);
+                // ★ A body with NO finer set has no data whose resolution the patch must match:
+                // the patch only says where the detail window lies. So it is sized by the view
+                // (docs/46 row 102): a tile at most HALF as wide as the ground the frame spans
+                // straight down and more than a quarter (the zoom is a whole number), five tiles
+                // by five, so the patch reaches at least half that span every way from the eye
+                // and the window's texel is at most two pixels. Sized by the grain, as below, the
+                // window was an eighth of the frame across and everything round it was the far
+                // field's one level, whatever finer levels of the height field were held.
+                let (want_m, scheme) = if self.tiles_url.is_some() {
+                    (self.detail.camera_grain_radius(alt_m.max(1e-3)), 1.0)
+                } else {
+                    let across_m = 2.0 * alt_m.max(1e-3) * (0.5 * cam_fov_y).tan() * aspect;
+                    (
+                        0.5 * across_m / 256.0,
+                        crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+                    )
+                };
+                let z =
+                    crate::terra::tiles::zoom_for_ground_size(want_m * scheme, self.fly.lat, 256);
                 // ★ No deeper than the DATA goes here (docs/46 row 89): the set publishes to zoom 15
                 // everywhere and measures to zoom 15 only in places. A void tile, once seen, stops
                 // the ladder at the zoom above it instead of being drawn as ground at sea level.
-                let z = self
-                    .tiles
-                    .deepest_measured_zoom(self.fly.lat, self.fly.lon, z);
-                self.tiles.want_patch(self.fly.lat, self.fly.lon, z, 1);
+                // (A body with no finer set has nothing measured there to stop at: the patch
+                // follows the view, and every tile of it is answered "not measured".)
+                let z = if self.tiles_url.is_some() {
+                    self.tiles
+                        .deepest_measured_zoom(self.fly.lat, self.fly.lon, z)
+                } else {
+                    z
+                };
+                let reach = if self.tiles_url.is_some() { 1 } else { 2 };
+                self.tiles.want_patch(self.fly.lat, self.fly.lon, z, reach);
             }
             self.heights_eye = (
                 self.fly.lat,
@@ -10637,9 +10868,12 @@ mod app {
 
         /// The pixel size of the shipped elevation raster on the ground, metres — the coarsest datum.
         fn raster_step_m(&self) -> f64 {
-            self.elevation.as_ref().map_or(90.0, |r| {
-                2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64
-            })
+            match (self.elevation.as_ref(), self.heights.as_ref()) {
+                (Some(r), _) => 2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64,
+                // A body with no raster: its height field's whole level is the coarsest datum.
+                (None, Some(h)) => h.whole_grid().texel_m(h.whole_grid().h / 2)[1],
+                (None, None) => 90.0,
+            }
         }
 
         /// ★★★ **HOW HIGH IS THE GROUND HERE — THE ONE ANSWER** (docs/46 row 53, docs/67).
@@ -10807,7 +11041,21 @@ mod app {
                         .max(0.0),
                 )
             };
-            let s_raster = grad(&raster, step).unwrap_or(0.0);
+            // A body with no raster: the slope of its height field over the texel that answers
+            // here. (Where there IS a raster the coarse slope is still the raster's — docs/46
+            // row 101, open.)
+            let field = self.heights.as_ref().filter(|_| self.elevation.is_none());
+            let s_raster = match field.and_then(|h| h.height_at(lat, lon, None)) {
+                Some((_, texel)) => {
+                    let h = field.expect("just answered");
+                    grad(
+                        &|la, lo_| h.height_at(la, lo_, None).map(|a| a.0),
+                        texel.max(1.0),
+                    )
+                    .unwrap_or(0.0)
+                }
+                None => grad(&raster, step).unwrap_or(0.0),
+            };
             // The measured stack's own surface (docs/46 row 97), differentiated over the feature
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
@@ -10906,10 +11154,12 @@ mod app {
             let sampler = self.surface_sampler();
             // The body's own height field where it answers; the shipped raster, bounded by its
             // mask, until it does.
-            let field = self
-                .heights
-                .as_ref()
-                .and_then(|h| h.answer_at(lat, lon, footprint_m));
+            let field = self.heights.as_ref().and_then(|h| {
+                let mut a = h.answer_at(lat, lon, footprint_m)?;
+                // The field's heights stand on ITS datum sphere; the scene's on the body's radius.
+                a.height_m += h.whole_grid().radius_m - self.planet_radius;
+                Some(a)
+            });
             let mask_sea = field.is_none() && sampler.mask_sea_at(lat, lon);
             // The rings at this point, asked once; the height, the datums and the slope's trust
             // are all read from the one answer.
@@ -10937,7 +11187,11 @@ mod app {
                     n_datums += 1;
                 }
             }
-            let level_m = crate::terra::hydro::local_level(lat, lon, self.sea_level_m);
+            let level_m = if self.has_liquid {
+                crate::terra::hydro::local_level(lat, lon, self.sea_level_m)
+            } else {
+                None
+            };
             let water_idx = materials::index_of(&self.mats, "water");
             let class = sampler.class_at(lat, lon);
             let land_material = sampler.land_material_at(lat, lon) as usize;
@@ -10976,6 +11230,13 @@ mod app {
                 is_water,
                 slope_var_below: match field {
                     Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
+                    _ => 0.0,
+                },
+                // Only on a body with no streamed tile set. Scaled by a ring's share it stepped
+                // where a ring took the ground over, tens of metres in a texel, and the window
+                // drew that step as a bright and dark bar along the ring patch's edge.
+                lit_offset_m: match field {
+                    Some(a) if !is_water && self.tiles_url.is_none() => a.lit_m - a.height_m,
                     _ => 0.0,
                 },
                 material: if is_water { water_idx } else { land_material },
@@ -14925,6 +15186,160 @@ first undrawable member at {:?}",
         assert_eq!(
             splash.1, 0.0,
             "and what the eye meets there is the sea at its level"
+        );
+    }
+
+    /// ★★ **THE MOON, THROUGH THE SAME LOADER** (docs/73 §8.2–8.3, docs/46 row 101). A body
+    /// that supplies a height pyramid and nothing else: no rasters, no finer tile set, no cover
+    /// map, no liquid. Over Tycho (43.3°S 11.4°W, 85 km across, a floor some 4 km below its
+    /// rim), fed the way the host feeds any body. What must hold:
+    ///
+    /// - the level held whole is the Moon's 1,440 × 720 one, eighteen tiles, and it is the far
+    ///   field's grid, which carries slopes and the roughness beneath its texels;
+    /// - nothing is liquid, although the crater's floor is far below the datum;
+    /// - the ground is the outermost layer's material;
+    /// - the floor and the rim are the pyramid's own heights, moved from its datum sphere
+    ///   (1,737,400 m) to the body's radius (1,737,000 m): 400 m up;
+    /// - no tile of a finer set is asked of the host, and none is left waiting.
+    ///
+    /// Frames are written to `MOON_OUT` (default `/tmp/moon-gate`). Needs a GPU and the tiles:
+    /// `MOON_HEIGHTS_DIR` (default the server's folder). `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_moon_descends_through_the_same_loader() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let out = std::env::var("MOON_OUT").unwrap_or_else(|_| "/tmp/moon-gate".into());
+        std::fs::create_dir_all(&out).expect("frame directory");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let world = std::env::var("MOON_WORLD").unwrap_or_else(|_| "moon".into());
+        let json =
+            std::fs::read_to_string(root.join(format!("web/public/worlds/{world}/world.json")))
+                .expect("the shipped Moon world");
+        const W: u32 = 1024;
+        const H: u32 = 768;
+        let mut terra = pollster::block_on(app::Terra::headless(W, H)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let site = std::env::var("MOON_SITE").unwrap_or_else(|_| "-43.3,-11.4".into());
+        let (lat, lon) = site.split_once(',').expect("lat,lon");
+        let (lat, lon): (f64, f64) = (lat.parse().expect("lat"), lon.parse().expect("lon"));
+        // The sun 60° east of the site: a low morning light across the crater.
+        terra.set_epoch_sun_over_lon(lon + 60.0);
+        // The descent rig's pitch. (Exactly straight down is a singular pose near the ground:
+        // the view's up is the local vertical there, parallel to the line of sight, and nothing
+        // is rasterised. Measured here 2026-12-22 as a black frame below 3.3 km, on any body.)
+        let pitch = -1.5;
+        let mut shot = |terra: &mut app::Terra, alt: f64, name: &str| -> usize {
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            let fed = feed_body_heights(terra, &dir);
+            terra.finish_appearance();
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            let px = terra.frame_pixels().expect("a frame is readable");
+            let f = std::fs::File::create(format!("{out}/{name}.png")).expect("a frame file");
+            let mut e = png::Encoder::new(std::io::BufWriter::new(f), W, H);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header()
+                .and_then(|mut w| w.write_image_data(&px))
+                .expect("a PNG");
+            let lit = px.chunks_exact(4).filter(|p| p[0] > 24).count();
+            println!(
+                "{name}: {:.1}% of the frame lit; sun {:.1} deg up; {}",
+                100.0 * lit as f64 / (W * H) as f64,
+                terra.sun_elevation_deg(lat, lon),
+                terra.view_state_json()
+            );
+            fed
+        };
+        if std::env::var("MOON_NO_FLORA").is_ok() {
+            terra.set_draw_flora(false);
+        }
+        if let Ok(list) = std::env::var("MOON_ALTS") {
+            for a in list.split(',') {
+                let alt: f64 = a.parse().expect("an altitude in metres");
+                shot(&mut terra, alt, &format!("moon-probe-{a}"));
+                println!(
+                    "  ground {:?}; drawn ground against the eye {:?}; relief {:?}",
+                    terra.surface_probe(lat, lon),
+                    terra.segment_rise_within_m(&[10.0, 100.0, 1_000.0, 50_000.0]),
+                    terra.ground_relief_inputs_at_eye()
+                );
+                println!(
+                    "  window {:?}; height tiles {}",
+                    terra.appearance_patch_shape(),
+                    terra.height_tile_count()
+                );
+                for (la, lo) in [(lat, lon), (-43.0, -10.6), (-43.3, -13.0), (-42.0, -11.4)] {
+                    println!(
+                        "  at ({la},{lo}): window L0 slope {:?}; surface {:?}",
+                        terra
+                            .appearance_patch_slope_at(0, la, lo)
+                            .map(|s| (s.0, s.2)),
+                        terra.surface_probe(la, lo)
+                    );
+                }
+            }
+            return;
+        }
+        let high = shot(&mut terra, 5_000_000.0, "moon-5000km");
+        let far = terra.far_field_relief();
+        println!(
+            "from 5,000 km: {high} tiles; far field RMS mean slope {:.4}, beneath a texel {:.4}",
+            far.0, far.1
+        );
+        assert_eq!(high, 18, "the whole level, and nothing else");
+        assert!(
+            far.0 > 0.01 && far.1 > 0.01,
+            "the far field carries the Moon's relief"
+        );
+        let mid = shot(&mut terra, 300_000.0, "moon-300km");
+        let low = shot(&mut terra, 30_000.0, "moon-30km");
+        let near = shot(&mut terra, 3_000.0, "moon-3km");
+        println!(
+            "tiles taken at 300 km: {mid}, at 30 km: {low}, at 3 km: {near}; held {}; ring tiles {}",
+            terra.height_tile_count(),
+            terra.tile_count()
+        );
+        assert!(mid > 0 && terra.height_tile_count() < 400);
+        // A window opened over tiles already held is built from them: the central peak's own
+        // slope is in the window under the eye at 3 km, where nothing new arrived.
+        let slope = terra
+            .appearance_patch_slope_at(0, lat, lon)
+            .map(|s| (s.0[0] as f64).hypot(s.0[1] as f64));
+        println!("the window's slope under the eye at 3 km: {slope:?}");
+        assert!(
+            slope.is_some_and(|m| m > 0.05),
+            "the window over the central peak is flat: {slope:?}"
+        );
+        // Tycho's floor, a little off its central peak, and a point on its western rim.
+        let floor = terra.surface_probe(-43.0, -10.6);
+        let rim = terra.surface_probe(-43.3, -13.4);
+        println!(
+            "floor {:.0} m (liquid {}), rim {:.0} m (liquid {}); rim above floor {:.0} m",
+            floor.0,
+            floor.2,
+            rim.0,
+            rim.2,
+            rim.0 - floor.0
+        );
+        assert!(floor.0 < -1_000.0, "the floor lies well below the datum");
+        assert!(!floor.2 && !rim.2, "nothing on this body is liquid");
+        assert!(
+            rim.0 - floor.0 > 3_000.0,
+            "the rim stands kilometres over the floor"
+        );
+        let (land, ..) = terra.ground_relief_inputs_at_eye().2;
+        assert_eq!(land, "basalt", "the ground is the outermost layer");
+        let wanted: Vec<serde_json::Value> =
+            serde_json::from_str(&terra.data_wanted()).expect("a list");
+        assert!(
+            wanted.is_empty(),
+            "nothing left asked of the host: {wanted:?}"
         );
     }
 

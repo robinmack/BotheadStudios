@@ -352,7 +352,10 @@ touched, not in a pass of its own.
 | `planet::is_land` | asks the mask | asks the fractions |
 | `flora`, `FLORA_ALT_M`, `plant_digests`, `pin_plant_season` | what stands on a surface is plants | assemblies placed by a rule (rule 4) |
 | ~~`web/src/terra.ts` `TILE_URL`~~ | ~~every body streams Earth's elevation tiles~~ | **done 2026-12-22**: `tiles_url` in the body's definition; the host fetches the URLs the engine names, and a body without one is answered "not measured" by the engine |
-| `web/src/terra.ts` raster loading | assumes three rasters exist (`world.body ?? "earth"`, then reads `lm.w`) | a body supplies what it has |
+| ~~`web/src/terra.ts` raster loading~~ | ~~assumes three rasters exist~~ | **done 2026-12-22**: a body with no raster of a kind hands the engine none |
+| `planet::surface_strata` | a declared surface meant a biosphere skin; `is_land` is Earth's mask whatever the body | **half done 2026-12-22**: the skin needs a declared cover map; the mask is still Earth's |
+| `terra::tiles` `Z0_PIXEL_M` | a tile pixel's ground size is stated on one sphere | scaled by `SCHEME_RADIUS_M` only on a body with no tile set (docs/46 row 102, open 6) |
+| `Terra::load_world` `g_surface` | the air column is weighed with Earth's gravity at the body's radius | the body's own (no effect while the Moon declares no air) |
 | `ballistics`, `surface_detail`, `world.rs`, `mesher.rs`, `pile.rs` | sea, seabed, land, sea-level air throughout | outside that night's work; listed so the count is known, not yet read |
 
 `GlobeLook`, the window fade, `samples_around` and the pyramid carry no Earth words.
@@ -371,6 +374,15 @@ outermost layer when it supplies nothing else. That Moon would be honest and fea
 basalt sphere under a black sky, which tests the levels and the lighting on a body with no liquid
 and nothing standing on it, and shows no relief because the engine holds none for it. Relief
 needs the Moon's own height field. Not started; it waits for a decision.
+
+**The second descent exists** (2026-12-22, docs/46 row 102): `worlds/moon`, over Tycho. The
+Moon's definition supplies a height pyramid and says it is dry; everything else it leaves out.
+The same loader, the same surface rule, the same window and far field draw it, and its
+contact sheet is published beside Earth's. It found eight faults Earth's data had been hiding,
+listed in row 102. What still fails the five-second test on the Moon: nothing is finer than
+LOLA's 474 m, so below about 10 km the picture is that data magnified, smooth and soft; a
+steep wall shows four-texel cells for the moments before its window is built; and the far
+field is one level, so toward the horizon of an oblique view it is 7.6 km texels.
 
 ### 8.3 What a body supplies
 
