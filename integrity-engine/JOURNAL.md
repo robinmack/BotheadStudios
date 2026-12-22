@@ -3,6 +3,31 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — a window that starts from the far field and ends in a fade; the shore tried and withdrawn (row 100)
+
+**Decisions (the Claude on Robin's Mac, under her delegation):** the shore where the interpolated
+land fraction crosses one half; a detail window fades into the far field over a margin and starts
+from the far field's own answer. Order: coast, window edges, deploy with a contact sheet, then the
+data options, then instancing, relief statistics, the canopy term.
+
+**What.** `GlobeLook` fills a new window's unbuilt texels with what the far field shows there;
+`ground_look` fades patch into globe toward the window's edge over one globe texel.
+
+**The shore: tried, measured, withdrawn.** `land_at` as the interpolated fraction cut the stair
+corners (47 around Kamchatka: none land before, the 13 with ground above the sea after) and then
+failed one suite test and three picture gates, all for one reason: it moves real places across the
+shore. 53.10 N 9.45 W (the Burren coast, land) has fraction 0.43 and became sea; the Yarr scene's
+Chile splash (51.01 S 75.06 W) has 0.63 and became land. Not adjusted to pass: the rule is out of
+the tree and the question goes back with those two numbers. The coast needs finer data.
+
+**Verified.** `an_unbuilt_patch_shows_the_far_field`. Descent rig: the frame that opens the first
+window no longer misses, so the 10,000–30,000 km band passes for the first time.
+
+**Not done, said plainly.** The contact sheet still shows straight-sided patches of dark relief in
+the far field around 15–25 s (row 100 (e)): the colour step at the window's edge is addressed, the
+relief's lighting is not, and which edge those sides are — tile coverage or the window's slope
+data — is not yet measured. The far field's radial streaks are (f). The coast is as it was.
+
 ## 2026-12-22 — land cover is samples, not squares (row 100)
 
 **What.** Robin's test of the descent — pause every five seconds — showed land drawn as hard

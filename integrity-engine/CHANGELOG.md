@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A detail window starts from what the far field shows and fades into it at its edge**
+  (`docs/46` row 100), so its colour no longer steps at a straight line. Dark relief patches with
+  straight sides remain. The first window of a descent no longer costs a missed frame.
 - **Land cover is no longer drawn as hard squares** (`docs/46` row 100): cover is interpolated
   between its 19.5 km samples, the far field is magnified smoothly, and a newly opened detail
   window starts smooth instead of as blocks. Coasts are softened but still stepped (open).

@@ -157,7 +157,18 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
     // Metres per degree along a parallel and along a meridian, here.
     let m_per_deg_n = radius * DEG;
     let m_per_deg_e = m_per_deg_n * max(cos(lat * DEG), 1.0e-4);
+    // The far field's answer here: the globe.
     var out : GroundLook;
+    let uv_g = vec2<f32>((lon + 180.0) / 360.0, (90.0 - lat) / 180.0);
+    let g_texel_e = m_per_deg_e / ap.globe.x;
+    let g_texel_n = m_per_deg_n / ap.globe.y;
+    let lod_g = clamp(log2(max(fp / g_texel_e, fp / g_texel_n)), 0.0, ap.globe.z - 1.0);
+    let sg = textureSampleLevel(g_look, samp_g, uv_g, lod_g);
+    out.albedo = sg.rgb;
+    out.sigma = sg.a * HALF_PI;
+    out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
+    out.slope = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
+    out.texel_m = g_texel_n * exp2(lod_g);
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -174,25 +185,28 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
                 let uv = vec2<f32>(tx / ap.window2.x, ty / ap.window2.y);
                 let l = max(lod, 0.0);
                 let s = textureSampleLevel(p_look, samp_p, uv, l);
-                out.albedo = s.rgb;
-                out.sigma = s.a * HALF_PI;
-                out.mat = material_at(p_mat, uv, i32(round(l)));
-                out.slope = textureSampleLevel(p_slope, samp_p, uv, l).xy;
-                out.texel_m = texel_n * exp2(l);
-                return out;
+                let p_slope_here = textureSampleLevel(p_slope, samp_p, uv, l).xy;
+                // ★ **THE WINDOW ENDS IN A FADE, NOT AT AN EDGE** (docs/46 row 100). The patch is a
+                // rectangle of finer ground inside the far field, and where it simply stopped,
+                // its edge was a straight line across the picture. Toward its edge the patch's
+                // answer gives way to the globe's over a margin as wide as ONE GLOBE TEXEL — the
+                // spacing of the far field's own samples, the shortest distance over which the
+                // far field itself changes — and never more than a quarter of the window, so its
+                // middle is the patch alone.
+                let margin = clamp(ap.window.w / ap.globe.y, 1.0,
+                                   0.25 * min(ap.window2.x, ap.window2.y));
+                let edge = min(min(tx, ap.window2.x - tx), min(ty, ap.window2.y - ty));
+                let w = smoothstep(0.0, 1.0, edge / margin);
+                out.albedo = mix(out.albedo, s.rgb, w);
+                out.sigma = mix(out.sigma, s.a * HALF_PI, w);
+                out.slope = mix(out.slope, p_slope_here, w);
+                out.texel_m = mix(out.texel_m, texel_n * exp2(l), w);
+                if (w > 0.5) {
+                    out.mat = material_at(p_mat, uv, i32(round(l)));
+                }
             }
         }
     }
-    let uv = vec2<f32>((lon + 180.0) / 360.0, (90.0 - lat) / 180.0);
-    let texel_e = m_per_deg_e / ap.globe.x;
-    let texel_n = m_per_deg_n / ap.globe.y;
-    let lod = clamp(log2(max(fp / texel_e, fp / texel_n)), 0.0, ap.globe.z - 1.0);
-    let s = textureSampleLevel(g_look, samp_g, uv, lod);
-    out.albedo = s.rgb;
-    out.sigma = s.a * HALF_PI;
-    out.mat = material_at(g_mat, uv, i32(round(lod)));
-    out.slope = textureSampleLevel(g_slope, samp_g, uv, lod).xy;
-    out.texel_m = texel_n * exp2(lod);
     return out;
 }
 

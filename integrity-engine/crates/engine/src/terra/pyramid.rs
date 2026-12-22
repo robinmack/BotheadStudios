@@ -648,17 +648,25 @@ pub struct Build {
 }
 
 /// How many of a window's finest levels show an unbuilt texel as a copy of its parent instead
-/// of a reconstruction between parents — see [`Build::new`]. A cost choice about a placeholder,
-/// not a property of the ground.
+/// of asking what the far field shows at its own centre — see [`Build::new`]. A cost choice about
+/// a placeholder, not a property of the ground: those two levels are fifteen sixteenths of a
+/// window's texels (asking all 2.1 M added 20–25 ms to the frame that opens one, measured in the
+/// browser), and a copied block is 4 texels of the finest level wide.
 const UNBUILT_COPIED_LEVELS: usize = 2;
 
 impl Build {
-    /// A build over `window` with every texel showing the coarsest level: the base grid's point
-    /// sample, `coarsest(lat, lon)` the colour and material there — the globe's own rule.
+    /// A build over `window` with every texel showing what stood there BEFORE the window was
+    /// built: `unbuilt(lat, lon)`, the colour and material the far field shows at that point
+    /// (docs/46 row 100). A window that opens and is looked at before it is built therefore draws
+    /// what the far field drew, and meets it at its edge without a step. (It showed its own
+    /// coarsest level — a dozen texels across the window — replicated down as flat blocks.)
+    ///
+    /// Asked at the centre of every texel of every level but the [`UNBUILT_COPIED_LEVELS`]
+    /// finest, which copy their parents.
     pub fn new(
         window: Window,
         radius_m: f64,
-        coarsest: impl Fn(f64, f64) -> ([f32; 3], u16),
+        unbuilt: impl Fn(f64, f64) -> ([f32; 3], u16),
     ) -> Build {
         let n = window.levels() as usize;
         let mut levels: Vec<Level> = (0..n)
@@ -668,75 +676,28 @@ impl Build {
             })
             .collect();
         let top = n - 1;
-        let tw = window.at_level(top as u32);
-        for y in 0..tw.h {
-            for x in 0..tw.w {
-                let (lat, lon) = tw.centre(x, y);
-                let (albedo, material) = coarsest(lat, lon);
-                let i = levels[top].idx(x, y);
-                levels[top].albedo[i] = albedo;
-                levels[top].material[i] = material;
+        let asked_from = UNBUILT_COPIED_LEVELS.min(top);
+        for l in (asked_from..=top).rev() {
+            let lw = window.at_level(l as u32);
+            for y in 0..lw.h {
+                for x in 0..lw.w {
+                    let (lat, lon) = lw.centre(x, y);
+                    let (albedo, material) = unbuilt(lat, lon);
+                    let i = levels[l].idx(x, y);
+                    levels[l].albedo[i] = albedo;
+                    levels[l].material[i] = material;
+                }
             }
         }
-        for l in (0..top).rev() {
+        for l in (0..asked_from).rev() {
             let (fine, coarse) = levels.split_at_mut(l + 1);
             let (fine, coarse) = (&mut fine[l], &coarse[0]);
-            // ★ A texel not yet built shows the level above it RECONSTRUCTED between that level's
-            // texel centres, not copied (docs/46 row 100): copied, a window that opens and is
-            // looked at before it is built is a grid of flat blocks, each a coarse texel drawn
-            // 2ⁿ fine texels wide. The material is an index and cannot be mixed; it stays the
-            // parent's.
-            // ★ The two FINEST levels are still copied, from a level that was reconstructed: a
-            // flat block is then 4 texels of the finest level wide and differs from the next by
-            // a thirty-second of the step between coarse texels, which is under what 8 bits
-            // show. Measured in the browser: reconstructing all 2.1 M texels of a window added
-            // 20–25 ms to the frame that opens it (51–66 ms, over the 50 ms bound); those two
-            // levels are fifteen sixteenths of them.
-            if l < UNBUILT_COPIED_LEVELS {
-                for y in 0..fine.h {
-                    for x in 0..fine.w {
-                        let i = fine.idx(x, y);
-                        let j = coarse.idx(x / 2, y / 2);
-                        fine.albedo[i] = coarse.albedo[j];
-                        fine.material[i] = coarse.material[j];
-                    }
-                }
-                continue;
-            }
-            // Each fine column's two coarse neighbours and the weight of the second, once.
-            let along = |n_fine: u32, n_coarse: u32| -> Vec<(usize, usize, f32)> {
-                let last = n_coarse as i64 - 1;
-                (0..n_fine)
-                    .map(|i| {
-                        // This texel's centre, in the coarse level's texel-centre coordinates.
-                        let c = (i as f32 + 0.5) * 0.5 - 0.5;
-                        let c0 = c.floor();
-                        (
-                            (c0 as i64).clamp(0, last) as usize,
-                            (c0 as i64 + 1).clamp(0, last) as usize,
-                            c - c0,
-                        )
-                    })
-                    .collect()
-            };
-            let (xs, ys) = (along(fine.w, coarse.w), along(fine.h, coarse.h));
-            let (fw, cw) = (fine.w as usize, coarse.w as usize);
-            for (y, &(ya, yb, ty)) in ys.iter().enumerate() {
-                let (above, below) = (
-                    &coarse.albedo[ya * cw..(ya + 1) * cw],
-                    &coarse.albedo[yb * cw..(yb + 1) * cw],
-                );
-                let parents = &coarse.material[(y / 2) * cw..(y / 2 + 1) * cw];
-                let out = &mut fine.albedo[y * fw..(y + 1) * fw];
-                let mats = &mut fine.material[y * fw..(y + 1) * fw];
-                for (x, &(xa, xb, tx)) in xs.iter().enumerate() {
-                    let (a, b, c, d) = (above[xa], above[xb], below[xa], below[xb]);
-                    for k in 0..3 {
-                        let top = a[k] + (b[k] - a[k]) * tx;
-                        let bot = c[k] + (d[k] - c[k]) * tx;
-                        out[x][k] = top + (bot - top) * ty;
-                    }
-                    mats[x] = parents[x / 2];
+            for y in 0..fine.h {
+                for x in 0..fine.w {
+                    let i = fine.idx(x, y);
+                    let j = coarse.idx(x / 2, y / 2);
+                    fine.albedo[i] = coarse.albedo[j];
+                    fine.material[i] = coarse.material[j];
                 }
             }
         }
@@ -2001,55 +1962,41 @@ mod tests {
         }
     }
 
-    /// ★ **Before a texel is built, it shows what the globe shows** — the coarsest level, which is
-    /// the base grid's point sample (the globe's own rule), RECONSTRUCTED between its texel centres
-    /// (docs/46 row 100; it was replicated down, which drew each coarse texel as a flat block). So
-    /// an unbuilt texel's colour lies among the coarsest texels around it and is exactly its own
-    /// where they agree; its material is its coarsest texel's; nothing is ever black, nothing is
-    /// ever read unbuilt.
+    /// ★ **Before a texel is built, it shows what the far field shows there** (docs/46 row 100):
+    /// what `Build::new` was given to ask, at the texel's own centre — or, in the two finest
+    /// levels, its parent's answer. (It showed the window's coarsest level replicated down, a
+    /// dozen flat blocks across the window.) Nothing is ever black, nothing is ever read unbuilt.
     #[test]
-    fn an_unbuilt_patch_shows_the_coarsest_level_reconstructed() {
+    fn an_unbuilt_patch_shows_the_far_field() {
         let mats = mats();
         let kinds = kinds(&mats);
         let w = data_step_window(-106.004, -105.996);
         let mut b = Build::new(w, R, point_of(&kinds, &mats));
         let top = (w.levels() - 1) as usize;
-        let coarsest = b.pyramid.levels[top].clone();
-        let coarsest_w = w.at_level(top as u32);
+        assert!(
+            top > UNBUILT_COPIED_LEVELS,
+            "the window has levels of both sorts"
+        );
+        let far = point_of(&kinds, &mats);
         for l in 0..=top {
             let lev = &b.pyramid.levels[l];
             let lw = w.at_level(l as u32);
+            // The level whose texel this one's answer was asked at.
+            let asked = l.max(UNBUILT_COPIED_LEVELS);
+            let aw = w.at_level(asked as u32);
             for y in 0..lw.h {
                 for x in 0..lw.w {
                     let i = lev.idx(x, y);
-                    let (lat, lon) = lw.centre(x, y);
-                    let (cx, cy) = b.pyramid.texel_at(top as u32, lat, lon).unwrap();
-                    let c = coarsest.idx(cx, cy);
-                    for k in 0..3 {
-                        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-                        for ny in cy.saturating_sub(1)..=(cy + 1).min(coarsest_w.h - 1) {
-                            for nx in cx.saturating_sub(1)..=(cx + 1).min(coarsest_w.w - 1) {
-                                let v = coarsest.albedo[coarsest.idx(nx, ny)][k];
-                                lo = lo.min(v);
-                                hi = hi.max(v);
-                            }
-                        }
-                        let v = lev.albedo[i][k];
-                        assert!(
-                            v >= lo - 1e-5 && v <= hi + 1e-5,
-                            "level {l} texel ({x},{y}) channel {k}: {v} outside {lo}..{hi}"
-                        );
-                    }
-                    if l == top {
-                        assert_eq!(lev.albedo[i], coarsest.albedo[c]);
-                    }
-                    assert_eq!(lev.material[i], coarsest.material[c]);
+                    let shift = asked - l;
+                    let (lat, lon) = aw.centre(x >> shift, y >> shift);
+                    let (albedo, material) = far(lat, lon);
+                    assert_eq!(lev.albedo[i], albedo, "level {l} texel ({x},{y})");
+                    assert_eq!(lev.material[i], material);
                     assert_eq!(lev.mean_slope[i], [0.0, 0.0]);
                     assert_eq!(lev.slope_var[i], 0.0);
                 }
             }
         }
-        assert_eq!(coarsest_w.w * coarsest_w.h, coarsest.albedo.len() as u32);
         // Build one rect: only it, and its ancestors, change; the touched list says exactly that.
         let before = b.pyramid.clone();
         let r = Rect {
