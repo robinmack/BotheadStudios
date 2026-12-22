@@ -841,6 +841,15 @@ impl Build {
                     // The texel west of this one now has its east neighbour: finish its gradient.
                     if c > 0 {
                         Self::finish(l0, &self.cur, &self.north, x - 1, y, c - 1, size);
+                        // ★ It changed NOW, so its ancestors are owed now: when the slice
+                        // before stopped between the two, they were coarsened from the gradient
+                        // it had then (docs/46 row 99).
+                        self.dirty = self.dirty.union(Rect {
+                            x: x - 1,
+                            y,
+                            w: 1,
+                            h: 1,
+                        });
                     }
                     self.col += 1;
                     if self.col == rect.w {
@@ -940,7 +949,10 @@ pub const SIGMA_FULL_SCALE: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Linear reflectance → the 8-bit sRGB code the texture holds. The standard transfer, rounded to
 /// nearest so the encoded mean is unbiased (the lesson of `texture::build_mips`, docs/46 row 90).
-pub fn srgb8(linear: f32) -> u8 {
+///
+/// **This is the definition**; [`srgb8`] is the same function evaluated without the power, and is
+/// pinned to this one over every `f32` in `[0, 1]`.
+pub fn srgb8_reference(linear: f32) -> u8 {
     let x = if linear.is_finite() {
         linear.clamp(0.0, 1.0)
     } else {
@@ -952,6 +964,58 @@ pub fn srgb8(linear: f32) -> u8 {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     };
     (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// For each code `c` in `1..=255`, the smallest `f32` in `[0, 1]` that [`srgb8_reference`]
+/// encodes as `c` or more (index 0 is unused and 0.0). Found by bisection on the bit pattern of
+/// the reference itself — on THIS platform's `powf` — so the table cannot disagree with it
+/// wherever the reference is monotone, which the exhaustive test establishes.
+fn srgb8_thresholds() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        let one = 1.0f32.to_bits();
+        for (c, slot) in t.iter_mut().enumerate().skip(1) {
+            // Non-negative floats order as their bit patterns do.
+            let (mut lo, mut hi) = (0u32, one); // reference(lo) < c <= reference(hi)
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if srgb8_reference(f32::from_bits(mid)) as usize >= c {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            *slot = f32::from_bits(hi);
+        }
+        t
+    })
+}
+
+/// [`srgb8_reference`] without the power: the code is the number of thresholds at or below the
+/// value, found in eight comparisons. Opening a patch window encodes every texel of every level
+/// — 6.3 M channels for 7 km of Kamchatka — and with `powf` per channel that was a 0.8 s frame
+/// each time the window moved (9.4 s of a 72 s descent from space in the browser, 2026-12-21,
+/// docs/46 row 99). Bit-identical to the reference
+/// (`the_table_encodes_exactly_what_the_power_does`).
+pub fn srgb8(linear: f32) -> u8 {
+    let x = if linear.is_finite() {
+        linear.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let t = srgb8_thresholds();
+    // The largest c with t[c] <= x; t[1..] is non-decreasing.
+    let (mut lo, mut hi) = (0usize, 256usize); // answer in [lo, hi)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if t[mid] <= x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as u8
 }
 
 /// The 8-bit sRGB code → linear reflectance; the GPU's own decode, for tests to read a texel back.
@@ -1434,6 +1498,57 @@ mod tests {
         );
     }
 
+    /// ★ **THE TABLE ENCODES EXACTLY WHAT THE POWER DOES** (docs/46 row 99). Around every one of the
+    /// 255 code boundaries, 512 consecutive floats each side; a million values strode across the
+    /// range; and the values that are not reflectances at all.
+    #[test]
+    fn the_table_encodes_exactly_what_the_power_does() {
+        let t = srgb8_thresholds();
+        for c in 1..256usize {
+            assert!(t[c] >= t[c - 1], "thresholds are ordered at {c}");
+            let b = t[c].to_bits();
+            for bits in b.saturating_sub(512)..=(b + 512).min(1.0f32.to_bits()) {
+                let x = f32::from_bits(bits);
+                assert_eq!(
+                    srgb8(x),
+                    srgb8_reference(x),
+                    "{x:e} near the boundary of {c}"
+                );
+            }
+        }
+        let one = 1.0f32.to_bits();
+        let mut bits = 0u32;
+        while bits <= one {
+            let x = f32::from_bits(bits);
+            assert_eq!(srgb8(x), srgb8_reference(x), "{x:e}");
+            bits += 1021;
+        }
+        for x in [
+            -1.0f32,
+            -0.0,
+            1.0,
+            1.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(srgb8(x), srgb8_reference(x), "{x}");
+        }
+    }
+
+    /// The same, over EVERY `f32` in `[0, 1]` — 1,065,353,217 of them. `#[ignore]`: a minute.
+    #[test]
+    #[ignore]
+    fn the_table_encodes_exactly_what_the_power_does_for_every_float() {
+        let mut n = 0u64;
+        for bits in 0..=1.0f32.to_bits() {
+            let x = f32::from_bits(bits);
+            assert_eq!(srgb8(x), srgb8_reference(x), "{x:e} ({bits:#x})");
+            n += 1;
+        }
+        println!("{n} floats, every code equal");
+    }
+
     /// **Encoding round-trips within one code.** sRGB keeps the dark channels: foliage's blue
     /// (0.037) comes back within 1% of itself, where 8-bit linear would have quantised it to 11%.
     #[test]
@@ -1768,6 +1883,66 @@ mod tests {
                 sliced.pyramid.levels[l], whole_build.pyramid.levels[l],
                 "level {l} differs between the sliced and the whole build"
             );
+        }
+    }
+
+    /// ★ **A SLICE THAT STOPS MID-ROW LEAVES NOTHING STALE ABOVE IT** (docs/46 row 99). A texel's
+    /// gradient is finished when its EAST neighbour is sampled; if a slice stops between the two,
+    /// the texel is finished by the next slice — and its ancestors were coarsened by the slice
+    /// before, from the gradient it had then. With a rect one row tall the next slice's dirty
+    /// region starts at the neighbour, so a texel that is the last child of its parent kept a
+    /// parent built from a stale gradient: seen on the real Earth as a coarse level's sigma of
+    /// 0.0076589 against 0.0076580, in one run of two, at the first row of a window-wide rect.
+    /// Every one-row rect, at every offset, stopped at every chunk, is the whole build.
+    #[test]
+    fn a_slice_that_stops_mid_row_leaves_no_stale_ancestor() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let w = data_step_window(-106.05, -105.95);
+        assert!(
+            w.w as usize > 2 * BUILD_CHUNK,
+            "the row must span several chunks: {} texels",
+            w.w
+        );
+        let mut whole_build = Build::new(w, R, point_of(&kinds, &mats));
+        whole_build.enqueue(whole(&w));
+        whole_build.advance(sample_of(&kinds, &mats), || false);
+        // Where a slice stops depends on the rect's width (the north row is sampled first, on the
+        // same counter), so both ends move: every parity of the stopping column is met.
+        for (x0, e) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1), (2, 1), (3, 2)] {
+            let mut sliced = Build::new(w, R, point_of(&kinds, &mats));
+            // The rows one at a time, from `x0` to `e` short of the east edge; then the strips
+            // beside them.
+            for y in 0..w.h {
+                sliced.enqueue(Rect {
+                    x: x0,
+                    y,
+                    w: w.w - x0 - e,
+                    h: 1,
+                });
+            }
+            for (x, ww) in [(0, x0), (w.w - e, e)] {
+                if ww > 0 {
+                    sliced.enqueue(Rect {
+                        x,
+                        y: 0,
+                        w: ww,
+                        h: w.h,
+                    });
+                }
+            }
+            let mut slices = 0;
+            while sliced.pending() {
+                sliced.advance(sample_of(&kinds, &mats), || true); // stop at every chunk
+                slices += 1;
+                assert!(slices < 1_000_000, "the build does not terminate");
+            }
+            for l in 0..w.levels() as usize {
+                assert_eq!(
+                    sliced.pyramid.levels[l], whole_build.pyramid.levels[l],
+                    "level {l} differs (rows from x = {x0}, {e} short of the east edge)"
+                );
+            }
         }
     }
 

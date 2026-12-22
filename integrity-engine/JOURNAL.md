@@ -3,6 +3,35 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-21 — the zoom from space, measured; a window opens without a freeze (row 99)
+
+**What.** Robin's new focus: *"the ability to zoom in on Planet Earth from space smoothly at a
+reasonable framerate with resolution/complexity improving as we get closer, working within the
+confines of graphic power available."* No rig measured a zoom, so one was written
+(`web/rig/terra_zoom_descent.mjs`: 20,000 km → 5 m in 66 s, paced to 60 Hz, every frame recorded).
+The live site holds 3–5 ms a frame at rest and freezes for 0.8–1.2 s eight times on the way down,
+with 3 fps between 30 and 10 km. Profiled with the wasm's names kept, two costs: the patch window
+encoded (`powf` per channel) and uploaded whole in the frame it opened, 9.8 s of the 72; and the
+segment mesh rebuilt in one frame, 13.5 s. This entry closes the first. The sRGB encoder is now a
+table of thresholds taken from the reference itself; a window's textures are filled a slice a frame
+and bound when whole. Fixing it exposed a defect as old as the sliced build: a slice that stopped
+mid-row left a coarse texel built from a stale gradient.
+
+**Why.** Smoothness is a property of the sequence (rule 4b), and the only number anyone had was a
+settled one. Both costs are CPU on the main thread, so neither the 5060 Ti nor a 5090 is the limit.
+
+**Verified.** Encoder equal to the reference on all 1,065,353,217 floats in [0, 1].
+`a_slice_that_stops_mid_row_leaves_no_stale_ancestor` fails without the dirty-region fix and passes
+with it; the Earth slices gate, which disagreed in three runs of six, agrees in six of six. Same
+rig, local release bundle: worst frame above 1,000 km 1,228 → 121 ms, 100–1,000 km 807 → 255 ms;
+upload 9.8 s frozen → 4.1 s sliced. **Every band is still over the bounds**, which are provisional
+(16.7 ms p99, no gap over 50 ms — Robin's to set): the mesh rebuild remains. Not attributed: ~10 s
+of 300–450 ms frames with no script running after arriving at 5 m, on the live build too.
+★ Traps: `wasm-pack` strips function names even with `--profiling` (needs `wasm-opt = ["-Os","-g"]`
+in the crate's wasm-pack profiling metadata); a dev server left on the port makes `vite preview`
+serve nothing new (`--strictPort`); the unit test first written for the stale gradient passed
+without the fix, because every stop fell on an odd column.
+
 ## 2026-11-23 — the patch builds each texel once (row 98)
 
 **What.** The release of 2026-11-17 (`311e4f0`, rows 96–97) took 50 s to finish the appearance patch

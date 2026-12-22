@@ -284,6 +284,12 @@ state — which is exactly why §5 does the in-place steps first.
   1.58 M texels, complete ~14 s after the window opens in the browser. The slices gate bounds the
   TOTAL as well as the frame's share. Step 3 adds work per texel, so this multiplier had to go first;
   the remaining per-texel price (4.5 µs in the browser, 3.2 before the rings) is not yet priced by stage.
+- **A settled frame cannot see the zoom** (2026-12-21, docs/46 row 99). The descent from space,
+  measured as one continuous motion, froze for 0.8–1.2 s eight times and ran at 3 fps between 30 and
+  10 km while the HUD read hundreds of frames a second at rest. Two costs, both main-thread CPU (a
+  faster GPU does not touch them): a patch window encoded and uploaded whole in the frame it opened
+  — now filled a slice a frame and bound when whole — and the segment mesh rebuilt in one frame,
+  which is open. `web/rig/terra_zoom_descent.mjs` carries the bounds; 16.7 ms is provisional.
 - **A bake is a cache**, and this engine has been bitten by caches the model could not correct
   (`flora::Built`). Every level must be keyed on everything that changes the answer: season, damage,
   the tiles held.
