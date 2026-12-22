@@ -186,6 +186,11 @@ pub struct SurfaceSample {
     /// Zero is "this builder resolves its own surface, or has not measured the residual", never a
     /// claim that real ground is glassy.
     pub rough: f32,
+    /// **What to add to `offset` to read the surface's SLOPE for light**, display units (docs/46
+    /// row 103): the body's height field reconstructed smoothly, less the same samples as the
+    /// ground reads them. The vertex stands at `offset`; its normal is formed from
+    /// `offset + lit`. Zero wherever the ground's own reading is already the smooth one.
+    pub lit: f64,
 }
 
 impl SurfaceSample {
@@ -197,6 +202,7 @@ impl SurfaceSample {
             offset,
             material,
             rough: 0.0,
+            lit: 0.0,
         }
     }
 }

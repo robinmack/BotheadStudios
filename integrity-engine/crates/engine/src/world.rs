@@ -1120,6 +1120,34 @@ pub(crate) fn value_noise(x: f32, z: f32, freq: f32) -> f32 {
     top + (bot - top) * tz
 }
 
+/// [`value_noise`] on the SAME lattice, asked in full precision (docs/46 row 103).
+///
+/// A point on a body's surface is millions of metres from its origin of coordinates, and an
+/// `f32` there steps by a tenth of a metre on the Moon and two metres on Earth: every point
+/// inside one step read one noise value, and relief generated from it was a stair. The lattice
+/// and its hash are [`value_noise`]'s own, so where an `f32` could state the point exactly the
+/// two agree and no hill has moved.
+pub(crate) fn value_noise_wide(x: f64, z: f64, freq: f64) -> f64 {
+    let fx = x * freq;
+    let fz = z * freq;
+    // The same limit as `value_noise`, for the same reason: the lattice is indexed by i32.
+    const LATTICE_MAX: f64 = 2.0e9;
+    if !fx.is_finite() || !fz.is_finite() || fx.abs() > LATTICE_MAX || fz.abs() > LATTICE_MAX {
+        return 0.5;
+    }
+    let (x0, z0) = (fx.floor(), fz.floor());
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let (tx, tz) = (smooth(fx - x0), smooth(fz - z0));
+    let (x0, z0) = (x0 as i32, z0 as i32);
+    let a = hash2(x0, z0) as f64;
+    let b = hash2(x0.wrapping_add(1), z0) as f64;
+    let c = hash2(x0, z0.wrapping_add(1)) as f64;
+    let d = hash2(x0.wrapping_add(1), z0.wrapping_add(1)) as f64;
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    top + (bot - top) * tz
+}
+
 /// Three-octave fractal noise in 0..1 (deterministic; no RNG, stable across runs/clients).
 ///
 /// A broad low-frequency octave carries the large rolling hills and valleys across the map, a mid band
@@ -2485,5 +2513,20 @@ mod one_ground_height_tests {
             w.surface_height_bilinear(glam::Vec3::new(eye_x, 0.0, eye_z)),
             "the shared accessor IS the bilinear surface, not a fourth answer"
         );
+    }
+    /// The wide noise is the same lattice: where `f32` states the point exactly, the same value.
+    #[test]
+    fn the_wide_noise_is_the_same_hills() {
+        for (x, z, f) in [
+            (3.25, -7.5, 0.5),
+            (1024.5, 96.25, 0.125),
+            (-40.75, 12.0, 2.0),
+        ] {
+            let (a, b) = (
+                crate::world::value_noise(x, z, f) as f64,
+                crate::world::value_noise_wide(x as f64, z as f64, f as f64),
+            );
+            assert!((a - b).abs() < 1e-6, "at ({x}, {z}) x{f}: {a} against {b}");
+        }
     }
 }

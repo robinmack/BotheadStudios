@@ -11157,7 +11157,11 @@ mod app {
             let field = self.heights.as_ref().and_then(|h| {
                 let mut a = h.answer_at(lat, lon, footprint_m)?;
                 // The field's heights stand on ITS datum sphere; the scene's on the body's radius.
-                a.height_m += h.whole_grid().radius_m - self.planet_radius;
+                // BOTH readings of it: the lit one was left on the field's datum, and on the Moon
+                // every lighting offset carried a constant −430 m (docs/46 row 103).
+                let datum_m = h.whole_grid().radius_m - self.planet_radius;
+                a.height_m += datum_m;
+                a.lit_m += datum_m;
                 Some(a)
             });
             let mask_sea = field.is_none() && sampler.mask_sea_at(lat, lon);
@@ -11232,11 +11236,20 @@ mod app {
                     Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
                     _ => 0.0,
                 },
-                // Only on a body with no streamed tile set. Scaled by a ring's share it stepped
-                // where a ring took the ground over, tens of metres in a texel, and the window
-                // drew that step as a bright and dark bar along the ring patch's edge.
+                // Only on a body with no streamed tile set — an OPEN gap, measured twice
+                // (docs/46 rows 102 and 103). The rule for a body with rings is written below
+                // and is the right one on paper: the same blend down the same stack, with the
+                // field's smooth reading beneath it, so the offset is zero where a ring is
+                // believed. Natively, with no ring held, it lights Earth's far relief round
+                // instead of as one facet per 1.9 km cell. In the browser, with rings held, the
+                // mesh's normals then drew rays from the point under the eye between 1,000 km
+                // and 30 km. Not attributed; until it is, Earth's ground is lit from the
+                // straight reading.
                 lit_offset_m: match field {
-                    Some(a) if !is_water && self.tiles_url.is_none() => a.lit_m - a.height_m,
+                    Some(a) if !is_water && self.tiles_url.is_none() => {
+                        stack.blend(a.lit_m, self.raster_step_m().max(1e-3)).0
+                            - stack.blend(a.height_m, self.raster_step_m().max(1e-3)).0
+                    }
                     _ => 0.0,
                 },
                 material: if is_water { water_idx } else { land_material },
@@ -12026,7 +12039,20 @@ mod app {
                     // it. Both then have their APPEARANCE integrated, because a coastal cell really
                     // is part land and part sea, and point-sampling it as one or the other is the
                     // jagged-coastline bug the integral exists to end.
-                    let s = self.surface_at(lat, lon, Some(cell_m));
+                    // ★ **THE MESH ASKS THE HEIGHT FIELD OVER ITS OWN CELL** (docs/73 §8 rule 3,
+                    // docs/46 row 103). It asked at a point. A cell of this mesh is a wedge: far
+                    // from the centre its rings are kilometres apart while the field's samples are
+                    // 1.9 km, so along a spoke the mesh took every third or fifth sample of real
+                    // relief and joined them with straight lines, and round the ring it took them
+                    // all — measured ground drawn as rays from the point under the eye, on main
+                    // and at every altitude where the rings are coarser than the data. The field
+                    // answers over a footprint with the level whose texel is that size, which is
+                    // the integral of the levels below it; the footprint is the cell's LONGER side.
+                    let footprint_m =
+                        crate::terra::segment::cell_sides(a_ang, built.cap_angle, res).1
+                            * planet_radius;
+                    let s =
+                        self.surface_over(lat, lon, Some(cell_m), Some(footprint_m.max(cell_m)));
                     let (elev_m, base_feature_m, relief, mi) =
                         (s.elev_m, s.base_feature_m, s.relief_m, s.material);
                     // The model's own slopes at THIS point, blended — what the probes record as
@@ -12074,6 +12100,7 @@ mod app {
                         offset: off,
                         material: mi as u32,
                         rough: cell_m as f32,
+                        lit: s.lit_offset_m * ds * exag,
                     }
                 };
                 f.fill

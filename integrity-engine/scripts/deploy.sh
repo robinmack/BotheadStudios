@@ -62,7 +62,14 @@ mkdir -p "$DEST"
 # `bodies/<body>/height/` holds tiles derived by `tools/body-heights` from data kept outside the repo
 # (up to gigabytes). The exclusion means this copy neither deletes them nor uploads over them; the
 # README inside each says how to make them again.
-rsync -a --delete --exclude=/shots/ --exclude='/bodies/*/height/' "$DIST/" "$DEST/"
+# ★ **AND NOTHING UNDER `bodies/` IS EVER DELETED BY A DEPLOY** (docs/46 row 103). The exclusion
+# above protected `bodies/*/height/` and nothing else: a body the bundle does not ship (the Moon)
+# had its own folder offered for deletion on every deploy — rsync printed "cannot delete non-empty
+# directory: bodies/moon" and was stopped only by the folder not being empty — and a second kind of
+# derived tile beside `height/` would have been removed outright. The protect rule keeps every
+# path under `bodies/` on the server; the bundle's own files there are still copied over.
+rsync -a --delete --exclude=/shots/ --exclude='/bodies/*/height/' --filter='P /bodies/**' \
+  "$DIST/" "$DEST/"
 
 # **The gallery ships with the site.** Robin asked for the rig shots to be copied up "every so often";
 # every so often is a thing someone has to remember, and this repo's habit is to make it structural

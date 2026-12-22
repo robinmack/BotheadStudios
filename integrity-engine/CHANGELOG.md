@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Smooth between samples, at every level, on every body** (`docs/46` row 103): no starburst
+  under the eye, no rays of relief from altitude, no stepped cells where a detail window has
+  just opened. Generated relief is exact to the millimetre anywhere on a body (it moved in
+  steps of up to two metres on Earth). A deploy can no longer delete anything under `bodies/`.
 - **A body's height field has one form, for any body** (`docs/46` row 101, `docs/73` §8.3):
   `terra::heights` and `tools/body-heights` turn a global grid of heights into levels of tiles
   with slope statistics. Built for Earth (GEBCO 2026) and the Moon (LOLA).

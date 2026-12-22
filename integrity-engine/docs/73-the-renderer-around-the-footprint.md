@@ -438,3 +438,11 @@ What this does NOT yet change, measured on Earth's descent (contact sheet of 202
 picture is nearly the same. The detail window already had measured heights from the tile set, and
 the far field is one level whose colour is the 19.5 km cover. Finer heights reach the far field
 only when it has more than one level, and its blocks go only with finer cover.
+
+**Third descent (2026-12-22, docs/46 row 103).** Rule 2 held in fewer places than it was
+written for. Smooth between samples has to be true of every reader of a level, and five were
+not: the noise beneath the finest level (stepped by `f32`), the mesh (a point where its cell is
+kilometres long), the light (a reconstruction with a direction of its own), the mesh's normals
+(the straight reading), and a window not yet built (copies). Two remain: a body with a streamed
+tile set is still lit from the straight reading, and a window's finest level still copies the
+one above it, because the window's fill cannot yet take longer without never finishing.

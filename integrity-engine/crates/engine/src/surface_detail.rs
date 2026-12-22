@@ -244,8 +244,8 @@ pub fn micro_relief_stacked_m(
         let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
         // Centred on zero: this is roughness, not a change of elevation. The measured raster stays the
         // truth about height.
-        let n = crate::world::value_noise(x_m as f32, z_m as f32, (1.0 / wavelength) as f32) as f64
-            - 0.5;
+        // In full precision: an `f32` of a position on a planet is metres wide (docs/46 row 103).
+        let n = crate::world::value_noise_wide(x_m, z_m, 1.0 / wavelength) - 0.5;
         let weight = if i == whole { frac } else { 1.0 };
         relief += n * 2.0 * amp * weight * unmeasured;
     }
@@ -978,6 +978,34 @@ mod tests {
                 "floor breached at {d} m"
             );
         }
+    }
+
+    /// docs/46 row 103: generated relief has a value of its own at every point, however far the
+    /// point is from the body's origin of coordinates. (Its noise was asked in `f32`: twenty
+    /// thousand kilometres along a surface, one `f32` step is two metres, so every point inside
+    /// two metres had ONE relief and the ground between them was a stair. Under the eye the
+    /// mesh's spokes are centimetres apart and each stair lit as a ray: the starburst.)
+    #[test]
+    fn relief_does_not_move_in_steps_far_from_the_origin() {
+        let (x0, z0) = (-1.3e7, 4.1e6);
+        let v: Vec<f64> = (0..2000)
+            .map(|i| micro_relief_m(x0 + i as f64 * 1e-3, z0, 474.0, 9.0, 0.6, 5.0, 1.0))
+            .collect();
+        let moved = v.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            moved > 1900,
+            "of 1999 millimetre steps, {moved} moved the relief"
+        );
+        // And no step is a jump: two metres of ground whose finest wave is ~0.5 m.
+        let worst = v
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f64::max);
+        let mean = v.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / 1999.0;
+        assert!(
+            worst < 20.0 * mean,
+            "worst step {worst} m against a mean of {mean} m"
+        );
     }
 
     /// Octaves must be CONTINUOUS in distance. A jump means a visible pop as the camera moves, which is
