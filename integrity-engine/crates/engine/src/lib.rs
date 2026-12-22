@@ -6189,6 +6189,19 @@ mod app {
         /// sea level) stands higher than the LAND vertex it is joined to — the measurement that
         /// observation names — and, separately, how many land vertices the mesh puts BELOW the sea
         /// plane at all, and how deep.
+        /// **The drawn mesh as one number**: `(vertices, FNV-1a of their bytes)`. Two builds that
+        /// agree here drew the same surface bit for bit — how a change to HOW the mesh is computed
+        /// is shown not to change WHAT it is (docs/46 row 99).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn segment_mesh_digest(&self) -> (usize, u64) {
+            let bytes: &[u8] = bytemuck::cast_slice(&self.segment_verts);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in bytes {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            (self.segment_verts.len(), h)
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         pub fn segment_shore(&self) -> ShoreProbe {
             let mut p = ShoreProbe::default();
@@ -6864,6 +6877,10 @@ mod app {
         /// The land-cover class under the point (whatever rests on it) — the index of its declared
         /// mixture, which is what a footprint's colour is integrated from (docs/73).
         pub class: usize,
+        /// `ground_slopes_at` here — `(raster, fine, trust)` — where the rule had to ask for it
+        /// (land, with relief wanted); a caller that wants the slopes too reads them from here
+        /// instead of asking again (the mesh did, per vertex: docs/46 row 99).
+        pub slopes: Option<(f64, f64, f64)>,
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -10239,13 +10256,15 @@ mod app {
             let class = sampler.class_at(lat, lon);
             let land_material = sampler.land_material_at(lat, lon) as usize;
             let mut relief_m = 0.0;
+            let mut slopes = None;
             let (height_m, is_water) = crate::terra::hydro::surface(elev_m, level_m, || {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
                 let (datums, n_datums) = Self::ground_datum(&self.tiles, lat, lon);
                 let datums = &datums[..n_datums];
-                let (s_coarse, s_fine, _) = self.ground_slopes_at(lat, lon);
+                let (s_coarse, s_fine, s_trust) = self.ground_slopes_at(lat, lon);
+                slopes = Some((s_coarse, s_fine, s_trust));
                 relief_m = Self::ground_relief_m(
                     &self.mats,
                     &self.detail,
@@ -10272,6 +10291,7 @@ mod app {
                 is_water,
                 material: if is_water { water_idx } else { land_material },
                 class,
+                slopes,
             }
         }
 
@@ -10819,10 +10839,6 @@ mod app {
                     std::cell::RefCell::new(Vec::<[f64; 6]>::with_capacity(res.vertex_count()));
                 let sample = |dir: glam::DVec3| -> crate::terra::globe_mesh::SurfaceSample {
                     let (lat, lon) = crate::geo::lat_lon_from_dir(dir);
-                    // The model's own slopes at THIS point, blended — what the probes record as
-                    // "the slope" (the surface rule asks for them again itself; same answer).
-                    let (s_coarse, s_fine, w_slope) = self.ground_slopes_at(lat, lon);
-                    let slope = s_coarse + w_slope * (s_fine - s_coarse);
                     // **The mesh's own cell here** — and on a polar segment that VARIES, finer toward the
                     // centre where the rings bunch. Differentiating the squared ring spacing gives
                     // `2·sqrt(a·cap)/rings` radians per ring at angular distance `a`, so the generated
@@ -10852,6 +10868,14 @@ mod app {
                     let s = self.surface_at(lat, lon, Some(cell_m));
                     let (elev_m, base_feature_m, relief, mi) =
                         (s.elev_m, s.base_feature_m, s.relief_m, s.material);
+                    // The model's own slopes at THIS point, blended — what the probes record as
+                    // "the slope". The surface rule asked for them itself wherever it generated
+                    // relief, and that answer is read back; asking again per vertex was half of
+                    // the mesh's cost (docs/46 row 99). Over water the rule does not ask, and
+                    // the probes still want the number.
+                    let (s_coarse, s_fine, w_slope) =
+                        s.slopes.unwrap_or_else(|| self.ground_slopes_at(lat, lon));
+                    let slope = s_coarse + w_slope * (s_fine - s_coarse);
                     let off = s.height_m * ds * exag;
                     if a_ang < relief_probe.get().0 {
                         // ★ The MODEL's answer at the same point — the same function at its own floor
@@ -12916,6 +12940,44 @@ first undrawable member at {:?}",
             .filter_map(|t| t.parse().ok())
             .collect();
         nums.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+    }
+
+    /// ★ **The mesh, as a number, at five altitudes over Kamchatka with its tiles landed** — printed,
+    /// not asserted: the instrument for "this change to how the mesh is computed did not change the
+    /// mesh" (docs/46 row 99). Run it before and after and compare the lines.
+    #[test]
+    #[ignore = "needs a GPU adapter and network (terrarium tiles); prints mesh digests"]
+    fn the_mesh_as_a_number_at_five_altitudes() {
+        let (lat, lon) = (54.34, 158.23);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [2.0e6, 60_000.0, 20_000.0, 7_000.0, 300.0] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            land_the_tiles(&mut terra, &cache);
+            let (n, h) = terra.segment_mesh_digest();
+            assert!(n > 0, "no mesh at {alt} m");
+            println!("mesh digest @ {alt:>9.0} m: {n} vertices, {h:016x}");
+        }
     }
 
     /// Land every tile the view asks for, the way a browser that has finished loading has: render,

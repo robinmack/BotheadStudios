@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-21 — the mesh costs half what it did, and is the same mesh (row 99, second cost)
+
+**What.** The segment mesh rebuild was 15 s of a 72 s descent. Three things in it were waste, not
+work: each vertex asked for the ground's slopes twice (a probe, then the surface rule itself); every
+tile lookup ran SipHash on a twelve-byte id; and the list of rings was a fresh `Vec` per query. The
+rule now returns the slopes it computed, the tile map has a three-multiply hasher, and the ring
+list is on the stack.
+
+**Why.** These change how the mesh is computed and nothing about what it is, so they come before
+the change that does alter behaviour (building a mesh across several frames).
+
+**Verified.** `the_mesh_as_a_number_at_five_altitudes`, old code against new: the 18,433 vertices
+hash identically at 2,000 km, 60 km, 20 km, 7 km and 300 m. Descent rig, local release bundle: mesh
+share 15.0 → 7.8 s; 10–30 km median frame 98.8 → 8.7 ms; worst rebuild frame 580 → 300 ms.
+**Every band is still over the provisional bounds.** A rebuild is still paid in one frame, and
+below 3 km the largest gaps (250–460 ms) have no script running in them — unattributed, on the
+live build too.
+★ Trap: the digest gate first timed "a rebuild" that never happened (the nudged pose was still
+current); the timing was removed rather than reported.
+
 ## 2026-12-21 — the zoom from space, measured; a window opens without a freeze (row 99)
 
 **What.** Robin's new focus: *"the ability to zoom in on Planet Earth from space smoothly at a
