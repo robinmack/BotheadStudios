@@ -58,7 +58,11 @@ mkdir -p "$DEST"
 # whatever stale copy happened to sit in `web/public/shots` on this disk. Robin, 2026-08-09: *"rig shots
 # on the web hasn't updated in a while"* — they had not updated since 4 August, which is the last time
 # that local directory was touched, and every deploy since had quietly reverted the gallery to it.
-rsync -a --delete --exclude=/shots/ "$DIST/" "$DEST/"
+# **A body's height pyramid lives on the server and is NOT part of the bundle** (docs/73 §8.3):
+# `bodies/<body>/height/` holds tiles derived by `tools/body-heights` from data kept outside the repo
+# (up to gigabytes). The exclusion means this copy neither deletes them nor uploads over them; the
+# README inside each says how to make them again.
+rsync -a --delete --exclude=/shots/ --exclude='/bodies/*/height/' "$DIST/" "$DEST/"
 
 # **The gallery ships with the site.** Robin asked for the rig shots to be copied up "every so often";
 # every so often is a thing someone has to remember, and this repo's habit is to make it structural

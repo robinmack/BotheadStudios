@@ -384,3 +384,35 @@ So that Earth's sources are one instance and not a special path:
 | liquids: material and surface level | H2O at 0 m | optional: none on the Moon |
 | surface material fractions, per sample | today a class code and a table; cover fractions at 100 m | optional: without it, the outermost layer's material |
 | what stands on it: assemblies and their placement rule | the cover table's species | optional |
+
+**The height field's form, for any body** (`terra::heights`, `tools/body-heights`, 2026-12-22). A
+body's height field is a pyramid. Level 0 is the measured grid; each level above has half as many
+texels each way and is the integral of the one below: mean height, and slope variance by the law
+of total variance (`pyramid::combine_slopes`, the rule the appearance levels already use). The
+tool takes the grid, what a count means in metres, where column 0 starts and the datum radius,
+and nothing else. It writes 256-texel tiles of three bytes a texel (height, two bytes; slope
+variance on a logarithmic scale, one), each with the row north and the column east of it so a
+reader takes its own slopes, plus a `manifest.json` that says how to read them.
+
+Measured on the two bodies it has been run on (PNG, lossless):
+
+| Level | Earth, GEBCO 2026 (15″) | texel | tiles | size | Moon, LOLA 64 px/° | texel | tiles | size |
+|---|---|---|---|---|---|---|---|---|
+| 0 | 86,400 × 43,200 | 463 m | (57,122) | not built | 23,040 × 11,520 | 474 m | 4,050 | 354.5 MB |
+| 1 | 43,200 × 21,600 | 927 m | (14,365) | not built | 11,520 × 5,760 | 948 m | 1,035 | 150.5 MB |
+| 2 | 21,600 × 10,800 | 1.85 km | 3,655 | 425.3 MB | 5,760 × 2,880 | 1.90 km | 276 | 39.1 MB |
+| 3 | 10,800 × 5,400 | 3.71 km | 946 | 114.2 MB | 2,880 × 1,440 | 3.79 km | 72 | 10.5 MB |
+| 4 | 5,400 × 2,700 | 7.41 km | 242 | 30.9 MB | 1,440 × 720 | 7.58 km | 18 | 2.7 MB |
+| 5 | 2,700 × 1,350 | 14.8 km | 66 | 8.1 MB | 720 × 360 | 15.2 km | 6 | 0.7 MB |
+| 6 | 1,350 × 675 | 29.6 km | 18 | 2.3 MB | 360 × 180 | 30.3 km | 2 | 0.2 MB |
+
+That is 1.33 to 1.5 bytes a texel written, against 3 raw. Earth's levels 0 and 1 would be about
+6.6 GB and 1.7 GB at that rate and are not built. Level 4 read back: Earth's RMS slope below a
+7.4 km texel has median 0.015 and 99th percentile 0.31; the Moon's, median 0.10 and 0.32.
+
+The tiles are derived data and live on the server at `bodies/<body>/height/`, outside the bundle
+and outside the repo; the source grids stay on the Vault. `scripts/deploy.sh` excludes that path,
+so a deploy neither deletes nor re-uploads them.
+
+**Not yet read by anything.** The loader that streams levels by distance, and the far field and
+the liquid's edge that read them, are the next change.

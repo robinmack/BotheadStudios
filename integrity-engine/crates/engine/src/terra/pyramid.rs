@@ -482,23 +482,20 @@ impl Pyramid {
             (fine.idx(2 * x + 1, 2 * y + 1), a_s),
         ];
         let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
-        let mut mean = [0.0f64; 2];
         let mut albedo = [0.0f64; 3];
-        for &(i, a) in &kids {
+        let mut moments = [([0.0f64; 2], 0.0f64, 0.0f64); 4];
+        for (k, &(i, a)) in kids.iter().enumerate() {
             let wgt = a / total;
-            mean[0] += fine.mean_slope[i][0] as f64 * wgt;
-            mean[1] += fine.mean_slope[i][1] as f64 * wgt;
+            let s = fine.mean_slope[i];
+            moments[k] = ([s[0] as f64, s[1] as f64], fine.slope_var[i] as f64, a);
             for c in 0..3 {
                 albedo[c] += fine.albedo[i][c] as f64 * wgt;
             }
         }
-        let mut var = 0.0f64;
+        let (mean, var) = combine_slopes(&moments);
         let mut vote: Vec<(u16, f64)> = Vec::with_capacity(4);
         for &(i, a) in &kids {
             let wgt = a / total;
-            let d0 = fine.mean_slope[i][0] as f64 - mean[0];
-            let d1 = fine.mean_slope[i][1] as f64 - mean[1];
-            var += wgt * (fine.slope_var[i].max(0.0) as f64 + d0 * d0 + d1 * d1);
             match vote.iter_mut().find(|(m, _)| *m == fine.material[i]) {
                 Some((_, acc)) => *acc += wgt,
                 None => vote.push((fine.material[i], wgt)),
@@ -645,6 +642,26 @@ pub struct Build {
     dirty: Rect,
     /// Regions changed since the last [`take_touched`](Self::take_touched), one per level.
     touched: Vec<(u32, Rect)>,
+}
+
+/// **Four children's slopes as their parent's: the law of total variance, area-weighted** —
+/// `(mean slope, slope variance, area)` each. The parent's mean is the weighted mean of theirs;
+/// its variance is the weighted mean of their variances PLUS the weighted variance of their
+/// means, the term a naive average loses (docs/63). The ONE rule: the appearance pyramid and a
+/// body's height pyramid ([`crate::terra::heights`]) both reduce a level by it.
+pub fn combine_slopes(kids: &[([f64; 2], f64, f64); 4]) -> ([f64; 2], f64) {
+    let total: f64 = kids.iter().map(|k| k.2).sum::<f64>().max(1e-300);
+    let mut mean = [0.0f64; 2];
+    for &(s, _, a) in kids {
+        mean[0] += s[0] * a / total;
+        mean[1] += s[1] * a / total;
+    }
+    let mut var = 0.0f64;
+    for &(s, v, a) in kids {
+        let (d0, d1) = (s[0] - mean[0], s[1] - mean[1]);
+        var += a / total * (v.max(0.0) + d0 * d0 + d1 * d1);
+    }
+    (mean, var)
 }
 
 /// How many of a window's finest levels show an unbuilt texel as a copy of its parent instead
