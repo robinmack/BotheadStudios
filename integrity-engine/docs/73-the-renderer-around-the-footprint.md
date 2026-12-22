@@ -351,7 +351,7 @@ touched, not in a pass of its own.
 | `landcover_url`, `biome_mix`, IGBP classes | the fractions arrive as a class code translated by a table | the table is Earth's data (good); the name and the one-class-per-sample shape are Earth's |
 | `planet::is_land` | asks the mask | asks the fractions |
 | `flora`, `FLORA_ALT_M`, `plant_digests`, `pin_plant_season` | what stands on a surface is plants | assemblies placed by a rule (rule 4) |
-| `web/src/terra.ts` `TILE_URL` | **every body streams Earth's elevation tiles** | the tile source belongs to the body's definition; a body without one streams nothing |
+| ~~`web/src/terra.ts` `TILE_URL`~~ | ~~every body streams Earth's elevation tiles~~ | **done 2026-12-22**: `tiles_url` in the body's definition; the host fetches the URLs the engine names, and a body without one is answered "not measured" by the engine |
 | `web/src/terra.ts` raster loading | assumes three rasters exist (`world.body ?? "earth"`, then reads `lm.w`) | a body supplies what it has |
 | `ballistics`, `surface_detail`, `world.rs`, `mesher.rs`, `pile.rs` | sea, seabed, land, sea-level air throughout | outside that night's work; listed so the count is known, not yet read |
 
@@ -379,8 +379,8 @@ So that Earth's sources are one instance and not a special path:
 | A body supplies | Earth's instance | Needed? |
 |---|---|---|
 | layers and air (mass, composition) | `assets/bodies/earth.json` | always |
-| a height field, with its datum and resolution | today a 19.5 km raster; GEBCO at 15 arc-seconds | optional: without it, the sphere |
-| finer height, streamed by necessity | terrarium tiles | optional |
+| a height field, with its datum and resolution | a pyramid from GEBCO at 15 arc-seconds (`heights_url`), levels 2–6; the 19.5 km raster until it arrives | optional: without it, the sphere |
+| finer height, streamed by necessity | terrarium tiles (`tiles_url`) | optional |
 | liquids: material and surface level | H2O at 0 m | optional: none on the Moon |
 | surface material fractions, per sample | today a class code and a table; cover fractions at 100 m | optional: without it, the outermost layer's material |
 | what stands on it: assemblies and their placement rule | the cover table's species | optional |
@@ -414,5 +414,15 @@ The tiles are derived data and live on the server at `bodies/<body>/height/`, ou
 and outside the repo; the source grids stay on the Vault. `scripts/deploy.sh` excludes that path,
 so a deploy neither deletes nor re-uploads them.
 
-**Not yet read by anything.** The loader that streams levels by distance, and the far field and
-the liquid's edge that read them, are the next change.
+**How it is read** (2026-12-22, docs/46 row 101). The body's definition says where its data is
+served: `heights_url` (the pyramid's folder) and, where a body has one, `tiles_url` (a finer tile
+set). The scene's one data route, `data_wanted` / `add_data`, names whole URLs; the host fetches,
+decodes and hands back, and knows nothing of the body. The engine asks for the manifest, then the
+coarsest level whole, then each finer level out to where its texel is a pixel across, and lets go
+of what lies half as far again beyond that. The field is the ground beneath the streamed rings in
+the one surface rule, so the liquid's edge is where the field crosses the liquid's level.
+
+What this does NOT yet change, measured on Earth's descent (contact sheet of 2026-12-22): the
+picture is nearly the same. The detail window already had measured heights from the tile set, and
+the far field is one level whose colour is the 19.5 km cover. Finer heights reach the far field
+only when it has more than one level, and its blocks go only with finer cover.

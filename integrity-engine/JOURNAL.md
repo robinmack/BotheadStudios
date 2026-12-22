@@ -3,6 +3,30 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the scene reads the body's height field, through one data route (row 101)
+
+**What.** `terra::heights::Store`; `Terra::surface_over`; the far field's level built by
+`Pyramid::from_samples`; `data_wanted` / `add_data` in place of `tiles_wanted` / `add_tile` on
+the host's side, with every URL named by the engine from the body's definition (`heights_url`,
+`tiles_url` in `earth.json`). The dev and preview servers serve a locally held pyramid when
+`BODY_HEIGHTS_ROOT` names its folder.
+
+**Why.** Mac-Claude under Robin's delegation: the general pair rather than a wider allow-list
+(the scene-API ratchet failed on four new routes in the first version), and the same change the
+Moon needs.
+
+**Verified.** Gate `a_bodys_height_field_is_the_ground_beneath_the_rings`: 18 tiles from
+20,000 km and nothing else; far-field RMS slope beneath a texel 0 → 0.058; 112 more tiles from
+200 km, 130 held; the Irish gun site +7.7 m (the raster said +100.2 m), 2.5 km down its bearing
+−24.1 m and under the sea. Descent, three runs with tiles served, quiet machine: median frame
+4–6 ms in every band (3–10 km: 9–11). The first version ran at 19–21 ms between 30 km and
+1,000 km with worst frames of 50–60 ms: it marked the whole body changed whenever a far tile
+was let go. Against main's three-run spread, p99: 10–30 km 37.7 / 37.9 / 43.0 (main 34.5–44.0);
+3–10 km 35.8 / 41.4 / 32.6 (main 31.9–33.9, so above it in two runs of three); 1–3 km 34.0 /
+35.7 / 34.9 (main 29.3–36.0); the rest inside. Worst frames rose in two bands: 1,000–10,000 km
+44–49 ms (main 29–37) and 5–30 m 42–50 (main 33–36). Not attributed yet.
+**The contact sheet is nearly the one before**, and docs/73 §8.3 says why.
+
 ## 2026-12-22 — a body's height field is a pyramid, built for Earth and the Moon by one tool (row 101)
 
 **What.** `terra::heights`: a global grid of heights above a datum sphere, reduced level by level;

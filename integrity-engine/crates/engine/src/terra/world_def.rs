@@ -474,6 +474,16 @@ pub struct Planet {
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Surface {
+    /// Where the body's height pyramid is served from (docs/73 §8.3): the folder holding
+    /// `manifest.json` and the levels' tiles, as `tools/body-heights` writes them. The host
+    /// streams from it what the engine asks for. Without it the height field is the raster below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heights_url: Option<String>,
+    /// Where finer measured height is served from, as terrarium-encoded web-mercator tiles
+    /// (`<this>/<z>/<x>/<y>.png`), for a body that has such a set. The engine names the tiles a
+    /// view needs and the host fetches them; without it nothing finer than the pyramid is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiles_url: Option<String>,
     #[serde(default)]
     pub landmask_url: Option<String>,
     #[serde(default)]
