@@ -96,10 +96,16 @@ pub struct CapTierBuild {
 /// what a rebuild can actually deliver.
 pub fn tier_is_current(built: &CapTierBuild, fresh: &CapTierBuild) -> bool {
     const OCTAVE: f64 = 2.0;
-    let drift = built.center.angle_between(fresh.center);
-    let covers = drift + fresh.cap_angle / CAP_MARGIN <= built.cap_angle;
     let resolves = built.cell_m <= OCTAVE * fresh.cell_m;
-    covers && resolves
+    tier_covers(built, fresh) && resolves
+}
+
+/// Does the built tier still reach everything the fresh one would show? The half of
+/// [`tier_is_current`] that is about EXTENT: a mesh that covers the view but is an octave too
+/// coarse may be drawn while its successor is built; one that does not cover it may not.
+pub fn tier_covers(built: &CapTierBuild, fresh: &CapTierBuild) -> bool {
+    let drift = built.center.angle_between(fresh.center);
+    drift + fresh.cap_angle / CAP_MARGIN <= built.cap_angle
 }
 
 #[cfg(test)]
