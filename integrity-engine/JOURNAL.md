@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — deployed e3056f7; the descent filmed before and after (row 99)
+
+**What.** Robin: deploy, clean up the branches, and new clips for the gallery. main `e3056f7`
+(PRs #171–#175) is live; 22 merged branches deleted; two clips published:
+`zoom-descent-1-before-ed0417f.mp4` and `zoom-descent-2-after-e3056f7.mp4`, the same 66 s descent
+over Kamchatka on the previous release and on this one.
+
+**How the clips were made, and why not the usual way.** `rigvideo.sh` films the screen, and this
+headless display shows about one new frame a second ("DELIVERED ~1.1 fps") whatever the engine
+does. The rig now takes `CLIP=<file.webm>` and records the canvas in the page (captureStream →
+MediaRecorder) in real time, so a freeze is a held picture of its true length.
+
+**Verified.** Gallery 107 → 107 across the deploy, 107 → 109 with the clips; both served (200).
+Live descent rig on `e3056f7` matches the local numbers: 100–1,000 km and 30–100 km pass 33.3 ms
+(p99 25.1, 26.3); nine bands fail on the flora build and the first patch window.
+`analyze_motion.py` on the clips (descent only, recorder running): identical frame-pairs 42.9% →
+17.8%, new content 17.1 → 24.6 fps. The recorder costs the page time of its own, so the rig's
+table, taken without it, is the measurement; the clips are for looking.
+★ Looked at before publishing: a striped blue-green wedge near the centre at ~200 km is shaded
+relief where tiles have landed, present on the old release too (later, because it was frozen).
+
 ## 2026-12-22 — the mesh is built across frames; what was left was never the mesh (row 99)
 
 **What.** The segment mesh is now sampled a slice a frame in the browser (16 ms, sized from
