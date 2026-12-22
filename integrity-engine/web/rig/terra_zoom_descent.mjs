@@ -67,6 +67,20 @@ await p.waitForTimeout(10000);
 if (!process.env.STILLS_ONLY) {
   await p.evaluate(({ LAT, LON, TOP }) => { const t = window.__terra; t.set_epoch_sun_over_lon(LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP });
   await p.waitForTimeout(6000);
+  // CLIP=<file.webm>: film the canvas IN THE PAGE (captureStream → MediaRecorder), in real time, so
+  // a freeze is a held picture of its true length. Not the screen: this headless display shows
+  // about one new frame a second (rigvideo.sh on this rig: "DELIVERED ~1.1 fps"), which films a
+  // slideshow whatever the engine does. The recorder costs the page some time of its own, so read
+  // frame times from a run WITHOUT it.
+  if (process.env.CLIP) {
+    await p.evaluate(() => {
+      const c = document.querySelector('canvas');
+      const rec = new MediaRecorder(c.captureStream(30), { mimeType: 'video/webm;codecs=vp9', videoBitsPerSecond: 6_000_000 });
+      window.__clip = []; rec.ondataavailable = (e) => { if (e.data.size) window.__clip.push(e.data); };
+      window.__clipDone = new Promise((r) => { rec.onstop = r; });
+      rec.start(1000); window.__rec = rec;
+    });
+  }
   const tStart = Date.now();
   await p.evaluate(({ LAT, LON, TOP, BOTTOM, SECS }) => {
     const t = window.__terra;
@@ -90,6 +104,16 @@ if (!process.env.STILLS_ONLY) {
   }, { LAT, LON, TOP, BOTTOM, SECS });
   await p.waitForTimeout((SECS + 25) * 1000);
   const f = await p.evaluate(() => window.__f);
+  if (process.env.CLIP) {
+    const { writeFileSync, appendFileSync } = await import('node:fs');
+    const n = await p.evaluate(async () => { window.__rec.stop(); await window.__clipDone; window.__blob = new Blob(window.__clip, { type: 'video/webm' }); return window.__blob.size; });
+    writeFileSync(process.env.CLIP, '');
+    for (let o = 0; o < n; o += 4 << 20) {
+      const b64 = await p.evaluate(async ({ o }) => { const b = new Uint8Array(await window.__blob.slice(o, o + (4 << 20)).arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(s); }, { o });
+      appendFileSync(process.env.CLIP, Buffer.from(b64, 'base64'));
+    }
+    console.log(`clip: ${process.env.CLIP} (${(n / 1e6).toFixed(1)} MB, the canvas at 30 fps in real time)`);
+  }
   const q = (a, x) => a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN;
   console.log(`descent ${TOP} m → ${BOTTOM} m in ${SECS} s over (${LAT}, ${LON}); ${f.length} paced frames`);
   console.log('  altitude band        frames  render p50   p99    max |  frame gap p50   p99    max | >33ms >100ms | tiles');
