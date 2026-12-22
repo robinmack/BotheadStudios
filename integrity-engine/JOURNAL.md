@@ -3,6 +3,28 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — smooth between samples at every level (row 103)
+
+**What.** Five faults behind the stepped cells, the streaks and the starburst in the row-102
+contact sheets, on both bodies: generated relief asked its noise in `f32` and moved in steps
+(`world::value_noise_wide`); the mesh asked the height field at a point and under-sampled it
+along its spokes (`segment::cell_sides`, asked over the cell); the reconstruction for light
+was not linear (now a cubic B-spline); mesh normals read the straight ground and the centre
+vertex faced straight out (`SurfaceSample::lit`); a window's unbuilt fine levels were
+four-texel blocks (level 1 read between its parents). The deploy no longer offers anything
+under `bodies/` for deletion.
+
+**Why.** Coarse data should look soft and round, never stepped or streaked; that is the
+reconstruction, ours, not the data's limit (docs/73 §8 rule 2).
+
+**Verified.** Seven new tests, each red on the old code where it could be run so. Full suite
+740 passed, 63 skipped, `mod app` compiles; 26/26 picture gates. Browser descents and contact
+sheets for both bodies. A control frame from an unmodified worktree showed fault (b) on main.
+Three guesses were refuted by the picture before the causes were measured, and are recorded
+in the row. Not fixed, and said so there: Earth is still lit from the straight reading
+(the smooth rule draws rays in the browser when rings are held), and a window fill that takes
+too many frames is restarted forever.
+
 ## 2026-12-22 — the Moon descends through the same loader (row 102)
 
 **What.** `worlds/moon` and a `surface` entry in `moon.json` (`heights_url`, `dry`). A body

@@ -419,27 +419,28 @@ pub struct Answer {
     pub n_datums: usize,
 }
 
-/// **A height between two samples `p1` and `p2`, `f` of the way along, with their neighbours
-/// `p0` and `p3`** (docs/46 row 102): the cubic whose slope at each sample is the harmonic
-/// mean of the steps either side of it, and zero where those steps disagree in sign. Its
-/// slope is continuous across a sample, so a level seen close is not a sheet of flat-sloped
-/// cells; and it states no height its two samples do not span, so it makes no summit and no
-/// hollow the samples do not hold. (The cubic through the four samples did: beside a steep
-/// coast it rang, and a site 7.7 m above the liquid by its level's own samples was 4.1 m
-/// under it: which is why this reconstruction serves light and the ground stays
-/// [`Answer::height_m`].)
+/// **A height for LIGHT between two samples `p1` and `p2`, `f` of the way along, with their
+/// neighbours `p0` and `p3`** (docs/46 row 103): the uniform cubic B-spline over the four.
+/// Its slope AND its curvature are continuous across a sample, it is a weighted mean of the
+/// four with no negative weight (so it states no height they do not span), and it is LINEAR
+/// in them, so along a row and then down the rows is the same surface as the other way
+/// round, with no direction of its own.
+///
+/// It does not pass through the samples: at one it reads `(p0 + 4 p1 + p2) / 6`. That is why
+/// it serves light and the ground stays [`Answer::height_m`].
+///
+/// (It replaced a cubic with slope limited at each sample, row by row. A limit is not
+/// linear: it flattened across a ridge in one direction and not the other, and coarse relief
+/// seen close was drawn out into streaks along the rows' cross direction.)
 #[inline]
 pub fn between(p0: f64, p1: f64, p2: f64, p3: f64, f: f64) -> f64 {
-    let slope = |a: f64, b: f64| {
-        if a * b <= 0.0 {
-            0.0
-        } else {
-            2.0 * a * b / (a + b)
-        }
-    };
-    let d = p2 - p1;
-    let (m1, m2) = (slope(p1 - p0, d), slope(d, p3 - p2));
-    p1 + f * (m1 + f * (3.0 * d - 2.0 * m1 - m2 + f * (m1 + m2 - 2.0 * d)))
+    let (f2, g) = (f * f, 1.0 - f);
+    let f3 = f2 * f;
+    (g * g * g * p0
+        + (3.0 * f3 - 6.0 * f2 + 4.0) * p1
+        + (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * p2
+        + f3 * p3)
+        / 6.0
 }
 
 impl Store {
@@ -1236,29 +1237,40 @@ mod tests {
         }
     }
 
-    /// The reconstruction states no height its samples do not span, and where the samples
-    /// rise all the way it rises all the way. (The cubic through four samples read 112.5
-    /// midway across a 100 m plateau two samples wide.)
+    /// The reconstruction for light states no height its samples do not span, and its slope
+    /// and curvature do not step at a sample (docs/46 row 103).
     #[test]
-    fn a_height_between_samples_is_between_them() {
+    fn a_height_for_light_is_smooth_and_between_its_samples() {
         for k in 0..=100 {
             let f = k as f64 / 100.0;
             let plateau = between(0.0, 100.0, 100.0, 0.0, f);
-            assert!((plateau - 100.0).abs() < 1e-9, "f {f}: {plateau}");
+            assert!((0.0..=100.0).contains(&plateau), "f {f}: {plateau}");
             let cliff = between(-3000.0, -2900.0, 8.0, 9.0, f);
-            assert!((-2900.0..=8.0).contains(&cliff), "f {f}: {cliff}");
-            if k > 0 {
-                let before = between(-3000.0, -2900.0, 8.0, 9.0, f - 0.01);
-                assert!(cliff >= before, "f {f}: {before} then {cliff}");
-            }
+            assert!((-3000.0..=9.0).contains(&cliff), "f {f}: {cliff}");
         }
-        // And it passes through its samples with one slope either side.
         let (a, b, c, d, e) = (3.0, 10.0, 30.0, 35.0, 20.0);
-        let eps = 1e-6;
-        let west = (between(a, b, c, d, 1.0) - between(a, b, c, d, 1.0 - eps)) / eps;
-        let east = (between(b, c, d, e, eps) - between(b, c, d, e, 0.0)) / eps;
-        assert!((between(a, b, c, d, 1.0) - c).abs() < 1e-12);
-        assert!((west - east).abs() < 1e-4, "{west} then {east}");
+        let eps = 1e-4;
+        let h = |x: f64| {
+            if x < 0.0 {
+                between(a, b, c, d, 1.0 + x)
+            } else {
+                between(b, c, d, e, x)
+            }
+        };
+        let slope = |x: f64| (h(x + eps) - h(x - eps)) / (2.0 * eps);
+        let curve = |x: f64| (h(x + eps) - 2.0 * h(x) + h(x - eps)) / (eps * eps);
+        assert!((h(-1e-12) - h(1e-12)).abs() < 1e-9);
+        assert!((slope(-2.0 * eps) - slope(2.0 * eps)).abs() < 1e-2);
+        assert!(
+            (curve(-2.0 * eps) - curve(2.0 * eps)).abs() < 0.05,
+            "curvature {} then {}",
+            curve(-2.0 * eps),
+            curve(2.0 * eps)
+        );
+        // Linear in the samples: no direction of its own.
+        let sum = between(a + 1.0, b + 2.0, c + 3.0, d + 4.0, 0.3);
+        let parts = between(a, b, c, d, 0.3) + between(1.0, 2.0, 3.0, 4.0, 0.3);
+        assert!((sum - parts).abs() < 1e-9);
     }
 
     /// What one answer costs (run with `--ignored --nocapture`): a million points over a level

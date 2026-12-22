@@ -61,6 +61,18 @@ pub fn ring_angle(t: f64, cap_angle: f64) -> f64 {
     (t * t) * cap_angle
 }
 
+/// **The two sides of a mesh cell at angular distance `a` from the centre**, radians:
+/// `(shorter, longer)` of its step along the spoke (the ring spacing there, never less than the
+/// innermost ring's) and its step round the ring. A cell is a wedge — near the centre sixty
+/// times longer along its spoke than across it, at the rim half as long again across — and
+/// what a cell can carry is bounded by its LONGER side (docs/46 row 103).
+pub fn cell_sides(a: f64, cap_angle: f64, res: SegmentRes) -> (f64, f64) {
+    let rings = res.rings as f64;
+    let along = (2.0 * (a.max(0.0) * cap_angle).sqrt() / rings).max(cap_angle / (rings * rings));
+    let round = a.max(0.0) * std::f64::consts::TAU / res.spokes as f64;
+    (along.min(round), along.max(round))
+}
+
 /// **How much of the sphere is visible from `alt_m`** — the angular radius, from the centre directly
 /// under the eye, of the surface that is not over the horizon.
 ///
@@ -163,6 +175,9 @@ pub struct SegmentFill {
     cap: f64,
     res: SegmentRes,
     pos: Vec<Vec3>,
+    /// Where each vertex stands FOR LIGHT (`SurfaceSample::lit` added): the normals are formed
+    /// from these, the triangles from `pos`.
+    lit_pos: Vec<DVec3>,
     cols: Vec<[f32; 3]>,
     mats: Vec<u32>,
     roughs: Vec<f32>,
@@ -189,6 +204,7 @@ impl SegmentFill {
             cap: cap_angle.clamp(0.0, std::f64::consts::PI),
             res,
             pos: Vec::with_capacity(n),
+            lit_pos: Vec::with_capacity(n),
             cols: Vec::with_capacity(n),
             mats: Vec::with_capacity(n),
             roughs: Vec::with_capacity(n),
@@ -242,6 +258,10 @@ impl SegmentFill {
             let p = dir * (self.r_disp + s.offset);
             let r = p - self.origin;
             self.pos.push(Vec3::new(r.x as f32, r.y as f32, r.z as f32));
+            // In full precision: next to the centre two spokes are centimetres apart, and a
+            // height kilometres from the datum rounded to `f32` is a slope of its own there.
+            self.lit_pos
+                .push(dir * (self.r_disp + s.offset + s.lit) - self.origin);
             self.cols.push(s.albedo);
             self.mats.push(s.material);
             self.roughs.push(s.rough);
@@ -253,9 +273,10 @@ impl SegmentFill {
     /// Emit the vertices. Every vertex must have been sampled.
     pub fn finish(&self, out: &mut Vec<Vertex>) {
         assert!(!self.pending(), "a segment finished before it was filled");
-        let (res, pos, cols, mats, roughs, dirs) = (
+        let (res, pos, lit, cols, mats, roughs, dirs) = (
             self.res,
             &self.pos,
+            &self.lit_pos,
             &self.cols,
             &self.mats,
             &self.roughs,
@@ -264,16 +285,34 @@ impl SegmentFill {
         out.clear();
         out.reserve(res.vertex_count());
         // Normals from the displaced surface, not from the sphere: the relief is the point. Interior samples
-        // difference their ring/spoke neighbours; the centre and the rim fall back to the radial direction,
-        // which is what an undisplaced sphere would give.
+        // difference their ring/spoke neighbours; the rim falls back to the radial direction, which is what
+        // an undisplaced sphere would give.
+        //
+        // ★ The CENTRE differences the first ring across itself (docs/46 row 103). It was given the radial
+        // direction, on ground whose every neighbour was tilted: one vertex facing straight up in the
+        // middle of a slope, and the fan of triangles round it shaded as a starburst under the eye.
         let idx = |ring: usize, s: usize| 1 + (ring - 1) * res.spokes + s % res.spokes;
+        // The normal of the surface through two differences, facing out; `outward` where they
+        // span nothing.
+        let facing = |a: DVec3, b: DVec3, outward: DVec3| {
+            let nn = a.cross(b).normalize_or(outward);
+            if nn.dot(outward) < 0.0 {
+                -nn
+            } else {
+                nn
+            }
+        };
         for i in 0..pos.len() {
-            let outward = {
-                let o = dirs[i];
-                Vec3::new(o.x as f32, o.y as f32, o.z as f32)
-            };
-            let nrm = if i == 0 || res.rings < 3 {
+            let outward = dirs[i];
+            let nrm = if res.rings < 3 {
                 outward
+            } else if i == 0 {
+                let q = res.spokes / 4;
+                facing(
+                    lit[idx(1, 0)] - lit[idx(1, 2 * q)],
+                    lit[idx(1, q)] - lit[idx(1, 3 * q)],
+                    outward,
+                )
             } else {
                 let ring = (i - 1) / res.spokes + 1;
                 let s = (i - 1) % res.spokes;
@@ -283,18 +322,14 @@ impl SegmentFill {
                     // The inward neighbour of the first ring is the CENTRE vertex, which is index 0 and is
                     // not on any ring — `idx` would underflow asking for ring 0.
                     let inner = if ring == 1 { 0 } else { idx(ring - 1, s) };
-                    let d_out = pos[idx(ring + 1, s)] - pos[inner];
-                    let d_az = pos[idx(ring, s + 1)] - pos[idx(ring, s + res.spokes - 1)];
-                    let mut nn = d_az.cross(d_out).normalize_or_zero();
-                    if nn == Vec3::ZERO {
-                        nn = outward;
-                    }
-                    if nn.dot(outward) < 0.0 {
-                        nn = -nn;
-                    }
-                    nn
+                    facing(
+                        lit[idx(ring, s + 1)] - lit[idx(ring, s + res.spokes - 1)],
+                        lit[idx(ring + 1, s)] - lit[inner],
+                        outward,
+                    )
                 }
             };
+            let nrm = Vec3::new(nrm.x as f32, nrm.y as f32, nrm.z as f32);
             out.push(Vertex {
                 pos: pos[i].to_array(),
                 nrm: nrm.to_array(),
@@ -625,5 +660,111 @@ mod tests {
             "displacement must tilt normals; only {tilted} of {} moved",
             v.len()
         );
+    }
+    /// docs/46 row 103: the centre vertex faces the way the ground round it faces. (It faced
+    /// straight out from the sphere whatever the ground did, and the fan round it was a
+    /// starburst under the eye.)
+    #[test]
+    fn the_centre_faces_the_way_its_ground_does() {
+        let center = DVec3::X;
+        let (east, north) = frame(center);
+        let res = SegmentRes::new(12, 24);
+        let mut v = Vec::new();
+        // A plane tilted up toward the north: rise 0.5 per unit of run.
+        fill_segment(
+            &mut v,
+            center,
+            east,
+            north,
+            DVec3::ZERO,
+            1.0,
+            0.01,
+            res,
+            |d| SurfaceSample::flat([0.3; 3], 0.5 * d.dot(north), 0),
+        );
+        let n0 = Vec3::from_array(v[0].nrm).as_dvec3();
+        let ring1 = Vec3::from_array(v[1].nrm).as_dvec3();
+        assert!(
+            n0.dot(north) < -0.3,
+            "the centre's normal leans downhill: {n0:?}"
+        );
+        assert!(n0.dot(ring1) > 0.999, "{n0:?} against its ring's {ring1:?}");
+    }
+
+    /// docs/46 row 103: a sample's `lit` moves the normal and not the vertex.
+    #[test]
+    fn light_reads_the_lit_surface_and_the_vertex_stays() {
+        let center = DVec3::X;
+        let (east, north) = frame(center);
+        let res = SegmentRes::new(12, 24);
+        let build = |lit: f64| {
+            let mut v = Vec::new();
+            fill_segment(
+                &mut v,
+                center,
+                east,
+                north,
+                DVec3::ZERO,
+                1.0,
+                0.01,
+                res,
+                |d| SurfaceSample {
+                    lit: lit * d.dot(north),
+                    ..SurfaceSample::flat([0.3; 3], 0.0, 0)
+                },
+            );
+            v
+        };
+        let (flat, lit) = (build(0.0), build(0.5));
+        let i = 1 + 5 * 24 + 3;
+        assert_eq!(flat[i].pos, lit[i].pos);
+        let n = Vec3::from_array(lit[i].nrm).as_dvec3();
+        assert!(
+            n.dot(north) < -0.3,
+            "the normal follows the lit surface: {n:?}"
+        );
+        let n = Vec3::from_array(flat[i].nrm).as_dvec3();
+        assert!(n.dot(north).abs() < 0.05);
+    }
+    /// docs/46 row 103: a cell's sides, measured on the mesh itself.
+    #[test]
+    fn a_cells_sides_are_the_meshs_own() {
+        let center = DVec3::X;
+        let (east, north) = frame(center);
+        let res = SegmentRes::new(96, 192);
+        let cap = 0.2;
+        let mut v = Vec::new();
+        fill_segment(
+            &mut v,
+            center,
+            east,
+            north,
+            DVec3::ZERO,
+            1.0,
+            cap,
+            res,
+            flat,
+        );
+        let at = |ring: usize, s: usize| {
+            Vec3::from_array(v[1 + (ring - 1) * res.spokes + s].pos).as_dvec3()
+        };
+        for ring in [4usize, 30, 90] {
+            let a = ring_angle(ring as f64 / 96.0, cap);
+            let along = 0.5 * (at(ring + 1, 0) - at(ring - 1, 0)).length();
+            let round = (at(ring, 1) - at(ring, 0)).length();
+            let (short, long) = cell_sides(a, cap, res);
+            assert!(
+                (long - along.max(round)).abs() < 0.02 * long,
+                "ring {ring}: {long} against {along}, {round}"
+            );
+            assert!(
+                (short - along.min(round)).abs() < 0.02 * long,
+                "ring {ring}"
+            );
+        }
+        // Along the spoke near the centre, round the ring at the rim.
+        let near = (at(5, 0) - at(3, 0)).length() > (at(4, 1) - at(4, 0)).length();
+        let rim = (at(91, 0) - at(89, 0)).length() * 0.5 < (at(90, 1) - at(90, 0)).length();
+        assert!(near && rim);
     }
 }
