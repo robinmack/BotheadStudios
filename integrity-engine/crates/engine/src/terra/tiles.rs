@@ -120,6 +120,11 @@ pub fn pixel_ground_m(z: u32, lat_deg: f64, tile_px: u32) -> f64 {
     scale * lat_deg.to_radians().cos().abs() / (1u64 << z) as f64
 }
 
+/// **The radius the scheme's ground sizes are stated on**: [`Z0_PIXEL_M`] is that sphere's
+/// equator over 256 pixels. A tile spans the same ANGLE on any body, and proportionally less
+/// or more ground: on a body of radius `r`, a ground size `g` is the scheme's `g × this / r`.
+pub const SCHEME_RADIUS_M: f64 = Z0_PIXEL_M * 256.0 / std::f64::consts::TAU;
+
 /// **The zoom whose pixels are about the size the observer can resolve** — the same angular budget that
 /// sizes particle granularity and the raster hand-off, asked about a tile pyramid instead (Law II: "how
 /// fine can this viewer resolve" has one answer). Clamped to what the set actually publishes.

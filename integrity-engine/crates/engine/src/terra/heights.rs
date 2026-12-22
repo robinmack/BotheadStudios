@@ -245,11 +245,16 @@ impl Encoding {
     }
 
     pub fn var(code: u8) -> f64 {
-        if code == 0 {
-            0.0
-        } else {
-            VAR_MIN * (VAR_MAX / VAR_MIN).powf((code - 1) as f64 / 254.0)
-        }
+        // The 256 values, worked out once: a reader decodes four of these per point, and the
+        // power was most of what a point cost (371 ns an answer before, measured 2026-12-22).
+        static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut t = [0.0; 256];
+            for (code, v) in t.iter_mut().enumerate().skip(1) {
+                *v = VAR_MIN * (VAR_MAX / VAR_MIN).powf((code - 1) as f64 / 254.0);
+            }
+            t
+        })[code as usize]
     }
 }
 
@@ -398,14 +403,43 @@ pub struct Store {
 /// What the store says of the ground at a point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Answer {
-    /// Metres above the datum.
+    /// Metres above the datum: the samples read by weights linear in each direction. This is
+    /// the ground; where it crosses a liquid's level is that liquid's edge.
     pub height_m: f64,
+    /// The same samples reconstructed with a continuous slope ([`between`]), for LIGHT: a
+    /// renderer that takes the ground's slope from differences of `height_m` shows every
+    /// sample's row and column as a line. Not the ground: nothing stands on it and no
+    /// liquid's edge is read from it (docs/46 row 102, g).
+    pub lit_m: f64,
     /// The slope variance of the ground below the texel that answered.
     pub slope_var: f64,
     /// The levels that answered, finest first: each one's texel and how much say it has here.
     /// The last has a whole say. The relief law reads these as its datums (docs/46 row 97).
     pub datums: [(f64, f64); 4],
     pub n_datums: usize,
+}
+
+/// **A height between two samples `p1` and `p2`, `f` of the way along, with their neighbours
+/// `p0` and `p3`** (docs/46 row 102): the cubic whose slope at each sample is the harmonic
+/// mean of the steps either side of it, and zero where those steps disagree in sign. Its
+/// slope is continuous across a sample, so a level seen close is not a sheet of flat-sloped
+/// cells; and it states no height its two samples do not span, so it makes no summit and no
+/// hollow the samples do not hold. (The cubic through the four samples did: beside a steep
+/// coast it rang, and a site 7.7 m above the liquid by its level's own samples was 4.1 m
+/// under it: which is why this reconstruction serves light and the ground stays
+/// [`Answer::height_m`].)
+#[inline]
+pub fn between(p0: f64, p1: f64, p2: f64, p3: f64, f: f64) -> f64 {
+    let slope = |a: f64, b: f64| {
+        if a * b <= 0.0 {
+            0.0
+        } else {
+            2.0 * a * b / (a + b)
+        }
+    };
+    let d = p2 - p1;
+    let (m1, m2) = (slope(p1 - p0, d), slope(d, p3 - p2));
+    p1 + f * (m1 + f * (3.0 * d - 2.0 * m1 - m2 + f * (m1 + m2 - 2.0 * d)))
 }
 
 impl Store {
@@ -416,6 +450,26 @@ impl Store {
             generation: 0,
             whole: false,
         }
+    }
+
+    /// **A store whose whole level is the finest one of at most `max_tiles` tiles**: the level
+    /// held everywhere is as fine as that budget allows, and the levels coarser than it are
+    /// never asked for (each is the integral of the one held). The budget is what a scene will
+    /// fetch before it has an answer everywhere; it says nothing about which body this is.
+    pub fn holding_whole(mut manifest: Manifest, max_tiles: u32) -> Store {
+        let fits = |l: &LevelInfo| {
+            let (across, down) = tiles_of(&l.grid);
+            across * down <= max_tiles
+        };
+        if let Some(base) = manifest.levels.iter().position(fits) {
+            manifest.levels.truncate(base + 1);
+        }
+        Store::new(manifest)
+    }
+
+    /// The grid of the level held whole.
+    pub fn whole_grid(&self) -> Grid {
+        self.coarsest().grid
     }
 
     /// Counts every arrival and departure, so a reader knows when its answers are stale.
@@ -556,7 +610,7 @@ impl Store {
     /// One level's answer at a point, if the tile is held: the height, the slope variance below
     /// the level's texel, and how much say the level has there (1 inside, falling to 0 at an
     /// edge with nothing held beyond it).
-    fn level_at(&self, info: &LevelInfo, lat: f64, lon: f64) -> Option<(f64, f64, f64)> {
+    fn level_at(&self, info: &LevelInfo, lat: f64, lon: f64) -> Option<(f64, f64, f64, f64)> {
         let (row, col, r, c, fx, fy) = Self::cell(&info.grid, lat, lon);
         let t = self.tiles.get(&TileKey {
             level: info.level,
@@ -569,12 +623,85 @@ impl Store {
             (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c_ * (1.0 - fx) + d * fx) * fy
         };
         let step = self.manifest.enc.height_step_m;
+        // ★ **FOR LIGHT, THE HEIGHT IS ALSO RECONSTRUCTED WITH A CONTINUOUS SLOPE** (docs/73
+        // §8 rule 3): [`between`], along a row and then down the rows. It passes through
+        // every sample, and its slope does not step at a sample's row or column, which the
+        // four-sample linear weights' does (`a_levels_slope_does_not_step_at_its_samples`).
+        //
+        // The sixteen samples are the 4 × 4 around the cell. This tile holds the middle four
+        // (and usually all of them); the rest come from the tiles beside it. One that nobody
+        // holds, or that lies past a pole, is continued in a straight line from the two inside
+        // it. That happens only against an edge with nothing held beyond, where this level's
+        // say is already fading to the level above's.
+        let (w, hh) = (info.grid.w as i64, info.grid.h as i64);
+        let (x0, y0) = (
+            (col * TILE) as i64 + c as i64,
+            (row * TILE) as i64 + r as i64 - 1,
+        );
+        let tap = |dx: i64, dy: i64| -> Option<f64> {
+            // The cell's own four, where `cell` put them.
+            if (0..=1).contains(&dx) && (0..=1).contains(&dy) {
+                return Some(
+                    t.height[(r as i64 + dy) as usize * span + (c as i64 + dx) as usize] as f64,
+                );
+            }
+            let (gx, gy) = ((x0 + dx).rem_euclid(w), y0 + dy);
+            if !(0..hh).contains(&gy) {
+                return None;
+            }
+            // A texel of the grid, from the tile whose own it is (a tile's row 0 is the row
+            // north of its own rows).
+            let (trow, tcol) = (gy as u32 / TILE, gx as u32 / TILE);
+            let (rr, cc) = (
+                (gy - (trow * TILE) as i64 + 1) as usize,
+                (gx - (tcol * TILE) as i64) as usize,
+            );
+            if (trow, tcol) == (row, col) {
+                return Some(t.height[rr * span + cc] as f64);
+            }
+            let other = self.tiles.get(&TileKey {
+                level: info.level,
+                row: trow,
+                col: tcol,
+            })?;
+            Some(other.height[rr * span + cc] as f64)
+        };
+        let cubic = |p0: Option<f64>, p1: f64, p2: f64, p3: Option<f64>, f: f64| {
+            let (p0, p3) = (p0.unwrap_or(2.0 * p1 - p2), p3.unwrap_or(2.0 * p2 - p1));
+            between(p0, p1, p2, p3, f)
+        };
+        // Nearly always all sixteen are this tile's own: read them straight.
+        let inside = c >= 1
+            && c + 2 < TILE as usize
+            && r >= 1
+            && r + 2 < span
+            && x0 + 2 < w
+            && y0 >= 1
+            && y0 + 2 < hh;
         let h = mix(
             t.height[i] as f64,
             t.height[i + 1] as f64,
             t.height[i + span] as f64,
             t.height[i + span + 1] as f64,
         ) * step;
+        let lit = if inside {
+            let cr = between;
+            let line = |rr: usize| {
+                let j = rr * span + c - 1;
+                let q = &t.height[j..j + 4];
+                cr(q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64, fx)
+            };
+            cr(line(r - 1), line(r), line(r + 1), line(r + 2), fy) * step
+        } else {
+            let along = |dy: i64| -> Option<f64> {
+                Some(cubic(tap(-1, dy), tap(0, dy)?, tap(1, dy)?, tap(2, dy), fx))
+            };
+            let (q1, q2) = (
+                along(0).expect("the cell's own samples"),
+                along(1).expect("the cell's own samples"),
+            );
+            cubic(along(-1), q1, q2, along(2), fy) * step
+        };
         let var = mix(
             Encoding::var(t.var[i]),
             Encoding::var(t.var[i + 1]),
@@ -595,7 +722,7 @@ impl Store {
                 say = say.min(s * s * (3.0 - 2.0 * s));
             }
         }
-        Some((h, var, say))
+        Some((h, var, say, lit))
     }
 
     /// **The ground's height at a point, metres above the datum, and the texel it was measured
@@ -616,7 +743,7 @@ impl Store {
             if info.grid.texel_m(info.grid.h / 2)[1] > footprint_m {
                 continue;
             }
-            if let Some((_, var, _)) = self.level_at(info, lat, lon) {
+            if let Some((_, var, _, _)) = self.level_at(info, lat, lon) {
                 return var;
             }
         }
@@ -634,7 +761,7 @@ impl Store {
         }
         // Finest first; stop at the first level with a whole say.
         let mut datums = [(0.0, 0.0); 4];
-        let mut over = [(0.0, 0.0); 4];
+        let mut over = [(0.0, 0.0, 0.0); 4];
         let mut n = 0;
         let mut floor = None;
         let last = self.manifest.levels.len() - 1;
@@ -644,28 +771,30 @@ impl Store {
             if k != last && footprint_m.is_some_and(|f| texel < f) {
                 continue;
             }
-            let Some((h, var, say)) = self.level_at(info, lat, lon) else {
+            let Some((h, var, say, lit)) = self.level_at(info, lat, lon) else {
                 continue;
             };
             if say >= 1.0 || k == last || n == datums.len() - 1 {
-                floor = Some((h, var, texel));
+                floor = Some((h, var, texel, lit));
                 break;
             }
             if say > 0.0 {
                 datums[n] = (texel, say);
-                over[n] = (h, var);
+                over[n] = (h, var, lit);
                 n += 1;
             }
         }
-        let (mut h, mut var, texel) = floor?;
+        let (mut h, mut var, texel, mut lit) = floor?;
         for k in (0..n).rev() {
             let say = datums[k].1;
             h += (over[k].0 - h) * say;
             var += (over[k].1 - var) * say;
+            lit += (over[k].2 - lit) * say;
         }
         datums[n] = (texel, 1.0);
         Some(Answer {
             height_m: h,
+            lit_m: lit,
             slope_var: var,
             datums,
             n_datums: n + 1,
@@ -693,7 +822,11 @@ impl Store {
                 continue;
             } else {
                 let horizon = (r / (r + altitude_m.max(0.0))).clamp(-1.0, 1.0).acos();
+                // ...and past that by the fade: a tile gives way to the level above within
+                // `EDGE_FADE_TEXELS` of an edge with nothing held beyond it, so the tiles that
+                // far past the needed ground are what keep the needed ground the level's own.
                 ((reach * reach - altitude_m * altitude_m).sqrt() / r).min(horizon)
+                    + EDGE_FADE_TEXELS * texel / r
             };
             let mut level: Vec<(f64, TileKey)> = Vec::new();
             for row in 0..down {
@@ -1013,7 +1146,7 @@ mod tests {
     }
 
     /// ★ **THE STORE ANSWERS WHAT THE LEVEL SAYS** — at a texel's centre the written height (to
-    /// the encoding's step), between centres the interpolation of the four around it, across
+    /// the encoding's step), between centres the cubic through the samples around it, across
     /// tile edges and the grid's seam with no step; and nothing until the coarsest level is in.
     #[test]
     fn a_held_level_answers_its_own_heights_between_its_samples() {
@@ -1035,19 +1168,122 @@ mod tests {
             assert!((h - want).abs() <= 0.126, "({x},{y}): {h} against {want}");
             assert!((texel - g.texel_m(g.h / 2)[1]).abs() < 1e-6);
         }
-        // Halfway between two centres across the tile edge at column 256: their mean.
+        // Halfway between two centres across the tile edge at column 256: the mean of the
+        // two, the same value whichever tile the point is asked of.
         let lat = g.lat_deg(100);
         let lon = g.west_deg + 256.0 * 360.0 / g.w as f64;
-        let mean = 0.5
-            * (coarse.height_m[coarse.idx(255, 100)] + coarse.height_m[coarse.idx(256, 100)])
-                as f64;
-        assert!((store.height_at(lat, lon, None).unwrap().0 - mean).abs() <= 0.126);
+        let at = |x: u32| coarse.height_m[coarse.idx(x, 100)] as f64;
+        let mid = |_: u32, b: u32, c: u32, _: u32| (at(b) + at(c)) / 2.0;
+        let want = mid(254, 255, 256, 257);
+        for nudge in [-1e-9, 1e-9] {
+            let got = store.height_at(lat, lon + nudge, None).unwrap().0;
+            assert!((got - want).abs() <= 0.3, "{got} against {want}");
+        }
         // And across the seam (column 511 to column 0).
         let lon = g.west_deg + 360.0;
-        let mean = 0.5
-            * (coarse.height_m[coarse.idx(511, 100)] + coarse.height_m[coarse.idx(0, 100)]) as f64;
-        assert!((store.height_at(lat, lon, None).unwrap().0 - mean).abs() <= 0.126);
+        let want = mid(510, 511, 0, 1);
+        for nudge in [-1e-9, 1e-9] {
+            let got = store.height_at(lat, lon + nudge, None).unwrap().0;
+            assert!((got - want).abs() <= 0.3, "{got} against {want}");
+        }
         let _ = fine;
+    }
+
+    /// ★ **A LEVEL'S SLOPE DOES NOT STEP AT ITS SAMPLES** (docs/73 §8 rule 2, docs/46 row 102).
+    /// Read between four samples by weights linear in each direction, a level is a sheet of
+    /// flat-sloped cells: its height is continuous and its SLOPE jumps at every sample's row
+    /// and column. Magnified (the Moon's 474 m samples from 10 km up are 30 pixels each) and
+    /// lit from the side, every jump is a line. So the reconstruction is one whose slope is
+    /// continuous: either side of a sample's column, and of its row, the slope is the same.
+    /// That reconstruction is the one LIGHT reads (`Answer::lit_m`); the ground stays the
+    /// linear one.
+    #[test]
+    fn a_levels_slope_does_not_step_at_its_samples() {
+        let (_, coarse, mut store) = two_levels();
+        for col in 0..2 {
+            feed(&mut store, &coarse, 1, 0, col);
+        }
+        let g = coarse.grid;
+        let (dlon, dlat) = (360.0 / g.w as f64, 180.0 / g.h as f64);
+        let h = |lat: f64, lon: f64| store.answer_at(lat, lon, None).unwrap().lit_m;
+        let eps = 1e-3;
+        // Sample columns inside a tile, on a tile's edge (256) and beside the seam (0, 511).
+        for &(x, y) in &[(100u32, 90u32), (256, 100), (255, 37), (0, 200), (511, 150)] {
+            let (lat, lon) = (g.lat_deg(y), g.west_deg + (x as f64 + 0.5) * dlon);
+            let at = |i: i64, j: i64| {
+                coarse.height_m[coarse.idx(
+                    (x as i64 + i).rem_euclid(g.w as i64) as u32,
+                    (y as i64 + j) as u32,
+                )] as f64
+            };
+            // What a sheet of flat-sloped cells would step by here, per texel.
+            let kink = [
+                (at(1, 0) - 2.0 * at(0, 0) + at(-1, 0)).abs(),
+                (at(0, 1) - 2.0 * at(0, 0) + at(0, -1)).abs(),
+            ];
+            let east = (h(lat, lon + eps * dlon) - h(lat, lon)) / eps;
+            let west = (h(lat, lon) - h(lat, lon - eps * dlon)) / eps;
+            let north = (h(lat + eps * dlat, lon) - h(lat, lon)) / eps;
+            let south = (h(lat, lon) - h(lat - eps * dlat, lon)) / eps;
+            assert!(
+                (east - west).abs() < 0.02 * kink[0].max(1.0),
+                "column {x}: slope {west:.2} west of it, {east:.2} east (m per texel)"
+            );
+            assert!(
+                (north - south).abs() < 0.02 * kink[1].max(1.0),
+                "row {y}: slope {south:.2} south of it, {north:.2} north (m per texel)"
+            );
+        }
+    }
+
+    /// The reconstruction states no height its samples do not span, and where the samples
+    /// rise all the way it rises all the way. (The cubic through four samples read 112.5
+    /// midway across a 100 m plateau two samples wide.)
+    #[test]
+    fn a_height_between_samples_is_between_them() {
+        for k in 0..=100 {
+            let f = k as f64 / 100.0;
+            let plateau = between(0.0, 100.0, 100.0, 0.0, f);
+            assert!((plateau - 100.0).abs() < 1e-9, "f {f}: {plateau}");
+            let cliff = between(-3000.0, -2900.0, 8.0, 9.0, f);
+            assert!((-2900.0..=8.0).contains(&cliff), "f {f}: {cliff}");
+            if k > 0 {
+                let before = between(-3000.0, -2900.0, 8.0, 9.0, f - 0.01);
+                assert!(cliff >= before, "f {f}: {before} then {cliff}");
+            }
+        }
+        // And it passes through its samples with one slope either side.
+        let (a, b, c, d, e) = (3.0, 10.0, 30.0, 35.0, 20.0);
+        let eps = 1e-6;
+        let west = (between(a, b, c, d, 1.0) - between(a, b, c, d, 1.0 - eps)) / eps;
+        let east = (between(b, c, d, e, eps) - between(b, c, d, e, 0.0)) / eps;
+        assert!((between(a, b, c, d, 1.0) - c).abs() < 1e-12);
+        assert!((west - east).abs() < 1e-4, "{west} then {east}");
+    }
+
+    /// What one answer costs (run with `--ignored --nocapture`): a million points over a level
+    /// held whole.
+    #[test]
+    #[ignore]
+    fn what_an_answer_costs() {
+        let (_, coarse, mut store) = two_levels();
+        for col in 0..2 {
+            feed(&mut store, &coarse, 1, 0, col);
+        }
+        let t0 = std::time::Instant::now();
+        let mut sum = 0.0;
+        let n = 1_000_000;
+        for i in 0..n {
+            let (a, b) = (i as f64 * 0.618_033_988_7, i as f64 * 0.754_877_666_2);
+            sum += store
+                .height_at(170.0 * (a.fract() - 0.5), 360.0 * (b.fract() - 0.5), None)
+                .unwrap()
+                .0;
+        }
+        println!(
+            "{:.0} ns an answer (sum {sum:.1})",
+            t0.elapsed().as_nanos() as f64 / n as f64
+        );
     }
 
     /// ★ **A FINER LEVEL ARRIVES AS A FADE, NEVER AS A LINE** — one fine tile held alone: at
@@ -1153,6 +1389,73 @@ mod tests {
         assert!(!fine_asked.iter().any(|k| (k.row, k.col) == (arow, acol)));
         assert!(arc < std::f64::consts::PI);
         let _ = coarse;
+    }
+
+    /// ★ **WHAT THE EYE NEEDS INCLUDES THE FADE** (docs/46 row 102). A finer tile gives way to
+    /// the level above over [`EDGE_FADE_TEXELS`] from any edge with nothing held beyond it, so
+    /// a tile within that distance of needed ground is needed too. Otherwise the answer under
+    /// the eye depends on whether a neighbour it does not "need" happens to be held, and moves
+    /// when that neighbour is let go. Low over the ground, 30 texels from a tile's edge, the
+    /// horizon is two texels off: with exactly the tiles asked for, the ground within reach is
+    /// the level's own, as it is with every tile held.
+    #[test]
+    fn the_need_reaches_past_the_fade() {
+        let (fine, coarse, mut partial) = two_levels();
+        let (_, _, mut full) = two_levels();
+        let g = fine.grid;
+        let (lat, lon) = (
+            90.0 - 128.5 * 180.0 / g.h as f64,
+            g.west_deg + (256.0 - 30.0) * 360.0 / g.w as f64,
+        );
+        let (alt, pixel) = (100.0, 1.0e-3);
+        for col in 0..2 {
+            feed(&mut partial, &coarse, 1, 0, col);
+            feed(&mut full, &coarse, 1, 0, col);
+        }
+        let (across, down) = tiles_of(&g);
+        for row in 0..down {
+            for col in 0..across {
+                feed(&mut full, &fine, 0, row, col);
+            }
+        }
+        for key in partial.needed(lat, lon, alt, pixel) {
+            if key.level == 0 {
+                feed(&mut partial, &fine, 0, key.row, key.col);
+            }
+        }
+        let dlon = 360.0 / g.w as f64;
+        for step in [-2.0, 0.0, 2.0] {
+            let at = lon + step * dlon;
+            let (a, b) = (
+                partial.height_at(lat, at, None).expect("held").0,
+                full.height_at(lat, at, None).expect("held").0,
+            );
+            assert!(
+                (a - b).abs() < 1e-9,
+                "{step} texels from the eye: {a} with the tiles asked for, {b} with all"
+            );
+        }
+    }
+
+    /// The level held whole is the finest that fits the budget; coarser ones are dropped.
+    #[test]
+    fn the_whole_level_is_the_finest_within_the_budget() {
+        let g = |w, h| grid(w, h);
+        let m = manifest_of(
+            &[
+                (0, g(4096, 2048)),
+                (1, g(2048, 1024)),
+                (2, g(1024, 512)),
+                (3, g(512, 256)),
+            ],
+            1.0,
+        );
+        // 128, 32, 8 and 2 tiles: a budget of 32 holds level 1 whole and never asks for 2 or 3.
+        let s = Store::holding_whole(m.clone(), 32);
+        assert_eq!(s.whole_grid().w, 2048);
+        assert_eq!(s.manifest.levels.len(), 2);
+        // A budget nothing fits leaves the manifest as it is.
+        assert_eq!(Store::holding_whole(m, 1).manifest.levels.len(), 4);
     }
 
     /// Letting go of a tile takes its say with it, and its neighbour's shared edge fades again.

@@ -499,6 +499,11 @@ pub struct Surface {
     pub landcover_url: Option<String>,
     #[serde(default)]
     pub sea_level_m: f64,
+    /// **No liquid rests on this body** (docs/73 §8.3: a body's liquids are optional). Without
+    /// this a surface has a liquid at `sea_level_m`, which is what every definition written
+    /// before 2026-12-22 means.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry: bool,
     /// **Land-cover class → the MIXTURE of materials that stands there**, each with its fraction.
     ///
     /// A mixture rather than one material, because the classes are definitionally mixtures: MODIS

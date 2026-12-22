@@ -31,5 +31,10 @@
       "t_outer": 250.0
     }
   ],
-  "atmosphere_mass_kg": 0.0
+  "atmosphere_mass_kg": 0.0,
+  "surface": {
+    "$comment": "What the Moon supplies (docs/73 section 8.3): a height pyramid and nothing else. No finer tile set, no cover map (the ground is the outermost layer's material), no liquid.",
+    "heights_url": "/bodies/moon/height",
+    "dry": true
+  }
 }
