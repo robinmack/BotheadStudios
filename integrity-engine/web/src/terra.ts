@@ -3,7 +3,7 @@
 // an orbit camera (drag / wheel-zoom); the continuous fly camera (WASD + zoom + look) lands in Phase 4.
 
 import { report } from "./dev-log"; // FIRST — relay console/errors to the dev terminal before wasm loads
-import init, { Terra, body_surface_urls } from "./wasm/engine.js";
+import init, { Terra, body_heights_url, body_surface_urls } from "./wasm/engine.js";
 import "./scene-nav";
 import { createShareView } from "./share-view";
 import { createSimHud } from "./sim-hud";
@@ -156,6 +156,65 @@ async function main(): Promise<void> {
       }
     }
     (window as unknown as { __tiles?: () => number }).__tiles = () => terra.tile_count();
+
+    // **The body's own height field, streamed by distance** (docs/73 §8.3). The body's definition says
+    // where its pyramid is served; the engine reads the manifest and names the tiles this view needs
+    // (the coarsest level whole, finer levels out to where a texel is a pixel). This only fetches and
+    // decodes. Nothing here knows which body it is. A body that declares no pyramid, or a server
+    // that does not hold one, leaves the scene on what it had before.
+    const heightsUrl = body_heights_url(world.body ?? "earth");
+    const heightInFlight = new Set<string>();
+    const heightFailed = new Set<string>();
+    let heightsReady = false;
+    let heightPump = 0;
+    let pumpHeights: () => void = () => {};
+    if (heightsUrl) {
+      const root = heightsUrl.startsWith("/") ? withBase(heightsUrl) : base + heightsUrl;
+      fetch(`${root}/manifest.json`)
+        .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((m) => {
+          heightsReady = terra.set_heights_manifest(m);
+          report("info", `height field: ${heightsReady ? "manifest read" : "manifest not readable"}`);
+        })
+        .catch((e) => report("info", `height field: none served (${String(e)})`));
+      pumpHeights = () => {
+        if (!heightsReady || performance.now() - heightPump < 60) return;
+        heightPump = performance.now();
+        let wanted: number[][] = [];
+        try {
+          wanted = JSON.parse(terra.heights_wanted());
+        } catch {
+          return;
+        }
+        for (const [level, row, col] of wanted) {
+          if (heightInFlight.size >= 4) break;
+          const key = `${level}/${row}/${col}`;
+          if (heightInFlight.has(key) || heightFailed.has(key)) continue;
+          heightInFlight.add(key);
+          (async () => {
+            try {
+              const r = await fetch(`${root}/${key}.png`);
+              if (!r.ok) throw new Error(`HTTP ${r.status}`);
+              // The bytes are numbers, not colours: no colour conversion, no premultiplication.
+              const bmp = await createImageBitmap(await r.blob(), {
+                colorSpaceConversion: "none",
+                premultiplyAlpha: "none",
+              });
+              const cv = new OffscreenCanvas(bmp.width, bmp.height);
+              const cx = cv.getContext("2d", { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
+              cx.drawImage(bmp, 0, 0);
+              const img = cx.getImageData(0, 0, bmp.width, bmp.height);
+              terra.add_height_tile(level, row, col, new Uint8Array(img.data.buffer.slice(0)));
+            } catch {
+              heightFailed.add(key);
+            } finally {
+              heightInFlight.delete(key);
+            }
+          })();
+        }
+      };
+    }
+    (window as unknown as { __heights?: () => number }).__heights = () => terra.height_tile_count();
 
     const stats = document.getElementById("stats");
     if (stats) stats.hidden = false;
@@ -469,6 +528,7 @@ async function main(): Promise<void> {
         if (climb !== 0) terra.zoom_alt(climb * 0.35); // ~4%/frame altitude change while held
       }
       pumpTiles();
+      pumpHeights();
       try {
         terra.render();
       } catch (err) {

@@ -285,6 +285,490 @@ pub fn tiles_of(grid: &Grid) -> (u32, u32) {
     (grid.w.div_ceil(TILE), grid.h.div_ceil(TILE))
 }
 
+/// One level of a written pyramid, as its manifest states it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelInfo {
+    /// The level's number in the pyramid (0 = the measured grid). It names the tiles' folder.
+    pub level: u32,
+    pub grid: Grid,
+}
+
+/// **What a written pyramid says about itself** (`manifest.json` beside the tiles): the datum,
+/// where column 0 starts, how a texel is written, and the levels that exist, finest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Manifest {
+    pub enc: Encoding,
+    pub levels: Vec<LevelInfo>,
+}
+
+impl Manifest {
+    pub fn parse(json: &str) -> Result<Manifest, String> {
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let num = |v: &serde_json::Value, k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_f64())
+                .ok_or(format!("height manifest: no number `{k}`"))
+        };
+        let radius_m = num(&v, "datum_radius_m")?;
+        let west_deg = num(&v, "west_deg")?;
+        let tile = v.get("tile").ok_or("height manifest: no `tile`")?;
+        if num(tile, "texels")? as u32 != TILE || num(tile, "written")? as u32 != TILE_SPAN {
+            return Err("height manifest: a tile size this build does not read".into());
+        }
+        let step = v
+            .pointer("/texel/height/step_m")
+            .and_then(|x| x.as_f64())
+            .ok_or("height manifest: no height step")?;
+        let (lo, hi) = (
+            v.pointer("/texel/slope_variance/min")
+                .and_then(|x| x.as_f64()),
+            v.pointer("/texel/slope_variance/max")
+                .and_then(|x| x.as_f64()),
+        );
+        if lo != Some(VAR_MIN) || hi != Some(VAR_MAX) {
+            return Err("height manifest: a variance scale this build does not read".into());
+        }
+        let mut levels = Vec::new();
+        for l in v
+            .get("levels")
+            .and_then(|x| x.as_array())
+            .ok_or("height manifest: no `levels`")?
+        {
+            levels.push(LevelInfo {
+                level: num(l, "level")? as u32,
+                grid: Grid {
+                    w: num(l, "width")? as u32,
+                    h: num(l, "height")? as u32,
+                    west_deg,
+                    radius_m,
+                },
+            });
+        }
+        if levels.is_empty() || !(step > 0.0) || !(radius_m > 0.0) {
+            return Err("height manifest: nothing to read".into());
+        }
+        levels.sort_by_key(|l| l.level);
+        Ok(Manifest {
+            enc: Encoding {
+                height_step_m: step,
+            },
+            levels,
+        })
+    }
+}
+
+/// A tile's name: the level's number, then the tile's row and column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileKey {
+    pub level: u32,
+    pub row: u32,
+    pub col: u32,
+}
+
+struct Held {
+    height: Vec<i16>,
+    var: Vec<u8>,
+    /// Whether the tiles north, east, south and west of this one are held.
+    beside: [bool; 4],
+}
+
+/// How far in from an edge with nothing held beyond it a tile's say fades to the level above's,
+/// texels. A quarter of a tile: the finer level arrives over sixty-four of its own texels and
+/// never as a line.
+pub const EDGE_FADE_TEXELS: f64 = 64.0;
+
+/// How many pixels a texel may cover before the level below it is asked for. One: a level is
+/// held wherever its texel is as large as a pixel on screen.
+pub const TEXEL_PIXELS: f64 = 1.0;
+
+/// **The levels of a body's height field that have arrived**, and which to ask for next.
+///
+/// The host fetches; this decides. The coarsest level is asked for whole and first, so that once
+/// it is in there is an answer everywhere on the body. A finer level is asked for as far from
+/// the eye as its texel covers a pixel, and no further: beyond that the coarser level's texel is
+/// already the integral over the pixel's footprint (docs/73 §8 rule 3).
+pub struct Store {
+    pub manifest: Manifest,
+    tiles: std::collections::HashMap<TileKey, Held>,
+    generation: u64,
+    /// Whether the coarsest level is whole, kept as tiles come and go.
+    whole: bool,
+}
+
+/// What the store says of the ground at a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Answer {
+    /// Metres above the datum.
+    pub height_m: f64,
+    /// The slope variance of the ground below the texel that answered.
+    pub slope_var: f64,
+    /// The levels that answered, finest first: each one's texel and how much say it has here.
+    /// The last has a whole say. The relief law reads these as its datums (docs/46 row 97).
+    pub datums: [(f64, f64); 4],
+    pub n_datums: usize,
+}
+
+impl Store {
+    pub fn new(manifest: Manifest) -> Store {
+        Store {
+            manifest,
+            tiles: Default::default(),
+            generation: 0,
+            whole: false,
+        }
+    }
+
+    /// Counts every arrival and departure, so a reader knows when its answers are stale.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    fn info(&self, level: u32) -> Option<&LevelInfo> {
+        self.manifest.levels.iter().find(|l| l.level == level)
+    }
+
+    fn coarsest(&self) -> &LevelInfo {
+        self.manifest.levels.last().expect("a manifest has a level")
+    }
+
+    /// Whether the coarsest level is whole: there is an answer everywhere.
+    pub fn covers_the_body(&self) -> bool {
+        self.whole
+    }
+
+    fn coarsest_is_whole(&self) -> bool {
+        let base = self.coarsest();
+        let (across, down) = tiles_of(&base.grid);
+        (0..down).all(|row| {
+            (0..across).all(|col| {
+                self.tiles.contains_key(&TileKey {
+                    level: base.level,
+                    row,
+                    col,
+                })
+            })
+        })
+    }
+
+    fn beside(&self, key: TileKey) -> [Option<TileKey>; 4] {
+        let Some(info) = self.info(key.level) else {
+            return [None; 4];
+        };
+        let (across, down) = tiles_of(&info.grid);
+        let at = |row: u32, col: u32| TileKey {
+            level: key.level,
+            row,
+            col,
+        };
+        [
+            (key.row > 0).then(|| at(key.row - 1, key.col)),
+            Some(at(key.row, (key.col + 1) % across)),
+            (key.row + 1 < down).then(|| at(key.row + 1, key.col)),
+            Some(at(key.row, (key.col + across - 1) % across)),
+        ]
+    }
+
+    fn mark_beside(&mut self, key: TileKey) {
+        let around = self.beside(key);
+        // A side with no tile beyond it (a pole) is not an edge to fade at.
+        let held = around.map(|k| k.is_none_or(|k| self.tiles.contains_key(&k)));
+        if let Some(t) = self.tiles.get_mut(&key) {
+            t.beside = held;
+        }
+    }
+
+    /// **A tile has arrived**: `TILE_SPAN²` texels of `chans` bytes each, of which the first
+    /// three are read (a browser hands back four). Returns whether it was taken.
+    pub fn insert(&mut self, key: TileKey, bytes: &[u8], chans: usize) -> bool {
+        let n = (TILE_SPAN * TILE_SPAN) as usize;
+        if chans < 3 || bytes.len() != n * chans || self.info(key.level).is_none() {
+            return false;
+        }
+        let mut height = Vec::with_capacity(n);
+        let mut var = Vec::with_capacity(n);
+        for t in bytes.chunks_exact(chans) {
+            height.push(i16::from_be_bytes([t[0], t[1]]));
+            var.push(t[2]);
+        }
+        self.tiles.insert(
+            key,
+            Held {
+                height,
+                var,
+                beside: [false; 4],
+            },
+        );
+        self.mark_beside(key);
+        for k in self.beside(key).into_iter().flatten() {
+            self.mark_beside(k);
+        }
+        self.generation += 1;
+        if !self.whole && key.level == self.coarsest().level {
+            self.whole = self.coarsest_is_whole();
+        }
+        true
+    }
+
+    fn remove(&mut self, key: TileKey) {
+        if self.tiles.remove(&key).is_some() {
+            for k in self.beside(key).into_iter().flatten() {
+                self.mark_beside(k);
+            }
+            self.generation += 1;
+            if key.level == self.coarsest().level {
+                self.whole = false;
+            }
+        }
+    }
+
+    /// Where a point falls in a level: the cell of four texel centres around it — the tile that
+    /// holds all four, the north-west one's row and column in that tile, and the fractions east
+    /// and south.
+    fn cell(grid: &Grid, lat: f64, lon: f64) -> (u32, u32, usize, usize, f64, f64) {
+        let u = ((lon - grid.west_deg) / 360.0).rem_euclid(1.0) * grid.w as f64 - 0.5;
+        let v = ((90.0 - lat) / 180.0 * grid.h as f64 - 0.5).clamp(0.0, grid.h as f64 - 1.0);
+        let x0 = u.floor();
+        let y0 = v.floor().min(grid.h as f64 - 2.0).max(0.0);
+        let (fx, fy) = (u - x0, v - y0);
+        let x0 = (x0 as i64).rem_euclid(grid.w as i64) as u32;
+        let y0 = y0 as u32;
+        // A tile's row 0 is the grid row north of it, so the cell starting at grid row y0 lies
+        // in the tile that holds row y0 + 1.
+        let (col, row) = (x0 / TILE, (y0 + 1) / TILE);
+        (
+            row,
+            col,
+            (y0 + 1 - row * TILE) as usize,
+            (x0 - col * TILE) as usize,
+            fx,
+            fy,
+        )
+    }
+
+    /// One level's answer at a point, if the tile is held: the height, the slope variance below
+    /// the level's texel, and how much say the level has there (1 inside, falling to 0 at an
+    /// edge with nothing held beyond it).
+    fn level_at(&self, info: &LevelInfo, lat: f64, lon: f64) -> Option<(f64, f64, f64)> {
+        let (row, col, r, c, fx, fy) = Self::cell(&info.grid, lat, lon);
+        let t = self.tiles.get(&TileKey {
+            level: info.level,
+            row,
+            col,
+        })?;
+        let span = TILE_SPAN as usize;
+        let i = r * span + c;
+        let mix = |a: f64, b: f64, c_: f64, d: f64| {
+            (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c_ * (1.0 - fx) + d * fx) * fy
+        };
+        let step = self.manifest.enc.height_step_m;
+        let h = mix(
+            t.height[i] as f64,
+            t.height[i + 1] as f64,
+            t.height[i + span] as f64,
+            t.height[i + span + 1] as f64,
+        ) * step;
+        let var = mix(
+            Encoding::var(t.var[i]),
+            Encoding::var(t.var[i + 1]),
+            Encoding::var(t.var[i + span]),
+            Encoding::var(t.var[i + span + 1]),
+        );
+        // Where the point is in the tile's own 256 texels (texel c's centre is at c + ½; row 0
+        // of what is written is the row north of the tile), and how far in from each side.
+        // The half texel against an edge belongs to a cell the tile beyond shares, so the say
+        // starts from the first centre in.
+        let (x, y) = (c as f64 + 0.5 + fx, r as f64 - 0.5 + fy);
+        let side = TILE as f64;
+        let inset = [y, side - x, side - y, x];
+        let mut say = 1.0f64;
+        for (k, d) in inset.into_iter().enumerate() {
+            if !t.beside[k] {
+                let s = ((d - 0.5) / EDGE_FADE_TEXELS).clamp(0.0, 1.0);
+                say = say.min(s * s * (3.0 - 2.0 * s));
+            }
+        }
+        Some((h, var, say))
+    }
+
+    /// **The ground's height at a point, metres above the datum, and the texel it was measured
+    /// at**: the finest level held there, fading to the level above toward an edge with nothing
+    /// held beyond it. `footprint_m` asks for the integral over a footprint instead: no level
+    /// with a texel smaller than it answers. `None` until the coarsest level holds the point.
+    pub fn height_at(&self, lat: f64, lon: f64, footprint_m: Option<f64>) -> Option<(f64, f64)> {
+        self.answer_at(lat, lon, footprint_m)
+            .map(|a| (a.height_m, a.datums[0].0))
+    }
+
+    /// **The slope variance of the ground below a footprint** (rise over run squared, both axes
+    /// summed), from the coarsest held level whose texel is no larger than the footprint: all
+    /// of what it states lies below the footprint. Zero where no such level is held — the
+    /// roughness is then not known, and is not invented here.
+    pub fn slope_variance_below(&self, lat: f64, lon: f64, footprint_m: f64) -> f64 {
+        for info in self.manifest.levels.iter().rev() {
+            if info.grid.texel_m(info.grid.h / 2)[1] > footprint_m {
+                continue;
+            }
+            if let Some((_, var, _)) = self.level_at(info, lat, lon) {
+                return var;
+            }
+        }
+        0.0
+    }
+
+    /// **The ground at a point**: the finest level held there, fading to the level above
+    /// toward an edge with nothing held beyond it. `footprint_m` asks for the integral over a
+    /// footprint instead: no level with a texel smaller than it answers, so what comes back is
+    /// band-limited at the footprint and its `slope_var` is everything below. `None` until the
+    /// coarsest level is whole.
+    pub fn answer_at(&self, lat: f64, lon: f64, footprint_m: Option<f64>) -> Option<Answer> {
+        if !self.whole {
+            return None;
+        }
+        // Finest first; stop at the first level with a whole say.
+        let mut datums = [(0.0, 0.0); 4];
+        let mut over = [(0.0, 0.0); 4];
+        let mut n = 0;
+        let mut floor = None;
+        let last = self.manifest.levels.len() - 1;
+        for (k, info) in self.manifest.levels.iter().enumerate() {
+            let texel = info.grid.texel_m(info.grid.h / 2)[1];
+            // The coarsest level answers any footprint: there is nothing above it.
+            if k != last && footprint_m.is_some_and(|f| texel < f) {
+                continue;
+            }
+            let Some((h, var, say)) = self.level_at(info, lat, lon) else {
+                continue;
+            };
+            if say >= 1.0 || k == last || n == datums.len() - 1 {
+                floor = Some((h, var, texel));
+                break;
+            }
+            if say > 0.0 {
+                datums[n] = (texel, say);
+                over[n] = (h, var);
+                n += 1;
+            }
+        }
+        let (mut h, mut var, texel) = floor?;
+        for k in (0..n).rev() {
+            let say = datums[k].1;
+            h += (over[k].0 - h) * say;
+            var += (over[k].1 - var) * say;
+        }
+        datums[n] = (texel, 1.0);
+        Some(Answer {
+            height_m: h,
+            slope_var: var,
+            datums,
+            n_datums: n + 1,
+        })
+    }
+
+    /// **Which tiles to hold for this eye**, nearest first within each level, coarsest level
+    /// first: all of the coarsest level, then each finer level out to where its texel covers
+    /// [`TEXEL_PIXELS`] pixels. `pixel_rad` is the angle one pixel subtends.
+    pub fn needed(&self, lat: f64, lon: f64, altitude_m: f64, pixel_rad: f64) -> Vec<TileKey> {
+        let mut out = Vec::new();
+        let last = self.manifest.levels.len() - 1;
+        let eye = unit(lat, lon);
+        for (k, info) in self.manifest.levels.iter().enumerate().rev() {
+            let g = &info.grid;
+            let (across, down) = tiles_of(g);
+            let texel = g.texel_m(g.h / 2)[1];
+            let r = g.radius_m;
+            // How far along the ground the level is needed: where a texel seen from the eye is
+            // a pixel across, and never past the horizon.
+            let reach = texel / (pixel_rad * TEXEL_PIXELS).max(1e-12);
+            let arc = if k == last {
+                std::f64::consts::PI
+            } else if reach <= altitude_m {
+                continue;
+            } else {
+                let horizon = (r / (r + altitude_m.max(0.0))).clamp(-1.0, 1.0).acos();
+                ((reach * reach - altitude_m * altitude_m).sqrt() / r).min(horizon)
+            };
+            let mut level: Vec<(f64, TileKey)> = Vec::new();
+            for row in 0..down {
+                let lat_n = 90.0 - (row * TILE) as f64 * 180.0 / g.h as f64;
+                let lat_s = (90.0 - ((row + 1) * TILE) as f64 * 180.0 / g.h as f64).max(-90.0);
+                for col in 0..across {
+                    let lon_w = g.west_deg + (col * TILE) as f64 * 360.0 / g.w as f64;
+                    let lon_e = (g.west_deg + ((col + 1) * TILE) as f64 * 360.0 / g.w as f64)
+                        .min(g.west_deg + 360.0);
+                    // The tile's nearest point to the eye, by clamping the eye into its box.
+                    let near_lat = lat.clamp(lat_s, lat_n);
+                    let mid = 0.5 * (lon_w + lon_e);
+                    let off = (lon - mid + 180.0).rem_euclid(360.0) - 180.0;
+                    let near_lon = mid + off.clamp(-0.5 * (lon_e - lon_w), 0.5 * (lon_e - lon_w));
+                    let d = eye.dot(unit(near_lat, near_lon)).clamp(-1.0, 1.0).acos();
+                    if d <= arc {
+                        level.push((
+                            d,
+                            TileKey {
+                                level: info.level,
+                                row,
+                                col,
+                            },
+                        ));
+                    }
+                }
+            }
+            level.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            out.extend(level.into_iter().map(|(_, k)| k));
+        }
+        out
+    }
+
+    /// The ground a tile's texels speak for, `(south, north, west, east)` degrees, one texel
+    /// wider each way (a reader's interpolation reaches that far).
+    pub fn bounds_deg(&self, key: TileKey) -> Option<(f64, f64, f64, f64)> {
+        let g = &self.info(key.level)?.grid;
+        let (dlat, dlon) = (180.0 / g.h as f64, 360.0 / g.w as f64);
+        let north = 90.0 - (key.row * TILE) as f64 * dlat + dlat;
+        let south = 90.0 - ((key.row + 1) * TILE) as f64 * dlat - dlat;
+        let west = g.west_deg + (key.col * TILE) as f64 * dlon - dlon;
+        let east = g.west_deg + ((key.col + 1) * TILE) as f64 * dlon + dlon;
+        Some((south.max(-90.0), north.min(90.0), west, east))
+    }
+
+    /// The tiles of `needed` not yet held, in its order.
+    pub fn missing(&self, needed: &[TileKey]) -> Vec<TileKey> {
+        needed
+            .iter()
+            .filter(|k| !self.tiles.contains_key(k))
+            .copied()
+            .collect()
+    }
+
+    /// Let go of what `keep` does not name. Returns how many went.
+    pub fn keep_only(&mut self, keep: &[TileKey]) -> usize {
+        let keep: std::collections::HashSet<TileKey> = keep.iter().copied().collect();
+        let gone: Vec<TileKey> = self
+            .tiles
+            .keys()
+            .filter(|k| !keep.contains(k))
+            .copied()
+            .collect();
+        for k in &gone {
+            self.remove(*k);
+        }
+        gone.len()
+    }
+}
+
+fn unit(lat_deg: f64, lon_deg: f64) -> glam::DVec3 {
+    let (la, lo) = (lat_deg.to_radians(), lon_deg.to_radians());
+    glam::DVec3::new(la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +964,218 @@ mod tests {
         assert!((at(40, 7) - fine.height_m[fine.idx(256 + 7, 39)] as f64).abs() <= 0.5);
         // The last column is the column east of the tile: around the seam, grid column 0.
         assert!((at(40, 256) - fine.height_m[fine.idx(0, 39)] as f64).abs() <= 0.5);
+    }
+
+    fn manifest_of(levels: &[(u32, Grid)], step: f64) -> Manifest {
+        Manifest {
+            enc: Encoding {
+                height_step_m: step,
+            },
+            levels: levels
+                .iter()
+                .map(|&(level, grid)| LevelInfo { level, grid })
+                .collect(),
+        }
+    }
+
+    /// A two-level pyramid of `rough` ground and a store with nothing in it yet.
+    fn two_levels() -> (Level, Level, Store) {
+        let fine = rough(grid(1024, 512));
+        let coarse = fine.reduce().unwrap();
+        let store = Store::new(manifest_of(&[(0, fine.grid), (1, coarse.grid)], 0.25));
+        (fine, coarse, store)
+    }
+
+    fn feed(store: &mut Store, level: &Level, n: u32, row: u32, col: u32) {
+        let key = TileKey { level: n, row, col };
+        assert!(store.insert(key, &tile_bytes(level, store.manifest.enc, col, row), 3));
+    }
+
+    /// The tool's own manifest is what the loader reads.
+    #[test]
+    fn the_loader_reads_the_manifest_the_tool_writes() {
+        let json = r#"{"body":"x","datum_radius_m":1737400.0,"west_deg":0.0,
+            "tile":{"texels":256,"written":257},
+            "texel":{"bytes":3,"height":{"step_m":0.5},
+                     "slope_variance":{"byte":2,"zero":0,"min":1e-8,"max":100.0}},
+            "levels":[{"level":6,"width":360,"height":180},{"level":5,"width":720,"height":360}]}"#;
+        let m = Manifest::parse(json).unwrap();
+        assert_eq!(m.enc.height_step_m, 0.5);
+        assert_eq!(m.levels.iter().map(|l| l.level).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(m.levels[1].grid.w, 360);
+        assert_eq!(m.levels[0].grid.radius_m, 1_737_400.0);
+        assert!(Manifest::parse(&json.replace("257", "258")).is_err());
+    }
+
+    /// ★ **THE STORE ANSWERS WHAT THE LEVEL SAYS** — at a texel's centre the written height (to
+    /// the encoding's step), between centres the interpolation of the four around it, across
+    /// tile edges and the grid's seam with no step; and nothing until the coarsest level is in.
+    #[test]
+    fn a_held_level_answers_its_own_heights_between_its_samples() {
+        let (fine, coarse, mut store) = two_levels();
+        assert!(store.height_at(10.0, 20.0, None).is_none());
+        for row in 0..1 {
+            for col in 0..2 {
+                feed(&mut store, &coarse, 1, row, col);
+            }
+        }
+        assert!(store.covers_the_body());
+        let g = coarse.grid;
+        // At texel centres, including the columns either side of the seam and of a tile edge.
+        for &(x, y) in &[(0u32, 3u32), (255, 100), (256, 100), (511, 200), (17, 255)] {
+            let lat = g.lat_deg(y);
+            let lon = g.west_deg + (x as f64 + 0.5) * 360.0 / g.w as f64;
+            let (h, texel) = store.height_at(lat, lon, None).unwrap();
+            let want = coarse.height_m[coarse.idx(x, y)] as f64;
+            assert!((h - want).abs() <= 0.126, "({x},{y}): {h} against {want}");
+            assert!((texel - g.texel_m(g.h / 2)[1]).abs() < 1e-6);
+        }
+        // Halfway between two centres across the tile edge at column 256: their mean.
+        let lat = g.lat_deg(100);
+        let lon = g.west_deg + 256.0 * 360.0 / g.w as f64;
+        let mean = 0.5
+            * (coarse.height_m[coarse.idx(255, 100)] + coarse.height_m[coarse.idx(256, 100)])
+                as f64;
+        assert!((store.height_at(lat, lon, None).unwrap().0 - mean).abs() <= 0.126);
+        // And across the seam (column 511 to column 0).
+        let lon = g.west_deg + 360.0;
+        let mean = 0.5
+            * (coarse.height_m[coarse.idx(511, 100)] + coarse.height_m[coarse.idx(0, 100)]) as f64;
+        assert!((store.height_at(lat, lon, None).unwrap().0 - mean).abs() <= 0.126);
+        let _ = fine;
+    }
+
+    /// ★ **A FINER LEVEL ARRIVES AS A FADE, NEVER AS A LINE** — one fine tile held alone: at
+    /// its middle the fine level answers; at its edge the coarse level answers exactly; across
+    /// the edge the height does not step. With the neighbour held, the shared edge is whole.
+    /// And a footprint as large as the coarse texel is answered by the coarse level even where
+    /// the fine one is held.
+    #[test]
+    fn a_finer_tile_fades_in_from_its_unheld_edges() {
+        let (fine, coarse, mut store) = two_levels();
+        for col in 0..2 {
+            feed(&mut store, &coarse, 1, 0, col);
+        }
+        let manifest = store.manifest.clone();
+        let only_coarse = |lat: f64, lon: f64| {
+            let mut s = Store::new(manifest.clone());
+            for col in 0..2 {
+                feed(&mut s, &coarse, 1, 0, col);
+            }
+            s.height_at(lat, lon, None).unwrap().0
+        };
+        feed(&mut store, &fine, 0, 0, 1);
+        let g = fine.grid;
+        let at = |x: f64, y: f64| {
+            (
+                90.0 - y * 180.0 / g.h as f64,
+                g.west_deg + x * 360.0 / g.w as f64,
+            )
+        };
+        // The middle of tile (0, 1): texel centre (384, 128).
+        let (lat, lon) = at(384.5, 128.5);
+        let (h, texel) = store.height_at(lat, lon, None).unwrap();
+        assert!((h - fine.height_m[fine.idx(384, 128)] as f64).abs() <= 0.126);
+        assert!((texel - g.texel_m(g.h / 2)[1]).abs() < 1e-6);
+        // The same point asked over the coarse texel's footprint: the coarse level's answer.
+        let coarse_texel = coarse.grid.texel_m(coarse.grid.h / 2)[1];
+        let (h, texel) = store.height_at(lat, lon, Some(coarse_texel)).unwrap();
+        assert!((h - only_coarse(lat, lon)).abs() < 1e-9);
+        assert!((texel - coarse_texel).abs() < 1e-6);
+        // Walking west across the tile's west edge (x = 256) in hundredths of a texel: no step
+        // larger than the ground's own change over that distance could make.
+        let mut prev: Option<f64> = None;
+        let mut worst = 0.0f64;
+        for k in -300..300 {
+            let (lat, lon) = at(256.0 + k as f64 * 0.01, 128.5);
+            let h = store.height_at(lat, lon, None).unwrap().0;
+            if let Some(p) = prev {
+                worst = worst.max((h - p).abs());
+            }
+            prev = Some(h);
+            if k < 0 {
+                assert!((h - only_coarse(lat, lon)).abs() < 1e-9, "outside the tile");
+            }
+        }
+        // `rough` changes by at most ~1,200 m a texel; a hundredth of that, with room.
+        assert!(worst < 20.0, "a step of {worst} m across the edge");
+        // Two texel centres in from the edge the fine level has almost no say yet.
+        let (lat, lon) = at(257.5, 128.5);
+        let h = store.height_at(lat, lon, None).unwrap().0;
+        let say = {
+            let s = 1.0 / EDGE_FADE_TEXELS;
+            s * s * (3.0 - 2.0 * s)
+        };
+        let fine_h = fine.height_m[fine.idx(257, 128)] as f64;
+        let coarse_h = only_coarse(lat, lon);
+        assert!((h - (coarse_h + (fine_h - coarse_h) * say)).abs() <= 0.126);
+        // With the western neighbour held too, that edge is whole.
+        feed(&mut store, &fine, 0, 0, 0);
+        let h = store.height_at(lat, lon, None).unwrap().0;
+        assert!((h - fine_h).abs() <= 0.126);
+    }
+
+    /// ★ **A LEVEL IS ASKED FOR WHERE ITS TEXEL IS A PIXEL, AND NO FURTHER** — from high up
+    /// only the coarsest level; lower, the finer level under the eye and not on the far side;
+    /// the coarsest level whole and first, nearest first within a level.
+    #[test]
+    fn the_eye_asks_for_a_level_out_to_where_its_texel_is_a_pixel() {
+        let (fine, coarse, store) = two_levels();
+        let r = fine.grid.radius_m;
+        let texel = fine.grid.texel_m(fine.grid.h / 2)[1];
+        let pixel = 1.0e-3;
+        // Above the height at which the fine texel is a pixel straight down: coarsest only.
+        let high = store.needed(0.0, 0.0, texel / pixel * 1.01, pixel);
+        assert_eq!(high.len(), 2);
+        assert!(high.iter().all(|k| k.level == 1));
+        // At a tenth of it: the fine tiles within reach, nearest first, after the coarsest.
+        let alt = texel / pixel * 0.1;
+        let low = store.needed(10.0, 20.0, alt, pixel);
+        assert!(low[..2].iter().all(|k| k.level == 1));
+        let fine_asked = &low[2..];
+        assert!(!fine_asked.is_empty() && fine_asked.iter().all(|k| k.level == 0));
+        // The tile under the eye first.
+        let (row, col, ..) = Store::cell(&fine.grid, 10.0, 20.0);
+        assert_eq!((fine_asked[0].row, fine_asked[0].col), (row, col));
+        // Nothing asked lies wholly beyond the reach (or the horizon).
+        let reach = ((texel / pixel).powi(2) - alt * alt).sqrt() / r;
+        let horizon = (r / (r + alt)).acos();
+        let arc = reach.min(horizon);
+        let (across, down) = tiles_of(&fine.grid);
+        assert!(fine_asked.len() < (across * down) as usize);
+        // The antipode's tile is not asked for.
+        let (arow, acol, ..) = Store::cell(&fine.grid, -10.0, -160.0);
+        assert!(!fine_asked.iter().any(|k| (k.row, k.col) == (arow, acol)));
+        assert!(arc < std::f64::consts::PI);
+        let _ = coarse;
+    }
+
+    /// Letting go of a tile takes its say with it, and its neighbour's shared edge fades again.
+    #[test]
+    fn letting_go_of_a_tile_restores_the_level_above() {
+        let (fine, coarse, mut store) = two_levels();
+        for col in 0..2 {
+            feed(&mut store, &coarse, 1, 0, col);
+        }
+        let g = fine.grid;
+        let (lat, lon) = (
+            90.0 - 128.5 * 180.0 / g.h as f64,
+            g.west_deg + 384.5 * 360.0 / g.w as f64,
+        );
+        let before = store.height_at(lat, lon, None).unwrap();
+        feed(&mut store, &fine, 0, 0, 1);
+        let generation = store.generation();
+        assert!((store.height_at(lat, lon, None).unwrap().0 - before.0).abs() > 1.0);
+        let keep = store.needed(0.0, 0.0, 1.0e12, 1.0e-3);
+        assert_eq!(store.keep_only(&keep), 1);
+        assert_eq!(store.height_at(lat, lon, None).unwrap(), before);
+        assert!(store.generation() > generation);
+        // The roughness below a footprint comes from a level no coarser than the footprint.
+        let coarse_texel = coarse.grid.texel_m(coarse.grid.h / 2)[1];
+        assert_eq!(
+            store.slope_variance_below(lat, lon, coarse_texel * 0.9),
+            0.0
+        );
+        assert!(store.slope_variance_below(lat, lon, coarse_texel) > 0.0);
     }
 }

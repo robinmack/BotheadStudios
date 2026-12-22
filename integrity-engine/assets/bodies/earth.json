@@ -40,6 +40,7 @@
   ],
   "atmosphere_mass_kg": 5.15e+18,
   "surface": {
+    "heights_url": "/bodies/earth/height",
     "landmask_url": "/bodies/earth/landmask.png",
     "elevation_url": "/bodies/earth/elevation.png",
     "elevation_range_m": [

@@ -129,6 +129,36 @@ const BUILD_REL = (() => {
   }
 })();
 
+// **A body's height pyramid is served by the site, not built into it** (docs/73 §8.3): on the server
+// it sits at `bodies/<body>/height/`, outside the bundle. For the dev and preview servers, name the
+// folder that holds `<body>/height/` in BODY_HEIGHTS_ROOT and this serves it at the same URL; left
+// unset, the requests fall through (a 404) and a scene runs on what it had before.
+function bodyHeights(): Plugin {
+  const held = process.env.BODY_HEIGHTS_ROOT;
+  const serve = (
+    req: { url?: string },
+    res: { statusCode: number; setHeader(k: string, v: string): void; end(b?: Buffer): void },
+    next: () => void,
+  ) => {
+    const m = /^\/bodies\/([a-z0-9-]+)\/height\/((?:\d+\/\d+\/\d+\.png)|manifest\.json)(?:\?.*)?$/.exec(req.url ?? "");
+    if (!held || !m) return next();
+    const file = resolve(held, m[1], "height", m[2]);
+    if (!existsSync(file)) return next();
+    res.statusCode = 200;
+    res.setHeader("content-type", file.endsWith(".png") ? "image/png" : "application/json");
+    res.end(readFileSync(file));
+  };
+  return {
+    name: "body-heights",
+    configureServer(server) {
+      server.middlewares.use(serve);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(serve);
+    },
+  };
+}
+
 // Belt-and-suspenders cache defeat for Safari: the built JS/CSS/wasm are content-hashed (safe to cache
 // forever), but a stale HTML or a stable-URL dev wasm will pin old code. Tell the dev AND preview servers
 // to never store anything, so every refresh re-fetches. (A static host still needs no-cache on *.html;
@@ -148,7 +178,7 @@ export default defineConfig({
     __BUILD_ID__: JSON.stringify(BUILD_ID),
     __BUILD_REL__: JSON.stringify(BUILD_REL),
   },
-  plugins: [logRelay(), shotSink(), ...(lan ? [basicSsl()] : [])],
+  plugins: [logRelay(), shotSink(), bodyHeights(), ...(lan ? [basicSsl()] : [])],
   preview: { headers: NO_STORE },
   server: {
     host: lan ? true : "127.0.0.1",

@@ -441,6 +441,42 @@ impl Pyramid {
         Pyramid { window, levels }
     }
 
+    /// **The pyramid whose finest level is the height field's own sample per texel** — a body's
+    /// far field, where the texel is the data's step. Its gradient is the forward difference to
+    /// the samples east (around the seam) and north of it, the rule [`Build`] applies to a window;
+    /// the northernmost row, with nothing north of it, has no northward gradient. Its roughness is
+    /// what the sample says lies below its own step.
+    pub fn from_samples(
+        window: Window,
+        radius_m: f64,
+        sample: impl Fn(f64, f64) -> Sample,
+    ) -> Pyramid {
+        let (w, h) = (window.w as usize, window.h as usize);
+        let mut l0 = Level::blank(window.w, window.h);
+        let mut north: Vec<f64> = Vec::new();
+        let mut cur = vec![0.0f64; w];
+        for y in 0..h {
+            for (x, height) in cur.iter_mut().enumerate() {
+                let (lat, lon) = window.centre(x as u32, y as u32);
+                let s = sample(lat, lon);
+                let i = l0.idx(x as u32, y as u32);
+                l0.albedo[i] = s.albedo;
+                l0.material[i] = s.material;
+                l0.slope_var[i] = s.slope_var;
+                *height = s.height_m;
+            }
+            let size = window.texel_m(radius_m, y as u32);
+            for x in 0..w {
+                let i = l0.idx(x as u32, y as u32);
+                let east = (cur[(x + 1) % w] - cur[x]) / size[0];
+                let up = north.get(x).map_or(0.0, |n| (n - cur[x]) / size[1]);
+                l0.mean_slope[i] = [east as f32, up as f32];
+            }
+            north.clone_from(&cur);
+        }
+        Self::raise(window, radius_m, l0)
+    }
+
     /// **One level from the level below it: the law of total variance, area-weighted.** Each texel
     /// combines its four children with their ground areas as weights (a northern child is narrower
     /// than a southern one): the mean gradient is the weighted mean of theirs; the variance is the
@@ -598,6 +634,10 @@ pub struct Sample {
     pub height_m: f64,
     pub albedo: [f32; 3],
     pub material: u16,
+    /// The slope variance of the ground BELOW this sample's own step — the shape the height
+    /// field holds there that a level built from these samples cannot carry as a gradient
+    /// (docs/73 §8 rule 3). Rise over run squared, both axes summed; 0 where there is none.
+    pub slope_var: f32,
 }
 
 /// How many texels the builder samples between two looks at its deadline. A row of the finest level
@@ -871,6 +911,7 @@ impl Build {
                     let i = l0.idx(x, y);
                     l0.albedo[i] = s.albedo;
                     l0.material[i] = s.material;
+                    l0.slope_var[i] = s.slope_var;
                     // The texel west of this one now has its east neighbour: finish its gradient.
                     if c > 0 {
                         Self::finish(l0, &self.cur, &self.north, x - 1, y, c - 1, size);
@@ -929,7 +970,6 @@ impl Build {
         let east = (cur[c + 1] - cur[c]) / size[0];
         let up = (north[c] - cur[c]) / size[1];
         l0.mean_slope[i] = [east as f32, up as f32];
-        l0.slope_var[i] = 0.0;
     }
 
     /// Re-coarsen the ancestors of every level-0 texel written since the last time, and record the
@@ -1719,6 +1759,7 @@ mod tests {
                 height_m: h,
                 albedo,
                 material,
+                slope_var: 0.0,
             }
         }
     }

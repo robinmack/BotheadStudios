@@ -154,6 +154,16 @@ pub fn body_surface_urls(id: &str) -> String {
     serde_json::to_string(&urls).unwrap_or_else(|_| "[]".into())
 }
 
+/// Where a body's height pyramid is served from (docs/73 §8.3), or `""` for a body that declares
+/// none. The host streams from it the tiles the scene asks for; it knows nothing of which body.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn body_heights_url(id: &str) -> String {
+    crate::planet::body(id)
+        .surface
+        .and_then(|s| s.heights_url)
+        .unwrap_or_default()
+}
+
 /// **How a scene body maps to a DEFINED body** — the "instance of Luna / Terra" rule, and where the
 /// engine's refusal to override a scene lives. A scene declares WHICH body (its `profile`) and WHERE and
 /// how fast; the body's mass, radius and composition come from `assets/bodies/<id>.json`. These are free
@@ -1094,6 +1104,9 @@ mod app {
         h: usize,
         albedo: Vec<[f32; 3]>,
         material: Vec<u16>,
+        /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics.
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        relief: (f64, f64),
     }
 
     impl GlobeLook {
@@ -6173,6 +6186,23 @@ mod app {
             out
         }
 
+        /// The one surface rule at a point, at the model's floor: `(measured ground m, what the
+        /// eye meets m, is a liquid, slope variance below the measurement)`. Native diagnostics.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn surface_probe(&self, lat: f64, lon: f64) -> (f64, f64, bool, f64) {
+            let s = self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M);
+            (s.elev_m, s.height_m, s.is_water, s.slope_var_below)
+        }
+
+        /// What the far field's finest level carries of the ground's shape: `(RMS of its
+        /// texels' mean slope, RMS slope beneath a texel)`, over every texel. Native diagnostics.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_field_relief(&self) -> (f64, f64) {
+            self.appearance_globe_look
+                .as_ref()
+                .map_or((0.0, 0.0), |g| g.relief)
+        }
+
         /// ★ **THE TWO ANSWERS, INPUT BY INPUT** — native only. `ground_disp_at` (which places the
         /// eye, the flora and the cannon) and the mesh call the SAME `ground_relief_m`; if they
         /// disagree it is because they feed it different arguments. This returns, at the camera's
@@ -7014,6 +7044,10 @@ mod app {
         /// What the eye meets: the water's level, or ground + relief.
         pub height_m: f64,
         pub is_water: bool,
+        /// The slope variance of the ground below what `elev_m` resolves, where the body's
+        /// height field states it (rise over run squared, both axes summed); 0 under a liquid,
+        /// and where a streamed ring measures the ground finer than the field does.
+        pub slope_var_below: f64,
         /// The material at the surface: water, or the class's dominant land constituent.
         pub material: usize,
         /// The land-cover class under the point (whatever rests on it) — the index of its declared
@@ -7161,6 +7195,12 @@ mod app {
     /// The per-frame share of terrace smoothing (docs/46 row 96), ms — bands of held tiles
     /// re-smoothed with a landed neighbour as context, one frame's worth at a time.
     pub const TILE_SMOOTHING_SLICE_MS: f64 = 2.0;
+    /// Frames with no height tile landing before the picture is rebuilt from the height field,
+    /// and the most it waits while a stream keeps delivering (`Terra::advance_heights`). A
+    /// rebuild is the mesh and the window's texels over the changed ground; a burst of tiles
+    /// arrives over a few frames and should cost one.
+    const HEIGHTS_SETTLE_FRAMES: u32 = 6;
+    const HEIGHTS_WAIT_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
 
     /// (fixed topology) is built once. **One resolution for every scene's SEGMENT** — Terra's descent and
@@ -7297,6 +7337,21 @@ mod app {
         /// this holds the metres-per-pixel tiles for the patch the camera is actually over. Empty until a
         /// host feeds it, and the scene renders exactly as before when it is empty.
         tiles: crate::terra::tiles::TileStore,
+        /// **The body's own height field**, as far as its levels have arrived (docs/73 §8.3,
+        /// docs/46 row 101). Where it answers, it is the ground beneath the streamed rings; until
+        /// its coarsest level is whole the shipped raster is.
+        heights: Option<crate::terra::heights::Store>,
+        /// The ground that height tiles changed and the picture has not caught up with,
+        /// `(south, north, west, east)` degrees, with the frames since the last one landed and
+        /// since the first.
+        heights_landed: Option<(f64, f64, f64, f64)>,
+        heights_quiet_frames: u32,
+        heights_waiting_frames: u32,
+        /// Whether the far field was built from the height field's coarsest level yet.
+        heights_in_far_field: bool,
+        /// Where the eye was last frame, for [`heights_wanted`](Self::heights_wanted):
+        /// latitude, longitude, altitude (m) and the angle one pixel subtends.
+        heights_eye: (f64, f64, f64, f64),
         /// The instant the SKY is drawn for, when something has pinned it — see `celestial_epoch_s`.
         /// `None` means the wall clock, which is the shipping behaviour.
         epoch_s: Option<f64>,
@@ -8004,6 +8059,12 @@ mod app {
                 surface_loaded: false,
                 segment_verts: Vec::new(),
                 tiles: Default::default(),
+                heights: None,
+                heights_landed: None,
+                heights_quiet_frames: 0,
+                heights_waiting_frames: 0,
+                heights_in_far_field: false,
+                heights_eye: (0.0, 0.0, f64::INFINITY, 1.0e-3),
                 epoch_s: None,
                 relief_exag: TERRA_RELIEF_EXAG,
                 mats,
@@ -8929,14 +8990,18 @@ mod app {
                 };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
+                // The window samples the ground at its own texel: the height field answers over
+                // that footprint, and what lies beneath it comes back as roughness.
+                let footprint = build.pyramid.window.texel_m(self.planet_radius, 0)[1];
                 build.advance(
                     |la, lo| {
-                        let s = self.surface_at(la, lo, None);
+                        let s = self.surface_over(la, lo, None, Some(footprint));
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m,
                             albedo,
                             material,
+                            slope_var: s.slope_var_below as f32,
                         }
                     },
                     || {
@@ -9063,18 +9128,43 @@ mod app {
             let epoch = self.celestial_epoch_s();
             let p = {
                 let by_row = self.appearance_by_row(epoch);
-                crate::terra::pyramid::Pyramid::from_points(
+                // Sampled at the globe's own texel: the height field answers over that
+                // footprint, the level's slopes are the differences of those heights, and what
+                // lies beneath a texel is its roughness (docs/73 §8 rule 3).
+                let footprint = window.texel_m(self.planet_radius, 0)[1];
+                crate::terra::pyramid::Pyramid::from_samples(
                     window,
                     self.planet_radius,
-                    |lat, lon| by_row(&self.surface_at(lat, lon, None), lat, lon),
+                    |lat, lon| {
+                        let s = self.surface_over(lat, lon, None, Some(footprint));
+                        let (albedo, material) = by_row(&s, lat, lon);
+                        crate::terra::pyramid::Sample {
+                            height_m: s.height_m,
+                            albedo,
+                            material,
+                            slope_var: s.slope_var_below as f32,
+                        }
+                    },
                 )
             };
+            self.heights_in_far_field = self.heights.as_ref().is_some_and(|h| h.covers_the_body());
             let ms = (crate::clock::now_seconds() - t0) * 1000.0;
             self.appearance_globe_look = Some(GlobeLook {
                 w: p.levels[0].w as usize,
                 h: p.levels[0].h as usize,
                 albedo: p.levels[0].albedo.clone(),
                 material: p.levels[0].material.clone(),
+                relief: {
+                    let l = &p.levels[0];
+                    let n = l.mean_slope.len().max(1) as f64;
+                    let mean: f64 = l
+                        .mean_slope
+                        .iter()
+                        .map(|s| (s[0] as f64).powi(2) + (s[1] as f64).powi(2))
+                        .sum();
+                    let below: f64 = l.slope_var.iter().map(|&v| v as f64).sum();
+                    ((mean / n).sqrt(), (below / n).sqrt())
+                },
             });
             self.appearance.globe =
                 PyramidGpu::upload(&self.device, &self.queue, "appearance-globe", &p);
@@ -9333,6 +9423,120 @@ mod app {
         /// before it believes a screenshot.
         pub fn tile_count(&self) -> usize {
             self.tiles.len()
+        }
+
+        /// **How this body's height field is written** (docs/73 §8.3): the `manifest.json` that
+        /// `tools/body-heights` puts beside the tiles. From here on
+        /// [`heights_wanted`](Self::heights_wanted) names tiles. False if it cannot be read.
+        pub fn set_heights_manifest(&mut self, json: &str) -> bool {
+            match crate::terra::heights::Manifest::parse(json) {
+                Ok(m) => {
+                    self.heights = Some(crate::terra::heights::Store::new(m));
+                    self.heights_in_far_field = false;
+                    true
+                }
+                Err(e) => {
+                    log::warn!("{e}");
+                    false
+                }
+            }
+        }
+
+        /// **The height tiles this view needs and does not hold**, `[[level,row,col],…]`, most
+        /// wanted first and at most twelve at a time: the coarsest level whole, then each finer
+        /// level out to where its texel is a pixel across (`terra::heights::Store::needed`).
+        /// Tiles half as far again are kept; the rest are let go. `[]` for a body with no field.
+        pub fn heights_wanted(&mut self) -> String {
+            let (lat, lon, alt_m, pixel_rad) = self.heights_eye;
+            let Some(store) = self.heights.as_mut() else {
+                return "[]".into();
+            };
+            let needed = store.needed(lat, lon, alt_m, pixel_rad);
+            let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
+            if store.keep_only(&keep) > 0 {
+                // What a tile let go of said, the level above says now.
+                self.heights_landed
+                    .get_or_insert((-90.0, 90.0, -180.0, 180.0));
+            }
+            let mut out = String::from("[");
+            for (i, k) in store.missing(&needed).iter().take(12).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("[{},{},{}]", k.level, k.row, k.col));
+            }
+            out.push(']');
+            out
+        }
+
+        /// Hand back a height tile: the decoded PNG's bytes, three or four to a texel.
+        pub fn add_height_tile(&mut self, level: u32, row: u32, col: u32, data: &[u8]) {
+            let Some(store) = self.heights.as_mut() else {
+                return;
+            };
+            let n = (crate::terra::heights::TILE_SPAN * crate::terra::heights::TILE_SPAN) as usize;
+            let key = crate::terra::heights::TileKey { level, row, col };
+            if !store.insert(key, data, data.len() / n) {
+                return;
+            }
+            let Some((s, n_, w, e)) = store.bounds_deg(key) else {
+                return;
+            };
+            // The picture follows once the stream pauses (`advance_heights`), not once a tile.
+            self.heights_landed = Some(match self.heights_landed {
+                Some((s0, n0, w0, e0)) => (s0.min(s), n0.max(n_), w0.min(w), e0.max(e)),
+                None => (s, n_, w, e),
+            });
+            self.heights_quiet_frames = 0;
+        }
+
+        /// How many height tiles are held.
+        pub fn height_tile_count(&self) -> usize {
+            self.heights.as_ref().map_or(0, |h| h.len())
+        }
+
+        /// **The picture catches up with the height field**: once no tile has landed for
+        /// [`HEIGHTS_SETTLE_FRAMES`] frames (or [`HEIGHTS_WAIT_FRAMES`] have passed since the
+        /// first), the mesh is rebuilt and the window's texels over the changed ground are
+        /// queued again; the far field is rebuilt the first time the coarsest level is whole.
+        /// A burst of tiles costs one rebuild, not one each.
+        fn advance_heights(&mut self) {
+            let Some((s, n, w, e)) = self.heights_landed else {
+                return;
+            };
+            self.heights_quiet_frames += 1;
+            self.heights_waiting_frames += 1;
+            if self.heights_quiet_frames < HEIGHTS_SETTLE_FRAMES
+                && self.heights_waiting_frames < HEIGHTS_WAIT_FRAMES
+            {
+                return;
+            }
+            self.heights_landed = None;
+            self.heights_waiting_frames = 0;
+            self.invalidate_segment();
+            if !self.heights_in_far_field
+                && self.heights.as_ref().is_some_and(|h| h.covers_the_body())
+            {
+                self.appearance_globe_key = None;
+            }
+            if let Some(build) = self.appearance_build.as_mut() {
+                let lon = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
+                let whole = e - w >= 360.0;
+                let (w, e) = if whole {
+                    (-180.0, 180.0)
+                } else {
+                    (lon(w), lon(e))
+                };
+                if let Some(r) = build.pyramid.window.rect_covering_deg(s, n, w, e) {
+                    let x0 = r.x.saturating_sub(1);
+                    build.enqueue(crate::terra::pyramid::Rect {
+                        x: x0,
+                        y: r.y,
+                        w: r.w + (r.x - x0),
+                        h: r.h + 1,
+                    });
+                }
+            }
         }
 
         /// **The altitude band the observer may occupy** (m). A world declares this in its camera block
@@ -9889,11 +10093,18 @@ mod app {
                     .deepest_measured_zoom(self.fly.lat, self.fly.lon, z);
                 self.tiles.want_patch(self.fly.lat, self.fly.lon, z, 1);
             }
+            self.heights_eye = (
+                self.fly.lat,
+                self.fly.lon,
+                alt_m,
+                cam_fov_y / self.config.height.max(1) as f64,
+            );
 
             // **THE one surface** (docs/63): a segment whose extent is simply what is visible from here.
             if self.surface_loaded {
                 // The tiles' own housekeeping first: a band of terrace smoothing, if one waits.
                 self.advance_tile_smoothing();
+                self.advance_heights();
                 // Its appearance next (docs/73): the pyramids are keyed on their inputs — the
                 // tiles held, the patch asked for, the season, the probe budget — and rebuilt only
                 // when one of those moved. The mesh that follows carries shape alone.
@@ -10270,6 +10481,7 @@ mod app {
                 lon,
                 mask_sea,
                 sea_level_m,
+                None,
             )
         }
 
@@ -10287,7 +10499,14 @@ mod app {
             lon: f64,
             mask_sea: bool,
             sea_level_m: f64,
+            // The body's own height field's answer here, where it has one (docs/46 row 101): it
+            // is then the ground beneath the rings, and the raster and its mask are not asked.
+            field_m: Option<f64>,
         ) -> (f64, f64) {
+            if let Some(h) = field_m {
+                let (h, _, base) = stack.blend(h, raster_step_m.max(1e-3));
+                return (h, base);
+            }
             let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
             // ★ **The mask's one remaining job** (docs/46 row 93). Where the 1:110 m mask says sea,
             // the raster's texel there is a coastal mean of hills and sea floor (Galway Bay's mouth
@@ -10561,8 +10780,29 @@ mod app {
         /// integral's probes want, since they are spaced at the datum's feature size and the
         /// generated relief lives below it. Same rule, one band limit fewer.
         fn surface_at(&self, lat: f64, lon: f64, finest_m: Option<f64>) -> SurfaceHere {
+            self.surface_over(lat, lon, finest_m, None)
+        }
+
+        /// [`surface_at`](Self::surface_at), with the body's height field asked over a footprint:
+        /// `footprint_m` is the step the caller samples at, and no level of the field with a
+        /// finer texel answers, so the heights that come back are the integral over the
+        /// caller's own step and `slope_var_below` is everything beneath it (docs/73 §8 rule
+        /// 3). `None` is the ground as finely as it is known.
+        fn surface_over(
+            &self,
+            lat: f64,
+            lon: f64,
+            finest_m: Option<f64>,
+            footprint_m: Option<f64>,
+        ) -> SurfaceHere {
             let sampler = self.surface_sampler();
-            let mask_sea = sampler.mask_sea_at(lat, lon);
+            // The body's own height field where it answers; the shipped raster, bounded by its
+            // mask, until it does.
+            let field = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, footprint_m));
+            let mask_sea = field.is_none() && sampler.mask_sea_at(lat, lon);
             // The rings at this point, asked once; the height, the datums and the slope's trust
             // are all read from the one answer.
             let stack = self.tiles.stack_at(lat, lon);
@@ -10576,7 +10816,19 @@ mod app {
                 lon,
                 mask_sea,
                 self.sea_level_m,
+                field.map(|a| a.height_m),
             );
+            // The datums the relief law stacks on: the rings', then the field's levels.
+            let mut datums = [(0.0, 0.0); 8];
+            let mut n_datums = 0;
+            {
+                let (rings, n_rings) = stack.datums();
+                let levels = field.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
+                for d in rings[..n_rings].iter().chain(levels) {
+                    datums[n_datums] = *d;
+                    n_datums += 1;
+                }
+            }
             let level_m = crate::terra::hydro::local_level(lat, lon, self.sea_level_m);
             let water_idx = materials::index_of(&self.mats, "water");
             let class = sampler.class_at(lat, lon);
@@ -10587,7 +10839,6 @@ mod app {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
-                let (datums, n_datums) = stack.datums();
                 let datums = &datums[..n_datums];
                 let (s_coarse, s_fine, s_trust) = self.ground_slopes_from(&stack, lat, lon);
                 slopes = Some((s_coarse, s_fine, s_trust));
@@ -10615,6 +10866,10 @@ mod app {
                 level_m,
                 height_m,
                 is_water,
+                slope_var_below: match field {
+                    Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
+                    _ => 0.0,
+                },
                 material: if is_water { water_idx } else { land_material },
                 class,
                 slopes,
@@ -14420,6 +14675,135 @@ first undrawable member at {:?}",
     #[ignore]
     fn the_far_field_does_not_move_when_the_mesh_does() {
         the_picture_moved_with_the_mesh(30_000.0, true);
+    }
+
+    /// Feed a headless scene the height tiles its view asks for, from a folder written by
+    /// `tools/body-heights`, until it asks for no more. Returns how many it took.
+    fn feed_body_heights(terra: &mut app::Terra, dir: &str) -> usize {
+        let mut fed = 0;
+        loop {
+            terra.render().expect("a frame");
+            let wanted: Vec<[u32; 3]> =
+                serde_json::from_str(&terra.heights_wanted()).expect("a list of tiles");
+            if wanted.is_empty() {
+                break;
+            }
+            for [level, row, col] in wanted {
+                let path = format!("{dir}/{level}/{row}/{col}.png");
+                let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                    .read_info()
+                    .expect("a PNG");
+                let mut buf = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut buf).expect("a decoded tile");
+                buf.truncate(info.buffer_size());
+                terra.add_height_tile(level, row, col, &buf);
+                fed += 1;
+            }
+        }
+        // Past the settle count, so the picture has caught up.
+        for _ in 0..40 {
+            terra.render().expect("a frame");
+        }
+        fed
+    }
+
+    /// ★★ **A BODY'S OWN HEIGHT FIELD IS THE GROUND BENEATH THE RINGS, STREAMED BY DISTANCE**
+    /// (docs/46 row 101, docs/73 §8.3). Earth's pyramid, as `tools/body-heights` wrote it from
+    /// GEBCO 2026, fed the way the host feeds it. What must hold:
+    ///
+    /// - from 20,000 km the view asks for the coarsest level and nothing else, and once that is
+    ///   in the far field's level carries roughness beneath its texels, which the shipped
+    ///   raster cannot state (it is one level);
+    /// - from 200 km it asks for finer levels around the eye and not for the whole body;
+    /// - the liquid's edge is where the ground crosses the liquid's level: at the Irish gun site
+    ///   of the yarr scene the ground is above the sea and 2.5 km down the gun's bearing it is
+    ///   below it, the measured heights being those of the 1.85 km level, to its encoding's step.
+    ///
+    /// Needs a GPU and the tiles: `BODY_HEIGHTS_DIR` (default the server's folder). `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_bodys_height_field_is_the_ground_beneath_the_rings() {
+        let dir = std::env::var("BODY_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/height".into());
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1024, 768)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        let (gun_lat, gun_lon, bearing) = (53.868f64, -9.829f64, 205.0f64);
+        let down = |m: f64| {
+            (
+                gun_lat + m * bearing.to_radians().cos() / 111_320.0,
+                gun_lon + m * bearing.to_radians().sin() / (111_320.0 * gun_lat.to_radians().cos()),
+            )
+        };
+        let pitch = -std::f64::consts::FRAC_PI_2;
+        terra.place_camera(gun_lat, gun_lon, 20_000_000.0, 0.0, pitch);
+        terra.render().expect("a frame");
+        let before = terra.far_field_relief();
+        let raster = terra.surface_probe(gun_lat, gun_lon);
+        let manifest =
+            std::fs::read_to_string(format!("{dir}/manifest.json")).expect("the tiles' manifest");
+        assert!(terra.set_heights_manifest(&manifest));
+        let high = feed_body_heights(&mut terra, &dir);
+        let after = terra.far_field_relief();
+        println!(
+            "from 20,000 km: {high} tiles; far field RMS mean slope {:.4} -> {:.4}, RMS slope \
+             beneath a texel {:.4} -> {:.4}",
+            before.0, after.0, before.1, after.1
+        );
+        assert_eq!(high, 18, "the coarsest level, whole, and nothing else");
+        assert_eq!(before.1, 0.0, "one raster states nothing beneath its texel");
+        assert!(
+            after.1 > 0.01,
+            "the far field carries the roughness beneath its texels"
+        );
+
+        terra.place_camera(gun_lat, gun_lon, 200_000.0, 0.0, pitch);
+        let low = feed_body_heights(&mut terra, &dir);
+        let held = terra.height_tile_count();
+        println!("from 200 km: {low} more tiles, {held} held");
+        assert!(
+            low > 0 && held < 400,
+            "finer levels near the eye, not the body"
+        );
+
+        let gun = terra.surface_probe(gun_lat, gun_lon);
+        let (sla, slo) = down(2_500.0);
+        let splash = terra.surface_probe(sla, slo);
+        println!(
+            "gun site: raster {:.1} m (liquid {}), field {:.1} m (liquid {}); 2.5 km down the \
+             bearing: {:.1} m (liquid {})",
+            raster.0, raster.2, gun.0, gun.2, splash.0, splash.2
+        );
+        // The 1.85 km level's own values there, read from the tiles independently (2026-12-22).
+        assert!((gun.0 - 7.7).abs() < 1.0, "the gun's ground: {}", gun.0);
+        assert!(
+            (splash.0 - -24.1).abs() < 1.0,
+            "the splash's floor: {}",
+            splash.0
+        );
+        assert!(!gun.2, "the gun stands on ground above the sea");
+        assert!(splash.2, "its shot lands where the ground is below the sea");
+        assert_eq!(
+            splash.1, 0.0,
+            "and what the eye meets there is the sea at its level"
+        );
     }
 
     fn the_picture_moved_with_the_mesh(alt_default: f64, whole_frame_to_one_pixel: bool) {
