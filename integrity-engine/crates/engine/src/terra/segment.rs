@@ -137,96 +137,172 @@ pub fn fill_segment(
     r_disp: f64,
     cap_angle: f64,
     res: SegmentRes,
-    mut sample: impl FnMut(DVec3) -> SurfaceSample,
+    sample: impl FnMut(DVec3) -> SurfaceSample,
 ) {
-    out.clear();
-    out.reserve(res.vertex_count());
-    let cap = cap_angle.clamp(0.0, std::f64::consts::PI);
+    let mut fill = SegmentFill::new(center, east, north, origin, r_disp, cap_angle, res);
+    fill.advance(sample, || false);
+    fill.finish(out);
+}
 
-    // Positions first, then normals from the ring/spoke neighbourhood — the same two-pass shape the
-    // tangent cap uses, because a normal needs its neighbours to exist.
-    let mut pos = Vec::with_capacity(res.vertex_count());
-    let mut cols = Vec::with_capacity(res.vertex_count());
-    let mut mats = Vec::with_capacity(res.vertex_count());
-    let mut roughs = Vec::with_capacity(res.vertex_count());
-    let mut dirs = Vec::with_capacity(res.vertex_count());
+/// How many vertices [`SegmentFill::advance`] samples between looks at the clock.
+pub const FILL_CHUNK: usize = 32;
 
-    let mut push = |dir: DVec3,
-                    pos: &mut Vec<Vec3>,
-                    cols: &mut Vec<[f32; 3]>,
-                    mats: &mut Vec<u32>,
-                    roughs: &mut Vec<f32>,
-                    dirs: &mut Vec<DVec3>| {
-        let s = sample(dir);
-        let p = dir * (r_disp + s.offset);
-        let r = p - origin;
-        pos.push(Vec3::new(r.x as f32, r.y as f32, r.z as f32));
-        cols.push(s.albedo);
-        mats.push(s.material);
-        roughs.push(s.rough);
-        dirs.push(dir);
-    };
+/// ★ **A segment being filled, resumable** (docs/46 row 99). Sampling the surface is the whole
+/// cost of a mesh — 18,433 questions of the model, 115–260 ms in a browser — and paid in one frame
+/// it is a freeze. The questions are independent of one another, so they can be asked over several
+/// frames: [`advance`](Self::advance) asks until told to stop, [`finish`](Self::finish) derives the
+/// normals (which need every neighbour) and emits the vertices. [`fill_segment`] is this, never
+/// stopped, so a mesh built in slices is the mesh built at once
+/// (`a_segment_filled_in_slices_is_the_segment_filled_at_once`).
+pub struct SegmentFill {
+    center: DVec3,
+    east: DVec3,
+    north: DVec3,
+    origin: DVec3,
+    r_disp: f64,
+    cap: f64,
+    res: SegmentRes,
+    pos: Vec<Vec3>,
+    cols: Vec<[f32; 3]>,
+    mats: Vec<u32>,
+    roughs: Vec<f32>,
+    dirs: Vec<DVec3>,
+}
 
-    push(
-        center,
-        &mut pos,
-        &mut cols,
-        &mut mats,
-        &mut roughs,
-        &mut dirs,
-    );
-    for ring in 1..=res.rings {
-        let a = ring_angle(ring as f64 / res.rings as f64, cap);
-        let (sa, ca) = a.sin_cos();
-        for s in 0..res.spokes {
-            let phi = s as f64 * std::f64::consts::TAU / res.spokes as f64;
-            let (sp, cp) = phi.sin_cos();
-            // Rodrigues about the centre: rotate `center` by `a` toward the azimuth `phi` in the tangent
-            // frame. Exact at every angle, including past a hemisphere, where a projected plane is not.
-            let dir = (center * ca + (east * cp + north * sp) * sa).normalize();
-            push(dir, &mut pos, &mut cols, &mut mats, &mut roughs, &mut dirs);
+impl SegmentFill {
+    pub fn new(
+        center: DVec3,
+        east: DVec3,
+        north: DVec3,
+        origin: DVec3,
+        r_disp: f64,
+        cap_angle: f64,
+        res: SegmentRes,
+    ) -> Self {
+        let n = res.vertex_count();
+        Self {
+            center,
+            east,
+            north,
+            origin,
+            r_disp,
+            cap: cap_angle.clamp(0.0, std::f64::consts::PI),
+            res,
+            pos: Vec::with_capacity(n),
+            cols: Vec::with_capacity(n),
+            mats: Vec::with_capacity(n),
+            roughs: Vec::with_capacity(n),
+            dirs: Vec::with_capacity(n),
         }
     }
 
-    // Normals from the displaced surface, not from the sphere: the relief is the point. Interior samples
-    // difference their ring/spoke neighbours; the centre and the rim fall back to the radial direction,
-    // which is what an undisplaced sphere would give.
-    let idx = |ring: usize, s: usize| 1 + (ring - 1) * res.spokes + s % res.spokes;
-    for i in 0..pos.len() {
-        let outward = {
-            let o = dirs[i];
-            Vec3::new(o.x as f32, o.y as f32, o.z as f32)
-        };
-        let nrm = if i == 0 || res.rings < 3 {
-            outward
-        } else {
-            let ring = (i - 1) / res.spokes + 1;
-            let s = (i - 1) % res.spokes;
-            if ring == res.rings {
+    /// Vertices sampled so far.
+    pub fn done(&self) -> usize {
+        self.pos.len()
+    }
+
+    /// Is any vertex still to be sampled?
+    pub fn pending(&self) -> bool {
+        self.pos.len() < self.res.vertex_count()
+    }
+
+    /// The direction of vertex `i`: the centre, then ring by ring, spoke by spoke.
+    fn dir(&self, i: usize) -> DVec3 {
+        if i == 0 {
+            return self.center;
+        }
+        let res = self.res;
+        let ring = (i - 1) / res.spokes + 1;
+        let s = (i - 1) % res.spokes;
+        let a = ring_angle(ring as f64 / res.rings as f64, self.cap);
+        let (sa, ca) = a.sin_cos();
+        let phi = s as f64 * std::f64::consts::TAU / res.spokes as f64;
+        let (sp, cp) = phi.sin_cos();
+        // Rodrigues about the centre: rotate `center` by `a` toward the azimuth `phi` in the tangent
+        // frame. Exact at every angle, including past a hemisphere, where a projected plane is not.
+        (self.center * ca + (self.east * cp + self.north * sp) * sa).normalize()
+    }
+
+    /// Sample vertices in order until none is left or `stop()` says so (asked every
+    /// [`FILL_CHUNK`] vertices). Returns how many were sampled.
+    pub fn advance(
+        &mut self,
+        mut sample: impl FnMut(DVec3) -> SurfaceSample,
+        mut stop: impl FnMut() -> bool,
+    ) -> usize {
+        let start = self.pos.len();
+        let n = self.res.vertex_count();
+        while self.pos.len() < n {
+            let i = self.pos.len();
+            if i > start && (i - start) % FILL_CHUNK == 0 && stop() {
+                break;
+            }
+            let dir = self.dir(i);
+            let s = sample(dir);
+            let p = dir * (self.r_disp + s.offset);
+            let r = p - self.origin;
+            self.pos.push(Vec3::new(r.x as f32, r.y as f32, r.z as f32));
+            self.cols.push(s.albedo);
+            self.mats.push(s.material);
+            self.roughs.push(s.rough);
+            self.dirs.push(dir);
+        }
+        self.pos.len() - start
+    }
+
+    /// Emit the vertices. Every vertex must have been sampled.
+    pub fn finish(&self, out: &mut Vec<Vertex>) {
+        assert!(!self.pending(), "a segment finished before it was filled");
+        let (res, pos, cols, mats, roughs, dirs) = (
+            self.res,
+            &self.pos,
+            &self.cols,
+            &self.mats,
+            &self.roughs,
+            &self.dirs,
+        );
+        out.clear();
+        out.reserve(res.vertex_count());
+        // Normals from the displaced surface, not from the sphere: the relief is the point. Interior samples
+        // difference their ring/spoke neighbours; the centre and the rim fall back to the radial direction,
+        // which is what an undisplaced sphere would give.
+        let idx = |ring: usize, s: usize| 1 + (ring - 1) * res.spokes + s % res.spokes;
+        for i in 0..pos.len() {
+            let outward = {
+                let o = dirs[i];
+                Vec3::new(o.x as f32, o.y as f32, o.z as f32)
+            };
+            let nrm = if i == 0 || res.rings < 3 {
                 outward
             } else {
-                // The inward neighbour of the first ring is the CENTRE vertex, which is index 0 and is
-                // not on any ring — `idx` would underflow asking for ring 0.
-                let inner = if ring == 1 { 0 } else { idx(ring - 1, s) };
-                let d_out = pos[idx(ring + 1, s)] - pos[inner];
-                let d_az = pos[idx(ring, s + 1)] - pos[idx(ring, s + res.spokes - 1)];
-                let mut nn = d_az.cross(d_out).normalize_or_zero();
-                if nn == Vec3::ZERO {
-                    nn = outward;
+                let ring = (i - 1) / res.spokes + 1;
+                let s = (i - 1) % res.spokes;
+                if ring == res.rings {
+                    outward
+                } else {
+                    // The inward neighbour of the first ring is the CENTRE vertex, which is index 0 and is
+                    // not on any ring — `idx` would underflow asking for ring 0.
+                    let inner = if ring == 1 { 0 } else { idx(ring - 1, s) };
+                    let d_out = pos[idx(ring + 1, s)] - pos[inner];
+                    let d_az = pos[idx(ring, s + 1)] - pos[idx(ring, s + res.spokes - 1)];
+                    let mut nn = d_az.cross(d_out).normalize_or_zero();
+                    if nn == Vec3::ZERO {
+                        nn = outward;
+                    }
+                    if nn.dot(outward) < 0.0 {
+                        nn = -nn;
+                    }
+                    nn
                 }
-                if nn.dot(outward) < 0.0 {
-                    nn = -nn;
-                }
-                nn
-            }
-        };
-        out.push(Vertex {
-            pos: pos[i].to_array(),
-            nrm: nrm.to_array(),
-            col: cols[i],
-            mat: mats[i],
-            rough: roughs[i],
-        });
+            };
+            out.push(Vertex {
+                pos: pos[i].to_array(),
+                nrm: nrm.to_array(),
+                col: cols[i],
+                mat: mats[i],
+                rough: roughs[i],
+            });
+        }
     }
 }
 
@@ -255,6 +331,51 @@ mod tests {
 
     fn flat(_d: DVec3) -> SurfaceSample {
         SurfaceSample::flat([0.3, 0.4, 0.2], 0.0, 1)
+    }
+
+    /// ★ **A segment filled in slices is the segment filled at once** (docs/46 row 99) — whatever
+    /// the surface, wherever the slices fall: the mesh may arrive later, never different.
+    #[test]
+    fn a_segment_filled_in_slices_is_the_segment_filled_at_once() {
+        let center = DVec3::new(0.3, 0.8, 0.5).normalize();
+        let (east, north) = frame(center);
+        let res = SegmentRes::new(24, 48);
+        let bumpy = |d: DVec3| {
+            SurfaceSample::flat(
+                [d.x as f32, d.y as f32, d.z as f32],
+                1e-4 * (40.0 * d.x).sin() * (31.0 * d.z).cos(),
+                (d.y * 7.0).abs() as u32,
+            )
+        };
+        let origin = center * 1.0;
+        let mut whole = Vec::new();
+        fill_segment(
+            &mut whole, center, east, north, origin, 1.0, 0.7, res, bumpy,
+        );
+        for every in [1usize, 2, 5] {
+            let mut fill = SegmentFill::new(center, east, north, origin, 1.0, 0.7, res);
+            let mut slices = 0;
+            while fill.pending() {
+                let mut asked = 0;
+                let got = fill.advance(bumpy, || {
+                    asked += 1;
+                    asked >= every
+                });
+                assert!(got > 0 && got <= every * FILL_CHUNK, "a slice of {got}");
+                slices += 1;
+            }
+            assert!(slices > 5, "the fill was not sliced: {slices}");
+            let mut sliced = Vec::new();
+            fill.finish(&mut sliced);
+            assert_eq!(sliced.len(), whole.len());
+            assert!(
+                sliced
+                    .iter()
+                    .zip(&whole)
+                    .all(|(a, b)| bytemuck::bytes_of(a) == bytemuck::bytes_of(b)),
+                "a vertex differs when the fill stops every {every} chunk(s)"
+            );
+        }
     }
 
     fn frame(center: DVec3) -> (DVec3, DVec3) {

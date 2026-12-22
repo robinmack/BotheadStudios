@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the mesh is built across frames; what was left was never the mesh (row 99)
+
+**What.** The segment mesh is now sampled a slice a frame in the browser (16 ms, sized from
+Robin's 33.3 ms and the 4–9 ms the rest of a frame costs), the old mesh staying on screen until
+the new one is whole. With that in, the rig still showed ~110 ms frames below 30 km — and a stage
+timer said none of them was the mesh. They are `build_flora`, 100–135 ms, five a second while
+tiles land and once a second below 3 km.
+
+**Why it matters.** Three entries below attribute those frames to the mesh. Part of what the
+profile filed under `surface_at` was the flora scatter asking the same rule. The mesh work was
+real (15.0 → 6.1 s, then sliced); the conclusion "what remains is the mesh" was not measured, it
+was inferred from a function both stages call.
+
+**Verified.** `a_segment_filled_in_slices_is_the_segment_filled_at_once`;
+`a_mesh_built_across_frames_is_the_mesh_built_in_one` (11 frames at 2 ms, old mesh drawn
+meanwhile, identical at the end, and after a change mid-fill). Descent rig: 100–1,000 km and
+30–100 km pass 33.3 ms (p99 25.5, 27.8); nine bands fail, on flora below 30 km and on the first
+patch window (372 ms at 11,400 km) above 1,000 km. Flora is not touched: docs/73 step 3, Robin's.
+★ Trap: time the STAGES of a frame before attributing a frame to a function several stages call.
+
 ## 2026-12-22 — the bound is 30 Hz, and a vertex asks the rings once (row 99)
 
 **What.** Robin set the frame bound: *"30 Hz is enough"* — 33.3 ms, replacing the provisional

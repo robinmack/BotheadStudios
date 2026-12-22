@@ -1019,6 +1019,24 @@ mod app {
         tail_ms: f64,
     }
 
+    /// ★ **The mesh's share of a frame, in the browser** (docs/46 row 99). Derived from Robin's
+    /// bound — "30 Hz is enough", 33.3 ms a frame (2026-12-21) — and what else a frame was
+    /// measured to cost on the descent: 4–9 ms at the median with the appearance slice in it. 16
+    /// leaves the frame near 25 ms. A mesh measured at 115–260 ms whole then arrives over 8–17
+    /// frames. A scheduling budget, not a physical quantity: the mesh it produces is the same mesh.
+    pub const MESH_SLICE_MS: f64 = 16.0;
+
+    /// A segment mesh part-way through being sampled, with what its probes have seen so far.
+    struct SegmentFilling {
+        built: crate::terra::ground_cap::CapTierBuild,
+        fill: crate::terra::segment::SegmentFill,
+        epoch: u64,
+        relief_probe: (f64, f64, f64, f64),
+        relief_probe_in: (usize, f64, f64),
+        relief_absmax: f64,
+        diag: Vec<[f64; 6]>,
+    }
+
     /// **A patch window being opened on the device** (docs/46 row 99): its textures, not yet
     /// bound, and the rects of each level still to be written — the coarsest level first. The
     /// pyramid bound before it stays bound, with its own window, until this one is whole.
@@ -7123,6 +7141,17 @@ mod app {
         /// 0 here and always will be: a depth-fight allowance exists only to separate two meshes drawn
         /// over each other, and there is one.
         segment_built: Option<crate::terra::ground_cap::CapTierBuild>,
+        /// What the vertex buffer on the device holds — the mesh being DRAWN. It is `segment_built`
+        /// except while the surface has changed under it and its successor is still being filled.
+        segment_drawn: Option<crate::terra::ground_cap::CapTierBuild>,
+        /// The mesh being filled, a slice a frame (docs/46 row 99).
+        segment_filling: Option<SegmentFilling>,
+        /// Counts every time the surface changed under the mesh; a fill that started before the
+        /// latest change is drawn when whole and then built again.
+        segment_epoch: u64,
+        /// Milliseconds of surface sampling a frame may spend on the mesh; 0 = the whole mesh in
+        /// the frame that asks for it. See [`MESH_SLICE_MS`].
+        mesh_slice_ms: f64,
         /// Whether a world with real surface rasters has loaded — the signal that used to be carried by
         /// `globe_mesh.is_some()`, back when a globe mesh existed to ask about. Below it, the Phase-2
         /// grain shell stands in for a body with no surface data.
@@ -7433,7 +7462,7 @@ mod app {
                 for band in resmoothed {
                     self.rebuild_appearance_under(band);
                 }
-                self.segment_built = None;
+                self.invalidate_segment();
                 self.render().expect("a frame after the tiles settled");
             }
             if !self.surface_loaded {
@@ -7813,6 +7842,16 @@ mod app {
                 sky_light_for: None,
                 segment_uni,
                 segment_built: None,
+                segment_drawn: None,
+                segment_filling: None,
+                segment_epoch: 0,
+                // The browser spreads a mesh over frames; off the web a frame that asks for a
+                // mesh gets it whole, so a native test reads what it placed.
+                mesh_slice_ms: if cfg!(target_arch = "wasm32") {
+                    MESH_SLICE_MS
+                } else {
+                    0.0
+                },
                 surface_loaded: false,
                 segment_verts: Vec::new(),
                 tiles: Default::default(),
@@ -7960,13 +7999,13 @@ mod app {
             // A new world is a different surface, so the cached segment is about the old one. The cache
             // is keyed on the CAMERA (`tier_is_current`), which cannot see that the planet underneath it
             // changed — so anything that moves the surface has to say so here.
-            self.segment_built = None;
+            self.invalidate_segment();
             // docs/43 Phase 3 — build the smooth displaced globe from the loaded rasters (retires the grain
             // shell for this scene). Built once here; the fly-camera LOD refinement comes in Phase 5.
             // docs/63: no globe mesh is built. The segment IS the surface, at whatever extent the camera
             // asks for, so a second planetary mesh has nothing left to do.
             self.surface_loaded = true;
-            self.segment_built = None;
+            self.invalidate_segment();
 
             let land_frac = self.landmask.as_ref().map(|r| r.land_fraction());
             log::info!("Terra: surface loaded — drawn as ONE sphere segment (docs/63)");
@@ -8265,7 +8304,35 @@ mod app {
         /// count went with the tier ladder, docs/63.)
         pub fn set_octave_budget(&mut self, octave_budget: f64) {
             self.cap_octave_budget = octave_budget.max(0.0);
+            self.invalidate_segment();
+        }
+
+        /// The surface changed under the mesh (a tile landed, a band was smoothed, the world was
+        /// replaced): what is drawn is stale, and a fill in flight is too.
+        fn invalidate_segment(&mut self) {
             self.segment_built = None;
+            self.segment_epoch += 1;
+        }
+
+        /// Milliseconds of surface sampling a frame may spend on the mesh; 0 (the default off the
+        /// web) builds the whole mesh in the frame that asks for it. Native only, like
+        /// [`set_appearance_slice_ms`](Self::set_appearance_slice_ms): the browser's is
+        /// [`MESH_SLICE_MS`].
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_mesh_slice_ms(&mut self, ms: f64) {
+            self.mesh_slice_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        }
+
+        /// The surface changed, as a tile landing says it has — for the gate that changes it mid-fill.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn invalidate_mesh_for_test(&mut self) {
+            self.invalidate_segment();
+        }
+
+        /// Is a mesh part-way through being filled?
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn mesh_pending(&self) -> bool {
+            self.segment_filling.is_some() || self.segment_built.is_none()
         }
 
         /// **How much of a frame the appearance patch may take to build**, ms; `0` is unbounded,
@@ -8281,7 +8348,7 @@ mod app {
         /// triggers the rebuild in which a mesh-locked appearance would show itself.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn rebuild_surface(&mut self) {
-            self.segment_built = None;
+            self.invalidate_segment();
         }
 
         /// The kinds table for a world: its land-cover class mixtures in class order, then open
@@ -9017,7 +9084,7 @@ mod app {
             if self.tiles.len() != before {
                 self.forget_appearance_over(crate::terra::tiles::TileId { z, x, y });
                 if !queued {
-                    self.segment_built = None;
+                    self.invalidate_segment();
                 }
             }
         }
@@ -9040,7 +9107,7 @@ mod app {
             // The mesh follows the smoothed surface: when the queue drains, and every so often
             // while a stream keeps it full, so a descent is not drawn from raw tiles for seconds.
             if left == 0 || self.frames_since_tile_rebuild >= 15 {
-                self.segment_built = None;
+                self.invalidate_segment();
                 self.frames_since_tile_rebuild = 0;
             }
         }
@@ -10852,12 +10919,44 @@ mod app {
                 cap_angle: angle,
                 cell_m: (angle * self.planet_radius / res.rings as f64).max(1e-6),
             };
-            let built = match self.segment_built {
-                Some(b) if crate::terra::ground_cap::tier_is_current(&b, &fresh) => b,
-                _ => fresh,
-            };
-            let rebuild = self.segment_built != Some(built);
-            if rebuild {
+            let current = matches!(
+                self.segment_built,
+                Some(b) if crate::terra::ground_cap::tier_is_current(&b, &fresh)
+            );
+            // ★ **A mesh in flight is finished before another is begun** (docs/46 row 99): a
+            // camera that keeps moving would otherwise restart the fill every frame and never
+            // draw one. So the fill continues toward the pose it was begun for, is drawn when
+            // whole, and only then is the question "is what is drawn current?" asked again.
+            let mut filling = self.segment_filling.take();
+            if filling.is_none() && !current {
+                filling = Some(SegmentFilling {
+                    built: fresh,
+                    fill: crate::terra::segment::SegmentFill::new(
+                        fresh.center,
+                        view.east,
+                        view.north,
+                        fresh.anchor,
+                        r_disp,
+                        fresh.cap_angle,
+                        res,
+                    ),
+                    epoch: self.segment_epoch,
+                    relief_probe: (f64::INFINITY, 0.0, 0.0, 0.0),
+                    relief_probe_in: (usize::MAX, 0.0, 0.0),
+                    relief_absmax: 0.0,
+                    diag: Vec::with_capacity(res.vertex_count()),
+                });
+            }
+            if let Some(mut f) = filling {
+                let built = f.built;
+                // The whole mesh in this frame when there is no budget (off the web), when
+                // nothing is drawn yet, or when what is drawn does not REACH the view — a mesh
+                // an octave too coarse can be looked at for a few frames; a hole cannot.
+                let whole = self.mesh_slice_ms <= 0.0
+                    || !self
+                        .segment_drawn
+                        .is_some_and(|d| crate::terra::ground_cap::tier_covers(&d, &fresh));
+                let until = crate::clock::now_seconds() + self.mesh_slice_ms / 1000.0;
                 let rings_f = res.rings as f64;
                 // **ONE answer to "how high is the ground here, and how fine is the data that says
                 // so"** — the vertex's own displacement asks `surface_at` (one rule for measured
@@ -10874,11 +10973,10 @@ mod app {
                 // because row 53's second opening was two callers feeding one function different
                 // arguments (material: first-listed vs dominant; slope: per segment vs per point),
                 // which a probe comparing the function with itself could not see.
-                let relief_probe = std::cell::Cell::new((f64::INFINITY, 0.0f64, 0.0f64, 0.0f64));
-                let relief_probe_in = std::cell::Cell::new((usize::MAX, 0.0f64, 0.0f64));
-                let relief_absmax = std::cell::Cell::new(0.0f64);
-                let seg_diag =
-                    std::cell::RefCell::new(Vec::<[f64; 6]>::with_capacity(res.vertex_count()));
+                let relief_probe = std::cell::Cell::new(f.relief_probe);
+                let relief_probe_in = std::cell::Cell::new(f.relief_probe_in);
+                let relief_absmax = std::cell::Cell::new(f.relief_absmax);
+                let seg_diag = std::cell::RefCell::new(std::mem::take(&mut f.diag));
                 let sample = |dir: glam::DVec3| -> crate::terra::globe_mesh::SurfaceSample {
                     let (lat, lon) = crate::geo::lat_lon_from_dir(dir);
                     // **The mesh's own cell here** — and on a polar segment that VARIES, finer toward the
@@ -10957,50 +11055,48 @@ mod app {
                         rough: cell_m as f32,
                     }
                 };
-                crate::terra::segment::fill_segment(
-                    &mut verts,
-                    built.center,
-                    view.east,
-                    view.north,
-                    built.anchor,
-                    r_disp,
-                    built.cap_angle,
-                    res,
-                    sample,
-                );
-                // ★ **THE TWO ANSWERS, IN METRES OF REAL GROUND** (docs/46 row 53). The mesh's own
-                // vertex is `measured + generated`; every OTHER caller — the flora that stands on it,
-                // the camera shell that rests on it, the cannon — asks `ground_disp_at`, which is the
-                // same two terms at the model's band limit. `generated − model` is therefore exactly
-                // the band limit the renderer chose, and `worst` bounds the generated term over the
-                // whole patch.
-                let (_, probe_elev, probe_relief, probe_model) = relief_probe.get();
-                // ★ The probe that FOUND row 53 now reports its closure: the mesh's generated term and
-                // the model's are one function, so the number to watch is the DISAGREEMENT, which
-                // should be the band-limit alone.
-                log::info!(
-                    "ground: {:.2} m measured · mesh {:+.3} m · model {:+.3} m · DISAGREEMENT \
-                     {:+.4} m (the band limit alone) · worst generated {:.3} m over the patch",
-                    probe_elev,
-                    probe_relief,
-                    probe_model,
-                    probe_relief - probe_model,
-                    relief_absmax.get(),
-                );
-                // ★ KEEP them, do not only log them. This is the number that decides whether a 2 m eye
-                // is above the DRAWN ground or inside it, and until now the only way to see it was to
-                // have logging wired up in whatever was running.
-                self.seg_relief_probe =
-                    (probe_elev, probe_relief, probe_model, relief_absmax.get());
-                let (probe_mat, probe_slope, probe_base) = relief_probe_in.get();
-                self.seg_relief_inputs = (probe_mat, probe_slope, probe_base);
-                self.seg_diag = seg_diag.into_inner();
-                if let Some(gpu) = self.segment_gpu.as_ref() {
-                    self.queue
-                        .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
+                f.fill
+                    .advance(sample, || !whole && crate::clock::now_seconds() >= until);
+                f.relief_probe = relief_probe.get();
+                f.relief_probe_in = relief_probe_in.get();
+                f.relief_absmax = relief_absmax.get();
+                f.diag = seg_diag.into_inner();
+                if f.fill.pending() {
+                    self.segment_filling = Some(f);
+                } else {
+                    f.fill.finish(&mut verts);
+                    let (_, probe_elev, probe_relief, probe_model) = relief_probe.get();
+                    // ★ The probe that FOUND row 53 now reports its closure: the mesh's generated term and
+                    // the model's are one function, so the number to watch is the DISAGREEMENT, which
+                    // should be the band-limit alone.
+                    log::info!(
+                        "ground: {:.2} m measured · mesh {:+.3} m · model {:+.3} m · DISAGREEMENT \
+                         {:+.4} m (the band limit alone) · worst generated {:.3} m over the patch",
+                        probe_elev,
+                        probe_relief,
+                        probe_model,
+                        probe_relief - probe_model,
+                        relief_absmax.get(),
+                    );
+                    // ★ KEEP them, do not only log them. This is the number that decides whether a 2 m eye
+                    // is above the DRAWN ground or inside it, and until now the only way to see it was to
+                    // have logging wired up in whatever was running.
+                    self.seg_relief_probe =
+                        (probe_elev, probe_relief, probe_model, relief_absmax.get());
+                    let (probe_mat, probe_slope, probe_base) = relief_probe_in.get();
+                    self.seg_relief_inputs = (probe_mat, probe_slope, probe_base);
+                    self.seg_diag = f.diag;
+                    if let Some(gpu) = self.segment_gpu.as_ref() {
+                        self.queue
+                            .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
+                    }
+                    self.segment_drawn = Some(built);
+                    // Begun before the surface last changed: drawn, and owed again.
+                    self.segment_built = (f.epoch == self.segment_epoch).then_some(built);
                 }
-                self.segment_built = Some(built);
             }
+            // What the device holds is what the model matrix must carry.
+            let built = self.segment_drawn.unwrap_or(fresh);
             // **Stand the cannon on the surface.** Placement only — the assembly supplied the shape
             // and `assembly::place_on_surface` supplies the transform. The scene names a coordinate and
             // a bearing; it does not build a basis, which is how it built a MIRRORED one.
@@ -13020,6 +13116,108 @@ first undrawable member at {:?}",
             assert!(n > 0, "no mesh at {alt} m");
             println!("mesh digest @ {alt:>9.0} m: {n} vertices, {h:016x}");
         }
+    }
+
+    /// ★★ **A MESH BUILT ACROSS FRAMES IS THE MESH BUILT IN ONE, AND NO FRAME PAYS FOR IT WHOLE**
+    /// (docs/46 row 99). Two engines over Kamchatka with their tiles landed are moved from 20 km to
+    /// 3 km: one builds the new mesh in the frame that asks, the other with a 2 ms budget. The
+    /// second takes many frames, shows the old mesh meanwhile, and ends bit for bit where the first
+    /// did. And a surface that changes mid-fill (`invalidate`) leaves the mesh owed, not wrong.
+    #[test]
+    #[ignore = "needs a GPU adapter and network (terrarium tiles)"]
+    fn a_mesh_built_across_frames_is_the_mesh_built_in_one() {
+        let (lat, lon) = (54.34, 158.23);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let open = || {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.place_camera(lat, lon, 3_000.0, 0.0, -1.5);
+            land_the_tiles(&mut terra, &cache);
+            // Back up, so the move down asks for a finer mesh over ground already held.
+            terra.place_camera(lat, lon, 20_000.0, 0.0, -1.5);
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            assert!(!terra.mesh_pending());
+            terra
+        };
+        let mut whole = open();
+        let mut sliced = open();
+        let before = sliced.segment_mesh_digest();
+        assert_eq!(whole.segment_mesh_digest(), before, "the twins start apart");
+
+        whole.place_camera(lat, lon, 3_000.0, 0.0, -1.5);
+        whole.render().expect("a frame");
+        assert!(!whole.mesh_pending(), "with no budget the mesh is whole");
+        let want = whole.segment_mesh_digest();
+        assert_ne!(want, before, "the move did not ask for a new mesh");
+
+        sliced.set_mesh_slice_ms(2.0);
+        sliced.place_camera(lat, lon, 3_000.0, 0.0, -1.5);
+        let (mut frames, mut worst_ms) = (0usize, 0.0f64);
+        loop {
+            let t0 = std::time::Instant::now();
+            sliced.render().expect("a frame");
+            worst_ms = worst_ms.max(t0.elapsed().as_secs_f64() * 1e3);
+            frames += 1;
+            if !sliced.mesh_pending() {
+                break;
+            }
+            assert_eq!(
+                sliced.segment_mesh_digest(),
+                before,
+                "frame {frames}: a part-built mesh was drawn"
+            );
+            assert!(frames < 5_000, "the mesh never arrives");
+        }
+        println!(
+            "mesh across frames @ 20 km → 3 km over Kamchatka: {frames} frames at a 2 ms budget, \
+             worst frame {worst_ms:.1} ms"
+        );
+        assert!(frames >= 4, "the mesh was not spread: {frames} frame(s)");
+        assert_eq!(
+            sliced.segment_mesh_digest(),
+            want,
+            "the sliced mesh is not the whole one"
+        );
+
+        // The surface changes while a fill is in flight: what arrives is drawn, and built again.
+        sliced.place_camera(lat, lon, 400.0, 0.0, -1.5);
+        sliced.render().expect("a frame");
+        assert!(sliced.mesh_pending());
+        sliced.invalidate_mesh_for_test();
+        let mut frames = 0usize;
+        while sliced.mesh_pending() {
+            sliced.render().expect("a frame");
+            frames += 1;
+            assert!(frames < 10_000, "the mesh never settles after a change");
+        }
+        whole.place_camera(lat, lon, 400.0, 0.0, -1.5);
+        whole.render().expect("a frame");
+        assert_eq!(
+            sliced.segment_mesh_digest(),
+            whole.segment_mesh_digest(),
+            "after a change mid-fill the mesh settles on the whole one"
+        );
     }
 
     /// Land every tile the view asks for, the way a browser that has finished loading has: render,

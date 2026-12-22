@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The surface mesh is built across frames** (`docs/46` row 99): the terrain no longer freezes
+  the picture when it refines; the coarser mesh stays on screen for a fraction of a second while
+  the finer one is sampled. Between 30 and 1,000 km the zoom now holds 30 Hz. Below 30 km the
+  plant build still costs ~0.1 s a time.
 - **A surface query asks the elevation tiles once per point** (`docs/46` row 99), unchanged bit
   for bit; mesh rebuild frames fall a further 10–25%. The zoom rig's frame bound is now 33.3 ms
   (30 Hz).
