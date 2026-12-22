@@ -3,6 +3,37 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — the plants arrive across frames; and what Robin saw in the clip (row 99)
+
+**Decisions, made by the Claude on Robin's Mac under her delegation** (*"I'm empowering you to make
+these decisions on my behalf"*; she reads them here and can overrule): deploy `747ecb3` (done,
+gallery 109 → 109); spread the plant build and the first window's fill over frames, final picture
+identical; measure the per-build upload check before touching it; plants as GPU instances not now.
+
+**Robin's context, recorded** (docs/73 §7, docs/72 §3): Integrity is a multi-year proof of concept;
+30 Hz is the target on this workstation's 5060, not a ceiling; a native build is expected later;
+so every missed frame is attributed — our design, or the browser's overhead — and the design is
+not bent for the second.
+
+**What.** The plant build is three resumable stages now (`flora::Scatter`, `FloraFilling`). It
+stalled badly in the browser first: the upload stage, writing a megabyte a frame, produced slices
+of 774–982 ms in Chrome. One whole buffer per frame does not. The upload check costs 8 ms of 93
+and was left alone.
+
+**Verified.** `plants_built_across_frames_are_the_plants_built_in_one`: ten poses, 104–124 frames
+a build, identical frames; fails with a plant skipped on resume. The whole build's frames equal
+the original code's at six poses. Descent rig: builds finish in 4.4 frames (max 8); worst frame
+below 30 km 174 → 46 ms; no render over 50 ms anywhere below the first window. Five bands still
+over 33.3 ms by 2–10 ms: the 25 ms vertex-buffer write. Natively the build is 57–66 ms against 93
+in the browser: two thirds ours, one third the browser's.
+
+**Robin, having watched the clip:** *"when we get very close things look better, but if you pause
+every five seconds on the way in you'll see very odd radial blocks with no detail and colors that
+do not blend at all, making for a very unrealistic feel"*. That is the priority from here: land
+cover reconstructed between its samples instead of drawn as squares; detail levels that agree and
+fade; a plant disc without a rim. Acceptance is hers: a still every five seconds, as one contact
+sheet beside the clip. The first window's spreading waits behind it.
+
 ## 2026-12-22 — flora and the first window: what exactness buys, and where it stops (row 99)
 
 **What.** Robin (relayed): *"Yes, try them"* — the two flora fixes I had proposed, on condition

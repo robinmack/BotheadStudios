@@ -56,22 +56,25 @@ pub struct Uploaded {
 impl Uploaded {
     /// Describe a slice of bytes at the moment they are handed to the device.
     pub fn of(bytes: &[u8]) -> Uploaded {
-        let mut checksum = 0u64;
-        let mut nonzero = 0usize;
-        for (i, b) in bytes.iter().enumerate() {
+        let mut u = Uploaded::default();
+        u.add(bytes);
+        u
+    }
+
+    /// The next `chunk` of the bytes being summed: `of(a ++ b)` is `of(a)` then `add(b)`, so an
+    /// upload made in pieces is checked as the one upload it is.
+    pub fn add(&mut self, chunk: &[u8]) {
+        let at = self.bytes;
+        for (k, b) in chunk.iter().enumerate() {
             if *b != 0 {
-                nonzero += 1;
-                // Position-sensitive, so a permutation is not mistaken for a match.
-                checksum = checksum
+                self.nonzero += 1;
+                self.checksum = self
+                    .checksum
                     .wrapping_mul(0x0100_0000_01B3)
-                    .wrapping_add(*b as u64 ^ (i as u64));
+                    .wrapping_add(*b as u64 ^ ((at + k) as u64));
             }
         }
-        Uploaded {
-            bytes: bytes.len(),
-            checksum,
-            nonzero,
-        }
+        self.bytes += chunk.len();
     }
 
     /// Does the device hold what we said we sent?

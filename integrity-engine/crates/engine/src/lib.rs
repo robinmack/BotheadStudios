@@ -1026,6 +1026,53 @@ mod app {
     /// frames. A scheduling budget, not a physical quantity: the mesh it produces is the same mesh.
     pub const MESH_SLICE_MS: f64 = 16.0;
 
+    /// **How much of a frame the plants may take to build**, ms (docs/46 row 99). Resolving the
+    /// plants near the eye is ~90 ms in a browser — finding them, placing 400,000 vertices, and
+    /// handing 25 MB to the device — and it was done whole, in whichever frame the eye had moved
+    /// enough to ask. It is now done in pieces of this size while the plants already drawn stay
+    /// drawn, and swapped in when complete. A scheduling budget, not a physical quantity: the mesh
+    /// built for a pose is the same bytes however many frames it took. It is the whole of
+    /// [`MESH_SLICE_MS`] when the ground mesh wants none, and half of it when both are building —
+    /// the mesh then gets what the plants left (`flora_spent_ms`).
+    pub const FLORA_SLICE_MS: f64 = MESH_SLICE_MS;
+
+    /// The plants for one pose, part-way through being built.
+    struct FloraFilling {
+        /// The pose and season the build is FOR — fixed when it began.
+        fresh: crate::terra::flora::Built,
+        radius_m: f64,
+        /// What the ground was when it began (`flora_ground_stamp`): a build that would otherwise
+        /// mix two grounds is thrown away and begun again.
+        stamp: (u64, u64),
+        frames: usize,
+        /// Milliseconds of building so far, over all its frames.
+        spent_ms: f64,
+        stage: FloraStage,
+    }
+
+    enum FloraStage {
+        /// Finding which plants stand here.
+        Scatter(crate::terra::flora::Scatter),
+        /// Placing each plant's vertices on the ground; `next` is the first not yet placed.
+        Instance {
+            sited: Vec<crate::terra::flora::Sited>,
+            meshes: Vec<crate::mesher::Mesh>,
+            anchor_m: glam::DVec3,
+            next: usize,
+            combined: crate::mesher::Mesh,
+        },
+        /// Handing the mesh to the device, into buffers nothing is drawing from.
+        Upload {
+            sited: Vec<crate::terra::flora::Sited>,
+            anchor_m: glam::DVec3,
+            combined: crate::mesher::Mesh,
+            gpu: GpuMesh,
+            index_done: usize,
+            vertex_done: usize,
+            indices: crate::renderer::Uploaded,
+        },
+    }
+
     /// A segment mesh part-way through being sampled, with what its probes have seen so far.
     struct SegmentFilling {
         built: crate::terra::ground_cap::CapTierBuild,
@@ -7115,6 +7162,19 @@ mod app {
         /// camera has actually moved, the same rule the segment uses: re-derive when re-deriving would
         /// change something.
         flora_gpu: Option<GpuMesh>,
+        /// The buffers the NEXT plant mesh is written into while this one is drawn; the two swap.
+        flora_spare: Option<GpuMesh>,
+        /// The plants being built, when a build is under way. See [`FLORA_SLICE_MS`].
+        flora_filling: Option<FloraFilling>,
+        /// The mesh drawn is a cache of an answer that has changed (a plant was damaged, the
+        /// season was pinned): build again even though the eye has not moved.
+        flora_stale: bool,
+        flora_slice_ms: f64,
+        flora_built_frames: usize,
+        /// Milliseconds the plant mesh now drawn took to build, over all its frames.
+        flora_built_ms: f64,
+        /// What the plants took of this frame, ms — the ground mesh's slice is shortened by it.
+        flora_spent_ms: f64,
         flora_uni: Option<UniformSlot>,
         flora_kinds: Vec<crate::terra::flora::Kind>,
         /// What the current flora mesh was built FROM — the cache key that decides when it is stale.
@@ -7838,6 +7898,17 @@ mod app {
                 flora_uni,
                 cannon_at: None,
                 flora_gpu: None,
+                flora_spare: None,
+                flora_filling: None,
+                flora_stale: false,
+                flora_slice_ms: if cfg!(target_arch = "wasm32") {
+                    FLORA_SLICE_MS
+                } else {
+                    0.0
+                },
+                flora_built_frames: 0,
+                flora_built_ms: 0.0,
+                flora_spent_ms: 0.0,
                 flora_at: None,
                 flora_anchor: glam::DVec3::ZERO,
                 flora_far_m: 0.0,
@@ -10627,7 +10698,8 @@ mod app {
                 self.flora_damage.remembered()
             );
             // The mesh is a cache of an answer that just changed.
-            self.flora_at = None;
+            self.flora_stale = true;
+            self.flora_filling = None;
         }
 
         /// **Resolve the plants standing near the eye into geometry** — the near half of Law IV.
@@ -10670,6 +10742,7 @@ mod app {
                 || self.flora_kinds.is_empty()
             {
                 self.flora_at = None;
+                self.flora_filling = None;
                 return;
             }
             // ★ Rebuild when any INPUT to the answer has moved — where we stand, how high the ground
@@ -10691,200 +10764,360 @@ mod app {
                 turned,
                 n: 0,
             };
+            self.flora_spent_ms = 0.0;
+            // A build under way is FOR the pose it began at, and reads the ground many times: if
+            // the ground has changed since, what it has so far belongs to no one ground.
+            let stamp = self.flora_ground_stamp();
             if self
-                .flora_at
-                .is_some_and(|built| built.still_current(&fresh))
+                .flora_filling
+                .as_ref()
+                .is_some_and(|f| f.stamp != stamp)
             {
-                return;
+                self.flora_filling = None;
             }
-            // A CAP, not the reach: each kind derives its own from its density and the budget
-            // (docs/46 row 49). The cap is now the distance at which the TALLEST kind falls below one
-            // pixel — the renderer's answer to "past here, nothing I could draw would change the
-            // frame" — rather than the 600 m that stood here, which was a number I picked.
-            let radius_m = fidelity.resolve_out_to(tallest);
-            let mats = &self.mats;
-            let biome_mix = &self.biome_mix;
-            let landcover = self.landcover.as_ref();
-            let sited = crate::terra::flora::scatter(
-                lat,
-                lon,
-                radius_m,
-                &self.flora_kinds,
-                mats,
-                |la, lo| {
-                    // ★ Nothing grows under the water (docs/46 row 93): where the water's level is
-                    // above the ground the surface is the sea, whatever the land-cover class says
-                    // — the Ireland gun site's class is a wetland, and its tile measures 20 m of
-                    // sea over it.
-                    if self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water {
-                        return Vec::new();
+            let mut filling = match self.flora_filling.take() {
+                Some(f) => f,
+                None => {
+                    if !self.flora_stale
+                        && self
+                            .flora_at
+                            .is_some_and(|built| built.still_current(&fresh))
+                    {
+                        return;
                     }
-                    let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
-                    biome_mix.get(class).cloned().unwrap_or_default()
-                },
-                // The eye's own height is what turns a distance into an ANGLE, and the budget is
-                // spent on angle (docs/46 row 48) — so a 15 m oak at 60 m outbids the 1,201st grass
-                // tuft underfoot instead of being starved out by it.
-                alt.max(0.05),
-                fidelity.instance_budget,
-            );
-            if sited.is_empty() {
-                self.flora_at = Some(fresh);
-                self.flora_far_m = 0.0;
-                self.flora_cap_m = radius_m;
-                return;
-            }
-            // One mesh for the lot: each plant's own assembly mesh, moved to where it stands. The
-            // vertices are CAMERA-RELATIVE like every other draw in this scene.
-            let ds = display_scale();
-            let r_disp = self.planet_radius * ds;
-            // ★ Vertices are built about a LOCAL ANCHOR — the surface point under the camera — not
-            // about the eye, and not in absolute space. Absolute f32 at Earth's radius has ~0.6 m ULP,
-            // which is larger than the plants; and building about the EYE bakes in whichever eye
-            // happened to be current, so the patch sits wherever the camera was when it was last
-            // rebuilt. The anchor is stored and the per-frame model matrix is `translate(anchor - eye)`,
-            // exactly as the segment does it.
-            let anchor_ground = self.ground_disp_at(lat, lon);
-            let anchor_m =
-                crate::geo::dir_from_lat_lon(lat, lon) * (self.planet_radius + anchor_ground / ds);
-            let eye = anchor_m * ds;
-            let mut combined = crate::mesher::Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-            };
-            // `turned` — how far through its autumn this latitude is — was asked above, where it is
-            // also part of the cache key. `solar::senescence_fraction` derives it from the local day
-            // length against its own annual extremes, so the tropics barely turn and the far north
-            // turns early and hard, both for free.
-            let meshes: Vec<crate::mesher::Mesh> = self
-                .flora_kinds
-                .iter()
-                .map(|k| {
-                    let txt = match k.assembly_id.as_str() {
-                        "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
-                        "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
-                        _ => crate::assembly::compiled::GRASS_TUFT,
-                    };
-                    // ★★★ THE PLANTS NOW KNOW WHAT MONTH IT IS (docs/46 row 58). The ground has
-                    // answered for the season since the phenology work; this drew every plant in its
-                    // summer colours on every date, because `mesh` had no clock in its signature.
-                    // `solar::senescence_fraction` and `Material::albedo_when_turned` both existed,
-                    // both tested, and reached nothing — only the wire between them was missing.
-                    crate::assembly::compiled::parse(txt).mesh_in_season(mats, 6, turned)
-                })
-                .collect();
-            for s in &sited {
-                // ★★ **WHAT AN IMPACT BROKE IS NOT DRAWN** (docs/70, docs/46 row 57). The renderer asks
-                // the model what it remembers about this plant and shows that — physics driving the
-                // render, never the reverse. A clump nothing has touched is not remembered at all and
-                // costs this lookup and nothing else.
-                let damage = self.flora_damage.about(s.id);
-                if matches!(damage, Some(None)) {
-                    continue; // remembered as GONE
+                    self.flora_stale = false;
+                    let radius_m = fidelity.resolve_out_to(tallest);
+                    FloraFilling {
+                        fresh,
+                        radius_m,
+                        stamp,
+                        frames: 0,
+                        spent_ms: 0.0,
+                        stage: FloraStage::Scatter(crate::terra::flora::Scatter::new(
+                            lat,
+                            lon,
+                            radius_m,
+                            alt.max(0.05),
+                            fidelity.instance_budget,
+                        )),
+                    }
                 }
-                let integrity = damage.flatten().map(|i| &i.damage.part_integrity);
-                // A damaged plant gets its own mesh — only the ones something happened to pay for it.
-                let damaged;
-                let m = match integrity {
-                    None => &meshes[s.kind],
-                    Some(v) => {
-                        let txt = match self.flora_kinds[s.kind].assembly_id.as_str() {
-                            "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
-                            "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
-                            _ => crate::assembly::compiled::GRASS_TUFT,
-                        };
-                        damaged = crate::assembly::compiled::parse(txt).mesh_seasoned(
-                            mats,
-                            6,
-                            Some(v),
-                            turned,
-                        );
-                        &damaged
-                    }
+            };
+            filling.frames += 1;
+            let t0 = crate::clock::now_seconds();
+            let until = if self.flora_slice_ms > 0.0 {
+                // Half the frame's building when the ground mesh is building too.
+                let mesh_busy = self.segment_filling.is_some() || self.segment_built.is_none();
+                let ms = if mesh_busy {
+                    self.flora_slice_ms * 0.5
+                } else {
+                    self.flora_slice_ms
                 };
-                let ground = r_disp + self.ground_disp_at(s.lat_deg, s.lon_deg);
-                let model = crate::assembly::place_on_surface(
-                    s.lat_deg,
-                    s.lon_deg,
-                    s.yaw.to_degrees(),
-                    ground,
-                    ds * s.scale,
-                    eye,
-                )
-                .as_mat4();
-                let base = combined.vertices.len() as u32;
-                for v in &m.vertices {
-                    let p = model.transform_point3(glam::Vec3::from(v.pos));
-                    let n = model
-                        .transform_vector3(glam::Vec3::from(v.nrm))
-                        .normalize_or_zero();
-                    let mut nv = *v;
-                    nv.pos = p.into();
-                    nv.nrm = n.into();
-                    combined.vertices.push(nv);
-                }
-                combined.indices.extend(m.indices.iter().map(|i| i + base));
-            }
-            let bytes: &[u8] = bytemuck::cast_slice(&combined.vertices);
-            let index_bytes: &[u8] = bytemuck::cast_slice(&combined.indices);
-            // ★ The buffers the last build made, when this mesh fits in them (docs/46 row 99):
-            // the plants are rebuilt whenever the eye's height changes by a fifth or the ground
-            // under it is revised, and each build was two new device buffers of ~14 and ~7 MB.
-            // What lies past `index_count` in a reused buffer is the last mesh's and is not drawn.
-            let mut gpu = match self.flora_gpu.take() {
-                Some(g)
-                    if g.vertex_buf.size() >= bytes.len() as u64
-                        && g.index_buf.size() >= index_bytes.len() as u64 =>
-                {
-                    g
-                }
-                _ => crate::render::make_reusable_mesh(
-                    &self.device,
-                    "terra-flora",
-                    bytes.len() as u64,
-                    index_bytes.len() as u64,
-                ),
+                t0 + ms / 1000.0
+            } else {
+                f64::INFINITY
             };
-            gpu.index_count = combined.indices.len() as u32;
-            self.queue.write_buffer(&gpu.index_buf, 0, index_bytes);
-            self.flora_indices = crate::renderer::Uploaded::of(index_bytes);
-            self.flora_readback = None;
-            self.flora_readback_begun = false;
-            self.flora_verified = false;
-            self.queue.write_buffer(&gpu.vertex_buf, 0, bytes);
-            // ★ NEAREST is the number that decides whether any of this can be SEEN. A count and a
-            // radius both looked healthy while every plant the budget bought stood kilometres away.
-            let nearest = sited.iter().map(|s| s.dist_m).fold(f64::INFINITY, f64::min);
-            let farthest = sited.iter().map(|s| s.dist_m).fold(0.0f64, f64::max);
-            log::info!(
-                "flora: {} plants resolved within {:.0} m at {:.0} m altitude ({} tris), nearest {:.1} m",
-                sited.len(),
-                radius_m,
-                alt,
-                combined.indices.len() / 3,
-                nearest
-            );
-            self.flora_gpu = Some(gpu);
-            self.flora_anchor = anchor_m * ds;
-            self.flora_far_m = farthest;
-            self.flora_cap_m = radius_m;
-            self.flora_at = Some(crate::terra::flora::Built {
-                n: sited.len(),
-                ..fresh
-            });
+            self.flora_filling = self.advance_flora(filling, until);
+            self.flora_spent_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            match self.flora_filling.as_mut() {
+                Some(f) => f.spent_ms += self.flora_spent_ms,
+                None => self.flora_built_ms += self.flora_spent_ms,
+            }
         }
 
-        /// ★★ **Draw the plants, or don't** — native only, and it exists to be a NEGATIVE CONTROL.
-        ///
-        /// A single frame cannot tell you whether the plants reached the picture, because nothing in
-        /// it knows what the ground alone looks like. MEASURED the hard way 2026-08-09: a test that
-        /// compared the near field against the mid field of the SAME frame passed with the flora draw
-        /// suppressed — the control band contained the thing it was controlling for, since grass
-        /// reaches the horizon too. Two frames, one switch, and the question becomes exact: *did
-        /// drawing the plants change the picture?*
-        ///
-        /// Native only, so it cannot become a scene verb (docs/65) or a shipped way to turn the world
-        /// off.
+        /// What the ground the plants stand on is made from, as a number that changes when it
+        /// does: the tiles held, and how far relief is exaggerated.
+        fn flora_ground_stamp(&self) -> (u64, u64) {
+            (self.tiles.generation(), self.relief_exag.to_bits())
+        }
+
+        /// Carry a plant build on until `until` (seconds on `clock`), stage by stage; `None` when
+        /// it is finished and drawn, else the build to carry on with next frame. Every stage reads
+        /// only what was fixed when the build began or what `flora_ground_stamp` covers, so the
+        /// mesh is the one a build with no deadline makes — which is what `until = ∞` is.
+        fn advance_flora(&mut self, mut f: FloraFilling, until: f64) -> Option<FloraFilling> {
+            let more = || crate::clock::now_seconds() < until;
+            let fresh = f.fresh;
+            let (lat, lon, turned, radius_m) = (fresh.lat, fresh.lon, fresh.turned, f.radius_m);
+            let ds = display_scale();
+            let r_disp = self.planet_radius * ds;
+            loop {
+                f.stage = match f.stage {
+                    FloraStage::Scatter(mut walk) => {
+                        let mats = &self.mats;
+                        let biome_mix = &self.biome_mix;
+                        let landcover = self.landcover.as_ref();
+                        let done = walk.advance(
+                            &self.flora_kinds,
+                            mats,
+                            |la, lo| {
+                                // Nothing grows in open water, whatever the biome raster says.
+                                if self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water {
+                                    return Vec::new();
+                                }
+                                let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
+                                biome_mix.get(class).cloned().unwrap_or_default()
+                            },
+                            more,
+                        );
+                        if !done {
+                            f.stage = FloraStage::Scatter(walk);
+                            return Some(f);
+                        }
+                        let sited = walk.finish();
+                        if sited.is_empty() {
+                            self.flora_at = Some(fresh);
+                            self.flora_far_m = 0.0;
+                            self.flora_cap_m = radius_m;
+                            return None;
+                        }
+                        let anchor_ground = self.ground_disp_at(lat, lon);
+                        let anchor_m = crate::geo::dir_from_lat_lon(lat, lon)
+                            * (self.planet_radius + anchor_ground / ds);
+                        let meshes: Vec<crate::mesher::Mesh> = self
+                            .flora_kinds
+                            .iter()
+                            .map(|k| {
+                                let txt = match k.assembly_id.as_str() {
+                                    "broadleaf-tree-oak" => {
+                                        crate::assembly::compiled::BROADLEAF_TREE_OAK
+                                    }
+                                    "conifer-tree-spruce" => {
+                                        crate::assembly::compiled::CONIFER_TREE_SPRUCE
+                                    }
+                                    _ => crate::assembly::compiled::GRASS_TUFT,
+                                };
+                                // ★★★ THE PLANTS NOW KNOW WHAT MONTH IT IS (docs/46 row 58). The ground has
+                                // answered for the season since the phenology work; this drew every plant in its
+                                // summer colours on every date, because `mesh` had no clock in its signature.
+                                // `solar::senescence_fraction` and `Material::albedo_when_turned` both existed,
+                                // both tested, and reached nothing — only the wire between them was missing.
+                                crate::assembly::compiled::parse(txt)
+                                    .mesh_in_season(mats, 6, turned)
+                            })
+                            .collect();
+                        FloraStage::Instance {
+                            sited,
+                            meshes,
+                            anchor_m,
+                            next: 0,
+                            combined: crate::mesher::Mesh {
+                                vertices: Vec::new(),
+                                indices: Vec::new(),
+                            },
+                        }
+                    }
+                    FloraStage::Instance {
+                        sited,
+                        meshes,
+                        anchor_m,
+                        mut next,
+                        mut combined,
+                    } => {
+                        let mats = &self.mats;
+                        let eye = anchor_m * ds;
+                        while next < sited.len() {
+                            if next > 0 && !more() {
+                                f.stage = FloraStage::Instance {
+                                    sited,
+                                    meshes,
+                                    anchor_m,
+                                    next,
+                                    combined,
+                                };
+                                return Some(f);
+                            }
+                            let s = &sited[next];
+                            next += 1;
+                            let damage = self.flora_damage.about(s.id);
+                            if matches!(damage, Some(None)) {
+                                continue; // remembered as GONE
+                            }
+                            let integrity = damage.flatten().map(|i| &i.damage.part_integrity);
+                            // A damaged plant gets its own mesh — only the ones something happened to pay for it.
+                            let damaged;
+                            let m =
+                                match integrity {
+                                    None => &meshes[s.kind],
+                                    Some(v) => {
+                                        let txt =
+                                            match self.flora_kinds[s.kind].assembly_id.as_str() {
+                                                "broadleaf-tree-oak" => {
+                                                    crate::assembly::compiled::BROADLEAF_TREE_OAK
+                                                }
+                                                "conifer-tree-spruce" => {
+                                                    crate::assembly::compiled::CONIFER_TREE_SPRUCE
+                                                }
+                                                _ => crate::assembly::compiled::GRASS_TUFT,
+                                            };
+                                        damaged = crate::assembly::compiled::parse(txt)
+                                            .mesh_seasoned(mats, 6, Some(v), turned);
+                                        &damaged
+                                    }
+                                };
+                            let ground = r_disp + self.ground_disp_at(s.lat_deg, s.lon_deg);
+                            let model = crate::assembly::place_on_surface(
+                                s.lat_deg,
+                                s.lon_deg,
+                                s.yaw.to_degrees(),
+                                ground,
+                                ds * s.scale,
+                                eye,
+                            )
+                            .as_mat4();
+                            let base = combined.vertices.len() as u32;
+                            for v in &m.vertices {
+                                let p = model.transform_point3(glam::Vec3::from(v.pos));
+                                let n = model
+                                    .transform_vector3(glam::Vec3::from(v.nrm))
+                                    .normalize_or_zero();
+                                let mut nv = *v;
+                                nv.pos = p.into();
+                                nv.nrm = n.into();
+                                combined.vertices.push(nv);
+                            }
+                            combined.indices.extend(m.indices.iter().map(|i| i + base));
+                        }
+                        let (vb, ib) = (
+                            std::mem::size_of_val(&combined.vertices[..]) as u64,
+                            std::mem::size_of_val(&combined.indices[..]) as u64,
+                        );
+                        // Into buffers nothing is drawing from: the last mesh but one's, when
+                        // they are big enough.
+                        let gpu = match self.flora_spare.take() {
+                            Some(g) if g.vertex_buf.size() >= vb && g.index_buf.size() >= ib => g,
+                            _ => crate::render::make_reusable_mesh(
+                                &self.device,
+                                "terra-flora",
+                                vb,
+                                ib,
+                            ),
+                        };
+                        FloraStage::Upload {
+                            sited,
+                            anchor_m,
+                            combined,
+                            gpu,
+                            index_done: 0,
+                            vertex_done: 0,
+                            indices: Default::default(),
+                        }
+                    }
+                    FloraStage::Upload {
+                        sited,
+                        anchor_m,
+                        combined,
+                        mut gpu,
+                        mut index_done,
+                        mut vertex_done,
+                        mut indices,
+                    } => {
+                        let bytes: &[u8] = bytemuck::cast_slice(&combined.vertices);
+                        let index_bytes: &[u8] = bytemuck::cast_slice(&combined.indices);
+                        // One WHOLE buffer a frame when the build is in pieces: the indices,
+                        // then the vertices. Measured in Chrome (docs/46 row 99): the same bytes
+                        // written a megabyte at a time across frames made single slices of
+                        // 774–982 ms, where one write of all 17.7 MB is 25. That cost is the
+                        // browser's, not the build's, so it is not designed around further. The
+                        // indices are summed for the question the device is asked afterwards
+                        // (`flora_indices`, docs/68 §6b).
+                        let mut wrote = false;
+                        while index_done < index_bytes.len() || vertex_done < bytes.len() {
+                            if wrote && (until.is_finite() || !more()) {
+                                break;
+                            }
+                            if index_done < index_bytes.len() {
+                                let end = index_bytes.len();
+                                let chunk = &index_bytes[index_done..end];
+                                self.queue
+                                    .write_buffer(&gpu.index_buf, index_done as u64, chunk);
+                                indices.add(chunk);
+                                wrote = true;
+                                index_done = end;
+                            } else {
+                                let end = bytes.len();
+                                self.queue.write_buffer(
+                                    &gpu.vertex_buf,
+                                    vertex_done as u64,
+                                    &bytes[vertex_done..end],
+                                );
+                                vertex_done = end;
+                                wrote = true;
+                            }
+                        }
+                        if index_done < index_bytes.len() || vertex_done < bytes.len() {
+                            f.stage = FloraStage::Upload {
+                                sited,
+                                anchor_m,
+                                combined,
+                                gpu,
+                                index_done,
+                                vertex_done,
+                                indices,
+                            };
+                            return Some(f);
+                        }
+                        gpu.index_count = combined.indices.len() as u32;
+                        self.flora_indices = indices;
+                        self.flora_readback = None;
+                        self.flora_readback_begun = false;
+                        self.flora_verified = false;
+                        let alt = fresh.alt_m;
+                        let nearest = sited.iter().map(|s| s.dist_m).fold(f64::INFINITY, f64::min);
+                        let farthest = sited.iter().map(|s| s.dist_m).fold(0.0f64, f64::max);
+                        log::info!(
+                            "flora: {} plants resolved within {:.0} m at {:.0} m altitude ({} tris), nearest {:.1} m",
+                            sited.len(),
+                            radius_m,
+                            alt,
+                            combined.indices.len() / 3,
+                            nearest
+                        );
+                        if f.frames > 1 {
+                            log::info!("flora: built across {} frames", f.frames);
+                        }
+                        self.flora_built_frames = f.frames;
+                        self.flora_built_ms = f.spent_ms;
+                        // The mesh drawn until now becomes the buffers the next is written into.
+                        self.flora_spare = self.flora_gpu.replace(gpu);
+                        self.flora_anchor = anchor_m * ds;
+                        self.flora_far_m = farthest;
+                        self.flora_cap_m = radius_m;
+                        self.flora_at = Some(crate::terra::flora::Built {
+                            n: sited.len(),
+                            ..fresh
+                        });
+                        return None;
+                    }
+                };
+            }
+        }
+
+        /// Milliseconds a frame may spend building the plants; 0 (the default off the web) builds
+        /// them whole in the frame that asks. Native only: the browser's is [`FLORA_SLICE_MS`].
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_slice_ms(&mut self, ms: f64) {
+            self.flora_slice_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        }
+
+        /// Is a plant build part-way through?
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_pending(&self) -> bool {
+            self.flora_filling.is_some()
+        }
+
+        /// How many frames the plant mesh now drawn took to build.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_built_frames(&self) -> usize {
+            self.flora_built_frames
+        }
+
+        /// How many milliseconds of building it took, over all those frames.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_built_ms(&self) -> f64 {
+            self.flora_built_ms
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_draw_flora(&mut self, on: bool) {
             self.draw_flora = on;
@@ -10901,7 +11134,9 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn pin_plant_season(&mut self, turned: Option<f64>) {
             self.plant_season_pin = turned;
-            self.flora_at = None; // the mesh is a cache of an answer that just changed
+            // The mesh is a cache of an answer that just changed.
+            self.flora_stale = true;
+            self.flora_filling = None;
         }
 
         /// ★★ **The frame this scene last drew, as RGBA bytes** — native only (docs/69 §3).
@@ -11022,7 +11257,9 @@ mod app {
                     || !self
                         .segment_drawn
                         .is_some_and(|d| crate::terra::ground_cap::tier_covers(&d, &fresh));
-                let until = crate::clock::now_seconds() + self.mesh_slice_ms / 1000.0;
+                // What the plants took of this frame comes out of the mesh's share of it.
+                let slice_ms = (self.mesh_slice_ms - self.flora_spent_ms).max(MESH_SLICE_MS / 8.0);
+                let until = crate::clock::now_seconds() + slice_ms / 1000.0;
                 let rings_f = res.rings as f64;
                 // **ONE answer to "how high is the ground here, and how fine is the data that says
                 // so"** — the vertex's own displacement asks `surface_at` (one rule for measured
@@ -13202,7 +13439,36 @@ first undrawable member at {:?}",
     #[test]
     #[ignore = "needs a GPU adapter; prints frame digests"]
     fn the_plants_as_a_number_over_a_run_of_poses() {
+        plant_digests(0.0);
+    }
+
+    /// ★ **Plants built across frames are the plants built in one** (docs/46 row 99). The same run
+    /// of poses twice: once with no budget, so each build is whole in the frame that asks, and
+    /// once with a budget so small that every build takes many frames. At every pose, once the
+    /// build has finished, the frame is the same picture to the last bit — and until it has, the
+    /// plants drawn are the previous pose's, which the frame count shows really happened.
+    #[test]
+    #[ignore = "needs a GPU adapter (two headless Terras)"]
+    fn plants_built_across_frames_are_the_plants_built_in_one() {
+        let (whole, whole_frames) = plant_digests(0.0);
+        let (sliced, sliced_frames) = plant_digests(0.25);
+        assert!(whole_frames.iter().all(|&f| f == 1), "{whole_frames:?}");
+        assert!(
+            sliced_frames.iter().all(|&f| f >= 8),
+            "every sliced build took many frames: {sliced_frames:?}"
+        );
+        println!("frames a build took, sliced: {sliced_frames:?}");
+        assert_eq!(
+            whole, sliced,
+            "a pose's plants do not depend on how they were built"
+        );
+    }
+
+    /// The frame with plants and the frame without, hashed, at a run of poses; and how many
+    /// frames the plant mesh drawn at each took to build. `slice_ms` as `set_flora_slice_ms`.
+    fn plant_digests(slice_ms: f64) -> (Vec<(u64, u64)>, Vec<usize>) {
         let (lat, lon) = (51.5, -1.2);
+        let (mut digests, mut built_in) = (Vec::new(), Vec::new());
         let fnv = |px: &[u8]| {
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for &b in px {
@@ -13229,6 +13495,7 @@ first undrawable member at {:?}",
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon);
         terra.pin_plant_season(Some(0.0));
+        terra.set_flora_slice_ms(slice_ms);
         for (i, (alt, pitch)) in [
             (300.0, -1.2),
             (40.0, -0.6),
@@ -13250,6 +13517,12 @@ first undrawable member at {:?}",
             for _ in 0..3 {
                 terra.render().expect("a frame");
             }
+            let mut waited = 0;
+            while terra.flora_pending() {
+                terra.render().expect("a frame");
+                waited += 1;
+                assert!(waited < 100_000, "the plant build never finished");
+            }
             terra.finish_appearance();
             terra.render().expect("a frame");
             let with = fnv(&terra.frame_pixels().expect("pixels"));
@@ -13258,7 +13531,11 @@ first undrawable member at {:?}",
             let without = fnv(&terra.frame_pixels().expect("pixels"));
             assert_ne!(with, without, "pose {i}: no plant reached the frame");
             println!("plants digest pose {i} @ {alt:>6.0} m: {with:016x} (bare {without:016x})");
+            digests.push((with, without));
+            built_in.push(terra.flora_built_frames());
+            println!("plant build {i}: {:.1} ms native", terra.flora_built_ms());
         }
+        (digests, built_in)
     }
 
     /// ★ **The mesh, as a number, at five altitudes over Kamchatka with its tiles landed** — printed,

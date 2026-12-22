@@ -123,155 +123,216 @@ pub fn scatter(
     radius_m: f64,
     kinds: &[Kind],
     mats: &[Material],
-    mut mixture_at: impl FnMut(f64, f64) -> Vec<(usize, f32)>,
+    mixture_at: impl FnMut(f64, f64) -> Vec<(usize, f32)>,
     // How high the eye is above the ground here (m) — what turns a distance into an ANGLE.
     eye_m: f64,
     budget: usize,
 ) -> Vec<Sited> {
-    if kinds.is_empty() || radius_m <= 0.0 || budget == 0 {
-        return Vec::new();
-    }
-    // The cell is sized so ONE plant of the commonest kind lands in it at its own natural density —
-    // spacing follows from the crown, so a meadow is fine-grained and a forest is not.
-    let mut out = Vec::new();
-    let m_per_deg_lat = 111_320.0;
+    let mut walk = Scatter::new(centre_lat, centre_lon, radius_m, eye_m, budget);
+    walk.advance(kinds, mats, mixture_at, || true);
+    walk.finish()
+}
 
-    for (ki, kind) in kinds.iter().enumerate() {
-        let fol = crate::materials::index_of(mats, &kind.foliage);
-        if kind.crown_m2 <= 0.0 {
-            continue;
+/// **[`scatter`], able to stop between rows and go on later** (docs/46 row 99). The walk over a
+/// kind's lattice is the long part of resolving the plants — a mixture asked at every cell — and a
+/// frame has 33 ms. Each plant is a property of its own cell (`cell_unit`: no seed, no state, no
+/// order dependence), so where the walk pauses cannot change what it finds: `scatter` IS this, run
+/// without stopping, and a test holds the two equal.
+pub struct Scatter {
+    centre_lat: f64,
+    centre_lon: f64,
+    radius_m: f64,
+    eye_m: f64,
+    budget: usize,
+    /// The kind being walked, and the row of its lattice to resume at (`None`: from its first).
+    kind: usize,
+    row: Option<i64>,
+    out: Vec<Sited>,
+}
+
+impl Scatter {
+    pub fn new(centre_lat: f64, centre_lon: f64, radius_m: f64, eye_m: f64, budget: usize) -> Self {
+        Scatter {
+            centre_lat,
+            centre_lon,
+            radius_m,
+            eye_m,
+            budget,
+            kind: 0,
+            row: None,
+            out: Vec::new(),
         }
-        // The cover here, used ONLY to size the scan (below). Occupancy is still decided per cell at
-        // each cell's own position, so density follows the ground rather than this one sample.
-        let frac_here = mixture_at(centre_lat, centre_lon)
-            .iter()
-            .find(|&&(m, _)| m == fol)
-            .map(|&(_, f)| f as f64)
-            .unwrap_or(0.0);
-        if frac_here <= 0.0 {
-            continue; // this plant does not grow here at all
+    }
+
+    /// Walk on until done (`true`) or until `more()` says stop, asked after each row. `kinds`,
+    /// `mats` and what `mixture_at` answers must be the same at every call of one walk.
+    pub fn advance(
+        &mut self,
+        kinds: &[Kind],
+        mats: &[Material],
+        mut mixture_at: impl FnMut(f64, f64) -> Vec<(usize, f32)>,
+        mut more: impl FnMut() -> bool,
+    ) -> bool {
+        let (centre_lat, centre_lon, radius_m, budget) =
+            (self.centre_lat, self.centre_lon, self.radius_m, self.budget);
+        if kinds.is_empty() || radius_m <= 0.0 || budget == 0 {
+            self.kind = kinds.len();
+            return true;
         }
-        // ★★ **THE LATTICE IS A FACT ABOUT THE GROUND, NOT ABOUT THE OBSERVER** (docs/46 row 47).
-        //
-        // Spacing comes from the KIND's own crown and nothing else: at full cover one plant occupies
-        // one crown, so plants sit sqrt(crown) apart. What it must NOT come from is the local cover
-        // fraction, which is what it used to — cells were sized from `frac` sampled at the QUERY
-        // CENTRE and indexed `-n..=n` about it, so the whole lattice was pinned to the camera and
-        // every plant in the stand moved when you walked. Robin asked for the opposite in as many
-        // words: *"so trees don't move to different positions when one turns one's head away and turns
-        // back."*
-        //
-        // Cover still decides how MANY there are — by deciding whether each cell is occupied (below),
-        // which is what a cover fraction means. That change also makes density follow the cover at
-        // each PLANT's own position instead of the one sampled at the centre, so a stand thins out
-        // across a boundary rather than being uniform to its edge.
-        //
-        // ★ **THE COST THIS CHANGES, MEASURED.** Spacing no longer widens where cover is thin, so a
-        // sparse meadow now walks the same number of cells as a dense one — for grass (crown 0.011 m²,
-        // so 0.106 m apart) that is ~π(r/0.106)² cells, about 220,000 over a 25 m disc. The old
-        // lattice at 60% cover was ~1.7× cheaper and WRONG, and the whole test module went from 0.05 s
-        // to 3.5 s when these tests started asking about realistic radii. Two honest ways down if it
-        // matters: skip whole cells with a coarse cover test before sampling the mixture, or let
-        // spacing come from a QUANTISED cover (stable within a band, so plants only shift when the
-        // band does). Neither is worth doing before a rig measures a rebuild in a real scene.
-        let cell_m = kind.crown_m2.sqrt();
-        let d_lat = cell_m / m_per_deg_lat;
-        // ★★★ **EACH KIND REACHES AS FAR AS IT IS WORTH REACHING** — and one radius for every kind is
-        // why there were no trees at eye level.
-        //
-        // The caller used to hand in a single `(alt * 8).clamp(6, 120)`, which at 1.7 m eye height is
-        // **13.6 m**, while oaks sit `sqrt(crown)` = 16 m apart. A query disc smaller than a lattice's
-        // spacing cannot contain a single one of its cells, so **no oak could ever appear from standing
-        // height, at any budget**. That number was a renderer's fidelity-versus-cost decision (docs/68)
-        // wearing the model's clothes, and it was not derived from anything.
-        //
-        // Derived instead, from two things already known here: a kind's own density (`frac/crown`) and
-        // the budget. The radius at which THIS kind alone would fill the budget is
-        // `sqrt(budget / (π · density))` — beyond that its plants cannot win a slot however big they
-        // look, so scanning further is provably wasted. Dense things get a small disc and sparse things
-        // a large one, which is both correct and *cheaper*: grass reaches ~3.5 m (3.4k cells) and oaks
-        // ~460 m (2.6k cells), against 285k cells for one 32 m disc that still would not have held the
-        // oaks. The angular sort then decides which of them actually get drawn.
-        let density = (frac_here / kind.crown_m2).max(1e-12);
-        let reach_m = (budget as f64 / (std::f64::consts::PI * density))
-            .sqrt()
-            .min(radius_m);
-        let lat_span = reach_m / m_per_deg_lat;
-        // ★ Each KIND gets its own lattice, and they are meant to overlap — grass grows under an oak,
-        // and their spacings differ by two orders of magnitude. What must never overlap is IDENTITY,
-        // so the kind goes into the salt of every hash below (Robin: *"different flora types have
-        // different spacing, so lattices will overlap"*).
-        let salt = |n: u64| ki as u64 * 16 + n;
-        let cz0 = ((centre_lat - lat_span) / d_lat).floor() as i64;
-        let cz1 = ((centre_lat + lat_span) / d_lat).ceil() as i64;
-        for cz in cz0..=cz1 {
-            // The row's own latitude — from the ROW INDEX, never from the camera, or the east-west
-            // spacing would drift with the observer exactly the way the whole lattice used to.
-            let lat_row = cz as f64 * d_lat;
-            let m_per_deg_lon = m_per_deg_lat * lat_row.to_radians().cos().abs().max(1e-6);
-            let d_lon = cell_m / m_per_deg_lon;
-            let lon_span = reach_m / m_per_deg_lon;
-            let cx0 = ((centre_lon - lon_span) / d_lon).floor() as i64;
-            let cx1 = ((centre_lon + lon_span) / d_lon).ceil() as i64;
-            for cx in cx0..=cx1 {
-                // Jitter inside the cell so a stand is not a lattice — derived from the ABSOLUTE cell,
-                // so a plant's offset is as fixed as the cell it sits in.
-                let jx = cell_unit(cx, cz, salt(1)) - 0.5;
-                let jz = cell_unit(cx, cz, salt(2)) - 0.5;
-                let lat = (cz as f64 + 0.5 + jz) * d_lat;
-                let lon = (cx as f64 + 0.5 + jx) * d_lon;
-                let dz = (lat - centre_lat) * m_per_deg_lat;
-                let dx = (lon - centre_lon) * m_per_deg_lon;
-                if dx * dx + dz * dz > reach_m * reach_m {
-                    continue;
+        let m_per_deg_lat = 111_320.0;
+
+        for ki in self.kind..kinds.len() {
+            let kind = &kinds[ki];
+            let fol = crate::materials::index_of(mats, &kind.foliage);
+            if kind.crown_m2 <= 0.0 {
+                continue;
+            }
+            // The cover here, used ONLY to size the scan (below). Occupancy is still decided per cell at
+            // each cell's own position, so density follows the ground rather than this one sample.
+            let frac_here = mixture_at(centre_lat, centre_lon)
+                .iter()
+                .find(|&&(m, _)| m == fol)
+                .map(|&(_, f)| f as f64)
+                .unwrap_or(0.0);
+            if frac_here <= 0.0 {
+                continue; // this plant does not grow here at all
+            }
+            // ★★ **THE LATTICE IS A FACT ABOUT THE GROUND, NOT ABOUT THE OBSERVER** (docs/46 row 47).
+            //
+            // Spacing comes from the KIND's own crown and nothing else: at full cover one plant occupies
+            // one crown, so plants sit sqrt(crown) apart. What it must NOT come from is the local cover
+            // fraction, which is what it used to — cells were sized from `frac` sampled at the QUERY
+            // CENTRE and indexed `-n..=n` about it, so the whole lattice was pinned to the camera and
+            // every plant in the stand moved when you walked. Robin asked for the opposite in as many
+            // words: *"so trees don't move to different positions when one turns one's head away and turns
+            // back."*
+            //
+            // Cover still decides how MANY there are — by deciding whether each cell is occupied (below),
+            // which is what a cover fraction means. That change also makes density follow the cover at
+            // each PLANT's own position instead of the one sampled at the centre, so a stand thins out
+            // across a boundary rather than being uniform to its edge.
+            //
+            // ★ **THE COST THIS CHANGES, MEASURED.** Spacing no longer widens where cover is thin, so a
+            // sparse meadow now walks the same number of cells as a dense one — for grass (crown 0.011 m²,
+            // so 0.106 m apart) that is ~π(r/0.106)² cells, about 220,000 over a 25 m disc. The old
+            // lattice at 60% cover was ~1.7× cheaper and WRONG, and the whole test module went from 0.05 s
+            // to 3.5 s when these tests started asking about realistic radii. Two honest ways down if it
+            // matters: skip whole cells with a coarse cover test before sampling the mixture, or let
+            // spacing come from a QUANTISED cover (stable within a band, so plants only shift when the
+            // band does). Neither is worth doing before a rig measures a rebuild in a real scene.
+            let cell_m = kind.crown_m2.sqrt();
+            let d_lat = cell_m / m_per_deg_lat;
+            // ★★★ **EACH KIND REACHES AS FAR AS IT IS WORTH REACHING** — and one radius for every kind is
+            // why there were no trees at eye level.
+            //
+            // The caller used to hand in a single `(alt * 8).clamp(6, 120)`, which at 1.7 m eye height is
+            // **13.6 m**, while oaks sit `sqrt(crown)` = 16 m apart. A query disc smaller than a lattice's
+            // spacing cannot contain a single one of its cells, so **no oak could ever appear from standing
+            // height, at any budget**. That number was a renderer's fidelity-versus-cost decision (docs/68)
+            // wearing the model's clothes, and it was not derived from anything.
+            //
+            // Derived instead, from two things already known here: a kind's own density (`frac/crown`) and
+            // the budget. The radius at which THIS kind alone would fill the budget is
+            // `sqrt(budget / (π · density))` — beyond that its plants cannot win a slot however big they
+            // look, so scanning further is provably wasted. Dense things get a small disc and sparse things
+            // a large one, which is both correct and *cheaper*: grass reaches ~3.5 m (3.4k cells) and oaks
+            // ~460 m (2.6k cells), against 285k cells for one 32 m disc that still would not have held the
+            // oaks. The angular sort then decides which of them actually get drawn.
+            let density = (frac_here / kind.crown_m2).max(1e-12);
+            let reach_m = (budget as f64 / (std::f64::consts::PI * density))
+                .sqrt()
+                .min(radius_m);
+            let lat_span = reach_m / m_per_deg_lat;
+            // ★ Each KIND gets its own lattice, and they are meant to overlap — grass grows under an oak,
+            // and their spacings differ by two orders of magnitude. What must never overlap is IDENTITY,
+            // so the kind goes into the salt of every hash below (Robin: *"different flora types have
+            // different spacing, so lattices will overlap"*).
+            let salt = |n: u64| ki as u64 * 16 + n;
+            let cz0 = ((centre_lat - lat_span) / d_lat).floor() as i64;
+            let cz1 = ((centre_lat + lat_span) / d_lat).ceil() as i64;
+            // A walk that was stopped resumes at the row it had not begun.
+            let from = self.row.take().unwrap_or(cz0);
+            for cz in from..=cz1 {
+                // The row's own latitude — from the ROW INDEX, never from the camera, or the east-west
+                // spacing would drift with the observer exactly the way the whole lattice used to.
+                let lat_row = cz as f64 * d_lat;
+                let m_per_deg_lon = m_per_deg_lat * lat_row.to_radians().cos().abs().max(1e-6);
+                let d_lon = cell_m / m_per_deg_lon;
+                let lon_span = reach_m / m_per_deg_lon;
+                let cx0 = ((centre_lon - lon_span) / d_lon).floor() as i64;
+                let cx1 = ((centre_lon + lon_span) / d_lon).ceil() as i64;
+                for cx in cx0..=cx1 {
+                    // Jitter inside the cell so a stand is not a lattice — derived from the ABSOLUTE cell,
+                    // so a plant's offset is as fixed as the cell it sits in.
+                    let jx = cell_unit(cx, cz, salt(1)) - 0.5;
+                    let jz = cell_unit(cx, cz, salt(2)) - 0.5;
+                    let lat = (cz as f64 + 0.5 + jz) * d_lat;
+                    let lon = (cx as f64 + 0.5 + jx) * d_lon;
+                    let dz = (lat - centre_lat) * m_per_deg_lat;
+                    let dx = (lon - centre_lon) * m_per_deg_lon;
+                    if dx * dx + dz * dz > reach_m * reach_m {
+                        continue;
+                    }
+                    // **Cover decides OCCUPANCY.** A cover fraction is the share of ground this plant
+                    // holds, so it is exactly the probability that a cell of its own size has one in it —
+                    // and the draw is the cell's own deterministic number, so the answer is a property of
+                    // that patch of ground forever.
+                    let frac = mixture_at(lat, lon)
+                        .iter()
+                        .find(|&&(m, _)| m == fol)
+                        .map(|&(_, f)| f as f64)
+                        .unwrap_or(0.0);
+                    if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac {
+                        continue;
+                    }
+                    self.out.push(Sited {
+                        id: crate::instance::InstanceId::derived(salt(0), (cx, cz), 0),
+                        // Kept from where the scales are already in hand, so the budget below does not have
+                        // to re-derive a metre-per-degree at every comparison.
+                        dist_m: (dx * dx + dz * dz).sqrt(),
+                        height_m: kind.height_m,
+                        lat_deg: lat,
+                        lon_deg: lon,
+                        kind: ki,
+                        yaw: cell_unit(cx, cz, salt(3)) * std::f64::consts::TAU,
+                        // Real stands vary; ±25% about the assembly's own size.
+                        scale: 0.75 + 0.5 * cell_unit(cx, cz, salt(4)),
+                    });
                 }
-                // **Cover decides OCCUPANCY.** A cover fraction is the share of ground this plant
-                // holds, so it is exactly the probability that a cell of its own size has one in it —
-                // and the draw is the cell's own deterministic number, so the answer is a property of
-                // that patch of ground forever.
-                let frac = mixture_at(lat, lon)
-                    .iter()
-                    .find(|&&(m, _)| m == fol)
-                    .map(|&(_, f)| f as f64)
-                    .unwrap_or(0.0);
-                if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac {
-                    continue;
+                if cz < cz1 && !more() {
+                    self.kind = ki;
+                    self.row = Some(cz + 1);
+                    return false;
                 }
-                out.push(Sited {
-                    id: crate::instance::InstanceId::derived(salt(0), (cx, cz), 0),
-                    // Kept from where the scales are already in hand, so the budget below does not have
-                    // to re-derive a metre-per-degree at every comparison.
-                    dist_m: (dx * dx + dz * dz).sqrt(),
-                    height_m: kind.height_m,
-                    lat_deg: lat,
-                    lon_deg: lon,
-                    kind: ki,
-                    yaw: cell_unit(cx, cz, salt(3)) * std::f64::consts::TAU,
-                    // Real stands vary; ±25% about the assembly's own size.
-                    scale: 0.75 + 0.5 * cell_unit(cx, cz, salt(4)),
-                });
             }
         }
+        self.kind = kinds.len();
+        true
     }
-    // ★★★ **THE BUDGET IS SPENT ON WHAT IS BIG IN THE VIEW, NOT ON WHAT IS UNDERFOOT.**
-    //
-    // This sorted by DISTANCE and truncated, which is not a rule — it is a way to bound a count, and it
-    // silently decided that the 1,201st grass tuft at 3.5 m mattered more than every oak in the county.
-    // Grass at a 0.35 cover fraction is ~31 plants per m², so a 1,200 budget is exhausted inside
-    // `sqrt(1200/(31π))` ≈ 3.5 m: **a disc of columns centred under the camera**, which is exactly what
-    // Robin reported seeing — *"the columns were clumped in one tiny area in center of viewport,
-    // suspiciously crater like."* A radius-bounded budget drawn on the ground IS a crater.
-    //
-    // What decides whether something is worth resolving is how big it LOOKS: its own extent over its
-    // distance, the angle it subtends. That is the same criterion docs/44 already uses to decide
-    // whether to resolve anything at all, and the same one that turns a plant back into its albedo
-    // above 300 m — so nothing new is being invented, and no per-kind quota has to be written. Grass
-    // wins underfoot because it is underfoot; a 15 m oak wins at 100 m because it is 15 m tall.
-    //
-    // The slant includes the EYE HEIGHT, or a tuft directly below the camera would subtend infinity.
-    out.sort_by(|a, b| subtended(b, eye_m).total_cmp(&subtended(a, eye_m)));
-    out.truncate(budget);
-    out
+
+    /// The plants found, the budget spent on what is biggest in the view.
+    pub fn finish(self) -> Vec<Sited> {
+        // ★★★ **THE BUDGET IS SPENT ON WHAT IS BIG IN THE VIEW, NOT ON WHAT IS UNDERFOOT.**
+        //
+        // This sorted by DISTANCE and truncated, which is not a rule — it is a way to bound a count, and it
+        // silently decided that the 1,201st grass tuft at 3.5 m mattered more than every oak in the county.
+        // Grass at a 0.35 cover fraction is ~31 plants per m², so a 1,200 budget is exhausted inside
+        // `sqrt(1200/(31π))` ≈ 3.5 m: **a disc of columns centred under the camera**, which is exactly what
+        // Robin reported seeing — *"the columns were clumped in one tiny area in center of viewport,
+        // suspiciously crater like."* A radius-bounded budget drawn on the ground IS a crater.
+        //
+        // What decides whether something is worth resolving is how big it LOOKS: its own extent over its
+        // distance, the angle it subtends. That is the same criterion docs/44 already uses to decide
+        // whether to resolve anything at all, and the same one that turns a plant back into its albedo
+        // above 300 m — so nothing new is being invented, and no per-kind quota has to be written. Grass
+        // wins underfoot because it is underfoot; a 15 m oak wins at 100 m because it is 15 m tall.
+        //
+        // The slant includes the EYE HEIGHT, or a tuft directly below the camera would subtend infinity.
+        let (mut out, eye_m, budget) = (self.out, self.eye_m, self.budget);
+        out.sort_by(|a, b| subtended(b, eye_m).total_cmp(&subtended(a, eye_m)));
+        out.truncate(budget);
+        out
+    }
 }
 
 /// **What the flora mesh was built FROM** — the renderer's cache key (docs/68, docs/46 row 52).
@@ -457,6 +518,56 @@ mod tests {
             (20.0..200.0).contains(&tufts_per_m2),
             "a pasture is tens of tufts per m², got {tufts_per_m2:.0}"
         );
+    }
+
+    /// ★ A walk stopped after every row finds exactly the plants of a walk never stopped (docs/46
+    /// row 99) — and one stopped at other places too, since where it pauses is not an input.
+    #[test]
+    fn a_scatter_walked_in_pieces_is_the_scatter_walked_at_once() {
+        let (ks, mats) = kinds();
+        let mix = |_: f64, _: f64| -> Vec<(usize, f32)> {
+            ks.iter()
+                .map(|k| (crate::materials::index_of(&mats, &k.foliage), 0.3))
+                .collect()
+        };
+        let whole = scatter(45.3, -69.0, 60.0, &ks, &mats, mix, 12.0, 400);
+        assert!(
+            whole.len() > 100,
+            "{} plants: the case is not empty",
+            whole.len()
+        );
+        for every in [1usize, 3, 17] {
+            let mut walk = Scatter::new(45.3, -69.0, 60.0, 12.0, 400);
+            let (mut calls, mut stops) = (0usize, 0usize);
+            loop {
+                let done = walk.advance(&ks, &mats, mix, || {
+                    calls += 1;
+                    calls % every != 0
+                });
+                if done {
+                    break;
+                }
+                stops += 1;
+            }
+            println!("every {every}: stopped {stops} times");
+            assert!(
+                stops >= 2 && (every > 1 || stops > 10),
+                "{stops} stops: really in pieces"
+            );
+            let pieces = walk.finish();
+            assert_eq!(pieces.len(), whole.len());
+            for (a, b) in pieces.iter().zip(&whole) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(
+                    (a.lat_deg.to_bits(), a.lon_deg.to_bits(), a.kind),
+                    (b.lat_deg.to_bits(), b.lon_deg.to_bits(), b.kind)
+                );
+                assert_eq!(
+                    (a.yaw.to_bits(), a.scale.to_bits(), a.dist_m.to_bits()),
+                    (b.yaw.to_bits(), b.scale.to_bits(), b.dist_m.to_bits())
+                );
+            }
+        }
     }
 
     /// **★ AN UNWATCHED MEADOW KEEPS ITS TUFTS.** Law IV in its sharpest form: the scatter is derived

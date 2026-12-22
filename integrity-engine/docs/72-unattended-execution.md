@@ -76,6 +76,13 @@ Each of these was earned by a specific failure. They are listed in the order the
 
 ---
 
+**A missed frame is attributed to one of two causes before anything is done about it** (Robin,
+2026-12-22; `docs/73` §7). Either the cost is in our own design or algorithm, or it is overhead
+from WASM and the browser that a native build would likely remove. Say which, with the measurement
+that says so — the same stage timed natively and in the browser is the usual instrument. Work on
+the first kind. Do not bend the design to win back the second: 30 Hz is the target for the proof of
+concept on this workstation, not a ceiling for the engine.
+
 ## 4. The sub-agent pattern that works
 
 Used successfully on 2026-09-14 for four ledger items. **It found a fabricated ledger quotation that
