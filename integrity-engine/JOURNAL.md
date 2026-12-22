@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — land cover is samples, not squares (row 100)
+
+**What.** Robin's test of the descent — pause every five seconds — showed land drawn as hard
+squares. Decision under her delegation: a hard edge every 19.5 km is as much an invention as a
+gradient; reconstruct between samples. I interpolate the COVER FRACTIONS between the four samples
+around a point; colour follows because a kind's colour is the area-weighted mean of its parts.
+
+**Why it took three changes.** The rule was changed and tested (worst colour step 0.79 → 0.016)
+and the picture did not move. Looking at the contact sheet found the other two: the far-field
+texture was magnified nearest-texel, and a newly opened window drew unbuilt texels as block copies
+of its coarsest level. ★ A test of the rule is not a test of the picture; the contact sheet is.
+
+**Verified.** The three tests named in row 100; contact sheets before and after. Descent rig:
+bands as before the change (30–10,000 km pass; the five plant-build bands 2–10 ms over).
+
+**Not done, said plainly.** The coast is blurred but still stair-shaped: the land/water boundary
+comes from the 19.5 km sea mask read nearest, which is the model's, so it is a decision. Straight
+edges where a detail window meets the far field, the relief's different palette and the plant
+disc's rim are the next items.
+
 ## 2026-12-22 — the plants arrive across frames; and what Robin saw in the clip (row 99)
 
 **Decisions, made by the Claude on Robin's Mac under her delegation** (*"I'm empowering you to make

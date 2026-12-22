@@ -78,6 +78,29 @@ impl Raster {
         top * (1.0 - ty) + bot * ty
     }
 
+    /// **The four samples around a point and how much each counts there** (docs/46 row 100):
+    /// channel `ch` of the texels whose CENTRES surround it, with bilinear weights that sum to 1.
+    /// A categorical raster is a grid of samples, each true at its texel's centre; it says nothing
+    /// about where one class stops and the next begins. `nearest` answers that anyway — "exactly
+    /// half way" — and draws every texel as a hard-edged square. This is the reconstruction that
+    /// claims least: at a centre the sample alone, between centres a mixture in proportion to
+    /// nearness.
+    pub fn samples_around(&self, lat: f64, lon: f64, ch: usize) -> [(u8, f64); 4] {
+        let (fx, fy) = self.coords(lat, lon);
+        // Texel `i` spans `[i, i + 1)`; its centre is at `i + 0.5`.
+        let (cx, cy) = (fx - 0.5, fy - 0.5);
+        let (x0, y0) = (cx.floor() as isize, cy.floor() as isize);
+        let (tx, ty) = (cx - x0 as f64, cy - y0 as f64);
+        let (xa, xb) = (self.wrap_x(x0), self.wrap_x(x0 + 1));
+        let (ya, yb) = (self.clamp_y(y0), self.clamp_y(y0 + 1));
+        [
+            (self.at(xa, ya, ch), (1.0 - tx) * (1.0 - ty)),
+            (self.at(xb, ya, ch), tx * (1.0 - ty)),
+            (self.at(xa, yb, ch), (1.0 - tx) * ty),
+            (self.at(xb, yb, ch), tx * ty),
+        ]
+    }
+
     /// `true` where the land mask marks land (channel 0 > 127).
     pub fn land_at(&self, lat: f64, lon: f64) -> bool {
         self.nearest(lat, lon, 0) > 127
@@ -352,6 +375,44 @@ mod tests {
         assert_eq!(r.nearest(-45.0, 179.9, 0), 31);
         // lon 0 → the boundary at col 2 (−180..+180 over 4 cols: col 2 starts at 0°).
         assert_eq!(r.nearest(10.0, 1.0, 0), 20);
+    }
+
+    /// ★ A categorical raster read as SAMPLES (docs/46 row 100): at a texel's centre the sample
+    /// alone; half way to the next centre, half of each; and always weights that sum to one.
+    #[test]
+    fn the_samples_around_a_point_are_weighted_by_nearness() {
+        let r = grid4x2();
+        // Texel (col 1, row 0) spans lon −90..0, lat 0..90: its centre is (45, −45).
+        let at_centre = r.samples_around(45.0, -45.0, 0);
+        let own = r.nearest(45.0, -45.0, 0);
+        for (v, w) in at_centre {
+            assert!(
+                w == 0.0 || (v == own && (w - 1.0).abs() < 1e-12),
+                "{at_centre:?}"
+            );
+        }
+        // Half way east to the next centre, (45, +45): half of each of the two.
+        let between = r.samples_around(45.0, 0.0, 0);
+        let east = r.nearest(45.0, 45.0, 0);
+        let (mut w_own, mut w_east) = (0.0, 0.0);
+        for (v, w) in between {
+            if v == own {
+                w_own += w;
+            } else if v == east {
+                w_east += w;
+            } else {
+                assert_eq!(w, 0.0, "{between:?}");
+            }
+        }
+        assert!(
+            (w_own - 0.5).abs() < 1e-12 && (w_east - 0.5).abs() < 1e-12,
+            "{between:?}"
+        );
+        // Anywhere, the weights are a partition; across the date line the neighbour wraps.
+        for (lat, lon) in [(10.0, 1.0), (-80.0, 179.9), (89.9, -179.9), (0.0, 0.0)] {
+            let sum: f64 = r.samples_around(lat, lon, 0).iter().map(|s| s.1).sum();
+            assert!((sum - 1.0).abs() < 1e-12, "{lat},{lon}: {sum}");
+        }
     }
 
     #[test]

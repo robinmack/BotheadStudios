@@ -1302,7 +1302,11 @@ mod app {
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("appearance-globe-sampler"),
-                mag_filter: wgpu::FilterMode::Nearest,
+                // ★ LINEAR when magnified (docs/46 row 100). The globe's texels sit on the
+                // land-cover samples' own centres, so between two of them this is
+                // `land_albedo`'s interpolation done by the device. It was Nearest, which drew
+                // each sample as a square with a hard edge.
+                mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::FilterMode::Linear,
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -6261,6 +6265,22 @@ mod app {
                 .count()
         }
 
+        /// The colour and material the far field shows at a point, and whether it is water there
+        /// — the appearance rule itself, for a test to walk along.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_at(&self, lat: f64, lon: f64) -> ([f32; 3], bool) {
+            let s = self.surface_at(lat, lon, None);
+            let water_idx = materials::index_of(&self.mats, "water");
+            let (albedo, _) = self.appearance_of(&s, lat, lon, self.celestial_epoch_s(), water_idx);
+            (albedo, s.is_water)
+        }
+
+        /// The land-cover raster's size, `(columns, rows)`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn landcover_size(&self) -> (usize, usize) {
+            self.landcover.as_ref().map_or((0, 0), |r| (r.w, r.h))
+        }
+
         /// **The shore, read from the triangles** (native only). Robin, 2026-11-02: *"it appears
         /// water rises above terrain in places, which of course physics forbids."* This walks every
         /// edge of the drawn segment and counts the places where a WATER vertex (the flat sea at
@@ -8475,16 +8495,25 @@ mod app {
             &self,
             epoch_s: f64,
         ) -> impl Fn(f64, f64) -> ([f32; 3], u16) + '_ {
+            let of = self.appearance_by_row(epoch_s);
+            move |la, lo| of(&self.surface_at(la, lo, None), la, lo)
+        }
+
+        /// The appearance rule for a surface already in hand at `(la, lo)` — `appearance_of`,
+        /// remembering the season and each kind's colour along a row. The ONE memoised form: the
+        /// globe, a window's first colours and its texels all ask this.
+        fn appearance_by_row(
+            &self,
+            epoch_s: f64,
+        ) -> impl Fn(&SurfaceHere, f64, f64) -> ([f32; 3], u16) + '_ {
             let water_idx = materials::index_of(&self.mats, "water");
             let water_albedo = self.mats[water_idx].albedo;
             let n_kinds = self.kinds.len();
             let row = std::cell::RefCell::new((f64::NAN, 0.0f64, vec![None::<[f32; 3]>; n_kinds]));
-            move |la, lo| {
-                let s = self.surface_at(la, lo, None);
+            move |s, la, lo| {
                 if s.is_water || n_kinds == 0 {
                     return (water_albedo, water_idx as u16);
                 }
-                let k = self.kind_of_class(s.class);
                 let mut r = row.borrow_mut();
                 if r.0 != la {
                     r.0 = la;
@@ -8492,15 +8521,16 @@ mod app {
                     r.2.iter_mut().for_each(|e| *e = None);
                 }
                 let turned = r.1;
-                let albedo = match r.2[k] {
+                let memo = &mut r.2;
+                let albedo = self.land_albedo(la, lo, s.class, |k| match memo[k] {
                     Some(a) => a,
                     None => {
                         let a =
                             materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned);
-                        r.2[k] = Some(a);
+                        memo[k] = Some(a);
                         a
                     }
-                };
+                });
                 (albedo, s.material as u16)
             }
         }
@@ -8511,7 +8541,7 @@ mod app {
         fn appearance_point(&self, lat: f64, lon: f64, epoch_s: f64) -> ([f32; 3], u16) {
             let s = self.surface_at(lat, lon, None);
             let water_idx = materials::index_of(&self.mats, "water");
-            self.appearance_of(&s, lat, epoch_s, water_idx)
+            self.appearance_of(&s, lat, lon, epoch_s, water_idx)
         }
 
         /// [`appearance_point`](Self::appearance_point) for a surface already queried — so a builder
@@ -8520,21 +8550,74 @@ mod app {
             &self,
             s: &SurfaceHere,
             lat: f64,
+            lon: f64,
             epoch_s: f64,
             water_idx: usize,
         ) -> ([f32; 3], u16) {
             if s.is_water || self.kinds.is_empty() {
                 return (self.mats[water_idx].albedo, water_idx as u16);
             }
-            let k = self.kind_of_class(s.class);
-            (
-                materials::aggregate_albedo_turned(
-                    &self.kinds[k],
-                    &self.mats,
-                    crate::solar::senescence_fraction(lat, epoch_s),
-                ),
-                s.material as u16,
-            )
+            let turned = crate::solar::senescence_fraction(lat, epoch_s);
+            let albedo = self.land_albedo(lat, lon, s.class, |k| {
+                materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned)
+            });
+            (albedo, s.material as u16)
+        }
+
+        /// ★★ **THE COLOUR OF THE LAND AT A POINT — LAND COVER READ AS SAMPLES** (docs/46 row 100).
+        ///
+        /// The land-cover raster is a grid of samples, one every 19.5 km. This took the NEAREST
+        /// one, so every sample was drawn as a square of exactly one colour with a hard edge to
+        /// the next — and it was left that way on purpose, so as not to invent a gradient the data
+        /// does not hold. Robin, of the descent (2026-12-22): *"very odd radial blocks with no
+        /// detail and colors that do not blend at all, making for a very unrealistic feel."* The
+        /// decision that followed is the rule here: **a hard edge every 19.5 km is as much an
+        /// invention as a gradient.** The data says what covers the ground AT each sample and
+        /// nothing about where one cover stops.
+        ///
+        /// So the COVER FRACTIONS are interpolated between the four samples around the point
+        /// (`Raster::samples_around`), and the colour follows from them — a kind's colour is the
+        /// area-weighted mean of its constituents (`aggregate_albedo_turned`), so the mean of four
+        /// kinds' colours by weight IS the colour of the interpolated mixture; no second rule. At
+        /// a sample's centre it is that sample alone, as before.
+        ///
+        /// A sample whose class has no land mixture (open water, in the cover classification)
+        /// takes no part: whether a point is water is the ground's and the level's to say
+        /// (`terra::hydro::surface`), and where they say LAND the land's colour is asked of the
+        /// land samples around it. With none around, the nearest sample's rule stands.
+        ///
+        /// `of_kind` yields a kind's colour in this latitude's season — a parameter so the callers
+        /// that walk a row can remember it.
+        ///
+        /// ★ OPEN, same row: the MATERIAL index is still the nearest sample's (an index cannot be
+        /// mixed), and so is the mixture the plants are scattered from.
+        fn land_albedo(
+            &self,
+            lat: f64,
+            lon: f64,
+            class_here: usize,
+            mut of_kind: impl FnMut(usize) -> [f32; 3],
+        ) -> [f32; 3] {
+            let Some(cover) = self.landcover.as_ref() else {
+                return of_kind(self.kind_of_class(class_here));
+            };
+            let (mut acc, mut total) = ([0.0f32; 3], 0.0f32);
+            for (class, w) in cover.samples_around(lat, lon, 0) {
+                let class = class as usize;
+                if w <= 0.0 || !self.biome_mix.get(class).is_some_and(|m| !m.is_empty()) {
+                    continue;
+                }
+                let a = of_kind(class);
+                let w = w as f32;
+                for c in 0..3 {
+                    acc[c] += a[c] * w;
+                }
+                total += w;
+            }
+            if total <= 0.0 {
+                return of_kind(self.kind_of_class(class_here));
+            }
+            [acc[0] / total, acc[1] / total, acc[2] / total]
         }
 
         /// **Keep the appearance pyramids current with their inputs** (docs/73 §2a). The globe is
@@ -8789,34 +8872,11 @@ mod app {
                     f64::INFINITY
                 };
                 let epoch = self.celestial_epoch_s();
-                let water_idx = materials::index_of(&self.mats, "water");
-                // Each kind's colour in season, per row: the season is the latitude's, and a row of
-                // texels shares one (the globe build's economy).
-                let n_kinds = self.kinds.len();
-                let row =
-                    std::cell::RefCell::new((f64::NAN, vec![None::<[f32; 3]>; n_kinds.max(1)]));
+                let by_row = self.appearance_by_row(epoch);
                 build.advance(
                     |la, lo| {
                         let s = self.surface_at(la, lo, None);
-                        let (albedo, material) = if s.is_water || n_kinds == 0 {
-                            (self.mats[water_idx].albedo, water_idx as u16)
-                        } else {
-                            let k = self.kind_of_class(s.class);
-                            let mut r = row.borrow_mut();
-                            if r.0 != la {
-                                r.0 = la;
-                                r.1.iter_mut().for_each(|e| *e = None);
-                            }
-                            let albedo = match r.1[k] {
-                                Some(a) => a,
-                                None => {
-                                    let a = self.appearance_of(&s, la, epoch, water_idx).0;
-                                    r.1[k] = Some(a);
-                                    a
-                                }
-                            };
-                            (albedo, s.material as u16)
-                        };
+                        let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m,
                             albedo,
@@ -8945,42 +9005,14 @@ mod app {
             let window = crate::terra::pyramid::Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
-            let water_idx = materials::index_of(&self.mats, "water");
-            let water_albedo = self.mats[water_idx].albedo;
-            let n_kinds = self.kinds.len();
-            // (the row's latitude, its season, each kind's colour in it)
-            let row = std::cell::RefCell::new((f64::NAN, 0.0f64, vec![None::<[f32; 3]>; n_kinds]));
-            let p = crate::terra::pyramid::Pyramid::from_points(
-                window,
-                self.planet_radius,
-                |lat, lon| {
-                    let s = self.surface_at(lat, lon, None);
-                    if s.is_water || n_kinds == 0 {
-                        return (water_albedo, water_idx as u16);
-                    }
-                    let k = self.kind_of_class(s.class);
-                    let mut r = row.borrow_mut();
-                    if r.0 != lat {
-                        r.0 = lat;
-                        r.1 = crate::solar::senescence_fraction(lat, epoch);
-                        r.2.iter_mut().for_each(|e| *e = None);
-                    }
-                    let turned = r.1;
-                    let albedo = match r.2[k] {
-                        Some(a) => a,
-                        None => {
-                            let a = materials::aggregate_albedo_turned(
-                                &self.kinds[k],
-                                &self.mats,
-                                turned,
-                            );
-                            r.2[k] = Some(a);
-                            a
-                        }
-                    };
-                    (albedo, s.material as u16)
-                },
-            );
+            let p = {
+                let by_row = self.appearance_by_row(epoch);
+                crate::terra::pyramid::Pyramid::from_points(
+                    window,
+                    self.planet_radius,
+                    |lat, lon| by_row(&self.surface_at(lat, lon, None), lat, lon),
+                )
+            };
             let ms = (crate::clock::now_seconds() - t0) * 1000.0;
             self.appearance.globe =
                 PyramidGpu::upload(&self.device, &self.queue, "appearance-globe", &p);
@@ -13381,6 +13413,75 @@ first undrawable member at {:?}",
             .filter_map(|t| t.parse().ok())
             .collect();
         nums.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+    }
+
+    /// ★ **LAND COVER IS SAMPLES, NOT SQUARES** (docs/46 row 100; Robin, 2026-12-22, of the descent:
+    /// *"very odd radial blocks with no detail and colors that do not blend at all"*). Walk east
+    /// across Kamchatka in steps of a fiftieth of a land-cover texel. The colour of the land may
+    /// change from one step to the next by no more than a fiftieth of the difference between
+    /// neighbouring samples allows — and it does change over the walk, so the test is not passed
+    /// by a land of one colour. At a texel's centre it is that sample's own colour, untouched.
+    #[test]
+    #[ignore = "needs a GPU adapter (a headless Terra)"]
+    fn land_cover_is_reconstructed_between_its_samples() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(64, 64)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_epoch_sun_over_lon(158.23);
+        let (w, h) = terra.landcover_size();
+        let (d_lon, d_lat) = (360.0 / w as f64, 180.0 / h as f64);
+        let per = 50usize;
+        let (mut worst, mut span, mut land_steps) = (0.0f32, 0.0f32, 0usize);
+        // Five rows of texel centres down the peninsula, twelve texels east along each.
+        for row in 0..5 {
+            let lat =
+                90.0 - ((90.0 - 56.0) / d_lat + row as f64 * 2.0).floor() * d_lat - 0.5 * d_lat;
+            let lon0 = (((157.0 + 180.0) / d_lon).floor() + 0.5) * d_lon - 180.0;
+            let mut last: Option<[f32; 3]> = None;
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for i in 0..=12 * per {
+                let lon = lon0 + i as f64 / per as f64 * d_lon;
+                let (c, water) = terra.appearance_at(lat, lon);
+                if water {
+                    last = None;
+                    continue;
+                }
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k]);
+                    hi[k] = hi[k].max(c[k]);
+                    if let Some(p) = last {
+                        worst = worst.max((c[k] - p[k]).abs());
+                    }
+                }
+                land_steps += last.is_some() as usize;
+                last = Some(c);
+            }
+            for k in 0..3 {
+                span = span.max(hi[k] - lo[k]);
+            }
+        }
+        println!("{land_steps} land steps; colours span {span:.4}; worst single step {worst:.5}");
+        assert!(land_steps > 500, "the walk is on land");
+        assert!(span > 0.05, "the land here is not one colour ({span})");
+        // Between two centres the weight moves by 1/per a step, so a step can carry at most
+        // 1/per of the whole span — doubled, for where a water sample drops out of the mixture.
+        assert!(
+            worst <= 2.0 * span / per as f32,
+            "a step of {worst} in a span of {span}: a hard edge between land-cover samples"
+        );
     }
 
     /// ★ **A window's first colours are the point sample, however they are computed** (docs/46 row
