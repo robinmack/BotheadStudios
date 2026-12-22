@@ -13238,7 +13238,7 @@ first undrawable member at {:?}",
             (40.0, -0.6),
             // The same place from here on: only the eye's height changes.
             (30.0, -0.6),
-            (22.0, -0.6),
+            (21.0, -0.6),
             (16.0, -0.5),
             (90.0, -0.9),
         ]
