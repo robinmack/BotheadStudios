@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-21 — the gaps no script was in belonged to the rig (row 99)
+
+**What.** Two entries below record 300–450 ms frames "with no script running", unattributed. Listed
+on the descent's clock they fall once a second, exactly, from the first second to the last. A bare
+WebGPU canvas that only clears — no engine on the page — shows the same thing under the same
+launcher (8 gaps over 100 ms in 8 s, worst 310 ms); an empty page shows none. It is how this
+headless display presents a WebGPU canvas, not anything the engine does.
+
+**Why it matters.** The rig's gap bound was failing every band on an artefact, and would have kept
+failing after the engine was fixed. `terra_zoom_descent.mjs` now measures the control first and, when
+it is not quiet, says the gap bound is unmeasurable and bounds `render()` alone.
+
+**Verified.** Control and descent in one run: control worst 310 ms; "held at the bottom" passes
+(render p99 0.6 ms) where it failed on gaps of 430–450 ms; eleven bands still fail on `render()`
+itself (the mesh rebuild, 125–310 ms). Not explained: the first live run of the day showed no such
+gaps at the bottom.
+★ Trap, again (CLAUDE.md 4b): the independent control is one page and ten lines, and I measured the
+engine four times before writing it.
+
 ## 2026-12-21 — the mesh costs half what it did, and is the same mesh (row 99, second cost)
 
 **What.** The segment mesh rebuild was 15 s of a 72 s descent. Three things in it were waste, not
