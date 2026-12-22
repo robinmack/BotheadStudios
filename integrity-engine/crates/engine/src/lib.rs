@@ -6201,6 +6201,19 @@ mod app {
             )
         }
 
+        /// How many of `points` the row-memoised sample answers differently from
+        /// `appearance_point`, asked in the order given — for the test that the two are one
+        /// function.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_by_row_disagreements(&self, points: &[(f64, f64)]) -> usize {
+            let epoch = self.celestial_epoch_s();
+            let by_row = self.appearance_point_by_row(epoch);
+            points
+                .iter()
+                .filter(|&&(la, lo)| by_row(la, lo) != self.appearance_point(la, lo, epoch))
+                .count()
+        }
+
         /// **The shore, read from the triangles** (native only). Robin, 2026-11-02: *"it appears
         /// water rises above terrain in places, which of course physics forbids."* This walks every
         /// edge of the drawn segment and counts the places where a WATER vertex (the flat sea at
@@ -7110,7 +7123,6 @@ mod app {
         flora_anchor: glam::DVec3,
         /// What the CPU said it uploaded for the flora, and the device's own answer when it arrives —
         /// the comparison the flora defect is bisected to (docs/46 row 50, docs/68 §6b).
-        flora_upload: crate::renderer::Uploaded,
         flora_indices: crate::renderer::Uploaded,
         flora_verified: bool,
         flora_readback: Option<crate::renderer::Readback>,
@@ -7831,7 +7843,6 @@ mod app {
                 flora_far_m: 0.0,
                 flora_cap_m: 0.0,
                 plant_season_pin: None,
-                flora_upload: Default::default(),
                 flora_indices: Default::default(),
                 flora_verified: false,
                 flora_readback: None,
@@ -8383,6 +8394,46 @@ mod app {
             (self.celestial_epoch_s() / 86_400.0).floor() as i64
         }
 
+        /// ★ [`appearance_point`](Self::appearance_point) with the season and each kind's colour
+        /// asked ONCE PER ROW, as the globe and the build's own texels already do (docs/46 row
+        /// 99). A new window's coarsest level asked `senescence_fraction` and mixed the kind's
+        /// spectra again for every texel — 346,000 of them for the first window of a descent,
+        /// 372 ms in the frame that opened it (89 with this). A row has one latitude, so one
+        /// answer; a caller that jumps between latitudes merely recomputes.
+        fn appearance_point_by_row(
+            &self,
+            epoch_s: f64,
+        ) -> impl Fn(f64, f64) -> ([f32; 3], u16) + '_ {
+            let water_idx = materials::index_of(&self.mats, "water");
+            let water_albedo = self.mats[water_idx].albedo;
+            let n_kinds = self.kinds.len();
+            let row = std::cell::RefCell::new((f64::NAN, 0.0f64, vec![None::<[f32; 3]>; n_kinds]));
+            move |la, lo| {
+                let s = self.surface_at(la, lo, None);
+                if s.is_water || n_kinds == 0 {
+                    return (water_albedo, water_idx as u16);
+                }
+                let k = self.kind_of_class(s.class);
+                let mut r = row.borrow_mut();
+                if r.0 != la {
+                    r.0 = la;
+                    r.1 = crate::solar::senescence_fraction(la, epoch_s);
+                    r.2.iter_mut().for_each(|e| *e = None);
+                }
+                let turned = r.1;
+                let albedo = match r.2[k] {
+                    Some(a) => a,
+                    None => {
+                        let a =
+                            materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned);
+                        r.2[k] = Some(a);
+                        a
+                    }
+                };
+                (albedo, s.material as u16)
+            }
+        }
+
         /// **The colour and material of one POINT of ground, by the one surface rule, in season** —
         /// what a pyramid texel holds at the data's resolution (`surface_at`: measured ground, the
         /// water's level, the class's mixture).
@@ -8455,10 +8506,11 @@ mod app {
             let epoch = self.celestial_epoch_s();
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
             let old = self.appearance_build.take().map(|b| b.pyramid);
-            let mut build =
-                crate::terra::pyramid::Build::new(window, self.planet_radius, |la, lo| {
-                    self.appearance_point(la, lo, epoch)
-                });
+            let mut build = crate::terra::pyramid::Build::new(
+                window,
+                self.planet_radius,
+                self.appearance_point_by_row(epoch),
+            );
             let shared = match (&old, same_day) {
                 (Some(p), true) => build.adopt(p),
                 _ => None,
@@ -9974,7 +10026,7 @@ mod app {
             // upload. `flora_verified` stops it entirely once the device has confirmed a match, so the
             // steady state costs nothing.
             if self.flora_readback.is_none()
-                && self.flora_upload.nonzero > 0
+                && self.flora_gpu.as_ref().is_some_and(|g| g.index_count > 0)
                 && !self.flora_verified
             {
                 if let Some(gpu) = self.flora_gpu.as_ref() {
@@ -10692,8 +10744,9 @@ mod app {
             // happened to be current, so the patch sits wherever the camera was when it was last
             // rebuilt. The anchor is stored and the per-frame model matrix is `translate(anchor - eye)`,
             // exactly as the segment does it.
-            let anchor_m = crate::geo::dir_from_lat_lon(lat, lon)
-                * (self.planet_radius + self.ground_disp_at(lat, lon) / ds);
+            let anchor_ground = self.ground_disp_at(lat, lon);
+            let anchor_m =
+                crate::geo::dir_from_lat_lon(lat, lon) * (self.planet_radius + anchor_ground / ds);
             let eye = anchor_m * ds;
             let mut combined = crate::mesher::Mesh {
                 vertices: Vec::new(),
@@ -10772,16 +10825,29 @@ mod app {
                 }
                 combined.indices.extend(m.indices.iter().map(|i| i + base));
             }
-            let gpu = make_dynamic_mesh(
-                &self.device,
-                "terra-flora",
-                combined.vertices.len(),
-                &combined.indices,
-            );
             let bytes: &[u8] = bytemuck::cast_slice(&combined.vertices);
-            self.flora_upload = crate::renderer::Uploaded::of(bytes);
-            self.flora_indices =
-                crate::renderer::Uploaded::of(bytemuck::cast_slice(&combined.indices));
+            let index_bytes: &[u8] = bytemuck::cast_slice(&combined.indices);
+            // ★ The buffers the last build made, when this mesh fits in them (docs/46 row 99):
+            // the plants are rebuilt whenever the eye's height changes by a fifth or the ground
+            // under it is revised, and each build was two new device buffers of ~14 and ~7 MB.
+            // What lies past `index_count` in a reused buffer is the last mesh's and is not drawn.
+            let mut gpu = match self.flora_gpu.take() {
+                Some(g)
+                    if g.vertex_buf.size() >= bytes.len() as u64
+                        && g.index_buf.size() >= index_bytes.len() as u64 =>
+                {
+                    g
+                }
+                _ => crate::render::make_reusable_mesh(
+                    &self.device,
+                    "terra-flora",
+                    bytes.len() as u64,
+                    index_bytes.len() as u64,
+                ),
+            };
+            gpu.index_count = combined.indices.len() as u32;
+            self.queue.write_buffer(&gpu.index_buf, 0, index_bytes);
+            self.flora_indices = crate::renderer::Uploaded::of(index_bytes);
             self.flora_readback = None;
             self.flora_readback_begun = false;
             self.flora_verified = false;
@@ -13078,6 +13144,121 @@ first undrawable member at {:?}",
             .filter_map(|t| t.parse().ok())
             .collect();
         nums.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
+    }
+
+    /// ★ **A window's first colours are the point sample, however they are computed** (docs/46 row
+    /// 99): the row-memoised sample a new patch window is filled from answers exactly as
+    /// `appearance_point` does — along rows as a window walks them, at three steps, and in an
+    /// order that changes latitude at every sample, where a memo that failed to reset would lie.
+    #[test]
+    #[ignore = "needs a GPU adapter (a headless Terra)"]
+    fn a_windows_first_colours_are_the_point_sample() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(64, 64)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_epoch_sun_over_lon(158.23);
+        let mut points = Vec::new();
+        for (lat0, lon0, step) in [(54.0, 158.0, 0.01), (-30.0, -70.0, 2.0), (60.0, 10.0, 0.3)] {
+            for j in 0..40 {
+                for i in 0..60 {
+                    points.push((lat0 + j as f64 * step * 0.5, lon0 + i as f64 * step));
+                }
+            }
+        }
+        let n = points.len();
+        let jumbled: Vec<(f64, f64)> = (0..n).map(|k| points[(k * 2411) % n]).collect();
+        let rows: std::collections::HashSet<u64> = points.iter().map(|p| p.0.to_bits()).collect();
+        assert!(rows.len() > 100, "the walk covers many rows");
+        assert_eq!(
+            terra.appearance_by_row_disagreements(&points),
+            0,
+            "along rows"
+        );
+        assert_eq!(
+            terra.appearance_by_row_disagreements(&jumbled),
+            0,
+            "jumbled"
+        );
+    }
+
+    /// ★ **The plants, as a number** — the frame with flora drawn, hashed, at a run of poses that
+    /// makes the flora mesh be built again and again at different sizes (docs/46 row 99). Printed,
+    /// not asserted: run it before and after a change to HOW the plants reach the device and
+    /// compare the lines. The last column is the same frame without plants, so a digest that
+    /// matches only because nothing was drawn is visible.
+    #[test]
+    #[ignore = "needs a GPU adapter; prints frame digests"]
+    fn the_plants_as_a_number_over_a_run_of_poses() {
+        let (lat, lon) = (51.5, -1.2);
+        let fnv = |px: &[u8]| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in px {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h
+        };
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.pin_plant_season(Some(0.0));
+        for (i, (alt, pitch)) in [
+            (300.0, -1.2),
+            (40.0, -0.6),
+            (300.0, -1.2),
+            (8.0, -0.3),
+            (1500.0, -1.4),
+            (40.0, -0.6),
+            // The same place from here on: only the eye's height changes.
+            (30.0, -0.6),
+            (21.0, -0.6),
+            (16.0, -0.5),
+            (90.0, -0.9),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            terra.place_camera(lat + i.min(5) as f64 * 1e-4, lon, alt, 0.0, pitch);
+            terra.set_draw_flora(true);
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            let with = fnv(&terra.frame_pixels().expect("pixels"));
+            terra.set_draw_flora(false);
+            terra.render().expect("a frame");
+            let without = fnv(&terra.frame_pixels().expect("pixels"));
+            assert_ne!(with, without, "pose {i}: no plant reached the frame");
+            println!("plants digest pose {i} @ {alt:>6.0} m: {with:016x} (bare {without:016x})");
+        }
     }
 
     /// ★ **The mesh, as a number, at five altitudes over Kamchatka with its tiles landed** — printed,

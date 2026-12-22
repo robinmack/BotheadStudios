@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — flora and the first window: what exactness buys, and where it stops (row 99)
+
+**What.** Robin (relayed): *"Yes, try them"* — the two flora fixes I had proposed, on condition
+that what is drawn, where and when comes out the same. Timed before touching: scatter 27 ms,
+instancing 19 ms, reaching the device 60 ms, parsing 1 ms. So one of my two proposals fixed
+nothing (parsing), and the other was already in the code (a 0.25 m ground tolerance). What was
+exact and worth doing: reuse the device buffers and drop a checksum nothing read (107 → 92 ms a
+build). For the first patch window (delegated: same rule), the coarsest level now asks the season
+and the kind colours once per row: 372 → 89 ms.
+
+**Why it stops here.** Every flora build that remains is a real change of input — the ground
+moved, or the eye's height did and other plants won the budget. A skip-if-identical was written,
+measured (0 of 10 reusable) and removed. Getting under 33.3 ms now means changing when plants
+arrive, which was the line drawn.
+
+**Verified.** Plant frames hash identically, old code against new, six poses.
+`a_windows_first_colours_are_the_point_sample`: 0 disagreements in 7,200 points along rows and
+jumbled; 3,235 with the memo's reset removed. Descent rig: 1,000–10,000 km passes (p99 24.1,
+worst 34 ms); bands below 30 km fail on ~92 ms flora builds; the top band on one 89 ms frame.
+★ Trap: I proposed two fixes from reading the code and neither survived a timer. Time first.
+
 ## 2026-12-22 — deployed e3056f7; the descent filmed before and after (row 99)
 
 **What.** Robin: deploy, clean up the branches, and new clips for the gallery. main `e3056f7`
