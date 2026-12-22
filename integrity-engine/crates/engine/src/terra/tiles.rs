@@ -80,6 +80,13 @@ pub const RING_FLOOR_ZOOM: u32 = 4;
 /// The most rings a stack can hold: from the deepest zoom a provider serves (15) down to the
 /// floor in steps of [`RING_STEP`], plus one.
 pub const MAX_RINGS: usize = 4;
+/// The most taps a side a ring's mean over a footprint is taken with. ★ DECLARED (docs/46 row
+/// 104): rings are sixteen times apart and hold no levels between, so the exact mean of a
+/// footprint just under the ring beneath is 256 pixels; that many per sample made a window's
+/// build fall behind the camera (browser descent, sampling 22 ms on a 5 ms slice). Sixteen
+/// taps leave a footprint of 5 to 16 pixels under-sampled. The honest end of this is rings
+/// that carry their own coarser levels.
+pub const FOOTPRINT_TAPS: f64 = 4.0;
 
 /// The zooms of the rings beneath a finest zoom `z`, coarsest LAST (fine to coarse).
 pub fn rings_beneath(z: u32) -> Vec<u32> {
@@ -1241,6 +1248,74 @@ impl TileStore {
         self.stack_from(&self.rings(), lat, lon)
     }
 
+    /// ★★ **What every ring says OVER A FOOTPRINT** (docs/46 row 104; docs/73 §8 rule 3). A
+    /// level of a window whose texel is many pixels of a ring asked it at a point and was told
+    /// one pixel's height — aliased relief, until the level below was built and its mean took
+    /// its place. Over `footprint_m` of ground:
+    ///
+    /// * a ring is passed over when the ring beneath it already resolves the footprint (its
+    ///   pixel is no wider), since that ring is the provider's own mean of this one;
+    /// * the first ring asked answers with the mean of its surface over the footprint, a
+    ///   pixel a tap, at most [`RING_STEP`]'s ratio a side — past that the ring beneath is
+    ///   the one asked;
+    /// * a footprint within a pixel is the point's answer, [`Self::stack_at`].
+    ///
+    /// The weight is the point's: where a ring is trusted is not a property of who asks.
+    pub fn stack_over(&self, lat: f64, lon: f64, footprint_m: f64) -> Stack {
+        let rings = self.rings();
+        let zooms: &[u32] = &rings;
+        let ratio = f64::from(1u32 << RING_STEP);
+        let mut first = 0;
+        while first + 1 < zooms.len()
+            && self.pixel_at_zoom(zooms[first], lat) * ratio <= footprint_m * (1.0 + 1e-9)
+        {
+            first += 1;
+        }
+        let mut out = Stack::default();
+        let m_per_deg = SCHEME_RADIUS_M.to_radians();
+        let cos = lat.to_radians().cos().abs().max(1e-6);
+        for &z in &zooms[first..] {
+            if out.n == MAX_RINGS {
+                break;
+            }
+            let Some((e, w)) = self.elevation_at_zoom(z, lat, lon) else {
+                continue;
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            let pixel = self.pixel_at_zoom(z, lat);
+            let n = (footprint_m / pixel).round().clamp(1.0, FOOTPRINT_TAPS) as usize;
+            let e = if n < 2 {
+                e
+            } else {
+                let (mut sum, mut taps) = (0.0, 0usize);
+                for j in 0..n {
+                    let dn = ((j as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
+                    for i in 0..n {
+                        let de = ((i as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
+                        let (la, lo) = (lat + dn / m_per_deg, lon + de / (m_per_deg * cos));
+                        if let Some((t, _)) = self.elevation_at_zoom(z, la, lo) {
+                            sum += t;
+                            taps += 1;
+                        }
+                    }
+                }
+                if taps == 0 {
+                    e
+                } else {
+                    sum / taps as f64
+                }
+            };
+            out.rings[out.n] = (e, w, pixel.max(footprint_m.min(pixel * ratio)));
+            out.n += 1;
+            if w >= 1.0 {
+                break;
+            }
+        }
+        out
+    }
+
     fn stack_from(&self, zooms: &[u32], lat: f64, lon: f64) -> Stack {
         let mut out = Stack::default();
         for &z in zooms {
@@ -2206,6 +2281,63 @@ mod tests {
         // What the finest ring fades into, by name.
         let (b, _, _) = store.blend_beneath_finest(lat, lon, 552.0, 19_500.0);
         assert!((b - 300.0).abs() < 1e-6, "beneath the finest ring: {b}");
+    }
+
+    /// ★★ **THE RINGS ANSWER OVER A FOOTPRINT, AS THE HEIGHT FIELD DOES** (docs/46 row 104;
+    /// docs/73 §8 rule 3: a level agrees with the integral of the level below). Asked at a
+    /// point for a texel many pixels wide, a ring gave one pixel's height: a coarse level of a
+    /// window was aliased relief until its finer pass replaced it (Earth's descent, the flat
+    /// blocks around 4 km). A fine ring of alternating ±100 m pixels about 232 m, over a ring
+    /// of 300 m: over one pixel the answer is the point's; over four pixels it is the mean,
+    /// wherever it is asked; over the pixel of the ring beneath, it is the ring beneath.
+    #[test]
+    fn the_rings_answer_over_a_footprint() {
+        let z = 15;
+        let (lat, lon) = (54.34, 158.23);
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, z, 1);
+        let px = 16usize;
+        let checker: Vec<Option<f64>> = (0..px * px)
+            .map(|i| {
+                Some(
+                    232.0
+                        + if (i % px + i / px) % 2 == 0 {
+                            100.0
+                        } else {
+                            -100.0
+                        },
+                )
+            })
+            .collect();
+        for id in tiles_around(lat, lon, z, 1) {
+            store.insert(tile_from_heights(id, px, &checker));
+        }
+        for id in tiles_around(lat, lon, z - RING_STEP, 1) {
+            store.insert(flat_tile(id, 300.0));
+        }
+        let pixel = pixel_ground_m(z, lat, px as u32);
+        let at = |la: f64, lo: f64, f: f64| store.stack_over(la, lo, f).blend(552.0, 19_500.0).0;
+        let mut spread_point = 0.0f64;
+        for k in 0..40 {
+            let (la, lo) = (lat + k as f64 * 3.1e-5, lon + k as f64 * 1.7e-5);
+            let point = store.stack_at(la, lo).blend(552.0, 19_500.0).0;
+            spread_point = spread_point.max((point - 232.0).abs());
+            assert!(
+                (at(la, lo, pixel * 0.5) - point).abs() < 1e-9,
+                "a footprint within a pixel"
+            );
+            let four = at(la, lo, pixel * 4.0);
+            assert!(
+                (four - 232.0).abs() < 2.0,
+                "the mean over four pixels: {four}"
+            );
+            let wide = at(la, lo, pixel * 16.0);
+            assert!((wide - 300.0).abs() < 1e-6, "the ring beneath: {wide}");
+        }
+        assert!(
+            spread_point > 50.0,
+            "the point answer must alias: {spread_point}"
+        );
     }
 
     /// ★ **A void fine tile lets the ring beneath answer.** No rule names the case: the void tile

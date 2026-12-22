@@ -257,7 +257,14 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
                 out.texel_m = mix(out.texel_m, texel_n * exp2(l), w);
                 out.window = w;
                 out.window_texel_m = texel_n * exp2(l);
-                if (w > 0.5) {
+                // ★ A material is a NAME, and a name cannot be read between texels (docs/46
+                // row 104). Where the level read is drawn larger than its texels — a window
+                // shown at a coarse level while the finer ones are built — each texel's name
+                // was a hard-edged square several pixels wide (liquid against ground along
+                // a coast: the flat blocks at 4 km in Earth's descent). There the name stays
+                // the far field's; the colour, slope and roughness, which ARE read smoothly,
+                // are the window's.
+                if (w > 0.5 && lod >= l) {
                     out.mat = material_at(p_mat, uv, i32(round(l)));
                 }
             }

@@ -1306,6 +1306,11 @@ impl Build {
             let (q, r0, rect) = self.front.expect("a rect in hand");
             let lw = window.at_level(q);
             let foot = lw.texel_m(self.radius_m, 0)[1];
+            // The clock is looked at by COST, not by count: a coarse level's sample is a mean
+            // over its footprint (sixteen taps of a ring, a wider answer of the height
+            // field), tens of times a fine one. A chunk of 256 of them ran 3 ms past a 3 ms
+            // slice (the slice gate, 2026-12-22).
+            let chunk = (BUILD_CHUNK >> (2 * q.min(2))).max(16);
             let width = rect.w as usize;
             if self.row == 0 && self.col == 0 && self.north_filled < width + 1 {
                 // ★ Against the deadline, like every other sample. This row was sampled whole, with
@@ -1318,7 +1323,7 @@ impl Build {
                 }
                 let y = rect.y as i64 - 1;
                 while self.north_filled < width + 1 {
-                    if samples >= BUILD_CHUNK {
+                    if samples >= chunk {
                         samples = 0;
                         if stop() {
                             break 'rects;
@@ -1337,7 +1342,7 @@ impl Build {
                 let y = rect.y + self.row;
                 let size = lw.texel_m(self.radius_m, y);
                 while self.col < rect.w {
-                    if samples >= BUILD_CHUNK {
+                    if samples >= chunk {
                         samples = 0;
                         if stop() {
                             break 'rects;

@@ -11481,7 +11481,16 @@ mod app {
             let mask_sea = field.is_none() && sampler.mask_sea_at(lat, lon);
             // The rings at this point, asked once; the height, the datums and the slope's trust
             // are all read from the one answer.
-            let stack = self.tiles.stack_at(lat, lon);
+            // Over the footprint when one is asked for (docs/46 row 104): the rings answer as
+            // the field does, the mean of what lies under the texel, not one pixel of it.
+            let stack = match footprint_m {
+                Some(f) => self.tiles.stack_over(
+                    lat,
+                    lon,
+                    f * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+                ),
+                None => self.tiles.stack_at(lat, lon),
+            };
             let (elev_m, base_feature_m) = Self::ground_elev_from(
                 &stack,
                 self.elevation.as_ref(),
@@ -13918,6 +13927,11 @@ first undrawable member at {:?}",
             for _ in 0..4 {
                 terra.render().expect("a frame");
             }
+            // The ground is whole before the pictures are compared: a window is built over
+            // many frames and shows each stage (docs/46 row 104), so two frames a moment
+            // apart differed in ground that no plant stands on.
+            terra.finish_appearance();
+            terra.render().expect("a frame");
             let model = terra.frame_pixels().expect("the frame is readable");
             let turned = terra.senescence_at(LAT);
             let sun_deg = terra.sun_elevation_deg(LAT, LON);
@@ -16612,10 +16626,13 @@ first undrawable member at {:?}",
             cost[1] / window_texels,
             cost[1]
         );
+        // Since row 104 ground is sampled coarse to fine: once at EACH level, a quarter of
+        // the texels each step up, so the whole is at most 4/3 of the window (measured 1.34
+        // with the rims). Still once per level: the same allowance on that total.
         assert!(
-            cost[1] <= 1.10 * window_texels,
+            cost[1] <= 1.10 * (4.0 / 3.0) * window_texels,
             "the build integrated {} texels for a window of {window_texels} — ground was built \
-             more than once",
+             more than once a level",
             cost[1]
         );
         assert!(
