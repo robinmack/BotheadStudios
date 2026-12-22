@@ -19,6 +19,44 @@
 
 use std::collections::HashMap;
 
+/// **A tile's id hashed in three multiplies.** The store is asked for a tile dozens of times per
+/// surface query — the tile under the point, its eight neighbours for the fade, the taps that
+/// cross an edge, at every ring — and the standard hasher (SipHash, keyed against hostile input)
+/// was 5.4 s of a 72 s descent from space in the browser (docs/46 row 99). Ids here are the
+/// engine's own; nothing chooses them to collide.
+#[derive(Default, Clone, Copy)]
+pub struct TileHasher(u64);
+
+impl std::hash::Hasher for TileHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b as u32);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0.rotate_left(5) ^ v as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type TileMap = HashMap<TileId, Tile, std::hash::BuildHasherDefault<TileHasher>>;
+
+/// The zooms of the rings held, finest first, without a heap allocation: [`TileStore::rings`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rings {
+    z: [u32; MAX_RINGS],
+    n: usize,
+}
+
+impl std::ops::Deref for Rings {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.z[..self.n]
+    }
+}
+
 /// The deepest zoom the AWS terrarium set publishes globally. Beyond it tiles simply 404, and a tile that
 /// does not arrive is not an error — it is the resolution ladder running out of rungs, which is the honest
 /// floor for measured data and exactly where generated relief has to take over.
@@ -661,7 +699,7 @@ impl TileId {
 /// The tiles currently held, and the patch they are being held for.
 #[derive(Default)]
 pub struct TileStore {
-    tiles: HashMap<TileId, Tile>,
+    tiles: TileMap,
     /// The patch the engine last asked for — centre and zoom. Sampling blends OUT to the patch edge, so
     /// this is what says where the edge is.
     want: Option<(f64, f64, u32, i32)>, // lat, lon, zoom, radius
@@ -745,14 +783,25 @@ impl TileStore {
 
     /// The zooms held, finest first: the patch asked for and the rings beneath it.
     pub fn ring_zooms(&self) -> Vec<u32> {
-        match self.want {
-            None => Vec::new(),
-            Some((_, _, z, _)) => {
-                let mut v = vec![z];
-                v.extend(rings_beneath(z));
-                v
+        self.rings().to_vec()
+    }
+
+    /// [`ring_zooms`](Self::ring_zooms) on the stack — what the surface query asks, several
+    /// times per point (a `Vec` each time was 1.75 s of a 72 s descent, docs/46 row 99).
+    pub fn rings(&self) -> Rings {
+        let mut out = Rings::default();
+        if let Some((_, _, z, _)) = self.want {
+            let mut r = z;
+            loop {
+                out.z[out.n] = r;
+                out.n += 1;
+                if r < RING_STEP + RING_FLOOR_ZOOM || out.n == MAX_RINGS {
+                    break;
+                }
+                r -= RING_STEP;
             }
         }
+        out
     }
 
     /// The tiles held that measure ground (not void), the finest ring first and nearest the
@@ -1081,7 +1130,7 @@ impl TileStore {
     /// A ring that is fully trusted here (w = 1) ends the walk: the rings beneath cannot change
     /// the answer, so inside a patch this costs one lookup.
     pub fn blend(&self, lat: f64, lon: f64, raster_m: f64, raster_step_m: f64) -> (f64, f64, f64) {
-        let zooms = self.ring_zooms();
+        let zooms = self.rings();
         self.blend_from(&zooms, lat, lon, raster_m, raster_step_m)
     }
 
@@ -1093,7 +1142,7 @@ impl TileStore {
         raster_m: f64,
         raster_step_m: f64,
     ) -> (f64, f64, f64) {
-        let zooms = self.ring_zooms();
+        let zooms = self.rings();
         self.blend_from(
             zooms.get(1..).unwrap_or(&[]),
             lat,
@@ -1143,7 +1192,7 @@ impl TileStore {
     pub fn datums(&self, lat: f64, lon: f64) -> ([(f64, f64); MAX_RINGS], usize) {
         let mut out = [(0.0, 0.0); MAX_RINGS];
         let mut n = 0usize;
-        for z in self.ring_zooms() {
+        for &z in self.rings().iter() {
             if n == MAX_RINGS {
                 break;
             }
@@ -1973,6 +2022,7 @@ mod tests {
         let mut store = TileStore::default();
         store.want_patch(lat, lon, z, 1);
         assert_eq!(store.ring_zooms(), vec![15, 11, 7]);
+        assert_eq!(&*store.rings(), &[15, 11, 7][..]);
         for id in tiles_around(lat, lon, z, 1) {
             store.insert(flat_tile(id, 232.0));
         }

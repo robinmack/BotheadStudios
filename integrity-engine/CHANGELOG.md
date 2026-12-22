@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The surface mesh rebuilds in about half the time** (`docs/46` row 99), unchanged bit for bit:
+  between 30 and 10 km on the way down the median frame falls from ~100 ms to ~9 ms. Rebuild
+  frames of 130–300 ms remain.
 - **A patch window opens without freezing the frame** (`docs/46` row 99): its textures are filled
   a slice a frame and shown when whole, and the sRGB encode no longer calls `powf` per channel
   (bit-identical). Zooming in from space, the 0.8–1.2 s freezes above 1,000 km fall to ~0.1 s; the
