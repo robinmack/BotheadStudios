@@ -133,6 +133,60 @@ pub fn zoom_for_ground_size(target_m: f64, lat_deg: f64, tile_px: u32) -> u32 {
     z.clamp(0.0, MAX_ZOOM as f64) as u32
 }
 
+/// The measured rings' answers at one point: `(height_m, weight, pixel_m)` for each ring that
+/// measures it with a weight above zero, finest first, ending at the first fully trusted one.
+/// Built by [`TileStore::stack_at`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stack {
+    rings: [(f64, f64, f64); MAX_RINGS],
+    n: usize,
+}
+
+impl Stack {
+    /// ★★ **The measured surface, down the whole stack** (docs/46 row 97):
+    /// `(height_m, trust, base_feature_m)`. Each ring answers `(e, w)`; the height is
+    /// `beneath + w·(e − beneath)` where `beneath` is the same question asked of the rings below
+    /// it, and beneath the last ring is the raster.
+    pub fn blend(&self, raster_m: f64, raster_step_m: f64) -> (f64, f64, f64) {
+        let mut acc = (raster_m, 0.0, raster_step_m);
+        for &(e, w, px) in self.rings[..self.n].iter().rev() {
+            acc = if w >= 1.0 {
+                (e, 1.0, px)
+            } else {
+                let (below, trust, base) = acc;
+                (
+                    below + w * (e - below),
+                    1.0 - (1.0 - w) * (1.0 - trust),
+                    base * (px / base).powf(w),
+                )
+            };
+        }
+        acc
+    }
+
+    /// The datums the relief ladder stacks on: `(pixel_m, weight)`, finest first.
+    pub fn datums(&self) -> ([(f64, f64); MAX_RINGS], usize) {
+        let mut out = [(0.0, 0.0); MAX_RINGS];
+        for (o, r) in out.iter_mut().zip(&self.rings[..self.n]) {
+            *o = (r.2, r.1);
+        }
+        (out, self.n)
+    }
+}
+
+/// The eight neighbours of a tile, `(dx, dy)`, in the order [`Tile::around`] numbers them: the four
+/// edges, then the four corners.
+pub const AROUND: [(i64, i64); 8] = [
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
 /// Fractional tile coordinates of a point — the integer part names the tile, the fraction locates the
 /// pixel inside it.
 pub fn tile_coords(lat_deg: f64, lon_deg: f64, z: u32) -> (f64, f64) {
@@ -191,6 +245,12 @@ pub struct Tile {
     /// sea level — a 2.3 km pit under every vertex they covered (docs/46 row 89). A void tile is held,
     /// so the host is not asked for it again, and it answers `None` like ground no tile covers.
     pub void: bool,
+    /// **Which of the eight tiles around this one are held and measure something** — bit `k` for
+    /// the neighbour [`AROUND`]`[k]`. The fade toward an unheld edge asks this of every sample, and
+    /// the answer is the same for every sample in the tile: asking the store eight times per
+    /// sample was most of what a surface query cost (docs/46 row 99). Kept by
+    /// [`TileStore`] whenever the set of tiles changes; meaningless on a tile outside a store.
+    pub around: u8,
     /// ★ **Pixels the provider's mosaic seam ran through, repaired from their lateral neighbours** —
     /// a DECLARED stand-in (Law V), counted so it is never silent. The real Alps tiles beside the
     /// void ones carry a one-pixel-wide column, the full height of the tile, of values 2,000–7,000 m
@@ -540,6 +600,7 @@ impl Tile {
             quantum_m: 0.0,
             heights: Vec::new(),
             surface: Vec::new(),
+            around: 0,
         };
         let heights = tile.decoded();
         if complete && !void {
@@ -778,6 +839,7 @@ impl TileStore {
         self.tiles.retain(|id, _| keep.contains(id));
         if self.tiles.len() != before {
             self.generation += 1;
+            self.note_neighbours();
         }
     }
 
@@ -907,6 +969,7 @@ impl TileStore {
         let measured = !tile.void;
         let terraced = measured && tile.quantum_m > 0.0;
         self.tiles.insert(id, tile);
+        self.note_neighbours();
         self.generation += 1;
         if measured {
             // Each held neighbour's band within reach of the new tile, queued; then the new tile
@@ -1160,22 +1223,36 @@ impl TileStore {
         raster_m: f64,
         raster_step_m: f64,
     ) -> (f64, f64, f64) {
-        let Some((&z, rest)) = zooms.split_first() else {
-            return (raster_m, 0.0, raster_step_m);
-        };
-        match self.elevation_at_zoom(z, lat, lon) {
-            Some((e, w)) if w >= 1.0 => (e, 1.0, self.pixel_at_zoom(z, lat)),
-            Some((e, w)) if w > 0.0 => {
-                let (below, trust, base) = self.blend_from(rest, lat, lon, raster_m, raster_step_m);
-                let px = self.pixel_at_zoom(z, lat);
-                (
-                    below + w * (e - below),
-                    1.0 - (1.0 - w) * (1.0 - trust),
-                    base * (px / base).powf(w),
-                )
+        self.stack_from(zooms, lat, lon)
+            .blend(raster_m, raster_step_m)
+    }
+
+    /// ★ **What every ring says at a point, asked ONCE** (docs/46 row 99): each ring that
+    /// measures the point with a weight above zero, finest first, down to the first that is fully
+    /// trusted. The surface's height ([`Stack::blend`]) and the relief ladder's datums
+    /// ([`Stack::datums`]) are both read from it — they were two walks down the same rings, and a
+    /// mesh vertex made a third for the slope's trust.
+    pub fn stack_at(&self, lat: f64, lon: f64) -> Stack {
+        self.stack_from(&self.rings(), lat, lon)
+    }
+
+    fn stack_from(&self, zooms: &[u32], lat: f64, lon: f64) -> Stack {
+        let mut out = Stack::default();
+        for &z in zooms {
+            if out.n == MAX_RINGS {
+                break;
             }
-            _ => self.blend_from(rest, lat, lon, raster_m, raster_step_m),
+            if let Some((e, w)) = self.elevation_at_zoom(z, lat, lon) {
+                if w > 0.0 {
+                    out.rings[out.n] = (e, w, self.pixel_at_zoom(z, lat));
+                    out.n += 1;
+                    if w >= 1.0 {
+                        break;
+                    }
+                }
+            }
         }
+        out
     }
 
     /// **The measured datums under a point, finest first**: `(pixel_m, weight)` for every ring
@@ -1190,23 +1267,7 @@ impl TileStore {
     /// Returned in a fixed array with its count — this is asked per sample of the appearance
     /// integral, and a heap allocation there is a cost on every texel.
     pub fn datums(&self, lat: f64, lon: f64) -> ([(f64, f64); MAX_RINGS], usize) {
-        let mut out = [(0.0, 0.0); MAX_RINGS];
-        let mut n = 0usize;
-        for &z in self.rings().iter() {
-            if n == MAX_RINGS {
-                break;
-            }
-            if let Some((_, w)) = self.elevation_at_zoom(z, lat, lon) {
-                if w > 0.0 {
-                    out[n] = (self.pixel_at_zoom(z, lat), w);
-                    n += 1;
-                    if w >= 1.0 {
-                        break;
-                    }
-                }
-            }
-        }
-        (out, n)
+        self.stack_at(lat, lon).datums()
     }
 
     /// **Bilinear in a ring's surface ACROSS tile edges.** A tap that falls in a held, measured
@@ -1300,6 +1361,41 @@ impl TileStore {
         pixel_ground_m(z, lat, px)
     }
 
+    /// Bring every held tile's [`Tile::around`] up to date. Called whenever the set of tiles
+    /// changes (a landing, an eviction); at most a few dozen tiles, eight lookups each.
+    fn note_neighbours(&mut self) {
+        let masks: Vec<(TileId, u8)> = self
+            .tiles
+            .keys()
+            .map(|&id| {
+                let n = 1i64 << id.z;
+                let mut m = 0u8;
+                for (k, &(dx, dy)) in AROUND.iter().enumerate() {
+                    let y = id.y as i64 + dy;
+                    let held = y >= 0
+                        && y < n
+                        && self
+                            .tiles
+                            .get(&TileId {
+                                z: id.z,
+                                x: (id.x as i64 + dx).rem_euclid(n) as u32,
+                                y: y as u32,
+                            })
+                            .is_some_and(|t| !t.void);
+                    if held {
+                        m |= 1 << k;
+                    }
+                }
+                (id, m)
+            })
+            .collect();
+        for (id, m) in masks {
+            if let Some(t) = self.tiles.get_mut(&id) {
+                t.around = m;
+            }
+        }
+    }
+
     /// **Measured elevation at one ring, and how much to trust it** — `(metres, weight)`, weight in
     /// `[0,1]`. `None` when no held tile of zoom `z` covers the point. The WEIGHT is what keeps the
     /// ring from having a visible edge: it falls to zero across the outermost tile, and the stack
@@ -1357,19 +1453,11 @@ impl TileStore {
         // the nearest where one is nearest, within 8 % of it where two tie, and with a continuous
         // gradient everywhere — the fade still reaches 1 a tile's width from unmeasured ground and
         // 0 at its edge.
-        let held = |dx: i64, dy: i64| -> bool {
-            let y = ty + dy;
-            y >= 0
-                && y < n
-                && self
-                    .tiles
-                    .get(&TileId {
-                        z,
-                        x: (tx + dx).rem_euclid(n) as u32,
-                        y: y as u32,
-                    })
-                    .is_some_and(|t| !t.void)
-        };
+        // Every neighbour held: nothing to fade toward, and the weight is exactly 1.
+        if tile.around == 0xFF {
+            return Some((e, 1.0));
+        }
+        let held = |k: usize| -> bool { tile.around & (1 << k) != 0 };
         // Where inside this tile, 0..1 each way.
         let (ux, uy) = (fx.fract(), fy.fract());
         // Distance, in tiles, to each piece of ground that is NOT measured: a missing side neighbour
@@ -1384,28 +1472,29 @@ impl TileStore {
                 inv8 += d.powi(-8);
             }
         };
-        if !held(-1, 0) {
+        // In the order of `AROUND`.
+        if !held(0) {
             consider(ux);
         }
-        if !held(1, 0) {
+        if !held(1) {
             consider(1.0 - ux);
         }
-        if !held(0, -1) {
+        if !held(2) {
             consider(uy);
         }
-        if !held(0, 1) {
+        if !held(3) {
             consider(1.0 - uy);
         }
-        if !held(-1, -1) {
+        if !held(4) {
             consider(ux.hypot(uy));
         }
-        if !held(1, -1) {
+        if !held(5) {
             consider((1.0 - ux).hypot(uy));
         }
-        if !held(-1, 1) {
+        if !held(6) {
             consider(ux.hypot(1.0 - uy));
         }
-        if !held(1, 1) {
+        if !held(7) {
             consider((1.0 - ux).hypot(1.0 - uy));
         }
         let reach = if inv8 == 0.0 {
@@ -2009,6 +2098,64 @@ mod tests {
         }
         println!("edge step vs the plane's {s}: worst deviation {worst:.4}");
         assert!(worst < 0.1, "a seam of {worst} across the tile edge");
+    }
+
+    /// ★ **What a tile remembers of its neighbours is what the store would answer** (docs/46 row
+    /// 99): after every landing — measured or void, in any order — and after an eviction, each held
+    /// tile's `around` bit `k` is "the neighbour `AROUND[k]` is held and not void", asked directly.
+    #[test]
+    fn a_tile_knows_which_neighbours_are_held() {
+        let z = 15;
+        let (lat, lon) = (54.34, 158.23);
+        let check = |store: &TileStore, when: &str| {
+            for (id, t) in &store.tiles {
+                let n = 1i64 << id.z;
+                for (k, &(dx, dy)) in AROUND.iter().enumerate() {
+                    let y = id.y as i64 + dy;
+                    let asked = y >= 0
+                        && y < n
+                        && store
+                            .tiles
+                            .get(&TileId {
+                                z: id.z,
+                                x: (id.x as i64 + dx).rem_euclid(n) as u32,
+                                y: y as u32,
+                            })
+                            .is_some_and(|t| !t.void);
+                    assert_eq!(
+                        t.around & (1 << k) != 0,
+                        asked,
+                        "{when}: {id:?} neighbour {k}"
+                    );
+                }
+            }
+        };
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, z, 1);
+        let mut ids = tiles_around(lat, lon, z, 1);
+        ids.extend(tiles_around(lat, lon, z - RING_STEP, 1));
+        // Out of order, and one of them void.
+        ids.reverse();
+        for (i, id) in ids.iter().enumerate() {
+            let mut t = flat_tile(*id, 100.0);
+            t.void = i == 3;
+            store.insert(t);
+            check(&store, "after a landing");
+        }
+        let centre = tiles_around(lat, lon, z, 0)[0];
+        assert_eq!(
+            store.tiles[&centre].around, 0xFF,
+            "the centre is surrounded"
+        );
+        assert!(
+            store.tiles.values().any(|t| t.void),
+            "the void tile is held"
+        );
+        // The camera moves two tiles east: a column is evicted, and the survivors know.
+        let (_, _, w, e) = centre.bounds_deg();
+        store.want_patch(lat, lon + 2.0 * (e - w), z, 1);
+        assert!(store.len() < ids.len(), "nothing was evicted");
+        check(&store, "after an eviction");
     }
 
     /// ★★ **A ring fades to the ring beneath it, not to the raster** (docs/46 row 97). The fine

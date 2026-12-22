@@ -9976,6 +9976,34 @@ mod app {
             mask_sea: bool,
             sea_level_m: f64,
         ) -> (f64, f64) {
+            Self::ground_elev_from(
+                &tiles.stack_at(lat, lon),
+                elevation,
+                elev_lo,
+                elev_hi,
+                raster_step_m,
+                lat,
+                lon,
+                mask_sea,
+                sea_level_m,
+            )
+        }
+
+        /// [`ground_elev_m`](Self::ground_elev_m) from the rings' answers already in hand — the
+        /// surface rule asks the stack once per point and reads the height, the datums and the
+        /// slope's trust from that one answer (docs/46 row 99).
+        #[allow(clippy::too_many_arguments)]
+        fn ground_elev_from(
+            stack: &crate::terra::tiles::Stack,
+            elevation: Option<&crate::terra::raster::Raster>,
+            elev_lo: f64,
+            elev_hi: f64,
+            raster_step_m: f64,
+            lat: f64,
+            lon: f64,
+            mask_sea: bool,
+            sea_level_m: f64,
+        ) -> (f64, f64) {
             let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
             // ★ **The mask's one remaining job** (docs/46 row 93). Where the 1:110 m mask says sea,
             // the raster's texel there is a coastal mean of hills and sea floor (Galway Bay's mouth
@@ -9992,7 +10020,7 @@ mod app {
             // is `terra::hydro`'s to place; a shore in a declared dry basin is land below zero.
             // Down the whole stack of rings (docs/46 row 97): each ring fades to the one beneath
             // it, and only the coarsest to the raster.
-            let (h, _, base) = tiles.blend(lat, lon, e_raster, raster_step_m.max(1e-3));
+            let (h, _, base) = stack.blend(e_raster, raster_step_m.max(1e-3));
             (h, base)
         }
 
@@ -10137,6 +10165,17 @@ mod app {
         /// does not), and how far the tile is believed here. `local_slope_at` is their blend; the
         /// relief law takes them apart, because each scales the rungs of its own scale.
         fn ground_slopes_at(&self, lat: f64, lon: f64) -> (f64, f64, f64) {
+            self.ground_slopes_from(&self.tiles.stack_at(lat, lon), lat, lon)
+        }
+
+        /// [`ground_slopes_at`](Self::ground_slopes_at) with the rings' answers AT the point
+        /// already in hand (its four neighbours are still asked here).
+        fn ground_slopes_from(
+            &self,
+            stack: &crate::terra::tiles::Stack,
+            lat: f64,
+            lon: f64,
+        ) -> (f64, f64, f64) {
             let (lo, hi) = (self.elev_range[0], self.elev_range[1]);
             let step = self.raster_step_m().max(1.0);
             let cos_lat = lat.to_radians().cos().abs().max(1e-6);
@@ -10161,7 +10200,7 @@ mod app {
             // The measured stack's own surface (docs/46 row 97), differentiated over the feature
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
-            let (_, trust, base) = self.tiles.blend(lat, lon, 0.0, step);
+            let (_, trust, base) = stack.blend(0.0, step);
             if trust > 0.0 {
                 let px = base.max(1.0);
                 let tile = |la: f64, lo_: f64| -> Option<f64> {
@@ -10240,9 +10279,12 @@ mod app {
         fn surface_at(&self, lat: f64, lon: f64, finest_m: Option<f64>) -> SurfaceHere {
             let sampler = self.surface_sampler();
             let mask_sea = sampler.mask_sea_at(lat, lon);
-            let (elev_m, base_feature_m) = Self::ground_elev_m(
+            // The rings at this point, asked once; the height, the datums and the slope's trust
+            // are all read from the one answer.
+            let stack = self.tiles.stack_at(lat, lon);
+            let (elev_m, base_feature_m) = Self::ground_elev_from(
+                &stack,
                 self.elevation.as_ref(),
-                &self.tiles,
                 self.elev_range[0],
                 self.elev_range[1],
                 self.raster_step_m(),
@@ -10261,9 +10303,9 @@ mod app {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
-                let (datums, n_datums) = Self::ground_datum(&self.tiles, lat, lon);
+                let (datums, n_datums) = stack.datums();
                 let datums = &datums[..n_datums];
-                let (s_coarse, s_fine, s_trust) = self.ground_slopes_at(lat, lon);
+                let (s_coarse, s_fine, s_trust) = self.ground_slopes_from(&stack, lat, lon);
                 slopes = Some((s_coarse, s_fine, s_trust));
                 relief_m = Self::ground_relief_m(
                     &self.mats,

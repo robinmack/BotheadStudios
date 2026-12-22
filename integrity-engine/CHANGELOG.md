@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A surface query asks the elevation tiles once per point** (`docs/46` row 99), unchanged bit
+  for bit; mesh rebuild frames fall a further 10–25%. The zoom rig's frame bound is now 33.3 ms
+  (30 Hz).
 - **The surface mesh rebuilds in about half the time** (`docs/46` row 99), unchanged bit for bit:
   between 30 and 10 km on the way down the median frame falls from ~100 ms to ~9 ms. Rebuild
   frames of 130–300 ms remain.
