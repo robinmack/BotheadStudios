@@ -810,91 +810,85 @@ impl Filling {
         self.window
     }
 
+    /// Ask `unbuilt` at the centres of texels `x0..x1` of row `y` of level `l`.
+    fn ask(
+        &mut self,
+        l: usize,
+        y: u32,
+        x0: u32,
+        x1: u32,
+        unbuilt: &impl Fn(f64, f64, f64) -> Unbuilt,
+    ) {
+        let lw = self.window.at_level(l as u32);
+        let deg = lw.deg_per_texel()[1];
+        let level = &mut self.levels[l];
+        for x in x0..x1 {
+            let (lat, lon) = lw.centre(x, y);
+            let u = unbuilt(lat, lon, deg);
+            let i = level.idx(x, y);
+            level.albedo[i] = u.albedo;
+            level.material[i] = u.material;
+            level.mean_slope[i] = u.mean_slope;
+            level.slope_var[i] = u.slope_var;
+        }
+    }
+
+    /// Pairs `k0..k1` of row `y` of level `l` (a pair is the two texels under one texel of the
+    /// level above), read between the texels of the level above (docs/46 row 103). The
+    /// material is the parent's: an index cannot be mixed.
+    fn derive(&mut self, l: usize, y: u32, k0: usize, k1: usize) {
+        let (fine, coarse) = self.levels.split_at_mut(l + 1);
+        let (fine, coarse) = (&mut fine[l], &coarse[0]);
+        let (fw, cw, ch) = (fine.w as usize, coarse.w as usize, coarse.h as usize);
+        let y = y as usize;
+        let k1 = k1.min(fw.div_ceil(2));
+        let py = (y / 2).min(ch - 1);
+        for k in k0..k1 {
+            let m = coarse.material[py * cw + k.min(cw - 1)];
+            let at = y * fw + 2 * k;
+            fine.material[at] = m;
+            if 2 * k + 1 < fw {
+                fine.material[at + 1] = m;
+            }
+        }
+        between(&mut fine.albedo, fw, &coarse.albedo, cw, ch, y, k0, k1);
+        between(
+            &mut fine.mean_slope,
+            fw,
+            &coarse.mean_slope,
+            cw,
+            ch,
+            y,
+            k0,
+            k1,
+        );
+        between(
+            &mut fine.slope_var,
+            fw,
+            &coarse.slope_var,
+            cw,
+            ch,
+            y,
+            k0,
+            k1,
+        );
+    }
+
     /// Rows until `over()` says the slice is spent (asked after each row); whether the window
     /// is whole. Every level but the [`UNBUILT_COPIED_LEVELS`] finest asks at each texel's
-    /// centre; those copy their parents.
+    /// centre; those are read between the texels of the level above.
     pub fn advance(
         &mut self,
         unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
         mut over: impl FnMut() -> bool,
     ) -> bool {
-        fn spread<T: Copy>(fine: &mut [T], fw: usize, coarse: &[T], cw: usize, y: usize) {
-            let row = &mut fine[y * fw..(y + 1) * fw];
-            let from = &coarse[(y / 2) * cw..(y / 2) * cw + cw];
-            for (pair, v) in row.chunks_mut(2).zip(from) {
-                pair.fill(*v);
-            }
-        }
-        /// A row of `fine` read BETWEEN the texels of its parent level (docs/46 row 103): each
-        /// fine texel's centre is a quarter of a parent texel from its parent's, so it is
-        /// 3/4 its parent and 1/4 the next one that way, along each axis; the parent alone at
-        /// the level's edge. (It was its parent's value outright, and a window looked at
-        /// before it was built showed the far field as flat cells four texels wide: on a
-        /// slope, a stair.)
-        fn between<T: Mix>(
-            fine: &mut [T],
-            fw: usize,
-            coarse: &[T],
-            cw: usize,
-            ch: usize,
-            y: usize,
-        ) {
-            let py = y / 2;
-            let qy = if y % 2 == 0 {
-                py.saturating_sub(1)
-            } else {
-                (py + 1).min(ch - 1)
-            };
-            // Down the rows first, once per parent column; then along the row, two fine
-            // texels to a parent.
-            let down: Vec<T> = coarse[py * cw..py * cw + cw]
-                .iter()
-                .zip(&coarse[qy * cw..qy * cw + cw])
-                .map(|(p, q)| p.mix(*q, 0.25))
-                .collect();
-            for (px, pair) in fine[y * fw..(y + 1) * fw].chunks_mut(2).enumerate() {
-                let px = px.min(cw - 1);
-                let c = down[px];
-                pair[0] = c.mix(down[px.saturating_sub(1)], 0.25);
-                if let Some(east) = pair.get_mut(1) {
-                    *east = c.mix(down[(px + 1).min(cw - 1)], 0.25);
-                }
-            }
-        }
         let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
         while !self.whole {
             let (l, y) = (self.l, self.y);
             if l >= asked_from {
-                let lw = self.window.at_level(l as u32);
-                let deg = lw.deg_per_texel()[1];
-                let level = &mut self.levels[l];
-                for x in 0..lw.w {
-                    let (lat, lon) = lw.centre(x, y);
-                    let u = unbuilt(lat, lon, deg);
-                    let i = level.idx(x, y);
-                    level.albedo[i] = u.albedo;
-                    level.material[i] = u.material;
-                    level.mean_slope[i] = u.mean_slope;
-                    level.slope_var[i] = u.slope_var;
-                }
+                self.ask(l, y, 0, self.levels[l].w, &unbuilt);
             } else {
-                let (fine, coarse) = self.levels.split_at_mut(l + 1);
-                let (fine, coarse) = (&mut fine[l], &coarse[0]);
-                let (fw, cw, y) = (fine.w as usize, coarse.w as usize, y as usize);
-                let ch = coarse.h as usize;
-                spread(&mut fine.material, fw, &coarse.material, cw, y);
-                if l + 1 == asked_from {
-                    between(&mut fine.albedo, fw, &coarse.albedo, cw, ch, y);
-                    between(&mut fine.mean_slope, fw, &coarse.mean_slope, cw, ch, y);
-                    between(&mut fine.slope_var, fw, &coarse.slope_var, cw, ch, y);
-                } else {
-                    // The finest level copies the level read between: a tread two texels
-                    // wide. Reading it between too is the same rule and was measured to
-                    // starve the window (docs/46 row 103, open).
-                    spread(&mut fine.albedo, fw, &coarse.albedo, cw, y);
-                    spread(&mut fine.mean_slope, fw, &coarse.mean_slope, cw, y);
-                    spread(&mut fine.slope_var, fw, &coarse.slope_var, cw, y);
-                }
+                self.derive(l, y, 0, usize::MAX);
             }
             self.y += 1;
             if self.y >= self.levels[l].h {
@@ -910,6 +904,50 @@ impl Filling {
             }
         }
         self.whole
+    }
+
+    /// **Ask again over one piece of ground** (docs/46 row 104): the texels of every level
+    /// over the bounds asked of `unbuilt` as it answers NOW, and the finest levels beneath
+    /// them read between again. What the window drawn builds while this one is being made
+    /// ready reaches it through here, so that work is not lost when this one opens. Rows this
+    /// filling has not reached yet are asked again when it reaches them; asking twice is the
+    /// same answer or a later one.
+    pub fn reread(
+        &mut self,
+        lat_s: f64,
+        lat_n: f64,
+        lon_w: f64,
+        lon_e: f64,
+        unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
+    ) {
+        let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
+        // The texels of the level above that changed, for a level read between.
+        let mut above: Option<Rect> = None;
+        for l in (0..self.levels.len()).rev() {
+            let lw = self.window.at_level(l as u32);
+            if l >= asked_from {
+                above = lw.rect_covering_deg(lat_s, lat_n, lon_w, lon_e);
+                if let Some(r) = above {
+                    for y in r.y..r.y + r.h {
+                        self.ask(l, y, r.x, r.x + r.w, &unbuilt);
+                    }
+                }
+            } else if let Some(c) = above {
+                // A texel is read from its parent and the parent's neighbour on its own
+                // side: a changed parent reaches one pair further each way.
+                let (k0, k1) = (c.x.saturating_sub(1), (c.x + c.w + 1).min(lw.w.div_ceil(2)));
+                let (y0, y1) = ((2 * c.y).saturating_sub(1), (2 * (c.y + c.h) + 1).min(lw.h));
+                for y in y0..y1 {
+                    self.derive(l, y, k0 as usize, k1 as usize);
+                }
+                above = Some(Rect {
+                    x: 2 * k0,
+                    y: y0,
+                    w: (2 * k1).min(lw.w) - 2 * k0,
+                    h: y1 - y0,
+                });
+            }
+        }
     }
 
     /// The build over the window, nothing in it built yet. Call when [`advance`](Self::advance)
@@ -935,6 +973,52 @@ impl Filling {
                 h: 0,
             },
             touched: Vec::new(),
+        }
+    }
+}
+
+/// Pairs `k0..k1` of row `y` of `fine`, read BETWEEN the texels of its parent level (docs/46
+/// row 103): each fine texel's centre is a quarter of a parent texel from its parent's, so it
+/// is 3/4 its parent and 1/4 the next one that way, along each axis; the parent alone at the
+/// level's edge. (It was its parent's value outright, and a window looked at before it was
+/// built showed the far field as flat cells four texels wide: on a slope, a stair.)
+#[allow(clippy::too_many_arguments)]
+fn between<T: Mix>(
+    fine: &mut [T],
+    fw: usize,
+    coarse: &[T],
+    cw: usize,
+    ch: usize,
+    y: usize,
+    k0: usize,
+    k1: usize,
+) {
+    let k1 = k1.min(fw.div_ceil(2));
+    if k0 >= k1 {
+        return;
+    }
+    let py = (y / 2).min(ch - 1);
+    let qy = if y % 2 == 0 {
+        py.saturating_sub(1)
+    } else {
+        (py + 1).min(ch - 1)
+    };
+    // Down the rows first, once per parent column (and one to each side); then along the
+    // row, two fine texels to a parent.
+    let (d0, d1) = (k0.saturating_sub(1).min(cw - 1), (k1 + 1).min(cw));
+    let down: Vec<T> = coarse[py * cw + d0..py * cw + d1]
+        .iter()
+        .zip(&coarse[qy * cw + d0..qy * cw + d1])
+        .map(|(p, q)| p.mix(*q, 0.25))
+        .collect();
+    let at = |px: usize| down[px.clamp(d0, d1 - 1) - d0];
+    for k in k0..k1 {
+        let px = k.min(cw - 1);
+        let c = at(px);
+        let i = y * fw + 2 * k;
+        fine[i] = c.mix(at(px.saturating_sub(1)), 0.25);
+        if 2 * k + 1 < fw {
+            fine[i + 1] = c.mix(at(px + 1), 0.25);
         }
     }
 }
@@ -2294,36 +2378,89 @@ mod tests {
             mean_slope: [lon as f32, 0.0],
             slope_var: (lon + 106.1) as f32,
         });
-        // Level 1 is read between its parents: every step along the ramp rises.
-        let lev = &b.pyramid.levels[1];
-        let y = lev.h / 2;
-        let row: Vec<f32> = (4..lev.w - 4)
-            .map(|x| lev.albedo[lev.idx(x, y)][0])
-            .collect();
-        let flat = row.windows(2).filter(|p| p[1] <= p[0]).count();
-        assert_eq!(
-            flat,
-            0,
-            "of {} steps along a ramp, {flat} did not rise",
-            row.len() - 1
-        );
-        let slope: Vec<f32> = (4..lev.w - 4)
-            .map(|x| lev.mean_slope[lev.idx(x, y)][0])
-            .collect();
-        assert!(
-            slope.windows(2).all(|p| p[1] > p[0]),
-            "the slope channel rises too"
-        );
-        // Level 0 copies it: no tread is wider than two texels (it was four).
-        let lev = &b.pyramid.levels[0];
-        let y = lev.h / 2;
-        let row: Vec<f32> = (8..lev.w - 8)
-            .map(|x| lev.albedo[lev.idx(x, y)][0])
-            .collect();
-        assert!(
-            row.windows(3).all(|p| p[2] > p[0]),
-            "a tread wider than two texels"
-        );
+        // Both of the finest levels are read between their parents: every step along the
+        // ramp rises. (Level 0 copied level 1 while a slower fill never finished; row 104.)
+        for l in 0..UNBUILT_COPIED_LEVELS {
+            let lev = &b.pyramid.levels[l];
+            let y = lev.h / 2;
+            let row: Vec<f32> = (8..lev.w - 8)
+                .map(|x| lev.albedo[lev.idx(x, y)][0])
+                .collect();
+            let flat = row.windows(2).filter(|p| p[1] <= p[0]).count();
+            assert_eq!(
+                flat,
+                0,
+                "level {l}: of {} steps along a ramp, {flat} did not rise",
+                row.len() - 1
+            );
+            let slope: Vec<f32> = (8..lev.w - 8)
+                .map(|x| lev.mean_slope[lev.idx(x, y)][0])
+                .collect();
+            assert!(
+                slope.windows(2).all(|p| p[1] > p[0]),
+                "level {l}: the slope channel rises too"
+            );
+        }
+    }
+
+    /// docs/46 row 104: a window made ready and then asked again over one piece of ground is
+    /// the window made ready from the later answer, and it is not the whole window asked
+    /// again. So is one asked again part-way through being made ready.
+    #[test]
+    fn a_window_asked_again_over_a_piece_takes_the_later_answer_there() {
+        let w = data_step_window(-106.004, -105.996);
+        let (s, n) = (w.centre(0, w.h * 5 / 8).0, w.centre(0, w.h * 3 / 8).0);
+        let (wl, el) = (w.centre(w.w * 3 / 8, 0).1, w.centre(w.w * 5 / 8, 0).1);
+        let inside = move |la: f64, lo: f64| la > s && la < n && lo > wl && lo < el;
+        let early = |_: f64, lo: f64, _: f64| Unbuilt {
+            albedo: [(lo + 106.1) as f32; 3],
+            material: 1,
+            mean_slope: [0.0; 2],
+            slope_var: 0.0,
+        };
+        let asks = std::cell::Cell::new(0usize);
+        let late = |la: f64, lo: f64, d: f64| {
+            asks.set(asks.get() + 1);
+            if inside(la, lo) {
+                Unbuilt {
+                    albedo: [9.0; 3],
+                    material: 2,
+                    mean_slope: [1.0; 2],
+                    slope_var: 3.0,
+                }
+            } else {
+                early(la, lo, d)
+            }
+        };
+        let at_once = Build::new_showing(w, R, late).pyramid;
+        let before = Build::new_showing(w, R, early).pyramid;
+        let whole_asks = asks.replace(0);
+        let total: usize = (0..w.levels()).map(|l| w.at_level(l).h as usize).sum();
+        for stop_after in [usize::MAX, total / 6, total * 5 / 6] {
+            let mut again = Filling::new(w, R);
+            let mut rows = 0;
+            let whole = again.advance(early, || {
+                rows += 1;
+                rows >= stop_after
+            });
+            assert_eq!(whole, stop_after == usize::MAX);
+            asks.set(0);
+            again.reread(s, n, wl, el, late);
+            let reread_asks = asks.get();
+            assert!(
+                reread_asks * 4 < whole_asks,
+                "{reread_asks} asks for a piece, {whole_asks} for the window"
+            );
+            assert!(again.advance(late, || false));
+            let again = again.finish().pyramid;
+            for l in 0..w.levels() as usize {
+                assert!(
+                    again.levels[l] == at_once.levels[l],
+                    "level {l} differs (asked again after {stop_after} rows)"
+                );
+            }
+            assert!(again.levels[0] != before.levels[0]);
+        }
     }
 
     /// ★ **Before a texel is built, it shows what the far field shows there** (docs/46 row 100):
