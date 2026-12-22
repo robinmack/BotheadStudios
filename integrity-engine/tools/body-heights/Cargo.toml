@@ -1,0 +1,19 @@
+# Standalone (NOT a workspace member — its own [workspace] table), like the other tools here.
+# Turns ANY body's height field into the pyramid of tiles the engine streams (docs/73 §8.3): the
+# reduction is the engine's own (`engine::terra::heights`), so the tool cannot disagree with it.
+[package]
+name = "body-heights"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+engine = { path = "../../crates/engine" }
+png = "0.17"
+serde_json = "1"
+
+[[bin]]
+name = "body-heights"
+path = "src/main.rs"

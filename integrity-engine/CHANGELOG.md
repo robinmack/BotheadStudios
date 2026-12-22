@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A body's height field has one form, for any body** (`docs/46` row 101, `docs/73` §8.3):
+  `terra::heights` and `tools/body-heights` turn a global grid of heights into levels of tiles
+  with slope statistics. Built for Earth (GEBCO 2026) and the Moon (LOLA). Not yet drawn.
 - **The rays in the far field during a descent are gone** (`docs/46` row 100 (f)): ground past
   the detail window is lit from its own level's slopes, no longer from the mesh.
 - **A detail window starts from what the far field shows and fades into it at its edge**

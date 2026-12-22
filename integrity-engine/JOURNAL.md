@@ -3,6 +3,28 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — a body's height field is a pyramid, built for Earth and the Moon by one tool (row 101)
+
+**What.** `terra::heights`: a global grid of heights above a datum sphere, reduced level by level;
+each texel carries its mean height and the slope variance of the ground below its own step.
+`tools/body-heights` reads a grid (one raw 16-bit file, or a mosaic of uncompressed 16-bit strip
+TIFFs), reduces it with the engine's own code and writes 256-texel tiles of three bytes a texel
+with a manifest. `pyramid::combine_slopes` is now the one statement of the reduction rule; the
+appearance pyramid calls it too. `scripts/deploy.sh` leaves `bodies/*/height/` on the server alone.
+
+**Why.** Mac-Claude's decision under Robin's delegation, after her words that the same zoom should
+serve every body (docs/73 §8): far-field relief comes from a body's own height field, the tool
+and the loader take any body's, and the Moon is the second user of the contract.
+
+**Verified.** Four unit tests (docs/46 row 101); the pole test fails on the first rule I wrote
+(adjacent columns: slope 0.0133 against a bound of 0.0012 in row 0) and passes on the second.
+Run on both bodies: sizes in docs/73 §8.3. The Moon's first run reported a largest slope
+variance of 5,606,255 at level 1, which is what exposed the pole rule; after the change 11.7.
+Level 4 read back from the written tiles: Earth RMS slope median 0.015, p99 0.31, max 2.8 (seven
+texels above 2.0, all in the ocean); Moon median 0.10, p99 0.32, max 1.3. The carried mean slope
+matters: computing a parent's variance from the forward difference of reduced heights was 13%
+off the integral in the sixteen-texel test. Nothing reads the tiles yet.
+
 ## 2026-12-22 — the far field is lit by its own level, not by the mesh (row 100 (f))
 
 **What.** `fs_ground`: the mesh's normal counts only as far as the answer is the detail window's,
