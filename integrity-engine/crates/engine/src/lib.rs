@@ -1084,6 +1084,50 @@ mod app {
         diag: Vec<[f64; 6]>,
     }
 
+    /// **What the far field shows at a point, held where a window's opening can ask it** (docs/46
+    /// row 100): the globe pyramid's finest level — the land-cover samples' own grid — read the
+    /// way the device reads it when it draws the far field, linearly between texel centres. A new
+    /// window's unbuilt texels are filled from this, so the window opens showing exactly what was
+    /// already there and meets the far field at its edge without a step.
+    struct GlobeLook {
+        w: usize,
+        h: usize,
+        albedo: Vec<[f32; 3]>,
+        material: Vec<u16>,
+    }
+
+    impl GlobeLook {
+        fn at(&self, lat: f64, lon: f64) -> ([f32; 3], u16) {
+            let mut u = (lon + 180.0) / 360.0;
+            u -= u.floor();
+            let v = ((90.0 - lat) / 180.0).clamp(0.0, 1.0);
+            let (fx, fy) = (u * self.w as f64, v * self.h as f64);
+            // Texel `i`'s centre is at `i + 0.5`.
+            let (cx, cy) = (fx - 0.5, fy - 0.5);
+            let (x0, y0) = (cx.floor(), cy.floor());
+            let (tx, ty) = ((cx - x0) as f32, (cy - y0) as f32);
+            let wrap = |x: i64| x.rem_euclid(self.w as i64) as usize;
+            let clamp = |y: i64| y.clamp(0, self.h as i64 - 1) as usize;
+            let (xa, xb) = (wrap(x0 as i64), wrap(x0 as i64 + 1));
+            let (ya, yb) = (clamp(y0 as i64), clamp(y0 as i64 + 1));
+            let (a, b, c, d) = (
+                self.albedo[ya * self.w + xa],
+                self.albedo[ya * self.w + xb],
+                self.albedo[yb * self.w + xa],
+                self.albedo[yb * self.w + xb],
+            );
+            let mut out = [0.0f32; 3];
+            for k in 0..3 {
+                let top = a[k] + (b[k] - a[k]) * tx;
+                let bot = c[k] + (d[k] - c[k]) * tx;
+                out[k] = top + (bot - top) * ty;
+            }
+            // An index cannot be mixed: the texel the point is in.
+            let nearest = clamp(fy.floor() as i64) * self.w + wrap(fx.floor() as i64);
+            (out, self.material[nearest])
+        }
+    }
+
     /// **A patch window being opened on the device** (docs/46 row 99): its textures, not yet
     /// bound, and the rects of each level still to be written — the coarsest level first. The
     /// pyramid bound before it stays bound, with its own window, until this one is whole.
@@ -7347,6 +7391,8 @@ mod app {
         frames_since_tile_rebuild: u32,
         /// The day the globe pyramid's season was taken for.
         appearance_globe_key: Option<i64>,
+        /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
+        appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
         appearance_cost: (f64, usize, f64),
         /// Diagnostic: skip UPLOADING and DRAWING the engine's matter while still simulating it. The
@@ -7887,6 +7933,7 @@ mod app {
                 appearance_opening: None,
                 frames_since_tile_rebuild: 0,
                 appearance_globe_key: None,
+                appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
                 last_eye_m: None,
@@ -8660,11 +8707,20 @@ mod app {
             let epoch = self.celestial_epoch_s();
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
             let old = self.appearance_build.take().map(|b| b.pyramid);
-            let mut build = crate::terra::pyramid::Build::new(
-                window,
-                self.planet_radius,
-                self.appearance_point_by_row(epoch),
-            );
+            // An unbuilt texel shows what the far field shows there — the globe, read as the
+            // device reads it. (Before the globe exists, the rule itself.)
+            let mut build = match self.appearance_globe_look.as_ref() {
+                Some(far) => {
+                    crate::terra::pyramid::Build::new(window, self.planet_radius, |la, lo| {
+                        far.at(la, lo)
+                    })
+                }
+                None => crate::terra::pyramid::Build::new(
+                    window,
+                    self.planet_radius,
+                    self.appearance_point_by_row(epoch),
+                ),
+            };
             let shared = match (&old, same_day) {
                 (Some(p), true) => build.adopt(p),
                 _ => None,
@@ -9014,6 +9070,12 @@ mod app {
                 )
             };
             let ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            self.appearance_globe_look = Some(GlobeLook {
+                w: p.levels[0].w as usize,
+                h: p.levels[0].h as usize,
+                albedo: p.levels[0].albedo.clone(),
+                material: p.levels[0].material.clone(),
+            });
             self.appearance.globe =
                 PyramidGpu::upload(&self.device, &self.queue, "appearance-globe", &p);
             self.appearance.rebind(&self.device);
