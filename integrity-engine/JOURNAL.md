@@ -3,6 +3,29 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — a window is built in motion, and the clips are frame-stepped (row 104)
+
+**What.** A detail window is now built coarse to fine over its whole extent and keeps its work
+when the camera moves (`terra::pyramid::Build`), sliced from the frame's measured headroom.
+The far field is read smoothly where magnified; a material name is not read from a magnified
+window level; streamed rings answer over a footprint (`TileStore::stack_over`, four taps a
+side, declared); a ring ladder being left keeps answering until the new one has landed. The
+descent rig gained `STEPPED=`, a clip with one picture per engine frame, and its verdict now
+says every time that this machine's display cannot show frame gaps.
+
+**Why.** Robin saw radial blocks with no detail on the way down, and then pauses about once a
+second in the clips. The blocks were ours (seven causes, row 104). The pauses are not the
+engine's and not the recorder's: a bare WebGPU canvas with no engine stops for 250–760 ms once
+a second on this machine's headless display, and the clips were filmed on it in real time.
+
+**Verified.** Tests red first for the pyramid, the footprint and the ladder. Full suite 745
+passed, 64 skipped, `mod app` compiles; 27/27 picture gates. Three browser descents a body:
+the Moon within 33.3 ms in every band; Earth over in two or three bands a run, the frames
+over being the plant rebuild in one piece. Contact sheets for both bodies; the rectangle at
+4 km is gone. On a Mac mini's real display the live Moon page showed no gap over 100 ms in
+10 s with the camera still; a descent has not been timed there. Two guesses were refuted on
+the way: the bars were not thin pieces, and point-sampled rings were not the blocks.
+
 ## 2026-12-22 — smooth between samples at every level (row 103)
 
 **What.** Five faults behind the stepped cells, the streaks and the starburst in the row-102

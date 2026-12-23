@@ -18,6 +18,7 @@
 //   scripts/rig.sh terra_zoom_descent.mjs            # local build
 //   URL=https://integrity.bothead.net/terra.html scripts/rigshot.sh terra_zoom_descent.mjs
 //   NO_STILLS=1 skips the settled stills; STILLS_ONLY=1 takes only them. LAT/LON/TOP/BOTTOM/SECS.
+//   STEPPED=<file.mp4> writes the frame-stepped clip (one picture per engine frame) and nothing else.
 import { launch, PORT, OUT as RIG_OUT } from './_launch.mjs';
 // WORLD=<name> loads another world file (e.g. WORLD=moon); SUN_EAST=<deg> puts the sun that far
 // east of the site instead of over it (a low light for a body whose picture is its relief).
@@ -67,6 +68,46 @@ p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`)
 await p.goto(URL, { waitUntil: 'load' });
 await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
 await p.waitForTimeout(10000);
+
+// ★ STEPPED=<file.mp4>: THE FRAME-STEPPED CLIP (2026-12-22, docs/46 row 104). The descent is driven
+// by FRAME NUMBER, not by the clock, and the canvas is read after every render(): exactly one
+// picture per engine frame, at 30 a second. Its TIMING IS SYNTHETIC — it shows what each frame
+// looked like, not how long it took; the real-time intervals come from a run without it and are
+// published beside it. Why: the real-time clip (CLIP=) is filmed on this machine's headless
+// display, which stops every page with a WebGPU canvas for 250–500 ms once a second (the control
+// above measures it with no engine on the page). Those pauses were in every clip published before
+// this, and Robin saw them: "there seem to be pauses in the video roughly every second".
+if (process.env.STEPPED) {
+  const { spawn } = await import('node:child_process');
+  const ff = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', '30', '-c:v', 'mjpeg', '-i', '-',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '23', '-movflags', '+faststart', process.env.STEPPED], { stdio: ['pipe', 'inherit', 'inherit'] });
+  const ffDone = new Promise((r) => ff.on('close', r));
+  let written = 0;
+  await p.exposeFunction('__frame', async (b64) => { written++; if (!ff.stdin.write(Buffer.from(b64, 'base64'))) await new Promise((r) => ff.stdin.once('drain', r)); });
+  await p.evaluate(({ LAT, LON, TOP, SUN_LON }) => { const t = window.__terra; t.set_epoch_sun_over_lon(SUN_LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP, SUN_LON });
+  await p.waitForTimeout(6000);
+  const HOLD = +(process.env.HOLD_SECS || 8);
+  const rendered = await p.evaluate(async ({ LAT, LON, TOP, BOTTOM, SECS, HOLD }) => {
+    const t = window.__terra, c = document.querySelector('canvas');
+    const orig = t.render.bind(t);
+    t.render = () => {}; // the page's own loop draws nothing; every frame is one of these
+    const n = Math.round(SECS * 30), hold = Math.round(HOLD * 30);
+    let k = 0;
+    for (let i = 0; i < n + hold; i++) {
+      const s = Math.min(1, i / (n - 1));
+      t.place_camera(LAT, LON, TOP * Math.pow(BOTTOM / TOP, s), 0.0, -1.5);
+      orig(); k++;
+      await window.__frame(c.toDataURL('image/jpeg', 0.92).slice(23));
+      await new Promise((r) => setTimeout(r, 0)); // let what the frame asked for arrive
+    }
+    delete t.render;
+    return k;
+  }, { LAT, LON, TOP, BOTTOM, SECS, HOLD });
+  ff.stdin.end(); await ffDone;
+  console.log(`frame-stepped clip: ${process.env.STEPPED} — ${rendered} engine frames, ${written} pictures written (one each: ${rendered === written ? 'yes' : 'NO'}), 30 a second; TIMING SYNTHETIC`);
+  await b.close();
+  process.exit(rendered === written ? 0 : 1);
+}
 
 if (!process.env.STILLS_ONLY) {
   await p.evaluate(({ LAT, LON, TOP, SUN_LON }) => { const t = window.__terra; t.set_epoch_sun_over_lon(SUN_LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP, SUN_LON });
@@ -118,7 +159,7 @@ if (!process.env.STILLS_ONLY) {
       const b64 = await p.evaluate(async ({ o }) => { const b = new Uint8Array(await window.__blob.slice(o, o + (4 << 20)).arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(s); }, { o });
       appendFileSync(process.env.CLIP, Buffer.from(b64, 'base64'));
     }
-    console.log(`clip: ${process.env.CLIP} (${(n / 1e6).toFixed(1)} MB, the canvas at 30 fps in real time)`);
+    console.log(`clip: ${process.env.CLIP} (${(n / 1e6).toFixed(1)} MB, the canvas at 30 fps in real time; ON THIS MACHINE'S DISPLAY IT HOLDS THE DISPLAY'S ONCE-A-SECOND PAUSES — publish STEPPED= instead)`);
   }
   const q = (a, x) => a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN;
   console.log(`descent ${TOP} m → ${BOTTOM} m in ${SECS} s over (${LAT}, ${LON}); ${f.length} paced frames`);
@@ -170,5 +211,8 @@ if (!process.env.NO_STILLS) {
   }
 }
 await b.close();
-if (broken) { console.log(`✗ ${broken} altitude band(s) over the bounds (render p99 <= ${FRAME_MS} ms, ${gapsMeasurable ? `no gap > ${GAP_MS} ms` : `no render() > ${GAP_MS} ms; frame gaps UNMEASURABLE on this display, see the control`})`); process.exit(1); }
-console.log(`✓ every band inside the bounds (render p99 <= ${FRAME_MS} ms, no gap > ${GAP_MS} ms)`);
+// The verdict says which bound it could test, every time: on a display whose control fails, the
+// gap between frames is not the engine's to answer for and was NOT tested.
+const gapVerdict = gapsMeasurable ? `no gap > ${GAP_MS} ms` : `no render() > ${GAP_MS} ms; DISPLAY CONTROL FAILED, GAPS UNMEASURABLE ON THIS MACHINE (a bare canvas with no engine paused ${controlGap.toFixed(0)} ms)`;
+if (broken) { console.log(`✗ ${broken} altitude band(s) over the bounds (render p99 <= ${FRAME_MS} ms, ${gapVerdict})`); process.exit(1); }
+console.log(`✓ every band inside the bounds (render p99 <= ${FRAME_MS} ms, ${gapVerdict})`);

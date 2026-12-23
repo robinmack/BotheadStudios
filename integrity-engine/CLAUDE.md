@@ -299,6 +299,12 @@ computation it defers** (Law V) — recorded in `docs/46`'s ledger, not a quiet 
    INDEPENDENT empty rAF loop reading 1.0 fps on all three scenes is what exposed it. `web/rig/_launch.mjs`
    is the one place the flags live. True rates on the 5060 Ti (2026-07-21): **terra ~354, birth ~52,
    terrain ~23 fps.**
+   **Even with the flag, a page holding a WebGPU canvas still stops for 250–760 ms once a second on
+   this display** (2026-12-22, docs/46 row 104): a bare canvas with no engine shows it, with the
+   recorder on or off. A real-time clip filmed here holds those pauses, and Robin saw them. Publish
+   the frame-stepped clip (`STEPPED=` in `web/rig/terra_zoom_descent.mjs`, timing synthetic, labelled
+   so); a rig whose display control fails must say in its verdict that gaps were not measured. The
+   display itself is system configuration: Robin's, not the repository's.
    **The SAME flag has an opposite trap, and it cost a session on 2026-07-24: uncapped rendering INVENTS
    stalls.** Terra with ~1,200 instanced billboards showed roughly one frame per second taking 450–520 ms
    inside `render()` while the median frame was 1.5 ms — a real, reproducible, and completely misleading
