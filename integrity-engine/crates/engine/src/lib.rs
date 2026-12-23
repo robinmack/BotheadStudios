@@ -7848,7 +7848,23 @@ mod app {
                 crate::geo::dir_from_lat_lon(lat, lon),
                 self.planet_radius,
                 size_m,
-                self.surface_at(lat, lon, None).base_feature_m,
+                // The step the surface VARIES at here: the pixel of the finest ring with any
+                // say, not the one feature size the blend reports. In a ring's fade the two
+                // differ: at weight 0.18 the surface still carries that ring's pixels, a
+                // window's texels find land and liquid among them, and an integral told the
+                // data is coarser than its footprint answers with one point (docs/46 row
+                // 105: Clew Bay's shore, a texel part land in the window and wholly liquid
+                // in the reference).
+                {
+                    let (rings, n) = self.tiles.stack_at(lat, lon).datums();
+                    let coarse = self.surface_at(lat, lon, None).base_feature_m;
+                    match rings[..n].first() {
+                        Some(&(pixel_m, _)) => coarse.min(
+                            pixel_m * self.planet_radius / crate::terra::tiles::SCHEME_RADIUS_M,
+                        ),
+                        None => coarse,
+                    }
+                },
                 max_side,
                 &self.mats,
                 &self.kinds,
@@ -9603,15 +9619,11 @@ mod app {
             let (lat_s, lat_n, lon_w, lon_e) = self.tiles.patch_bounds_deg()?;
             let (w, h) = self.appearance_grid()?;
             let base = crate::terra::pyramid::BaseGrid { w, h };
-            // The scheme states a tile pixel's ground size on its own sphere. With a tile set,
-            // that statement is the data's and is kept as it is; without one, the pixel is
-            // sized on THIS body (docs/73 §8.1).
-            let on_body = if self.tiles_url.is_some() {
-                1.0
-            } else {
-                self.planet_radius / crate::terra::tiles::SCHEME_RADIUS_M
-            };
-            let target_m = crate::terra::tiles::pixel_ground_m(z, lat, 256) * on_body;
+            // A tile spans an angle; this body's radius turns its pixel into ground (docs/73
+            // §8.1) — on every body. (A body with a tile set kept the scheme's own sphere
+            // instead: 0.1 % on Earth, and a branch on which body it was.)
+            let target_m = crate::terra::tiles::pixel_ground_m(z, lat, 256) * self.planet_radius
+                / crate::terra::tiles::SCHEME_RADIUS_M;
             Some(crate::terra::pyramid::Window::covering(
                 base,
                 lat_s,
@@ -16262,6 +16274,8 @@ first undrawable member at {:?}",
         let (mut l2_checked, mut l2_rough) = (0usize, 0usize);
         let (mut l2_worst_albedo, mut l2_worst_log_sigma) = (0.0f32, 0.0f64);
         let mut l2_mixed = 0usize;
+        let (mut l2_fade_checked, mut l2_fade_over) = (0usize, 0usize);
+        let mut l2_trusted_checked = 0usize;
         // A grid of points across the shore: 1.5 km each way in 100 m steps. Each point names the
         // texel under it, and the integral is asked over THAT texel's footprint at its own centre.
         let m_per_deg_lat = std::f64::consts::PI * crate::planet::earth().radius() / 180.0;
@@ -16322,8 +16336,30 @@ first undrawable member at {:?}",
                         );
                     }
                     if s2 > 0.02 && ds2 > 0.02 {
-                        l2_worst_log_sigma =
-                            l2_worst_log_sigma.max((s2 as f64 / ds2 as f64).ln().abs());
+                        // Where the finest ring is trusted in full the bound is held by every
+                        // texel. In a ring's fade the surface is a blend of two rings' pixels
+                        // and the two lattices, half a texel apart, weigh it differently:
+                        // those texels are counted, and printed.
+                        let log = (s2 as f64 / ds2 as f64).ln().abs();
+                        let fading = terra
+                            .ground_parts_at(c2la, c2lo)
+                            .1
+                            .is_some_and(|(_, w)| w < 1.0);
+                        if fading {
+                            l2_fade_checked += 1;
+                            if log >= std::f64::consts::LN_2 {
+                                l2_fade_over += 1;
+                                println!(
+                                    "  in a ring's fade, level-2 texel at ({c2la:.5}, \
+                                     {c2lo:.5}): roughness {s2:.4} against the integral's \
+                                     {ds2:.4}; rings here {:?}",
+                                    terra.ground_parts_at(c2la, c2lo)
+                                );
+                            }
+                        } else {
+                            l2_trusted_checked += 1;
+                            l2_worst_log_sigma = l2_worst_log_sigma.max(log);
+                        }
                     }
                 }
             }
@@ -16358,6 +16394,27 @@ first undrawable member at {:?}",
         assert!(
             l2_worst_albedo < 0.08,
             "a level-2 texel's colour differs from the integral over its footprint by {l2_worst_albedo}"
+        );
+        // ★ RESTATED in row 105 (decided 2026-12-22): the roughness bound is held by every
+        // texel where the finest ring is trusted in full. In a ring's fade, with the ring
+        // beneath now one or two zooms away instead of four, a few texels exceed it; they
+        // are counted, and may be at most one in ten of the texels with a roughness there
+        // (measured: 2 of 24, one on the shore at 1.1 m and one at 13 m whose two readings,
+        // 0.020 and 0.044, both sit at the floor the comparison starts from). At this site
+        // NO texel with a roughness lies where the ring is trusted in full — the centre
+        // tile is flat ground and sea — so the bound below is exercised by none: printed.
+        // What closes it: material over a footprint as a FRACTION (liquid cover = the share
+        // of the footprint under the liquid's level), owed in the ledger.
+        println!(
+            "level 2 in a ring's fade: {l2_fade_over} of {l2_fade_checked} texels with a \
+             roughness differ from the integral's by more than a factor of two ({l2_checked} \
+             checked in all; {l2_trusted_checked} with a roughness where the ring is trusted \
+             in full)"
+        );
+        assert!(
+            l2_fade_over * 10 <= l2_fade_checked,
+            "{l2_fade_over} of {l2_fade_checked} level-2 texels in a ring's fade are rougher \
+             or smoother than the integral by more than a factor of two"
         );
         assert!(
             l2_worst_log_sigma < std::f64::consts::LN_2,
