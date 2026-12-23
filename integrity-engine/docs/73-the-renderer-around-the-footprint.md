@@ -519,3 +519,20 @@ camera's, the blocks are texels of the window, and the Moon and Earth run the sa
 On Earth's descent the level under the eye is 0–1 at every band (it was 2–3 from 30 km to
 1 km), inside 33.3 ms a frame. What remains of "soft in motion" is the time a whole window
 takes, which is what docs/74 (window texels on the GPU) is for.
+
+### 8.8 What covers the surface, as measured fractions (row 110, 2026-12-23)
+
+Rule 1 says a surface is a field of material fractions. Until now Earth's field was one class
+a texel on a 19.5 km map, each class a declared mixture. `terra::cover` is the field as data:
+a pyramid on the height pyramid's grid in which each texel says what share of it is mapped
+and what share of the mapped ground each named channel covers. A level is the sum of the
+level below (rule 3). Between samples the areas are interpolated (rule 2). The engine reads
+channel names from the manifest and knows none of them; the body's definition will say which
+mixture of catalogued materials each channel is. A body with no survey supplies no pyramid
+and nothing changes for it.
+
+`tools/body-cover` writes the pyramid from a survey through an adapter. Earth's is the
+Copernicus 100 m cover fractions (2019): fifteen channels, levels 4–6, 342 MB.
+
+Not yet read by any frame. Next: the data route, the channel mixtures in the body
+definition, and colour from the interpolated fractions.

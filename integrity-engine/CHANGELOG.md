@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A body's surface cover can be supplied as a pyramid of measured fractions** (`docs/46`
+  row 110, `docs/73` §8.8): `terra::cover` reads it and `tools/body-cover` bakes it (Earth:
+  Copernicus 100 m cover fractions, 2019, CC BY 4.0). Not yet used by any frame.
 - **The ground no longer steps at the edge of streamed detail** (`docs/46` row 109): the
   blend between a ring of elevation tiles and the one beneath it had a small step along
   a quarter circle near a missing corner tile. The ground at each scene's own site is
