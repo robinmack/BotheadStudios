@@ -65,6 +65,10 @@ const t0 = Date.now();
 const log = [];
 p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 150)]); });
 p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`));
+// Errors and warnings the page prints are part of the run: a WebGPU validation error drops the
+// whole frame (the canvas shows black for it) and says so only here.
+const complaints = [];
+p.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') complaints.push([(Date.now() - t0) / 1000, m.text().slice(0, 400)]); });
 await p.goto(URL, { waitUntil: 'load' });
 await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
 await p.waitForTimeout(10000);
@@ -210,6 +214,8 @@ if (!process.env.NO_STILLS) {
     console.log(`still ${alt} m → ${name} | ${hud}`);
   }
 }
+console.log(`page errors and warnings: ${complaints.length}`);
+for (const [t, line] of complaints.slice(0, 12)) console.log(`  [console] +${t.toFixed(1)} s  ${line}`);
 await b.close();
 // The verdict says which bound it could test, every time: on a display whose control fails, the
 // gap between frames is not the engine's to answer for and was NOT tested.

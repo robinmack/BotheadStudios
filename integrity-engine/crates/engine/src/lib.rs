@@ -7530,6 +7530,9 @@ mod app {
         /// The last frame's window build, ms: the opening's upload, sampling, passing what was
         /// sampled to the window being made ready, and the upload of what changed.
         appearance_trace: [f64; 4],
+        /// The window the shader was last told of: where it lies, its size and levels, the
+        /// level shown — as written by [`write_appear_uniform`](Self::write_appear_uniform).
+        appear_written: std::cell::Cell<[[f32; 4]; 3]>,
         /// What a build slice spends after its sampling stops, as a share of the sampling.
         appearance_tail_ratio: f64,
         /// The tiles whose ground the build in hand has integrated or queued.
@@ -8112,6 +8115,7 @@ mod app {
                 appearance_filling: None,
                 appearance_fill_began: (0.0, 0),
                 appearance_trace: [0.0; 4],
+                appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
@@ -9662,9 +9666,35 @@ mod app {
         }
 
         /// Hand the ground shader where the eye is and where the pyramids' windows lie.
+        /// What the shader must be told of the window BOUND NOW: where it lies, its size and
+        /// level count, and the level shown.
+        fn window_uniform(&self) -> [[f32; 4]; 3] {
+            let p = &self.appearance.patch;
+            [
+                p.window.map_or([0.0; 4], |w| {
+                    let d = w.deg_per_texel();
+                    [
+                        w.west_deg() as f32,
+                        w.north_deg() as f32,
+                        (1.0 / d[0]) as f32,
+                        (1.0 / d[1]) as f32,
+                    ]
+                }),
+                p.window
+                    .map_or([0.0; 4], |w| [w.w as f32, w.h as f32, p.levels as f32, 1.0]),
+                [self.relief_exag as f32, p.shown as f32, 0.0, 0.0],
+            ]
+        }
+
+        /// Whether the shader's word of the window is the window bound: the textures a frame
+        /// draws and the place it draws them at are one window's.
+        pub fn window_uniform_is_current(&self) -> bool {
+            self.appear_written.get() == self.window_uniform()
+        }
+
         fn write_appear_uniform(&self, eye: glam::DVec3) {
             let g = &self.appearance.globe;
-            let p = &self.appearance.patch;
+            let [window, window2, scale] = self.window_uniform();
             let u = AppearUniforms {
                 eye: [
                     eye.x as f32,
@@ -9681,20 +9711,11 @@ mod app {
                         self.planet_radius as f32,
                     ]
                 }),
-                window: p.window.map_or([0.0; 4], |w| {
-                    let d = w.deg_per_texel();
-                    [
-                        w.west_deg() as f32,
-                        w.north_deg() as f32,
-                        (1.0 / d[0]) as f32,
-                        (1.0 / d[1]) as f32,
-                    ]
-                }),
-                window2: p
-                    .window
-                    .map_or([0.0; 4], |w| [w.w as f32, w.h as f32, p.levels as f32, 1.0]),
-                scale: [self.relief_exag as f32, p.shown as f32, 0.0, 0.0],
+                window,
+                window2,
+                scale,
             };
+            self.appear_written.set([window, window2, scale]);
             self.queue
                 .write_buffer(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
         }
@@ -10748,6 +10769,10 @@ mod app {
                 // it can only know once the mesh has taken its share. (It ran before the mesh,
                 // on a fixed slice, and a frame in which the mesh was rebuilt paid both.)
                 self.refresh_appearance();
+                // ★ And the shader's word of the window AFTER the window's work (docs/46 row
+                // 104): written with the mesh, before it, the frame a window was bound drew
+                // its textures at the window before's place — a black frame on the Moon.
+                self.write_appear_uniform(view.eye);
                 let t3 = crate::clock::now_seconds();
                 let ms = |a: f64, b: f64| (b - a) * 1000.0;
                 self.frame_phases_ms[..4].copy_from_slice(&[
@@ -12530,9 +12555,6 @@ mod app {
                     glow_of(&crate::planet::body(&self.body_id)),
                 );
             }
-            // And where the eye is, for the ground shader to recover each fragment's place on the
-            // body and read the pyramid there (docs/73).
-            self.write_appear_uniform(view.eye);
             self.segment_verts = verts;
             // Taking a seat on a moving actor is a placement, not a walk to it.
             self.last_eye_m = None;
@@ -15633,6 +15655,60 @@ first undrawable member at {:?}",
     ///
     /// Frames are written to `MOON_OUT` (default `/tmp/moon-gate`). Needs a GPU and the tiles:
     /// `MOON_HEIGHTS_DIR` (default the server's folder). `#[ignore]`.
+    /// ★★ **A FRAME DRAWS THE WINDOW IT WAS TOLD OF** (docs/46 row 104). The shader reads the
+    /// window's textures at a place, a size, a level count and a level shown that it is told
+    /// in a uniform. The uniform was written while the mesh was built, and row 104 moved the
+    /// window's work to AFTER the mesh: on the frame a new window was bound, its textures were
+    /// drawn with the window before's word. In the browser that frame was black over the whole
+    /// picture on the Moon, once per window of a descent (eleven frames in 2,220; found in the
+    /// first frame-stepped clip, which has every frame, where the real-time clips had caught
+    /// three to five).
+    ///
+    /// A descent to the Moon, a frame at a time as the browser takes it: after every frame the
+    /// shader's word is the window bound. Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_frame_draws_the_window_it_was_told_of() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(1024, 768)).expect("headless");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.set_epoch_sun_over_lon(lon + 60.0);
+        let n = 20 * 30;
+        let (mut stale, mut windows, mut last) = (Vec::new(), 0, None);
+        for i in 0..n {
+            let s = f64::from(i) / f64::from(n - 1);
+            let alt = 3.0e7 * (300.0f64 / 3.0e7).powf(s);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            feed_body_heights(&mut terra, &dir);
+            terra.render().expect("a frame");
+            if !terra.window_uniform_is_current() {
+                stale.push((i, alt.round()));
+            }
+            let shape = terra.appearance_patch_shape();
+            if shape != last {
+                windows += 1;
+                last = shape;
+            }
+        }
+        println!(
+            "{windows} windows over {n} frames; frames drawn with another window's word: {stale:?}"
+        );
+        assert!(windows >= 5, "the descent opens windows: {windows}");
+        assert!(
+            stale.is_empty(),
+            "{} frames drew one window's textures with another's word: {stale:?}",
+            stale.len()
+        );
+    }
+
     #[test]
     #[ignore]
     fn the_moon_descends_through_the_same_loader() {
