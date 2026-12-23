@@ -3,6 +3,33 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — the cover made the window late; a material's colour once a row (row 112)
+
+**What.** Along a row of a window each material's colour in season is worked out once and
+every mixture is summed from those (`materials::aggregate_albedo_of`). The cover is read
+finest level first and the reading stops at a level with the whole say.
+
+**Why.** Row 111 held the frame time and made the picture late. The window build is cut
+to a time slice, so a texel that costs more does not show in a frame-time table: the last
+window of the Earth descent took 7.3 µs a texel against 4.1 and was whole 18.6 s after it
+opened against 10.9 s. I found it by putting the 25 s still of the new frame-stepped clip
+beside the live one before deploying: it was softer. Row 111 was not deployed.
+
+**Verified.**
+- One switch a run, µs a texel of the last window: no cover served 4.21; cover 7.27;
+  finest first 5.98; texel sizes once 5.92; plain loops 5.80; material colours remembered
+  3.75. I spent three runs on the lookup, which is 0.3 µs natively, before timing it. The
+  cost was the colour: a turned colour is a spectral integral, and each row worked it out
+  again for each of ten channel mixtures.
+- `a_level_with_the_whole_say_is_the_only_one_read`: red on the old order (3 readings),
+  green now. `a_mixture_from_remembered_material_colours_is_the_same_colour`: equal to the
+  bit.
+- Three descents a body: Earth p99 26.2–30.1 ms, worst frame 35 ms; Moon p99 at most
+  29.6 ms, worst 34 ms. Last Earth window 3.74, 3.74, 3.75 µs a texel, whole 9.7–10.0 s
+  after it opened.
+
+**Not done.** Seconds-to-whole has no gate. A row is still the unit of memory.
+
 ## 2026-12-23 — the ground coloured by its measured cover (row 111)
 
 **What.** Where a body's cover pyramid answers, the land's colour is the measured
