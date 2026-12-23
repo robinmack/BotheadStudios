@@ -3,6 +3,28 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — the ground in view is built first (row 107)
+
+**What.** The detail window keeps the finest complete level block by block (16 texels a
+block) and samples the ground in view before the rest; the shader reads that map between
+blocks. A window's levels 3 and coarser go to the device when it opens; a finer level of a
+block goes when the block may first be looked at there.
+
+**Why.** Row 106 left Earth soft in motion: the window showed level 2–3 from 30 km to 1 km.
+One number said what the whole window showed, so the ground in view waited for ground out of
+view. With that fixed the level was 1–2, and the window state showed the second cause: 74–91 %
+of a descent's frames were spent sending unbuilt fine levels to the device, and a level could
+not be read before its turn.
+
+**Verified.** Browser, three descents a body: level under the eye on Earth 0–1 at every band;
+p99 by band 25.4–28.6 ms (Earth), 26.2–31.6 ms (Moon); every band inside 33.3 ms in all six
+runs; worst frame 39 ms (Earth, once) and 43 ms (Moon, once); 0 page errors. 29 of 29 GPU
+gates. New unit test `the_ground_in_view_is_built_first_and_shown_where_it_is_complete`,
+written after the code and shown to fail with the view order switched off. Looked at: the
+Earth stills at 20–25 s show relief across the frame where the build before showed blur, no
+straight boundary. Open: faint short horizontal marks on the ground below about 100 m on
+Earth, cause not found; the Moon's bands unchanged.
+
 ## 2026-12-23 — plants as instances; a stream answered when it pauses (row 106)
 
 **What.** A whole plant is an instance of its kind's mesh (one matrix a plant to the device,

@@ -998,6 +998,19 @@ mod app {
         look_tex: wgpu::Texture,
         slope_tex: wgpu::Texture,
         mat_tex: wgpu::Texture,
+        /// The finest level that may be looked at, block by block
+        /// (`pyramid::Build::floor_for_device`, docs/46 row 107): one byte a block, read
+        /// between blocks.
+        floor: wgpu::TextureView,
+        floor_tex: wgpu::Texture,
+        /// ★ **The finest level of each block that is ON THE DEVICE** (docs/46 row 107). A
+        /// window's levels from [`PATCH_WHOLE_FROM_LEVEL`] up are sent whole when it opens;
+        /// a finer level of a block is sent when the block may first be looked at there.
+        /// (Every level was sent whole at opening: fourteen megabytes of texels nothing had
+        /// built, most of a descent window's life, and no level could be read before its
+        /// own turn in that queue.)
+        held: Vec<u8>,
+        held_size: (u32, u32),
         levels: u32,
         /// The window it was built over; `None` for the placeholder bound before one exists.
         window: Option<crate::terra::pyramid::Window>,
@@ -1303,7 +1316,121 @@ mod app {
     /// overrun by at most one.
     const PATCH_OPEN_CHUNK_TEXELS: u32 = 16_384;
 
+    /// The finest level of a window that is sent to the device whole when the window opens: its
+    /// texel is half a block of the level-to-look-at map, so what a pixel reads round a point
+    /// at this level or a coarser one may lie in any block, and at a finer one lies in the
+    /// point's block or the next, which the map already answers for.
+    const PATCH_WHOLE_FROM_LEVEL: u32 = 3;
+
     impl PyramidGpu {
+        /// **Bring the device to what may be looked at** (docs/46 row 107): each block whose
+        /// level `floor` is finer than the device holds is sent at the levels between, runs
+        /// of like blocks along a row as one piece, until `spent()` says stop; then the map
+        /// the shader reads, which is never finer than either. Whether anything was sent.
+        fn follow_floors(
+            &mut self,
+            queue: &wgpu::Queue,
+            p: &crate::terra::pyramid::Pyramid,
+            floor: &[u8],
+            mut spent: impl FnMut() -> bool,
+        ) -> bool {
+            use crate::terra::pyramid::{Rect, FLOOR_BLOCK};
+            let (bw, bh) = self.held_size;
+            if floor.len() != self.held.len() {
+                return false;
+            }
+            let mut sent = false;
+            'rows: for by in 0..bh {
+                let mut bx = 0;
+                while bx < bw {
+                    let i = (by * bw + bx) as usize;
+                    let (to, from) = (floor[i], self.held[i]);
+                    if to >= from {
+                        bx += 1;
+                        continue;
+                    }
+                    let mut end = bx + 1;
+                    while end < bw && {
+                        let j = (by * bw + end) as usize;
+                        floor[j] == to && self.held[j] == from
+                    } {
+                        end += 1;
+                    }
+                    let ground = Rect {
+                        x: bx * FLOOR_BLOCK,
+                        y: by * FLOOR_BLOCK,
+                        w: (end - bx) * FLOOR_BLOCK,
+                        h: FLOOR_BLOCK,
+                    };
+                    for l in u32::from(to)..u32::from(from) {
+                        let lev = &p.levels[l as usize];
+                        let x0 = (ground.x >> l).min(lev.w);
+                        let y0 = (ground.y >> l).min(lev.h);
+                        let x1 = ((ground.x + ground.w) >> l).min(lev.w);
+                        let y1 = ((ground.y + ground.h) >> l).min(lev.h);
+                        self.write_rect(
+                            queue,
+                            l,
+                            Rect {
+                                x: x0,
+                                y: y0,
+                                w: x1 - x0,
+                                h: y1 - y0,
+                            },
+                            lev,
+                        );
+                    }
+                    for k in bx..end {
+                        self.held[(by * bw + k) as usize] = to;
+                    }
+                    sent = true;
+                    bx = end;
+                    if spent() {
+                        break 'rows;
+                    }
+                }
+            }
+            self.write_floor_map(queue, floor);
+            sent
+        }
+
+        /// The map the shader reads: block by block the coarser of the level that may be
+        /// looked at and the level the device holds, and of the blocks round it.
+        fn write_floor_map(&self, queue: &wgpu::Queue, floor: &[u8]) {
+            let (bw, bh) = self.held_size;
+            if floor.len() != self.held.len() {
+                return;
+            }
+            let on_device: Vec<u8> = floor
+                .iter()
+                .zip(&self.held)
+                .map(|(f, h)| *f.max(h))
+                .collect();
+            self.write_floor(
+                queue,
+                bw,
+                bh,
+                &crate::terra::pyramid::dilate_floor(bw, bh, &on_device),
+            );
+        }
+
+        /// Whether a piece of a level is the device's to have now: a level sent whole, or one
+        /// some block under the piece already holds. (Otherwise it goes with its block.)
+        fn wants(&self, level: u32, r: crate::terra::pyramid::Rect) -> bool {
+            use crate::terra::pyramid::FLOOR_BLOCK;
+            if level >= PATCH_WHOLE_FROM_LEVEL || r.is_empty() {
+                return true;
+            }
+            let (bw, bh) = self.held_size;
+            let x0 = ((r.x << level) / FLOOR_BLOCK).min(bw - 1);
+            let y0 = ((r.y << level) / FLOOR_BLOCK).min(bh - 1);
+            let x1 = ((((r.x + r.w) << level) - 1) / FLOOR_BLOCK).min(bw - 1);
+            let y1 = ((((r.y + r.h) << level) - 1) / FLOOR_BLOCK).min(bh - 1);
+            (y0..=y1).any(|by| {
+                (x0..=x1).any(|bx| u32::from(self.held[(by * bw + bx) as usize]) <= level)
+            })
+        }
+
         /// Upload a pyramid: one texture per quantity, each level written as a mip.
         fn upload(
             device: &wgpu::Device,
@@ -1379,18 +1506,75 @@ mod app {
                 write(&slope, &crate::terra::pyramid::encode_slope(level), 4);
                 write(&mat, &crate::terra::pyramid::encode_material(level), 1);
             }
-            PyramidGpu {
+            // The level to look at, block by block: every level whole when the pyramid was
+            // uploaded whole, the coarsest until a build says otherwise when it was not.
+            let (bw, bh) = (
+                w.div_ceil(crate::terra::pyramid::FLOOR_BLOCK),
+                h.div_ceil(crate::terra::pyramid::FLOOR_BLOCK),
+            );
+            let floor = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("{label}-floor")),
+                size: wgpu::Extent3d {
+                    width: bw,
+                    height: bh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let gpu = PyramidGpu {
                 look: look.create_view(&Default::default()),
                 slope: slope.create_view(&Default::default()),
                 mat: mat.create_view(&Default::default()),
                 look_tex: look,
                 slope_tex: slope,
                 mat_tex: mat,
+                floor: floor.create_view(&Default::default()),
+                floor_tex: floor,
+                held: vec![
+                    if fill {
+                        0
+                    } else {
+                        PATCH_WHOLE_FROM_LEVEL.min(levels - 1) as u8
+                    };
+                    (bw * bh) as usize
+                ],
+                held_size: (bw, bh),
                 levels,
                 window: Some(p.window),
                 shown: 0,
                 uploaded_to: 0,
-            }
+            };
+            let start = if fill { 0 } else { (levels - 1) as u8 };
+            gpu.write_floor(queue, bw, bh, &vec![start; (bw * bh) as usize]);
+            gpu
+        }
+
+        /// Write the level-to-look-at map (`pyramid::Build::floor_for_device`).
+        fn write_floor(&self, queue: &wgpu::Queue, bw: u32, bh: u32, levels: &[u8]) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.floor_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                levels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bw),
+                    rows_per_image: Some(bh),
+                },
+                wgpu::Extent3d {
+                    width: bw,
+                    height: bh,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
 
         /// **Write one rect of one level into the textures already on the device** — a slice of a
@@ -1506,6 +1690,7 @@ mod app {
                     sampler(6),
                     tex(7, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(8, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(9, wgpu::TextureSampleType::Float { filterable: true }),
                 ],
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1608,6 +1793,10 @@ mod app {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::TextureView(&patch.slope),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&patch.floor),
                     },
                 ],
             })
@@ -7334,32 +7523,7 @@ mod app {
         a: crate::terra::pyramid::Rect,
         b: crate::terra::pyramid::Rect,
     ) -> Vec<crate::terra::pyramid::Rect> {
-        use crate::terra::pyramid::Rect;
-        let (ax1, ay1) = (a.x + a.w, a.y + a.h);
-        let (bx1, by1) = (b.x + b.w, b.y + b.h);
-        let ix0 = a.x.max(b.x);
-        let iy0 = a.y.max(b.y);
-        let ix1 = ax1.min(bx1);
-        let iy1 = ay1.min(by1);
-        if ix0 >= ix1 || iy0 >= iy1 {
-            return vec![a]; // disjoint
-        }
-        let mut out = Vec::new();
-        let mut push = |x: u32, y: u32, x1: u32, y1: u32| {
-            if x1 > x && y1 > y {
-                out.push(Rect {
-                    x,
-                    y,
-                    w: x1 - x,
-                    h: y1 - y,
-                });
-            }
-        };
-        push(a.x, a.y, ax1, iy0); // above
-        push(a.x, iy1, ax1, ay1); // below
-        push(a.x, iy0, ix0, iy1); // left
-        push(ix1, iy0, ax1, iy1); // right
-        out
+        a.minus(b)
     }
 
     /// **How much of one frame the patch build may take**, milliseconds. The build is one surface
@@ -7682,6 +7846,11 @@ mod app {
         appear_written: std::cell::Cell<[[f32; 4]; 3]>,
         /// What a build slice spends after its sampling stops, as a share of the sampling.
         appearance_tail_ratio: f64,
+        /// **How far from the point under the eye the frame's farthest ray meets the ground**,
+        /// metres along it; `None` when a ray of the frame does not come down within reach
+        /// (a view toward the horizon). The window samples the ground inside it first
+        /// (docs/46 row 107): an order, never a choice of what is built.
+        appearance_view_reach_m: Option<f64>,
         /// The tiles whose ground the build in hand has integrated or queued.
         appearance_tiles_built: std::collections::HashSet<crate::terra::tiles::TileId>,
         /// The ground of the window in hand that it did not take from the window before: work
@@ -8287,6 +8456,7 @@ mod app {
                 appearance_trace: [0.0; 4],
                 appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
+                appearance_view_reach_m: None,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
                 appearance_build_stats: PatchBuildStats::default(),
@@ -9320,13 +9490,18 @@ mod app {
                 .appearance_grid()
                 .map_or(top, |(_, h)| level_of(180.0 / h as f64));
             let old_whole = self.appearance_build.as_ref().is_some_and(|b| !b.pending());
-            let shown = match (self.appearance_build.as_ref(), same_day) {
+            // Block by block (docs/46 row 107): the window before was looked at at one level
+            // over the ground in view and another out of it, and this one begins as it was.
+            match (self.appearance_build.as_ref(), same_day) {
                 (Some(b), true) => {
-                    level_of(b.pyramid.window.deg_per_texel()[1] * f64::from(1u32 << b.shown()))
+                    let old_deg = b.pyramid.window.deg_per_texel()[1];
+                    build.set_floors(|la, lo| {
+                        b.floor_at(la, lo)
+                            .map_or(from_far, |l| level_of(old_deg * f64::from(1u32 << l)))
+                    });
                 }
-                _ => from_far,
-            };
-            build.set_shown(shown);
+                _ => build.set_shown(from_far),
+            }
             let old = self.appearance_build.take().map(|b| b.pyramid);
             let shared = match (&old, same_day) {
                 (Some(p), true) => build.adopt(p),
@@ -9374,7 +9549,8 @@ mod app {
                 &build.pyramid,
             );
             let mut todo = std::collections::VecDeque::new();
-            for l in (0..build.pyramid.levels.len()).rev() {
+            let whole_from = (PATCH_WHOLE_FROM_LEVEL as usize).min(build.pyramid.levels.len() - 1);
+            for l in (whole_from..build.pyramid.levels.len()).rev() {
                 let (w, h) = (build.pyramid.levels[l].w, build.pyramid.levels[l].h);
                 let rows = (PATCH_OPEN_CHUNK_TEXELS / w.max(1)).max(1);
                 let mut y = 0;
@@ -9386,6 +9562,8 @@ mod app {
             }
             let mut gpu = gpu;
             gpu.shown = build.shown();
+            gpu.write_floor_map(&self.queue, build.floors().2);
+            build.take_floor_changed();
             self.appearance_opening = Some(PatchOpening {
                 gpu: Some(gpu),
                 todo,
@@ -9625,6 +9803,18 @@ mod app {
                 };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
+                // ★ The ground in view first (docs/46 row 107): the disc under the eye that
+                // the frame's farthest ray reaches, as texels of this window.
+                build.set_view(self.appearance_view_reach_m.and_then(|reach_m| {
+                    let dlat = (reach_m / self.planet_radius).to_degrees();
+                    let dlon = dlat / self.fly.lat.to_radians().cos().max(1e-6);
+                    build.pyramid.window.rect_covering_deg(
+                        self.fly.lat - dlat,
+                        self.fly.lat + dlat,
+                        self.fly.lon - dlon,
+                        self.fly.lon + dlon,
+                    )
+                }));
                 // A level samples the ground at its own texel: the height field answers over
                 // that footprint, and what lies beneath it comes back as roughness.
                 build.advance(
@@ -9673,15 +9863,32 @@ mod app {
                 .as_ref()
                 .is_some_and(|o| o.gpu.is_some())
             {
-                self.appearance.patch.shown = build.shown().max(self.appearance.patch.uploaded_to);
+                // The shader's floor over the whole window is what has reached the device;
+                // what has been BUILT is the map's to say, block by block (docs/46 row 107).
+                self.appearance.patch.shown = self.appearance.patch.uploaded_to;
             }
             for (l, r) in touched {
-                self.appearance.patch.write_rect(
-                    &self.queue,
-                    l,
-                    r,
-                    &build.pyramid.levels[l as usize],
-                );
+                if self.appearance.patch.wants(l, r) {
+                    self.appearance.patch.write_rect(
+                        &self.queue,
+                        l,
+                        r,
+                        &build.pyramid.levels[l as usize],
+                    );
+                }
+            }
+            // ★ The levels a block may now be looked at, to the device, and the map that says
+            // so (docs/46 row 107). Once the window's first upload is whole; a block a slice
+            // has no time for keeps the level it has and follows on the next.
+            if self.appearance_opening.is_none() {
+                build.take_floor_changed();
+                let until = t0 + slice_ms / 1000.0;
+                let (_, _, floor) = build.floors();
+                self.appearance
+                    .patch
+                    .follow_floors(&self.queue, &build.pyramid, floor, || {
+                        slice_ms > 0.0 && crate::clock::now_seconds() >= until
+                    });
             }
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
@@ -9902,7 +10109,22 @@ mod app {
         /// row 104).
         pub fn frame_phases(&self) -> Vec<f64> {
             let mut v = self.frame_phases_ms.to_vec();
-            v.push(f64::from(self.appearance.patch.shown));
+            // The level looked at under the eye (docs/46 row 107).
+            v.push(f64::from(
+                self.appearance_build
+                    .as_ref()
+                    .and_then(|b| {
+                        let at = b.floor_at(self.fly.lat, self.fly.lon)?;
+                        let (x, y) = b.pyramid.window.texel_at_level0(self.fly.lat, self.fly.lon);
+                        use crate::terra::pyramid::FLOOR_BLOCK;
+                        let p = &self.appearance.patch;
+                        let (bw, bh) = p.held_size;
+                        let i = (y / FLOOR_BLOCK).min(bh - 1) * bw + (x / FLOOR_BLOCK).min(bw - 1);
+                        Some(at.max(p.held.get(i as usize).map_or(0, |h| u32::from(*h))))
+                    })
+                    .unwrap_or(0)
+                    .max(self.appearance.patch.shown),
+            ));
             v.extend_from_slice(&self.frame_pre_ms);
             // What the window was doing when the frame ended: 1 being made ready, 2 being
             // handed to the device, 3 building, 4 waiting for the tile stream to settle,
@@ -10968,6 +11190,16 @@ mod app {
                 // under half a pixel over a quarter of the frame (Earth at 20 km: 8.6 km of a
                 // 31 km view), and everything round it the far field's one level.
                 let across_m = 2.0 * alt_m.max(1e-3) * (0.5 * cam_fov_y).tan() * aspect;
+                // The frame's farthest ray: the corner's angle from the axis, on top of the
+                // axis's from straight down. Past 80 degrees the ground it meets is no part
+                // of a window under the eye, and nothing is preferred.
+                self.appearance_view_reach_m = {
+                    let half_y = (0.5 * cam_fov_y).tan();
+                    let corner = half_y.hypot(half_y * aspect).atan();
+                    let off_nadir = (std::f64::consts::FRAC_PI_2 + self.fly.pitch).max(0.0);
+                    let far = off_nadir + corner;
+                    (far < 80f64.to_radians()).then(|| alt_m.max(1e-3) * far.tan())
+                };
                 let z =
                     crate::terra::tiles::zoom_for_view(across_m, self.fly.lat, self.planet_radius);
                 // ★ No deeper than the DATA goes here (docs/46 row 89): the set publishes to zoom 15

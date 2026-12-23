@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The ground in view is built first** (`docs/46` row 107): on a descent the detail under
+  the camera is at the window's finest or second-finest level at every altitude (it was the
+  third or fourth from 30 km to 1 km), still inside 33.3 ms a frame. Regions built to
+  different levels blend into each other.
 - **Plants are drawn as instances; the ground mesh waits for a stream of tiles to pause**
   (`docs/46` row 106): Earth's descent is inside 33.3 ms a frame in every altitude band
   (10–30 km: 44–47 ms → 27 ms at the 99th percentile), worst frame 32 ms. The picture of

@@ -82,6 +82,10 @@ struct Appear {
 // footprint's shape has at this level, which is what the mesh's normal stood for.
 @group(1) @binding(7) var g_slope : texture_2d<f32>;
 @group(1) @binding(8) var p_slope : texture_2d<f32>;
+// ★ The finest patch level that may be read, block by block (docs/46 row 107,
+// `pyramid::Build::floor_for_device`): one texel a block of sixteen patch texels, the level in
+// 1/255ths, read between blocks so two regions built to different levels meet in a blend.
+@group(1) @binding(9) var p_floor : texture_2d<f32>;
 
 struct VOut {
     @builtin(position) clip : vec4<f32>,
@@ -252,14 +256,27 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
                 let uv = vec2<f32>(tx / ap.window2.x, ty / ap.window2.y);
                 // Never finer than the level that is complete over the window: the finer ones
                 // are part-way through being sampled (docs/46 row 104).
-                let l = min(max(lod, ap.scale.y), ap.window2.z - 1.0);
+                // Nor finer than the level that is complete HERE: the ground in view is built
+                // first and the rest after it (docs/46 row 107).
+                let built = textureSampleLevel(p_floor, samp_p, uv, 0.0).r * 255.0;
+                let l = min(max(lod, max(ap.scale.y, built)), ap.window2.z - 1.0);
                 // Drawn larger than its texels (the pixel is finer than the level read): read
-                // smoothly between them. Otherwise the sampler's own filter over the footprint.
+                // smoothly between them, and between the two levels where the level to read
+                // is passing from one to the next. Otherwise the sampler's own filter over the
+                // footprint.
                 var s : vec4<f32>;
                 var p_slope_here : vec2<f32>;
                 if (lod < l) {
-                    s = smooth_read(p_look, samp_p, uv, l);
-                    p_slope_here = smooth_read(p_slope, samp_p, uv, l).xy;
+                    let l0 = floor(l);
+                    let part = l - l0;
+                    s = smooth_read(p_look, samp_p, uv, l0);
+                    p_slope_here = smooth_read(p_slope, samp_p, uv, l0).xy;
+                    if (part > 0.0) {
+                        let l1 = min(l0 + 1.0, ap.window2.z - 1.0);
+                        s = mix(s, smooth_read(p_look, samp_p, uv, l1), part);
+                        p_slope_here = mix(p_slope_here,
+                                           smooth_read(p_slope, samp_p, uv, l1).xy, part);
+                    }
                 } else {
                     s = textureSampleLevel(p_look, samp_p, uv, l);
                     p_slope_here = textureSampleLevel(p_slope, samp_p, uv, l).xy;

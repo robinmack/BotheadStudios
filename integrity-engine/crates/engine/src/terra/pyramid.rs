@@ -691,6 +691,49 @@ impl Rect {
         }
     }
 
+    /// The texels both hold; empty when they share none.
+    pub fn intersect(self, o: Rect) -> Rect {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w);
+        let y1 = (self.y + self.h).min(o.y + o.h);
+        if x1 <= x || y1 <= y {
+            return Rect { x, y, w: 0, h: 0 };
+        }
+        Rect {
+            x,
+            y,
+            w: x1 - x,
+            h: y1 - y,
+        }
+    }
+
+    /// This rect less `o`: the up-to-four rects of it outside `o`, each non-empty.
+    pub fn minus(self, o: Rect) -> Vec<Rect> {
+        let i = self.intersect(o);
+        if i.is_empty() {
+            return vec![self];
+        }
+        let (ax1, ay1) = (self.x + self.w, self.y + self.h);
+        let (ix1, iy1) = (i.x + i.w, i.y + i.h);
+        let mut out = Vec::new();
+        let mut push = |x: u32, y: u32, x1: u32, y1: u32| {
+            if x1 > x && y1 > y {
+                out.push(Rect {
+                    x,
+                    y,
+                    w: x1 - x,
+                    h: y1 - y,
+                });
+            }
+        };
+        push(self.x, self.y, ax1, i.y); // above
+        push(self.x, iy1, ax1, ay1); // below
+        push(self.x, i.y, i.x, iy1); // left
+        push(ix1, i.y, ax1, iy1); // right
+        out
+    }
+
     /// The rect of these texels' parents, one level up.
     fn parent(self) -> Rect {
         let x = self.x / 2;
@@ -743,6 +786,12 @@ pub const BUILD_CHUNK: usize = 256;
 /// The most texels of one level a piece of ground is sampled in before it is handed out.
 pub const PIECE_TEXELS: u64 = 4096;
 
+/// The side of a block of the level-to-look-at map ([`Build::floor_for_device`]), in level-0
+/// texels: 16, the texel of level 4. Fine enough that a region's finer level starts within a
+/// block of where it is complete, coarse enough that the map of a 1,537-texel window is 97
+/// entries a side and costs nothing to keep or send.
+pub const FLOOR_BLOCK: u32 = 16;
+
 pub struct Build {
     pub pyramid: Pyramid,
     radius_m: f64,
@@ -757,11 +806,23 @@ pub struct Build {
     /// The rect in hand: the level it is being sampled at, the rect as queued, and its texels
     /// at that level.
     front: Option<(u32, Rect, Rect)>,
-    /// **The finest level that is complete over all the ground asked for**: what may be
-    /// looked at. Levels below it are part-way through being sampled.
-    shown: u32,
-    /// Whether any rect has been sampled whole at any level.
-    worked: bool,
+    /// ★ **THE FINEST LEVEL THAT MAY BE LOOKED AT, BLOCK BY BLOCK** (docs/46 row 107): for
+    /// each block of [`FLOOR_BLOCK`] level-0 texels, the finest level with no ground of the
+    /// block still waiting to be sampled at it. One number for the whole window meant the
+    /// ground in view could be no finer than the ground out of it, and a descent that
+    /// replaces its window every few seconds never saw the fine levels. Read between blocks
+    /// by the shader ([`floor_for_device`](Self::floor_for_device)), so two regions at
+    /// different levels meet in a blend a block wide and not at an edge.
+    floor: Vec<u8>,
+    /// Which blocks have had ground asked for: only those are finer than they opened.
+    asked: Vec<bool>,
+    /// The blocks across and down.
+    floor_size: (u32, u32),
+    /// Whether `floor` has changed since [`take_floor`](Self::take_floor).
+    floor_changed: bool,
+    /// **The ground being looked at**, as level-0 texels: sampled first, at every level,
+    /// before the rest of the window is sampled at any ([`set_view`](Self::set_view)).
+    view: Option<Rect>,
     /// Progress through the front rect: rows completed, and texels completed in the current row.
     row: u32,
     col: u32,
@@ -780,6 +841,24 @@ pub struct Build {
     sampled: Vec<(u32, Rect)>,
     /// Regions changed since the last [`take_touched`](Self::take_touched), one per level.
     touched: Vec<(u32, Rect)>,
+}
+
+/// Each block's level as the coarsest of its own and the eight round it: the map a shader may
+/// read BETWEEN block centres and nowhere be finer than the block it is in.
+pub fn dilate_floor(bw: u32, bh: u32, floor: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; floor.len()];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut l = 0;
+            for yy in by.saturating_sub(1)..=(by + 1).min(bh - 1) {
+                for xx in bx.saturating_sub(1)..=(bx + 1).min(bw - 1) {
+                    l = l.max(floor[(yy * bw + xx) as usize]);
+                }
+            }
+            out[(by * bw + bx) as usize] = l;
+        }
+    }
+    out
 }
 
 /// **Four children's slopes as their parent's: the law of total variance, area-weighted** —
@@ -1007,8 +1086,22 @@ impl Filling {
             radius_m: self.radius_m,
             queues: (0..self.window.levels()).map(|_| VecDeque::new()).collect(),
             front: None,
-            shown: self.window.levels() - 1,
-            worked: false,
+            floor: vec![
+                (self.window.levels() - 1) as u8;
+                (self.window.w.div_ceil(FLOOR_BLOCK) * self.window.h.div_ceil(FLOOR_BLOCK))
+                    as usize
+            ],
+            asked: vec![
+                false;
+                (self.window.w.div_ceil(FLOOR_BLOCK) * self.window.h.div_ceil(FLOOR_BLOCK))
+                    as usize
+            ],
+            floor_size: (
+                self.window.w.div_ceil(FLOOR_BLOCK),
+                self.window.h.div_ceil(FLOOR_BLOCK),
+            ),
+            floor_changed: true,
+            view: None,
             row: 0,
             col: 0,
             north: Vec::new(),
@@ -1189,7 +1282,11 @@ impl Build {
     pub fn enqueue(&mut self, rect: Rect) {
         let r = rect.clip(self.pyramid.window.w, self.pyramid.window.h);
         if !r.is_empty() {
-            let l = (self.shown as usize).min(self.queues.len() - 1);
+            // No finer than its own ground is looked at, and no coarser than the ground
+            // asked for before it: sampled there, its coarser levels follow from it.
+            let own = self.floor_over(r);
+            let l = (own.min(self.shown()) as usize).min(self.queues.len() - 1);
+            self.for_blocks(r, |s, b| s.asked[b] = true);
             self.queues[l].push_back(r);
         }
     }
@@ -1199,24 +1296,205 @@ impl Build {
         self.front.is_some() || self.queues.iter().any(|q| !q.is_empty())
     }
 
-    /// The finest level that is complete over all the ground asked for.
+    /// The finest level that is complete over ALL the ground asked for (over the window, when
+    /// none has been): the coarsest of the blocks' levels.
     pub fn shown(&self) -> u32 {
-        self.shown
+        let any = self.asked.iter().any(|a| *a);
+        self.floor
+            .iter()
+            .zip(&self.asked)
+            .filter(|(_, a)| **a || !any)
+            .map(|(f, _)| u32::from(*f))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Say which level a window that has just opened shows: the one its first picture was
     /// complete at. Ground asked for from here is sampled from that level down.
     pub fn set_shown(&mut self, level: u32) {
-        self.shown = level.min(self.pyramid.window.levels() - 1);
+        let l = level.min(self.pyramid.window.levels() - 1) as u8;
+        self.floor.fill(l);
+        self.floor_changed = true;
     }
 
-    /// The coarsest level with ground waiting, the rect in hand included.
-    fn coarsest_waiting(&self) -> Option<u32> {
-        let queued = (0..self.queues.len())
+    /// [`set_shown`](Self::set_shown) block by block: `level(lat, lon)` is asked at each
+    /// block's corners and middle and the coarsest answer kept.
+    pub fn set_floors(&mut self, level: impl Fn(f64, f64) -> u32) {
+        let w = self.pyramid.window;
+        let top = w.levels() - 1;
+        let (bw, bh) = self.floor_size;
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (x0, y0) = (bx * FLOOR_BLOCK, by * FLOOR_BLOCK);
+                let (x1, y1) = ((x0 + FLOOR_BLOCK).min(w.w), (y0 + FLOOR_BLOCK).min(w.h));
+                let mut l = 0;
+                for (x, y) in [
+                    (x0, y0),
+                    (x1 - 1, y0),
+                    (x0, y1 - 1),
+                    (x1 - 1, y1 - 1),
+                    ((x0 + x1) / 2, (y0 + y1) / 2),
+                ] {
+                    let (la, lo) = w.centre(x, y);
+                    l = l.max(level(la, lo));
+                }
+                self.floor[(by * bw + bx) as usize] = l.min(top) as u8;
+            }
+        }
+        self.floor_changed = true;
+    }
+
+    /// **The ground being looked at**, a rect of level-0 texels (clipped to the window; `None`
+    /// for no preference): it is sampled first, down to the finest level, and the rest of the
+    /// window after it. An ORDER only: every texel asked for is still built, and the window
+    /// that results is the same window.
+    pub fn set_view(&mut self, view: Option<Rect>) {
+        let w = self.pyramid.window;
+        self.view = view
+            .map(|v| {
+                // Out to whole blocks and one more: the level looked at is read between blocks.
+                let x0 = (v.x / FLOOR_BLOCK).saturating_sub(1) * FLOOR_BLOCK;
+                let y0 = (v.y / FLOOR_BLOCK).saturating_sub(1) * FLOOR_BLOCK;
+                let x1 = ((v.x + v.w).div_ceil(FLOOR_BLOCK) + 1) * FLOOR_BLOCK;
+                let y1 = ((v.y + v.h).div_ceil(FLOOR_BLOCK) + 1) * FLOOR_BLOCK;
+                Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+                .clip(w.w, w.h)
+            })
+            .filter(|v| !v.is_empty());
+    }
+
+    /// The coarsest of the levels that may be looked at over a rect of level-0 texels.
+    pub fn floor_over(&self, r: Rect) -> u32 {
+        let mut l = 0;
+        self.for_blocks_ref(r, |b| l = l.max(u32::from(self.floor[b])));
+        l
+    }
+
+    /// The level that may be looked at at a point: the coarsest of its block and the blocks
+    /// round it, which is what the shader reads there at most. `None` outside the window.
+    pub fn floor_at(&self, lat: f64, lon: f64) -> Option<u32> {
+        let w = self.pyramid.window;
+        if !w.contains(lat, lon) {
+            return None;
+        }
+        let (x, y) = w.texel_at_level0(lat, lon);
+        let (bw, bh) = self.floor_size;
+        let (bx, by) = ((x / FLOOR_BLOCK).min(bw - 1), (y / FLOOR_BLOCK).min(bh - 1));
+        let mut l = 0;
+        for yy in by.saturating_sub(1)..=(by + 1).min(bh - 1) {
+            for xx in bx.saturating_sub(1)..=(bx + 1).min(bw - 1) {
+                l = l.max(u32::from(self.floor[(yy * bw + xx) as usize]));
+            }
+        }
+        Some(l)
+    }
+
+    /// **The map the shader reads**: blocks across, blocks down, and for each block the
+    /// coarsest level of it and the eight round it. Read between block centres, the level at
+    /// any point is then no finer than the point's own block allows, and two regions at
+    /// different levels meet over a block's width.
+    pub fn floor_for_device(&self) -> (u32, u32, Vec<u8>) {
+        let (bw, bh) = self.floor_size;
+        (bw, bh, dilate_floor(bw, bh, &self.floor))
+    }
+
+    /// The blocks across and down, and each block's own level (not its neighbours').
+    pub fn floors(&self) -> (u32, u32, &[u8]) {
+        (self.floor_size.0, self.floor_size.1, &self.floor)
+    }
+
+    /// Whether the map has changed since this was last asked, and forget that it did.
+    pub fn take_floor_changed(&mut self) -> bool {
+        std::mem::take(&mut self.floor_changed)
+    }
+
+    fn block_span(&self, r: Rect) -> (u32, u32, u32, u32) {
+        let (bw, bh) = self.floor_size;
+        (
+            (r.x / FLOOR_BLOCK).min(bw - 1),
+            (r.y / FLOOR_BLOCK).min(bh - 1),
+            ((r.x + r.w - 1) / FLOOR_BLOCK).min(bw - 1),
+            ((r.y + r.h - 1) / FLOOR_BLOCK).min(bh - 1),
+        )
+    }
+
+    fn for_blocks(&mut self, r: Rect, mut f: impl FnMut(&mut Self, usize)) {
+        if r.is_empty() {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.block_span(r);
+        let bw = self.floor_size.0;
+        for by in y0..=y1 {
+            for bx in x0..=x1 {
+                f(self, (by * bw + bx) as usize);
+            }
+        }
+    }
+
+    fn for_blocks_ref(&self, r: Rect, mut f: impl FnMut(usize)) {
+        if r.is_empty() {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.block_span(r);
+        let bw = self.floor_size.0;
+        for by in y0..=y1 {
+            for bx in x0..=x1 {
+                f((by * bw + bx) as usize);
+            }
+        }
+    }
+
+    /// Bring each asked block's level down to one above the coarsest level any of its ground
+    /// still waits at; never up.
+    fn lower_floors(&mut self) {
+        let mut waiting = vec![0u8; self.floor.len()];
+        let mut rects: Vec<(u8, Rect)> = Vec::new();
+        for (q, queue) in self.queues.iter().enumerate() {
+            rects.extend(queue.iter().map(|r| (q as u8 + 1, *r)));
+        }
+        if let Some((q, r0, _)) = self.front {
+            rects.push((q as u8 + 1, r0));
+        }
+        for (l, r) in rects {
+            self.for_blocks_ref(r, |b| waiting[b] = waiting[b].max(l));
+        }
+        for b in 0..self.floor.len() {
+            if self.asked[b] && waiting[b] < self.floor[b] {
+                self.floor[b] = waiting[b];
+                self.floor_changed = true;
+            }
+        }
+    }
+
+    /// **The next rect to sample, and its level**: the coarsest level with ground waiting IN
+    /// VIEW, and that part of the rect (the rest of it waits where it was); with nothing in
+    /// view waiting, the coarsest level with any.
+    fn next_rect(&mut self) -> Option<(usize, Rect)> {
+        if let Some(v) = self.view {
+            for q in (0..self.queues.len()).rev() {
+                let Some(i) = self.queues[q]
+                    .iter()
+                    .position(|r| !r.intersect(v).is_empty())
+                else {
+                    continue;
+                };
+                let r = self.queues[q].remove(i).expect("the rect found");
+                let inside = r.intersect(v);
+                for piece in r.minus(v) {
+                    self.queues[q].push_back(piece);
+                }
+                return Some((q, inside));
+            }
+        }
+        let q = (0..self.queues.len())
             .rev()
-            .find(|&l| !self.queues[l].is_empty())
-            .map(|l| l as u32);
-        queued.max(self.front.map(|f| f.0))
+            .find(|&l| !self.queues[l].is_empty())?;
+        self.queues[q].pop_front().map(|r| (q, r))
     }
 
     /// Samples still to take, over every rect waiting and every level it has yet to pass.
@@ -1253,13 +1531,9 @@ impl Build {
         let mut samples = 0usize;
         'rects: loop {
             if self.front.is_none() {
-                let Some(q) = (0..self.queues.len())
-                    .rev()
-                    .find(|&l| !self.queues[l].is_empty())
-                else {
+                let Some((q, r0)) = self.next_rect() else {
                     break;
                 };
-                let r0 = self.queues[q].pop_front().expect("a rect waiting");
                 let lw = window.at_level(q as u32);
                 let rect = r0.at_level(q as u32).clip(lw.w, lw.h);
                 // ★ A piece is bounded (docs/46 row 104): it arrives whole, so its upload and
@@ -1393,7 +1667,6 @@ impl Build {
             // (and upload) the box around both. Then it waits one level finer.
             self.recoarsen();
             self.front = None;
-            self.worked = true;
             if q > 0 {
                 self.queues[q as usize - 1].push_back(r0);
             }
@@ -1408,14 +1681,11 @@ impl Build {
         if self.front.is_none() {
             self.recoarsen();
         }
-        // What may be looked at: one level above the coarsest with ground still waiting, and
-        // never coarser than it was. Only once ground HAS been sampled whole: a window nothing
-        // has been asked of yet (its tiles still landing) has no level finer than the one it
-        // opened at. (It went to the finest at once, and the ground asked for next was then
-        // sampled at the finest directly.)
-        if self.worked {
-            self.shown = self.shown.min(self.coarsest_waiting().map_or(0, |l| l + 1));
-        }
+        // What may be looked at, block by block: one level above the coarsest with ground of
+        // the block still waiting, and never coarser than it was. Only ground that HAS been
+        // asked for: a block nothing has been asked of yet (its tiles still landing) has no
+        // level finer than the one it opened at.
+        self.lower_floors();
         done
     }
 
@@ -2487,6 +2757,137 @@ mod tests {
         // one slice, the fine ones arrive one halving step at a time.
         assert!(steps.windows(2).all(|p| p[1] < p[0]), "{steps:?}");
         assert!(steps.ends_with(&[2, 1, 0]), "{steps:?}");
+        let mut at_once = Build::new(w, R, point_of(&kinds, &mats));
+        at_once.set_shown(0);
+        at_once.enqueue(whole(&w));
+        at_once.advance(at3(sample_of(&kinds, &mats)), || false);
+        for l in 0..=top as usize {
+            assert!(
+                b.pyramid.levels[l] == at_once.pyramid.levels[l],
+                "level {l} is not the level built at once"
+            );
+        }
+    }
+
+    /// ★★ **THE GROUND IN VIEW IS BUILT FIRST, AND WHAT IS LOOKED AT IS COMPLETE WHERE IT IS
+    /// LOOKED AT** (docs/46 row 107). With a view named: no ground out of it is sampled at any
+    /// level while ground in it still waits; at every slice boundary each block's level has
+    /// every texel of the block sampled at it; the map the shader reads is nowhere finer than
+    /// a block's own level; and the window that results is the window built at once.
+    #[test]
+    fn the_ground_in_view_is_built_first_and_shown_where_it_is_complete() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let w = Window::covering(
+            BaseGrid { w: 8192, h: 4096 },
+            39.98,
+            40.02,
+            -106.02,
+            -105.98,
+            20.0,
+            R,
+            1 << 22,
+        );
+        let top = w.levels() - 1;
+        let seen: Vec<std::cell::RefCell<Vec<bool>>> = (0..=top)
+            .map(|l| {
+                let lw = w.at_level(l);
+                std::cell::RefCell::new(vec![false; (lw.w * lw.h) as usize])
+            })
+            .collect();
+        let inner = sample_of(&kinds, &mats);
+        let marking = |la: f64, lo: f64, foot: f64| {
+            let l = (0..=top)
+                .find(|&l| (w.at_level(l).texel_m(R, 0)[1] / foot - 1.0).abs() < 1e-9)
+                .expect("a footprint that is a level's texel");
+            let lw = w.at_level(l);
+            if lw.contains(la, lo) {
+                let (x, y) = lw.texel_at_level0(la, lo);
+                seen[l as usize].borrow_mut()[(y * lw.w + x) as usize] = true;
+            }
+            inner(la, lo)
+        };
+        assert!(
+            w.w >= 8 * FLOOR_BLOCK && w.h >= 8 * FLOOR_BLOCK,
+            "the window is too small to have ground out of view: {}x{}",
+            w.w,
+            w.h
+        );
+        // The view: the middle third of the window, on no block boundary.
+        let view = Rect {
+            x: w.w / 3 + 3,
+            y: w.h / 3 + 5,
+            w: w.w / 3,
+            h: w.h / 3,
+        };
+        let mut b = Build::new(w, R, point_of(&kinds, &mats));
+        b.set_view(Some(view));
+        b.enqueue(whole(&w));
+        let kept = b.view.expect("a view inside the window");
+        assert!(kept.intersect(view) == view, "the view kept holds the view");
+        let sampled_outside = |l: u32| {
+            let lw = w.at_level(l);
+            let k = kept.at_level(l);
+            let s = seen[l as usize].borrow();
+            // One texel beyond the view's own is sampled for its neighbours' heights.
+            (0..lw.h).any(|y| {
+                (0..lw.w).any(|x| {
+                    s[(y * lw.w + x) as usize]
+                        && (x + 1 < k.x || x > k.x + k.w || y + 1 < k.y || y > k.y + k.h)
+                })
+            })
+        };
+        let block_whole = |l: u32, bx: u32, by: u32| {
+            let lw = w.at_level(l);
+            let r = Rect {
+                x: bx * FLOOR_BLOCK,
+                y: by * FLOOR_BLOCK,
+                w: FLOOR_BLOCK,
+                h: FLOOR_BLOCK,
+            }
+            .clip(w.w, w.h)
+            .at_level(l);
+            let s = seen[l as usize].borrow();
+            (r.y..(r.y + r.h).min(lw.h))
+                .all(|y| (r.x..(r.x + r.w).min(lw.w)).all(|x| s[(y * lw.w + x) as usize]))
+        };
+        let (mut polls, mut slices, mut view_done_at) = (0, 0, None);
+        while b.pending() {
+            b.advance(&marking, || {
+                polls += 1;
+                polls % 3 == 0
+            });
+            slices += 1;
+            assert!(slices < 1_000_000, "the build does not terminate");
+            let (bw, bh, device) = b.floor_for_device();
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let i = (by * bw + bx) as usize;
+                    let own = u32::from(b.floor[i]);
+                    assert!(u32::from(device[i]) >= own);
+                    if own < top {
+                        assert!(
+                            block_whole(own, bx, by),
+                            "block {bx},{by} is looked at at level {own} and is not whole there"
+                        );
+                    }
+                }
+            }
+            if b.floor_over(view) > 0 {
+                assert!(
+                    (0..=top).all(|l| !sampled_outside(l)),
+                    "ground out of view was sampled while ground in view still waited"
+                );
+            } else if view_done_at.is_none() {
+                view_done_at = Some(slices);
+                assert!(
+                    b.pending() && b.shown() == top,
+                    "the view is at its finest while the rest has not begun"
+                );
+            }
+        }
+        assert!(view_done_at.is_some());
+        assert_eq!(b.shown(), 0);
         let mut at_once = Build::new(w, R, point_of(&kinds, &mats));
         at_once.set_shown(0);
         at_once.enqueue(whole(&w));
