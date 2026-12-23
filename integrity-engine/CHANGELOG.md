@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Plants are drawn as instances; the ground mesh waits for a stream of tiles to pause**
+  (`docs/46` row 106): Earth's descent is inside 33.3 ms a frame in every altitude band
+  (10–30 km: 44–47 ms → 27 ms at the 99th percentile), worst frame 32 ms. The picture of
+  the plants is unchanged, pixel for pixel.
 - **One patch rule for every body, sized by the view; rings four times apart on a ladder
   fixed to the world** (`docs/46` row 105): Earth's detail no longer sits as a sharp island
   inside the far field between 30 km and 1 km, and a descent fetches 140 fine tiles instead

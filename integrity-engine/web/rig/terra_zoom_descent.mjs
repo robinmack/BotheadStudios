@@ -213,6 +213,13 @@ if (!process.env.STILLS_ONLY) {
     }
   }
   const slow = f.slice().sort((m, n) => n[2] - m[2]).slice(0, 8);
+  {
+    const pl = f.filter((x) => x[5] && x[5][8] > 20).sort((a, b) => b[5][8] - a[5][8]);
+    const by = {};
+    for (const x of pl) { const k = String(x[5][12]); (by[k] ||= []).push(x[5][8]); }
+    console.log('plant slices over 20 ms, by stage (began x10 + ended; 1 siting, 2 placing, 3 to the device, 0 done): ' +
+      Object.entries(by).map(([k, v]) => `${k}: ${v.length} frames, worst ${Math.max(...v).toFixed(1)} ms`).join(' | '));
+  }
   if (slow[0][5]) console.log('slowest render() calls, where the time went (before / housekeeping / mesh / window build / after; slice given): ' + slow.slice(0, 5).map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} = ${x[5].slice(0, 5).map((v) => v.toFixed(1)).join(' / ')}; ${x[5][5].toFixed(1)}; of 'before' (camera / plants / sun and sky / asking for tiles): ${x[5].slice(7, 11).map((v) => v.toFixed(1)).join(' / ')}`).join(' · '));
   console.log('slowest render() calls: ' + slow.map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} (+${x[0].toFixed(1)} s, ${x[4]} tiles)`).join(' · '));
   const worst = f.slice().sort((m, n) => n[3] - m[3]).slice(0, 8);

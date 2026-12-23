@@ -3,6 +3,24 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — plants as instances; a stream answered when it pauses (row 106)
+
+**What.** A whole plant is an instance of its kind's mesh (one matrix a plant to the device,
+76,800 bytes where there were 27.3 MB). A tile landing marks the ground mesh owed and it is
+rebuilt when the stream pauses. A stage code in `frame_phases` says which part of a plant
+build a slice was in.
+
+**Why.** Row 105 left Earth's 10–30 km band slower than before it. Measured before changing
+anything: all 71 plant slices over 20 ms in a descent were the hand-over of the placed mesh
+to the device.
+
+**Verified.** Gate `plants_drawn_as_instances_are_the_plants_drawn_as_one_mesh`: 0 px differ
+at three altitudes (red first: 27,332,172 bytes against 76,800). `Settling` unit test red
+against answer-every-change, then green. Suite 749 passed, 66 skipped; mod app compiles;
+29 GPU gates. Three browser descents a body: every band inside 33.3 ms, Earth's worst frame
+32 ms, the Moon's 41. Moon bands switch test: lit from the window's slope alone, unchanged —
+not the mesh normals. **Not fixed:** the ground soft in motion; the Moon's bands.
+
 ## 2026-12-22 — one ladder, one patch rule, and what a sample costs (row 105)
 
 **What.** The tile rings are a ladder fixed to the world, at most four times apart. The patch

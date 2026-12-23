@@ -495,3 +495,16 @@ texels on the GPU is [docs/74](74-window-texels-on-the-gpu.md): a proposal, Robi
 footprint under the liquid's level, and colour follows by the mixture rule. Today a texel is
 the rule at its footprint's mean height, and a coarser texel is the mean of those.
 
+### 8.6 Plants as instances; a stream answered when it pauses (row 106, 2026-12-23)
+
+A whole plant is drawn as an instance of its kind's mesh: the device holds one mesh a kind
+and one matrix a plant. The mesh with every plant's vertices placed on the CPU is kept,
+native only, as the reference the instances are held to, pixel for pixel. This is the
+first half of step 4; the rungs (fewer vertices for a plant of a few pixels) and the
+budget's becoming a pixel bound are not done.
+
+The ground mesh is rebuilt for landed tiles when the stream pauses, not for each tile.
+
+The Moon's vertical bands at 3 km–300 m are not the mesh normals: lit from the window's
+slope alone they are unchanged.
+

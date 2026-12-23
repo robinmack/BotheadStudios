@@ -1044,9 +1044,78 @@ mod app {
         (budget_ms * share - plants_spent_ms).max(MESH_SLICE_MS / 8.0)
     }
 
+    /// ★ **A change that arrives in a stream is answered once, when the stream pauses**
+    /// (docs/46 row 106): the ground mesh is owed a rebuild when a tile lands, and tiles land
+    /// several a second on a descent, so answering each made the mesh rebuild without rest
+    /// (work on 70–89 % of frames, 10 km to 1 km). The rule the height field's tiles already
+    /// follow: wait until nothing has changed for [`HEIGHTS_SETTLE_FRAMES`], and never longer
+    /// than [`HEIGHTS_WAIT_FRAMES`] from the first change, so a stream that never pauses is
+    /// still followed.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Settling {
+        owed: bool,
+        changed: bool,
+        quiet: u32,
+        waited: u32,
+    }
+
+    impl Settling {
+        /// Something changed.
+        pub fn note(&mut self) {
+            self.owed = true;
+            self.changed = true;
+        }
+
+        /// Once a frame: is the answer due now?
+        pub fn due(&mut self) -> bool {
+            if !self.owed {
+                return false;
+            }
+            if std::mem::take(&mut self.changed) {
+                self.quiet = 0;
+            } else {
+                self.quiet += 1;
+            }
+            self.waited += 1;
+            let due = self.quiet >= HEIGHTS_SETTLE_FRAMES || self.waited >= HEIGHTS_WAIT_FRAMES;
+            if due {
+                *self = Settling::default();
+            }
+            due
+        }
+    }
+
     #[cfg(test)]
     mod frame_share_tests {
         use super::*;
+
+        #[test]
+        fn a_stream_of_changes_is_answered_when_it_pauses_and_at_least_so_often() {
+            // Nothing changed: nothing due.
+            let mut s = Settling::default();
+            assert!((0..100).all(|_| !s.due()));
+            // A burst, one change a frame for ten frames, then quiet: due once, when it has
+            // been quiet for the settle time.
+            let mut due_at = Vec::new();
+            for frame in 0..60u32 {
+                if frame < 10 {
+                    s.note();
+                }
+                if s.due() {
+                    due_at.push(frame);
+                }
+            }
+            assert_eq!(due_at, vec![9 + HEIGHTS_SETTLE_FRAMES]);
+            // A stream that never pauses: due every HEIGHTS_WAIT_FRAMES, no oftener.
+            let mut s = Settling::default();
+            let due = (0..HEIGHTS_WAIT_FRAMES * 4)
+                .filter(|_| {
+                    s.note();
+                    s.due()
+                })
+                .count();
+            assert_eq!(due, 4);
+        }
 
         #[test]
         fn the_mesh_takes_half_its_budget_while_the_window_has_work() {
@@ -1099,12 +1168,17 @@ mod app {
             anchor_m: glam::DVec3,
             next: usize,
             combined: crate::mesher::Mesh,
+            /// By kind: where each whole plant stands, as the matrix its kind's mesh is
+            /// drawn through.
+            places: Vec<Vec<[f32; 16]>>,
         },
         /// Handing the mesh to the device, into buffers nothing is drawing from.
         Upload {
             sited: Vec<crate::terra::flora::Sited>,
             anchor_m: glam::DVec3,
             combined: crate::mesher::Mesh,
+            meshes: Vec<crate::mesher::Mesh>,
+            places: Vec<Vec<[f32; 16]>>,
             gpu: GpuMesh,
             index_done: usize,
             vertex_done: usize,
@@ -6863,6 +6937,18 @@ mod app {
         format: wgpu::TextureFormat,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
+        build_globe_pipeline_for(device, bind_layout, format, blend, false)
+    }
+
+    /// The globe pipeline; `instanced` adds a second vertex buffer stepped once an instance —
+    /// the matrix that stands one plant on its ground (`vs_instanced`, docs/73 step 4).
+    fn build_globe_pipeline_for(
+        device: &wgpu::Device,
+        bind_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+        instanced: bool,
+    ) -> wgpu::RenderPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("globe-shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -6887,14 +6973,23 @@ mod app {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &ATTRS,
         };
+        const PLACE: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+            5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
+        let place_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<[f32; 16]>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &PLACE,
+        };
+        let both = [vertex_layout.clone(), place_layout];
+        let one = [vertex_layout];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("globe-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if instanced { "vs_instanced" } else { "vs_main" }),
                 compilation_options: Default::default(),
-                buffers: &[vertex_layout],
+                buffers: if instanced { &both } else { &one },
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -7373,6 +7468,24 @@ mod app {
         /// season was pinned): build again even though the eye has not moved.
         flora_stale: bool,
         flora_slice_ms: f64,
+        /// The plant build's stage as the last frame's slice began ×10 + as it ended
+        /// (1 siting, 2 placing, 3 handing to the device, 0 none): for rigs.
+        flora_stage_code: f64,
+        /// Draw the plants as instances of one mesh a kind (the default), or as one mesh with
+        /// every plant's vertices placed in it — the reference the instances are held to.
+        flora_instanced: bool,
+        /// The ground mesh owed a rebuild by tiles that landed or were smoothed.
+        mesh_owed: Settling,
+        flora_pipeline: wgpu::RenderPipeline,
+        /// One mesh a kind of plant, on the device, for the season in `flora_kind_season`.
+        flora_kind_gpu: Vec<GpuMesh>,
+        flora_kind_season: Option<u64>,
+        /// One matrix a plant standing, grouped by kind: `flora_places_of[k]` is kind `k`'s
+        /// (first, count) in it.
+        flora_places: Option<wgpu::Buffer>,
+        flora_places_of: Vec<(u32, u32)>,
+        /// Bytes the last plant build handed to the device.
+        flora_device_bytes: u64,
         flora_built_frames: usize,
         /// Milliseconds the plant mesh now drawn took to build, over all its frames.
         flora_built_ms: f64,
@@ -8042,6 +8155,13 @@ mod app {
                 config.format,
                 wgpu::BlendState::REPLACE,
             );
+            let flora_pipeline = build_globe_pipeline_for(
+                &device,
+                &bind_layout,
+                config.format,
+                wgpu::BlendState::REPLACE,
+                true,
+            );
             let globe_uni =
                 make_space_uniform(&device, &bind_layout, &tex_view, &normal_view, &sampler);
             // The ground's appearance (docs/73): the pyramids' bind group, with placeholders until a
@@ -8208,6 +8328,15 @@ mod app {
                 flora_spare: None,
                 flora_filling: None,
                 flora_stale: false,
+                flora_stage_code: 0.0,
+                flora_instanced: true,
+                mesh_owed: Settling::default(),
+                flora_pipeline,
+                flora_kind_gpu: Vec::new(),
+                flora_kind_season: None,
+                flora_places: None,
+                flora_places_of: Vec::new(),
+                flora_device_bytes: 0,
                 flora_slice_ms: if cfg!(target_arch = "wasm32") {
                     FLORA_SLICE_MS
                 } else {
@@ -9789,6 +9918,7 @@ mod app {
             } else {
                 0.0
             });
+            v.push(self.flora_stage_code);
             v
         }
 
@@ -10020,7 +10150,7 @@ mod app {
             if self.tiles.len() != before {
                 self.forget_appearance_over(crate::terra::tiles::TileId { z, x, y });
                 if !queued {
-                    self.invalidate_segment();
+                    self.tiles_changed_the_ground();
                 }
             }
         }
@@ -10043,8 +10173,20 @@ mod app {
             // The mesh follows the smoothed surface: when the queue drains, and every so often
             // while a stream keeps it full, so a descent is not drawn from raw tiles for seconds.
             if left == 0 || self.frames_since_tile_rebuild >= 15 {
-                self.invalidate_segment();
+                self.tiles_changed_the_ground();
                 self.frames_since_tile_rebuild = 0;
+            }
+        }
+
+        /// A tile landed or was smoothed: the mesh is owed a rebuild. Where the mesh is built
+        /// across frames the debt is paid when the stream pauses ([`Settling`]), so a descent
+        /// is not one rebuild after another; where it is built whole in the frame that asks,
+        /// it is paid now.
+        fn tiles_changed_the_ground(&mut self) {
+            if self.mesh_slice_ms > 0.0 {
+                self.mesh_owed.note();
+            } else {
+                self.invalidate_segment();
             }
         }
 
@@ -10864,6 +11006,9 @@ mod app {
                 // The tiles' own housekeeping first: a band of terrace smoothing, if one waits.
                 let t0 = crate::clock::now_seconds();
                 self.advance_tile_smoothing();
+                if self.mesh_owed.due() {
+                    self.invalidate_segment();
+                }
                 self.advance_heights();
                 let t1 = crate::clock::now_seconds();
                 // The mesh: shape alone.
@@ -11145,8 +11290,29 @@ mod app {
                         (self.flora_gpu.as_ref(), self.flora_uni.as_ref())
                     {
                         if self.draw_flora && self.flora_at.is_some_and(|b| b.n > 0) {
-                            pass.set_pipeline(&self.globe_pipeline);
-                            draw(&mut pass, uni, gpu);
+                            // Every whole plant: its kind's mesh, once for each place one stands.
+                            if let Some(places) = self.flora_places.as_ref() {
+                                pass.set_pipeline(&self.flora_pipeline);
+                                pass.set_bind_group(0, &uni.bind, &[]);
+                                pass.set_vertex_buffer(1, places.slice(..));
+                                for (kind, &(first, n)) in
+                                    self.flora_kind_gpu.iter().zip(&self.flora_places_of)
+                                {
+                                    if n > 0 {
+                                        pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
+                                        pass.set_index_buffer(
+                                            kind.index_buf.slice(..),
+                                            wgpu::IndexFormat::Uint32,
+                                        );
+                                        pass.draw_indexed(0..kind.index_count, 0, first..first + n);
+                                    }
+                                }
+                            }
+                            // And the plants with vertices of their own.
+                            if gpu.index_count > 0 {
+                                pass.set_pipeline(&self.globe_pipeline);
+                                draw(&mut pass, uni, gpu);
+                            }
                         }
                     }
                 } else {
@@ -11179,17 +11345,27 @@ mod app {
             // ONE-SHOT per rebuild: the copy is 6.6 MB and the question only has one answer per
             // upload. `flora_verified` stops it entirely once the device has confirmed a match, so the
             // steady state costs nothing.
-            if self.flora_readback.is_none()
-                && self.flora_gpu.as_ref().is_some_and(|g| g.index_count > 0)
-                && !self.flora_verified
-            {
-                if let Some(gpu) = self.flora_gpu.as_ref() {
-                    self.flora_readback = Some(crate::renderer::Readback::request(
-                        &self.device,
-                        &mut encoder,
+            if self.flora_readback.is_none() && !self.flora_verified {
+                // The places when the plants are instances, else the placed mesh's indices.
+                let placed: u64 = self.flora_places_of.iter().map(|&(_, n)| n as u64).sum();
+                let asked = match (self.flora_places.as_ref(), self.flora_gpu.as_ref()) {
+                    (Some(places), _) if placed > 0 => {
+                        Some(("terra-flora PLACES", places, placed * 64))
+                    }
+                    (_, Some(gpu)) if gpu.index_count > 0 => Some((
                         "terra-flora INDICES",
                         &gpu.index_buf,
                         (gpu.index_count as u64) * 4,
+                    )),
+                    _ => None,
+                };
+                if let Some((label, buf, bytes)) = asked {
+                    self.flora_readback = Some(crate::renderer::Readback::request(
+                        &self.device,
+                        &mut encoder,
+                        label,
+                        buf,
+                        bytes,
                         self.flora_indices,
                     ));
                 }
@@ -11953,6 +12129,7 @@ mod app {
                 n: 0,
             };
             self.flora_spent_ms = 0.0;
+            self.flora_stage_code = 0.0;
             // A build under way is FOR the pose it began at, and reads the ground many times: if
             // the ground has changed since, what it has so far belongs to no one ground.
             let stamp = self.flora_ground_stamp();
@@ -12005,7 +12182,15 @@ mod app {
             } else {
                 f64::INFINITY
             };
+            let code = |f: Option<&FloraFilling>| match f.map(|f| &f.stage) {
+                Some(FloraStage::Scatter(_)) => 1.0,
+                Some(FloraStage::Instance { .. }) => 2.0,
+                Some(FloraStage::Upload { .. }) => 3.0,
+                None => 0.0,
+            };
+            let began = code(Some(&filling));
             self.flora_filling = self.advance_flora(filling, until);
+            self.flora_stage_code = began * 10.0 + code(self.flora_filling.as_ref());
             self.flora_spent_ms = (crate::clock::now_seconds() - t0) * 1000.0;
             match self.flora_filling.as_mut() {
                 Some(f) => f.spent_ms += self.flora_spent_ms,
@@ -12086,6 +12271,7 @@ mod app {
                             .collect();
                         FloraStage::Instance {
                             sited,
+                            places: vec![Vec::new(); meshes.len()],
                             meshes,
                             anchor_m,
                             next: 0,
@@ -12101,6 +12287,7 @@ mod app {
                         anchor_m,
                         mut next,
                         mut combined,
+                        mut places,
                     } => {
                         let mats = &self.mats;
                         let eye = anchor_m * ds;
@@ -12112,6 +12299,7 @@ mod app {
                                     anchor_m,
                                     next,
                                     combined,
+                                    places,
                                 };
                                 return Some(f);
                             }
@@ -12153,6 +12341,12 @@ mod app {
                                 eye,
                             )
                             .as_mat4();
+                            // A whole plant is its kind's mesh, drawn through this matrix. A
+                            // damaged one is like no other, and keeps vertices of its own.
+                            if self.flora_instanced && integrity.is_none() {
+                                places[s.kind].push(model.to_cols_array());
+                                continue;
+                            }
                             let base = combined.vertices.len() as u32;
                             for v in &m.vertices {
                                 let p = model.transform_point3(glam::Vec3::from(v.pos));
@@ -12185,6 +12379,8 @@ mod app {
                             sited,
                             anchor_m,
                             combined,
+                            meshes,
+                            places,
                             gpu,
                             index_done: 0,
                             vertex_done: 0,
@@ -12195,6 +12391,8 @@ mod app {
                         sited,
                         anchor_m,
                         combined,
+                        meshes,
+                        places,
                         mut gpu,
                         mut index_done,
                         mut vertex_done,
@@ -12238,6 +12436,8 @@ mod app {
                                 sited,
                                 anchor_m,
                                 combined,
+                                meshes,
+                                places,
                                 gpu,
                                 index_done,
                                 vertex_done,
@@ -12246,6 +12446,60 @@ mod app {
                             return Some(f);
                         }
                         gpu.index_count = combined.indices.len() as u32;
+                        self.flora_device_bytes = (bytes.len() + index_bytes.len()) as u64;
+                        // The whole plants: one matrix each, by kind, in one small write —
+                        // and each kind's mesh once a season, not once a plant a build.
+                        let mut flat: Vec<[f32; 16]> = Vec::new();
+                        self.flora_places_of = places
+                            .iter()
+                            .map(|of_kind| {
+                                let first = flat.len() as u32;
+                                flat.extend_from_slice(of_kind);
+                                (first, of_kind.len() as u32)
+                            })
+                            .collect();
+                        if !flat.is_empty() {
+                            let season = turned.to_bits();
+                            if self.flora_kind_season != Some(season)
+                                || self.flora_kind_gpu.len() != meshes.len()
+                            {
+                                self.flora_kind_gpu = meshes
+                                    .iter()
+                                    .map(|m| {
+                                        self.flora_device_bytes +=
+                                            (std::mem::size_of_val(&m.vertices[..])
+                                                + std::mem::size_of_val(&m.indices[..]))
+                                                as u64;
+                                        crate::render::upload_mesh(
+                                            &self.device,
+                                            "terra-flora-kind",
+                                            m,
+                                        )
+                                    })
+                                    .collect();
+                                self.flora_kind_season = Some(season);
+                            }
+                            let place_bytes: &[u8] = bytemuck::cast_slice(&flat);
+                            let held = self
+                                .flora_places
+                                .take()
+                                .filter(|b| b.size() >= place_bytes.len() as u64);
+                            let buf = held.unwrap_or_else(|| {
+                                self.device.create_buffer(&wgpu::BufferDescriptor {
+                                    label: Some("terra-flora-places"),
+                                    size: (place_bytes.len() as u64).next_multiple_of(4),
+                                    usage: wgpu::BufferUsages::VERTEX
+                                        | wgpu::BufferUsages::COPY_DST
+                                        | wgpu::BufferUsages::COPY_SRC,
+                                    mapped_at_creation: false,
+                                })
+                            });
+                            self.queue.write_buffer(&buf, 0, place_bytes);
+                            self.flora_places = Some(buf);
+                            self.flora_device_bytes += place_bytes.len() as u64;
+                            // The question the device is asked afterwards is about these.
+                            indices = crate::renderer::Uploaded::of(place_bytes);
+                        }
                         self.flora_indices = indices;
                         self.flora_readback = None;
                         self.flora_readback_begun = false;
@@ -12286,6 +12540,21 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_slice_ms(&mut self, ms: f64) {
             self.flora_slice_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        }
+
+        /// Draw the plants as instances (the default) or as the one placed mesh they are
+        /// held to. Native only: the reference for a gate, never a browser setting.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_instanced(&mut self, on: bool) {
+            self.flora_instanced = on;
+            self.flora_stale = true;
+            self.flora_filling = None;
+        }
+
+        /// Bytes the last plant build handed to the device.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_device_bytes(&self) -> u64 {
+            self.flora_device_bytes
         }
 
         /// Is a plant build part-way through?
@@ -14812,6 +15081,100 @@ first undrawable member at {:?}",
             println!("plant build {i}: {:.1} ms native", terra.flora_built_ms());
         }
         (digests, built_in)
+    }
+
+    /// **Plants drawn as instances are the plants drawn as one placed mesh** (docs/73 step 4,
+    /// docs/46 row 106). The placed mesh is the reference: every plant's vertices carried to
+    /// its place on the CPU. The instances carry one matrix a plant and the device does the
+    /// same multiplication, so the two frames may differ only where an edge falls within
+    /// rounding of a pixel's centre. And the build hands the device a matrix a plant, not a
+    /// mesh a plant — which is the frame the descent lost (34–42 ms, measured in the browser).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn plants_drawn_as_instances_are_the_plants_drawn_as_one_mesh() {
+        let (lat, lon) = (51.5, -1.2);
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.pin_plant_season(Some(0.0));
+        let mut frame = |terra: &mut app::Terra, instanced: bool, plants: bool| {
+            terra.set_flora_instanced(instanced);
+            terra.set_draw_flora(true);
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            let mut waited = 0;
+            while terra.flora_pending() {
+                terra.render().expect("a frame");
+                waited += 1;
+                assert!(waited < 100_000, "the plant build never finished");
+            }
+            terra.finish_appearance();
+            terra.set_draw_flora(plants);
+            terra.render().expect("a frame");
+            terra.frame_pixels().expect("pixels")
+        };
+        for (i, (alt, pitch)) in [(300.0, -1.2), (40.0, -0.6), (8.0, -0.3)]
+            .into_iter()
+            .enumerate()
+        {
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            let placed = frame(&mut terra, false, true);
+            let (n, placed_bytes) = (terra.flora_count() as u64, terra.flora_device_bytes());
+            let bare = frame(&mut terra, false, false);
+            let instanced = frame(&mut terra, true, true);
+            let instanced_bytes = terra.flora_device_bytes();
+            assert_eq!(
+                terra.flora_count() as u64,
+                n,
+                "the same plants stand either way"
+            );
+            let differs = |a: &[u8], b: &[u8], by: u8| {
+                a.chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > by))
+                    .count()
+            };
+            let plant_px = differs(&placed, &bare, 0);
+            let off = differs(&placed, &instanced, 2);
+            println!(
+                "plants @ {alt:>4.0} m: {n} plants over {plant_px} px; instanced differs on {off} px; \
+                 to the device {placed_bytes} bytes placed, {instanced_bytes} as instances"
+            );
+            assert!(
+                n > 100 && plant_px > 1000,
+                "no meadow in the frame at {alt} m"
+            );
+            // Same arithmetic in f32 on both sides, to within the order of its roundings: a
+            // vertex moves by parts in 10⁷ of the meadow's width, an edge by ~10⁻⁴ px, so
+            // about one edge pixel in 10⁴ may fall the other way. One in 10³ of the pixels
+            // the plants cover is ten times that.
+            assert!(
+                off * 1000 <= plant_px,
+                "at {alt} m the instances differ from the placed mesh on {off} of {plant_px} px"
+            );
+            // A matrix a plant (64 bytes), not a mesh a plant — and each kind's mesh once,
+            // the first time.
+            if i > 0 {
+                assert_eq!(instanced_bytes, n * 64, "at {alt} m");
+            }
+            assert!(instanced_bytes * 10 < placed_bytes);
+        }
     }
 
     /// ★ **The mesh, as a number, at five altitudes over Kamchatka with its tiles landed** — printed,
