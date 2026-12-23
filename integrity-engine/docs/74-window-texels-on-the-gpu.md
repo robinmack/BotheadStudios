@@ -1,7 +1,9 @@
 # 74 — Window texels on the GPU: a design note for Robin
 
-**Status: a proposal. Nothing here is built. The decision is Robin's** (docs/72: a design
-change of this size is hers to see first). Written 2026-12-22 with docs/46 row 105.
+**Status: APPROVED TO BUILD. Nothing here is built yet.** Robin, 2026-12-22 about 21:10,
+relayed in her words: *"Go ahead with GPU evaluation once the design note is written."*
+Written 2026-12-22 with docs/46 row 105. The gate is unchanged: nothing merges or deploys
+with a failing check, and section 4's texel-for-texel comparison is part of that gate.
 
 ## 1. Why this note exists
 
@@ -100,9 +102,9 @@ would still take it.
 This is the same code a native build keeps: wgpu compiles the same WGSL to Vulkan. It
 is not work that a native port would throw away.
 
-## 8. The question for Robin
+## 8. The question that was Robin's, and her answer
 
 Whether the appearance of the ground may be evaluated by a second implementation of the
-surface rule, on the GPU, held to the CPU's by a texel-for-texel gate — or whether one
-implementation is a line she wants kept, in which case the alternatives are threads
-(native only) and building less (the in-view part of the window first).
+surface rule, on the GPU, held to the CPU's by a texel-for-texel gate. **Yes** (above).
+The CPU build stays as the reference and as a run-time switch; physics never reads the
+GPU's answer.
