@@ -446,3 +446,23 @@ kilometres long), the light (a reconstruction with a direction of its own), the 
 (the straight reading), and a window not yet built (copies). Two remain: a body with a streamed
 tile set is still lit from the straight reading, and a window's finest level still copies the
 one above it, because the window's fill cannot yet take longer without never finishing.
+
+### 8.4 Built in motion, and what the clips can show (row 104, 2026-12-22)
+
+A window is built coarse to fine over its whole extent: every stage is a complete, coarser
+picture, a piece of ground arrives whole at each level, and work done is kept when the camera
+moves. Three more places now follow rule 3 or rule 2: the far field is read smoothly where it
+is magnified; a streamed ring answers over the footprint asked (four taps a side, declared);
+and a material is taken from a level only where that level is not magnified. A ring ladder
+being left answers until the one wanted has landed, so a step of zoom never returns ground to
+the raster.
+
+**The descent rig on this machine.** `web/rig/terra_zoom_descent.mjs` runs in a browser on a
+headless X display that stops any page holding a WebGPU canvas for 250–760 ms once a second.
+The rig's control measures this with a bare canvas and no engine, and when it fails the
+verdict says "DISPLAY CONTROL FAILED, GAPS UNMEASURABLE ON THIS MACHINE": render() times are
+tested, the gap between frames is not. A real-time clip (`CLIP=`) filmed there holds the
+display's pauses. `STEPPED=<file.mp4>` writes the clip to publish instead: the descent driven
+by frame number, one picture per engine frame, 30 a second. Its timing is synthetic; the
+measured render() times from real-time runs are published beside it. The display is system
+configuration and is not ours to change from the repository.

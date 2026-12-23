@@ -66,7 +66,7 @@ struct Appear {
     globe  : vec4<f32>,  // x = texels per degree of longitude, y = per degree of latitude, z = levels, w = radius (m)
     window : vec4<f32>,  // x = west edge (deg), y = north edge (deg), z = texels per degree lon, w = per degree lat
     window2: vec4<f32>,  // x = width (texels), y = height, z = levels, w = 1 when a patch is held
-    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with
+    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read
 };
 @group(1) @binding(0) var<uniform> ap : Appear;
 @group(1) @binding(1) var g_look : texture_2d<f32>;
@@ -144,6 +144,31 @@ fn material_at(t : texture_2d<u32>, uv : vec2<f32>, l : i32) -> u32 {
     return textureLoad(t, p, l).r;
 }
 
+// **A level read SMOOTHLY between its texels** (docs/46 row 104; docs/73 §8 rule 2): the uniform
+// cubic B-spline over the sixteen texels around the point, as four filtered taps. For a level
+// drawn LARGER than its texels: read with the sampler's straight lines, each texel of a coarse
+// level showed as a square with soft edges.
+fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t, i32(level)));
+    let p = uv * dims - vec2<f32>(0.5);
+    let i = floor(p);
+    let f = p - i;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (vec2<f32>(1.0) - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (vec2<f32>(4.0) - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (vec2<f32>(1.0) + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let h0 = (i - vec2<f32>(0.5) + w1 / g0) / dims;
+    let h1 = (i + vec2<f32>(1.5) + w3 / g1) / dims;
+    return g0.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h0.y), level)
+                 + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h0.y), level))
+         + g1.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h1.y), level)
+                 + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), level));
+}
+
 // ★★★ **THE PYRAMID, READ AT THE FOOTPRINT THIS PIXEL SEES** (docs/73 §2a). The fragment recovers
 // where on the body it is from its camera-relative position and the eye; how much ground it stands
 // for from its own screen-space derivatives (the same quantity `render::Fidelity` derives from the
@@ -166,12 +191,24 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
     let uv_g = vec2<f32>((lon + 180.0) / 360.0, (90.0 - lat) / 180.0);
     let g_texel_e = m_per_deg_e / ap.globe.x;
     let g_texel_n = m_per_deg_n / ap.globe.y;
-    let lod_g = clamp(log2(max(fp / g_texel_e, fp / g_texel_n)), 0.0, ap.globe.z - 1.0);
-    let sg = textureSampleLevel(g_look, samp_g, uv_g, lod_g);
+    let lod_g_raw = log2(max(fp / g_texel_e, fp / g_texel_n));
+    let lod_g = clamp(lod_g_raw, 0.0, ap.globe.z - 1.0);
+    // Drawn larger than its texels, the far field is read smoothly between them too (docs/46
+    // row 104): a window that keeps up with the camera is smaller on the screen than one that
+    // lags, and what surrounds it is this level, each 19.5 km texel a soft-edged square.
+    var sg : vec4<f32>;
+    var g_slope_here : vec2<f32>;
+    if (lod_g_raw < 0.0) {
+        sg = smooth_read(g_look, samp_g, uv_g, 0.0);
+        g_slope_here = smooth_read(g_slope, samp_g, uv_g, 0.0).xy;
+    } else {
+        sg = textureSampleLevel(g_look, samp_g, uv_g, lod_g);
+        g_slope_here = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
+    }
     out.albedo = sg.rgb;
     out.sigma = sg.a * HALF_PI;
     out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
-    out.slope = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
+    out.slope = g_slope_here;
     out.texel_m = g_texel_n * exp2(lod_g);
     out.window = 0.0;
     out.window_texel_m = 0.0;
@@ -189,9 +226,20 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
             // own level is the same footprint, built from the same rule.
             if (lod < ap.window2.z - 1.0) {
                 let uv = vec2<f32>(tx / ap.window2.x, ty / ap.window2.y);
-                let l = max(lod, 0.0);
-                let s = textureSampleLevel(p_look, samp_p, uv, l);
-                let p_slope_here = textureSampleLevel(p_slope, samp_p, uv, l).xy;
+                // Never finer than the level that is complete over the window: the finer ones
+                // are part-way through being sampled (docs/46 row 104).
+                let l = min(max(lod, ap.scale.y), ap.window2.z - 1.0);
+                // Drawn larger than its texels (the pixel is finer than the level read): read
+                // smoothly between them. Otherwise the sampler's own filter over the footprint.
+                var s : vec4<f32>;
+                var p_slope_here : vec2<f32>;
+                if (lod < l) {
+                    s = smooth_read(p_look, samp_p, uv, l);
+                    p_slope_here = smooth_read(p_slope, samp_p, uv, l).xy;
+                } else {
+                    s = textureSampleLevel(p_look, samp_p, uv, l);
+                    p_slope_here = textureSampleLevel(p_slope, samp_p, uv, l).xy;
+                }
                 // ★ **THE WINDOW ENDS IN A FADE, NOT AT AN EDGE** (docs/46 row 100). The patch is a
                 // rectangle of finer ground inside the far field, and where it simply stopped,
                 // its edge was a straight line across the picture. Toward its edge the patch's
@@ -209,7 +257,14 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
                 out.texel_m = mix(out.texel_m, texel_n * exp2(l), w);
                 out.window = w;
                 out.window_texel_m = texel_n * exp2(l);
-                if (w > 0.5) {
+                // ★ A material is a NAME, and a name cannot be read between texels (docs/46
+                // row 104). Where the level read is drawn larger than its texels — a window
+                // shown at a coarse level while the finer ones are built — each texel's name
+                // was a hard-edged square several pixels wide (liquid against ground along
+                // a coast: the flat blocks at 4 km in Earth's descent). There the name stays
+                // the far field's; the colour, slope and roughness, which ARE read smoothly,
+                // are the window's.
+                if (w > 0.5 && lod >= l) {
                     out.mat = material_at(p_mat, uv, i32(round(l)));
                 }
             }

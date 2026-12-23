@@ -18,6 +18,7 @@
 //   scripts/rig.sh terra_zoom_descent.mjs            # local build
 //   URL=https://integrity.bothead.net/terra.html scripts/rigshot.sh terra_zoom_descent.mjs
 //   NO_STILLS=1 skips the settled stills; STILLS_ONLY=1 takes only them. LAT/LON/TOP/BOTTOM/SECS.
+//   STEPPED=<file.mp4> writes the frame-stepped clip (one picture per engine frame) and nothing else.
 import { launch, PORT, OUT as RIG_OUT } from './_launch.mjs';
 // WORLD=<name> loads another world file (e.g. WORLD=moon); SUN_EAST=<deg> puts the sun that far
 // east of the site instead of over it (a low light for a body whose picture is its relief).
@@ -68,6 +69,46 @@ await p.goto(URL, { waitUntil: 'load' });
 await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
 await p.waitForTimeout(10000);
 
+// ★ STEPPED=<file.mp4>: THE FRAME-STEPPED CLIP (2026-12-22, docs/46 row 104). The descent is driven
+// by FRAME NUMBER, not by the clock, and the canvas is read after every render(): exactly one
+// picture per engine frame, at 30 a second. Its TIMING IS SYNTHETIC — it shows what each frame
+// looked like, not how long it took; the real-time intervals come from a run without it and are
+// published beside it. Why: the real-time clip (CLIP=) is filmed on this machine's headless
+// display, which stops every page with a WebGPU canvas for 250–500 ms once a second (the control
+// above measures it with no engine on the page). Those pauses were in every clip published before
+// this, and Robin saw them: "there seem to be pauses in the video roughly every second".
+if (process.env.STEPPED) {
+  const { spawn } = await import('node:child_process');
+  const ff = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', '30', '-c:v', 'mjpeg', '-i', '-',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '23', '-movflags', '+faststart', process.env.STEPPED], { stdio: ['pipe', 'inherit', 'inherit'] });
+  const ffDone = new Promise((r) => ff.on('close', r));
+  let written = 0;
+  await p.exposeFunction('__frame', async (b64) => { written++; if (!ff.stdin.write(Buffer.from(b64, 'base64'))) await new Promise((r) => ff.stdin.once('drain', r)); });
+  await p.evaluate(({ LAT, LON, TOP, SUN_LON }) => { const t = window.__terra; t.set_epoch_sun_over_lon(SUN_LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP, SUN_LON });
+  await p.waitForTimeout(6000);
+  const HOLD = +(process.env.HOLD_SECS || 8);
+  const rendered = await p.evaluate(async ({ LAT, LON, TOP, BOTTOM, SECS, HOLD }) => {
+    const t = window.__terra, c = document.querySelector('canvas');
+    const orig = t.render.bind(t);
+    t.render = () => {}; // the page's own loop draws nothing; every frame is one of these
+    const n = Math.round(SECS * 30), hold = Math.round(HOLD * 30);
+    let k = 0;
+    for (let i = 0; i < n + hold; i++) {
+      const s = Math.min(1, i / (n - 1));
+      t.place_camera(LAT, LON, TOP * Math.pow(BOTTOM / TOP, s), 0.0, -1.5);
+      orig(); k++;
+      await window.__frame(c.toDataURL('image/jpeg', 0.92).slice(23));
+      await new Promise((r) => setTimeout(r, 0)); // let what the frame asked for arrive
+    }
+    delete t.render;
+    return k;
+  }, { LAT, LON, TOP, BOTTOM, SECS, HOLD });
+  ff.stdin.end(); await ffDone;
+  console.log(`frame-stepped clip: ${process.env.STEPPED} — ${rendered} engine frames, ${written} pictures written (one each: ${rendered === written ? 'yes' : 'NO'}), 30 a second; TIMING SYNTHETIC`);
+  await b.close();
+  process.exit(rendered === written ? 0 : 1);
+}
+
 if (!process.env.STILLS_ONLY) {
   await p.evaluate(({ LAT, LON, TOP, SUN_LON }) => { const t = window.__terra; t.set_epoch_sun_over_lon(SUN_LON); t.place_camera(LAT, LON, TOP, 0.0, -1.5); }, { LAT, LON, TOP, SUN_LON });
   await p.waitForTimeout(6000);
@@ -102,7 +143,9 @@ if (!process.env.STILLS_ONLY) {
       const alt = TOP * Math.pow(BOTTOM / TOP, s);
       t.place_camera(LAT, LON, alt, 0.0, -1.5);
       const a = performance.now(); orig(); const ms = performance.now() - a;
-      window.__f.push([(now - start) / 1000, alt, ms, worstGap, window.__tiles ? window.__tiles() : -1]);
+      // Where the engine says the frame's time went (docs/46 row 104): [before, housekeeping, mesh, window build, after, slice given, level shown].
+      const ph = t.frame_phases ? Array.from(t.frame_phases()) : null;
+      window.__f.push([(now - start) / 1000, alt, ms, worstGap, window.__tiles ? window.__tiles() : -1, ph]);
       worstGap = 0;
     };
   }, { LAT, LON, TOP, BOTTOM, SECS });
@@ -116,7 +159,7 @@ if (!process.env.STILLS_ONLY) {
       const b64 = await p.evaluate(async ({ o }) => { const b = new Uint8Array(await window.__blob.slice(o, o + (4 << 20)).arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(s); }, { o });
       appendFileSync(process.env.CLIP, Buffer.from(b64, 'base64'));
     }
-    console.log(`clip: ${process.env.CLIP} (${(n / 1e6).toFixed(1)} MB, the canvas at 30 fps in real time)`);
+    console.log(`clip: ${process.env.CLIP} (${(n / 1e6).toFixed(1)} MB, the canvas at 30 fps in real time; ON THIS MACHINE'S DISPLAY IT HOLDS THE DISPLAY'S ONCE-A-SECOND PAUSES — publish STEPPED= instead)`);
   }
   const q = (a, x) => a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN;
   console.log(`descent ${TOP} m → ${BOTTOM} m in ${SECS} s over (${LAT}, ${LON}); ${f.length} paced frames`);
@@ -128,9 +171,22 @@ if (!process.env.STILLS_ONLY) {
     const bad = q(r, .99) > FRAME_MS || (gapsMeasurable ? Math.max(...g) : Math.max(...r)) > GAP_MS; if (bad) broken++;
     console.log(`${bad ? '✗' : ' '} ${name.padEnd(20)} ${String(fr.length).padStart(5)}  ${q(r, .5).toFixed(2).padStart(9)} ${q(r, .99).toFixed(1).padStart(6)} ${Math.max(...r).toFixed(0).padStart(6)} | ${q(g, .5).toFixed(1).padStart(12)} ${q(g, .99).toFixed(0).padStart(6)} ${Math.max(...g).toFixed(0).padStart(6)} | ${String(g.filter((x) => x > 33).length).padStart(5)} ${String(g.filter((x) => x > 100).length).padStart(6)} | ${fr[fr.length - 1][4]}`);
   };
+  const named = (lo, hi) => `${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`;
   for (const [lo, hi] of bands) row(`${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`, f.filter((x) => x[1] >= lo && x[1] < hi));
   row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
+  // The window build's share of the frame, per band, and the slice it was given.
+  if (f.some((x) => x[5])) {
+    console.log('  altitude band        build share of render() | build ms p50   p99 | slice given p50   min | mesh ms p99 | level shown (first → last)');
+    for (const [lo, hi] of bands) {
+      const fr = f.filter((x) => x[1] >= lo && x[1] < hi && x[5]);
+      if (!fr.length) continue;
+      const b = fr.map((x) => x[5][3]), sl = fr.map((x) => x[5][5]), me = fr.map((x) => x[5][2]);
+      const share = 100 * b.reduce((a, c) => a + c, 0) / fr.reduce((a, c) => a + c[2], 0);
+      console.log(`  ${named(lo, hi).padEnd(20)} ${share.toFixed(0).padStart(22)}% | ${q(b, .5).toFixed(1).padStart(12)} ${q(b, .99).toFixed(1).padStart(5)} | ${q(sl, .5).toFixed(1).padStart(15)} ${Math.min(...sl).toFixed(1).padStart(5)} | ${q(me, .99).toFixed(1).padStart(11)} | ${fr[0][5][6]} → ${fr[fr.length - 1][5][6]}`);
+    }
+  }
   const slow = f.slice().sort((m, n) => n[2] - m[2]).slice(0, 8);
+  if (slow[0][5]) console.log('slowest render() calls, where the time went (before / housekeeping / mesh / window build / after; slice given): ' + slow.slice(0, 5).map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} = ${x[5].slice(0, 5).map((v) => v.toFixed(1)).join(' / ')}; ${x[5][5].toFixed(1)}; of 'before' (camera / plants / sun and sky / asking for tiles): ${x[5].slice(7, 11).map((v) => v.toFixed(1)).join(' / ')}`).join(' · '));
   console.log('slowest render() calls: ' + slow.map((x) => `${x[2].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(2) + ' km' : x[1].toFixed(0) + ' m'} (+${x[0].toFixed(1)} s, ${x[4]} tiles)`).join(' · '));
   const worst = f.slice().sort((m, n) => n[3] - m[3]).slice(0, 8);
   console.log('worst frame gaps: ' + worst.map((x) => `${x[3].toFixed(0)} ms @ ${x[1] >= 1000 ? (x[1] / 1000).toFixed(1) + ' km' : x[1].toFixed(0) + ' m'} (render ${x[2].toFixed(0)})`).join(' · '));
@@ -155,5 +211,8 @@ if (!process.env.NO_STILLS) {
   }
 }
 await b.close();
-if (broken) { console.log(`✗ ${broken} altitude band(s) over the bounds (render p99 <= ${FRAME_MS} ms, ${gapsMeasurable ? `no gap > ${GAP_MS} ms` : `no render() > ${GAP_MS} ms; frame gaps UNMEASURABLE on this display, see the control`})`); process.exit(1); }
-console.log(`✓ every band inside the bounds (render p99 <= ${FRAME_MS} ms, no gap > ${GAP_MS} ms)`);
+// The verdict says which bound it could test, every time: on a display whose control fails, the
+// gap between frames is not the engine's to answer for and was NOT tested.
+const gapVerdict = gapsMeasurable ? `no gap > ${GAP_MS} ms` : `no render() > ${GAP_MS} ms; DISPLAY CONTROL FAILED, GAPS UNMEASURABLE ON THIS MACHINE (a bare canvas with no engine paused ${controlGap.toFixed(0)} ms)`;
+if (broken) { console.log(`✗ ${broken} altitude band(s) over the bounds (render p99 <= ${FRAME_MS} ms, ${gapVerdict})`); process.exit(1); }
+console.log(`✓ every band inside the bounds (render p99 <= ${FRAME_MS} ms, ${gapVerdict})`);

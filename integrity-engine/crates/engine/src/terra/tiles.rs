@@ -50,6 +50,35 @@ pub struct Rings {
     n: usize,
 }
 
+/// The ladder of rings under a finest zoom `z`: `z`, then every [`RING_STEP`] down to the floor.
+fn ladder(z: u32) -> Rings {
+    let mut out = Rings::default();
+    let mut r = z;
+    loop {
+        out.z[out.n] = r;
+        out.n += 1;
+        if r < RING_STEP + RING_FLOOR_ZOOM || out.n == MAX_RINGS {
+            break;
+        }
+        r -= RING_STEP;
+    }
+    out
+}
+
+/// The zooms that answer a point, finest first: two ladders at most. [`TileStore::answering`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Answering {
+    z: [u32; 2 * MAX_RINGS],
+    n: usize,
+}
+
+impl std::ops::Deref for Answering {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.z[..self.n]
+    }
+}
+
 impl std::ops::Deref for Rings {
     type Target = [u32];
     fn deref(&self) -> &[u32] {
@@ -80,6 +109,13 @@ pub const RING_FLOOR_ZOOM: u32 = 4;
 /// The most rings a stack can hold: from the deepest zoom a provider serves (15) down to the
 /// floor in steps of [`RING_STEP`], plus one.
 pub const MAX_RINGS: usize = 4;
+/// The most taps a side a ring's mean over a footprint is taken with. ★ DECLARED (docs/46 row
+/// 104): rings are sixteen times apart and hold no levels between, so the exact mean of a
+/// footprint just under the ring beneath is 256 pixels; that many per sample made a window's
+/// build fall behind the camera (browser descent, sampling 22 ms on a 5 ms slice). Sixteen
+/// taps leave a footprint of 5 to 16 pixels under-sampled. The honest end of this is rings
+/// that carry their own coarser levels.
+pub const FOOTPRINT_TAPS: f64 = 4.0;
 
 /// The zooms of the rings beneath a finest zoom `z`, coarsest LAST (fine to coarse).
 pub fn rings_beneath(z: u32) -> Vec<u32> {
@@ -769,6 +805,10 @@ pub struct TileStore {
     /// The patch the engine last asked for — centre and zoom. Sampling blends OUT to the patch edge, so
     /// this is what says where the edge is.
     want: Option<(f64, f64, u32, i32)>, // lat, lon, zoom, radius
+    /// **The ladder being left** (docs/46 row 104): the patch wanted before the zoom last
+    /// stepped. Its tiles stay held and keep answering until every tile of the ladder wanted
+    /// now has been answered; nothing of it is asked of the host.
+    leaving: Option<(f64, f64, u32, i32)>,
     /// Tiles that arrived entirely void — where the data stops, remembered so the zoom stops there too.
     known_void: std::collections::HashSet<TileId>,
     /// **Counts every change to what this store holds or is asked for** — the key a cache built
@@ -832,20 +872,71 @@ impl TileStore {
     /// Declare the patch the observer needs. Tiles outside it are dropped, which is what bounds the store
     /// without an eviction policy needing to be invented: the camera moving IS the eviction.
     pub fn want_patch(&mut self, lat: f64, lon: f64, z: u32, radius: i32) {
-        let before = self.tiles.len();
+        // ★ The zoom stepping names a different LADDER (the rings are counted down from it,
+        // four zooms apart): the one being left stays held, and answers, until the new one
+        // covers the ground (docs/46 row 104). Dropped at the step, it left the ground to the
+        // raster until the new tiles landed.
+        if let Some(prev) = self.want {
+            if prev.2 != z && self.tiles.keys().any(|id| ladder(prev.2).contains(&id.z)) {
+                self.leaving = Some(prev);
+            }
+        }
+        if self.leaving.is_some_and(|l| l.2 == z) {
+            self.leaving = None; // back on the ladder it was leaving
+        }
         self.want = Some((lat, lon, z, radius));
+        self.keep_what_is_wanted();
+    }
+
+    /// Drop every tile neither the patch wanted nor the ladder being left names — and the
+    /// ladder being left itself, once every tile of the patch wanted has been answered.
+    fn keep_what_is_wanted(&mut self) {
+        let Some((lat, lon, _, radius)) = self.want else {
+            return;
+        };
+        if self.leaving.is_some() && self.missing().is_empty() {
+            self.leaving = None;
+        }
+        let before = self.tiles.len();
         // The generation follows the TILES: a centre moving within its tile changes nothing held,
         // and a consumer that cares which tiles the patch names reads them through `want()`.
-        let keep: std::collections::HashSet<TileId> = self
+        let mut keep: std::collections::HashSet<TileId> = self
             .ring_zooms()
             .into_iter()
             .flat_map(|rz| tiles_around(lat, lon, rz, radius))
             .collect();
+        if let Some((la, lo, lz, lr)) = self.leaving {
+            keep.extend(
+                ladder(lz)
+                    .iter()
+                    .flat_map(|&rz| tiles_around(la, lo, rz, lr)),
+            );
+        }
         self.tiles.retain(|id, _| keep.contains(id));
         if self.tiles.len() != before {
             self.generation += 1;
             self.note_neighbours();
         }
+    }
+
+    /// The zooms that ANSWER, finest first: the ladder wanted, and between its rings those of
+    /// the ladder being left while it is held.
+    fn answering(&self) -> Answering {
+        let mut out = Answering::default();
+        for &z in self.rings().iter() {
+            out.z[out.n] = z;
+            out.n += 1;
+        }
+        if let Some((_, _, lz, _)) = self.leaving {
+            for &z in ladder(lz).iter() {
+                if !out.z[..out.n].contains(&z) {
+                    out.z[out.n] = z;
+                    out.n += 1;
+                }
+            }
+            out.z[..out.n].sort_unstable_by(|a, b| b.cmp(a));
+        }
+        out
     }
 
     /// The zooms held, finest first: the patch asked for and the rings beneath it.
@@ -856,19 +947,10 @@ impl TileStore {
     /// [`ring_zooms`](Self::ring_zooms) on the stack — what the surface query asks, several
     /// times per point (a `Vec` each time was 1.75 s of a 72 s descent, docs/46 row 99).
     pub fn rings(&self) -> Rings {
-        let mut out = Rings::default();
-        if let Some((_, _, z, _)) = self.want {
-            let mut r = z;
-            loop {
-                out.z[out.n] = r;
-                out.n += 1;
-                if r < RING_STEP + RING_FLOOR_ZOOM || out.n == MAX_RINGS {
-                    break;
-                }
-                r -= RING_STEP;
-            }
+        match self.want {
+            Some((_, _, z, _)) => ladder(z),
+            None => Rings::default(),
         }
-        out
     }
 
     /// The tiles held that measure ground (not void), the finest ring first and nearest the
@@ -976,6 +1058,9 @@ impl TileStore {
         self.tiles.insert(id, tile);
         self.note_neighbours();
         self.generation += 1;
+        if self.leaving.is_some() {
+            self.keep_what_is_wanted();
+        }
         if measured {
             // Each held neighbour's band within reach of the new tile, queued; then the new tile
             // itself, queued LAST so it is smoothed first (the queue is a stack): a frame's
@@ -1184,9 +1269,9 @@ impl TileStore {
     /// it. For the surface itself use [`blend`](Self::blend), which carries the weight down the
     /// whole stack; this answers "what does the finest tile say here" for diagnostics and tests.
     pub fn elevation_m_at(&self, lat: f64, lon: f64) -> Option<(f64, f64)> {
-        self.ring_zooms()
-            .into_iter()
-            .find_map(|z| self.elevation_at_zoom(z, lat, lon))
+        self.answering()
+            .iter()
+            .find_map(|&z| self.elevation_at_zoom(z, lat, lon))
     }
 
     /// ★★ **The measured surface at a point, down the whole stack** (docs/46 row 97):
@@ -1198,7 +1283,7 @@ impl TileStore {
     /// A ring that is fully trusted here (w = 1) ends the walk: the rings beneath cannot change
     /// the answer, so inside a patch this costs one lookup.
     pub fn blend(&self, lat: f64, lon: f64, raster_m: f64, raster_step_m: f64) -> (f64, f64, f64) {
-        let zooms = self.rings();
+        let zooms = self.answering();
         self.blend_from(&zooms, lat, lon, raster_m, raster_step_m)
     }
 
@@ -1210,7 +1295,7 @@ impl TileStore {
         raster_m: f64,
         raster_step_m: f64,
     ) -> (f64, f64, f64) {
-        let zooms = self.rings();
+        let zooms = self.answering();
         self.blend_from(
             zooms.get(1..).unwrap_or(&[]),
             lat,
@@ -1238,7 +1323,75 @@ impl TileStore {
     /// ([`Stack::datums`]) are both read from it — they were two walks down the same rings, and a
     /// mesh vertex made a third for the slope's trust.
     pub fn stack_at(&self, lat: f64, lon: f64) -> Stack {
-        self.stack_from(&self.rings(), lat, lon)
+        self.stack_from(&self.answering(), lat, lon)
+    }
+
+    /// ★★ **What every ring says OVER A FOOTPRINT** (docs/46 row 104; docs/73 §8 rule 3). A
+    /// level of a window whose texel is many pixels of a ring asked it at a point and was told
+    /// one pixel's height — aliased relief, until the level below was built and its mean took
+    /// its place. Over `footprint_m` of ground:
+    ///
+    /// * a ring is passed over when the ring beneath it already resolves the footprint (its
+    ///   pixel is no wider), since that ring is the provider's own mean of this one;
+    /// * the first ring asked answers with the mean of its surface over the footprint, a
+    ///   pixel a tap, at most [`RING_STEP`]'s ratio a side — past that the ring beneath is
+    ///   the one asked;
+    /// * a footprint within a pixel is the point's answer, [`Self::stack_at`].
+    ///
+    /// The weight is the point's: where a ring is trusted is not a property of who asks.
+    pub fn stack_over(&self, lat: f64, lon: f64, footprint_m: f64) -> Stack {
+        let rings = self.answering();
+        let zooms: &[u32] = &rings;
+        let ratio = f64::from(1u32 << RING_STEP);
+        let mut first = 0;
+        while first + 1 < zooms.len()
+            && self.pixel_at_zoom(zooms[first], lat) * ratio <= footprint_m * (1.0 + 1e-9)
+        {
+            first += 1;
+        }
+        let mut out = Stack::default();
+        let m_per_deg = SCHEME_RADIUS_M.to_radians();
+        let cos = lat.to_radians().cos().abs().max(1e-6);
+        for &z in &zooms[first..] {
+            if out.n == MAX_RINGS {
+                break;
+            }
+            let Some((e, w)) = self.elevation_at_zoom(z, lat, lon) else {
+                continue;
+            };
+            if w <= 0.0 {
+                continue;
+            }
+            let pixel = self.pixel_at_zoom(z, lat);
+            let n = (footprint_m / pixel).round().clamp(1.0, FOOTPRINT_TAPS) as usize;
+            let e = if n < 2 {
+                e
+            } else {
+                let (mut sum, mut taps) = (0.0, 0usize);
+                for j in 0..n {
+                    let dn = ((j as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
+                    for i in 0..n {
+                        let de = ((i as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
+                        let (la, lo) = (lat + dn / m_per_deg, lon + de / (m_per_deg * cos));
+                        if let Some((t, _)) = self.elevation_at_zoom(z, la, lo) {
+                            sum += t;
+                            taps += 1;
+                        }
+                    }
+                }
+                if taps == 0 {
+                    e
+                } else {
+                    sum / taps as f64
+                }
+            };
+            out.rings[out.n] = (e, w, pixel.max(footprint_m.min(pixel * ratio)));
+            out.n += 1;
+            if w >= 1.0 {
+                break;
+            }
+        }
+        out
     }
 
     fn stack_from(&self, zooms: &[u32], lat: f64, lon: f64) -> Stack {
@@ -2206,6 +2359,117 @@ mod tests {
         // What the finest ring fades into, by name.
         let (b, _, _) = store.blend_beneath_finest(lat, lon, 552.0, 19_500.0);
         assert!((b - 300.0).abs() < 1e-6, "beneath the finest ring: {b}");
+    }
+
+    /// ★★ **A HELD RING KEEPS ANSWERING UNTIL THE NEW LADDER COVERS THE GROUND** (docs/46 row
+    /// 104). The rings are four zooms apart and counted down from the zoom wanted, so one step
+    /// of that zoom (11 → 12) names a wholly different ladder (11, 7 → 12, 8, 4). The tiles of
+    /// the old one were dropped at that instant and nothing of the new one had landed: the
+    /// ground fell to the raster, then came back a tile at a time — in Earth's descent, a
+    /// rectangle drawn coarser than its neighbours for a second at 4 km.
+    ///
+    /// The ladder being left stays held, and answers, until every tile of the new one has been
+    /// answered; only the new one is asked of the host.
+    #[test]
+    fn a_held_ring_answers_until_the_new_ladder_covers_the_ground() {
+        let (lat, lon) = (54.34, 158.23);
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, 11, 1);
+        for id in tiles_around(lat, lon, 11, 1) {
+            store.insert(flat_tile(id, 232.0));
+        }
+        for id in tiles_around(lat, lon, 7, 1) {
+            store.insert(flat_tile(id, 300.0));
+        }
+        assert!(store.settled());
+        let at = |s: &TileStore| s.blend(lat, lon, 552.0, 19_500.0).0;
+        assert!((at(&store) - 232.0).abs() < 1e-6);
+
+        store.want_patch(lat, lon, 12, 1);
+        assert_eq!(store.ring_zooms(), vec![12, 8, 4], "the ladder wanted");
+        assert!(
+            (at(&store) - 232.0).abs() < 1e-6,
+            "the ladder being left still answers: {}",
+            at(&store)
+        );
+        let missing = store.missing();
+        assert_eq!(missing.len(), 27, "all of the new ladder is asked for");
+        assert!(
+            missing.iter().all(|id| [12, 8, 4].contains(&id.z)),
+            "and only it"
+        );
+        // The new ladder lands, coarsest first; the old one answers until the last tile.
+        for (k, id) in missing.iter().enumerate() {
+            store.insert(flat_tile(*id, 100.0));
+            if k + 1 < missing.len() {
+                assert!(store.len() > k + 1, "the ladder being left is still held");
+            }
+        }
+        assert!(store.settled());
+        assert_eq!(store.len(), 27, "then it is let go");
+        assert!((at(&store) - 100.0).abs() < 1e-6, "{}", at(&store));
+        // A step with nothing held leaves nothing to keep.
+        let mut empty = TileStore::default();
+        empty.want_patch(lat, lon, 11, 1);
+        empty.want_patch(lat, lon, 12, 1);
+        assert_eq!(empty.missing().len(), 27);
+    }
+
+    /// ★★ **THE RINGS ANSWER OVER A FOOTPRINT, AS THE HEIGHT FIELD DOES** (docs/46 row 104;
+    /// docs/73 §8 rule 3: a level agrees with the integral of the level below). Asked at a
+    /// point for a texel many pixels wide, a ring gave one pixel's height: a coarse level of a
+    /// window was aliased relief until its finer pass replaced it (Earth's descent, the flat
+    /// blocks around 4 km). A fine ring of alternating ±100 m pixels about 232 m, over a ring
+    /// of 300 m: over one pixel the answer is the point's; over four pixels it is the mean,
+    /// wherever it is asked; over the pixel of the ring beneath, it is the ring beneath.
+    #[test]
+    fn the_rings_answer_over_a_footprint() {
+        let z = 15;
+        let (lat, lon) = (54.34, 158.23);
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, z, 1);
+        let px = 16usize;
+        let checker: Vec<Option<f64>> = (0..px * px)
+            .map(|i| {
+                Some(
+                    232.0
+                        + if (i % px + i / px) % 2 == 0 {
+                            100.0
+                        } else {
+                            -100.0
+                        },
+                )
+            })
+            .collect();
+        for id in tiles_around(lat, lon, z, 1) {
+            store.insert(tile_from_heights(id, px, &checker));
+        }
+        for id in tiles_around(lat, lon, z - RING_STEP, 1) {
+            store.insert(flat_tile(id, 300.0));
+        }
+        let pixel = pixel_ground_m(z, lat, px as u32);
+        let at = |la: f64, lo: f64, f: f64| store.stack_over(la, lo, f).blend(552.0, 19_500.0).0;
+        let mut spread_point = 0.0f64;
+        for k in 0..40 {
+            let (la, lo) = (lat + k as f64 * 3.1e-5, lon + k as f64 * 1.7e-5);
+            let point = store.stack_at(la, lo).blend(552.0, 19_500.0).0;
+            spread_point = spread_point.max((point - 232.0).abs());
+            assert!(
+                (at(la, lo, pixel * 0.5) - point).abs() < 1e-9,
+                "a footprint within a pixel"
+            );
+            let four = at(la, lo, pixel * 4.0);
+            assert!(
+                (four - 232.0).abs() < 2.0,
+                "the mean over four pixels: {four}"
+            );
+            let wide = at(la, lo, pixel * 16.0);
+            assert!((wide - 300.0).abs() < 1e-6, "the ring beneath: {wide}");
+        }
+        assert!(
+            spread_point > 50.0,
+            "the point answer must alias: {spread_point}"
+        );
     }
 
     /// ★ **A void fine tile lets the ring beneath answer.** No rule names the case: the void tile

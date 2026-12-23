@@ -9,6 +9,16 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Ground is built while the camera moves** (`docs/46` row 104): a detail window is built
+  coarse to fine over its whole extent, a piece of ground arriving whole at each level, and
+  keeps its work when the camera moves; the slice comes from the frame's measured headroom.
+  The far field is read smoothly where magnified, a material is not read from a magnified
+  window level, streamed rings answer over a footprint (`TileStore::stack_over`), and a ring
+  ladder being left answers until the new one has landed.
+- **Frame-stepped clips** (`web/rig/terra_zoom_descent.mjs`, `STEPPED=`): one picture per
+  engine frame, timing synthetic and labelled so. The real-time clips were filmed on a
+  headless display that stops once a second. The rig's verdict names an unmeasurable frame
+  gap every time.
 - **Smooth between samples, at every level, on every body** (`docs/46` row 103): no starburst
   under the eye, no rays of relief from altitude, no stepped cells where a detail window has
   just opened. Generated relief is exact to the millimetre anywhere on a body (it moved in

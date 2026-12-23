@@ -1001,6 +1001,11 @@ mod app {
         levels: u32,
         /// The window it was built over; `None` for the placeholder bound before one exists.
         window: Option<crate::terra::pyramid::Window>,
+        /// The finest level that may be looked at (`pyramid::Build::shown`): finer ones are
+        /// part-way through being sampled (docs/46 row 104).
+        shown: u32,
+        /// The finest level whose first upload is whole; nothing finer may be looked at.
+        uploaded_to: u32,
     }
 
     /// The patch build in progress (`pyramid::Build`): when it opened and what it has cost so far,
@@ -1176,9 +1181,12 @@ mod app {
 
     /// **A patch window being opened on the device** (docs/46 row 99): its textures, not yet
     /// bound, and the rects of each level still to be written — the coarsest level first. The
-    /// pyramid bound before it stays bound, with its own window, until this one is whole.
+    /// pyramid bound before it stays bound, with its own window, until the levels this one
+    /// SHOWS are whole (docs/46 row 104); then it is bound (`gpu` is `None` from there) and the
+    /// finer levels, which are not looked at yet, follow while it is being built. (It was bound
+    /// when every level was whole, and the build waited: most of a window's life in a descent.)
     struct PatchOpening {
-        gpu: PyramidGpu,
+        gpu: Option<PyramidGpu>,
         todo: std::collections::VecDeque<(u32, crate::terra::pyramid::Rect)>,
     }
 
@@ -1272,6 +1280,8 @@ mod app {
                 mat_tex: mat,
                 levels,
                 window: Some(p.window),
+                shown: 0,
+                uploaded_to: 0,
             }
         }
 
@@ -7230,6 +7240,9 @@ mod app {
     /// kept: *"naturally degrading on slower systems, built-in future-proofing for future
     /// platforms"* — the degradation is latency. Three milliseconds is a fifth of a 60 Hz frame; a
     /// rig sets 0 for unbounded (`set_appearance_slice_ms`).
+    ///
+    /// ★ Since docs/46 row 104 this is what a rig's FIXED slice starts from. A frame left to
+    /// itself gives the build its measured headroom instead: [`FRAME_TARGET_MS`].
     /// The per-frame share of terrace smoothing (docs/46 row 96), ms — bands of held tiles
     /// re-smoothed with a landed neighbour as context, one frame's worth at a time.
     pub const TILE_SMOOTHING_SLICE_MS: f64 = 2.0;
@@ -7245,6 +7258,15 @@ mod app {
     const HEIGHTS_SETTLE_FRAMES: u32 = 6;
     const HEIGHTS_WAIT_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
+    /// **What a frame aims to take in all, ms, when the window build fills it** (docs/46 row
+    /// 104). The bound is 33.3 ms (30 Hz on this workstation); the build takes what the frame
+    /// has left under 25, so that it never causes a miss by itself: the 8 ms between are the
+    /// margin for what a frame cannot know when it sizes the slice (the submit, the browser).
+    /// The frame's own work comes first and is measured; the build is last and takes the rest.
+    const FRAME_TARGET_MS: f64 = 25.0;
+    /// What the window build gets on a frame that is already over the target, ms: it never
+    /// stops, and it adds this at most to a slow frame.
+    const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
 
     /// (fixed topology) is built once. **One resolution for every scene's SEGMENT** — Terra's descent and
     /// the space band's corridor build the same surface, by the same builder, at the same density
@@ -7468,6 +7490,18 @@ mod app {
         /// How long one frame may spend building the appearance patch, ms (`APPEARANCE_SLICE_MS`;
         /// 0 is unbounded, for rigs that want the patch complete before they read it).
         appearance_slice_ms: f64,
+        /// The frame total the window build fills up to, ms; `None` when a rig has fixed the
+        /// slice ([`FRAME_TARGET_MS`]).
+        appearance_frame_target_ms: Option<f64>,
+        /// When this frame began (s), how long the last frame ran AFTER its window build (ms),
+        /// and the last frame's phases, ms: before the surface, tile and height housekeeping,
+        /// the mesh, the window build, after it, and the slice the build was given.
+        frame_started_s: f64,
+        frame_after_ms: f64,
+        frame_phases_ms: [f64; 6],
+        /// Of the time before the surface: the camera against the ground, the plants, the sun
+        /// and sky, and asking for the tile patch.
+        frame_pre_ms: [f64; 4],
         /// ★★★ **THE GROUND'S APPEARANCE, PER PIXEL FOOTPRINT, ANCHORED TO THE WORLD** (docs/73
         /// §2a, docs/46 row 91; `terra::pyramid`). The segment mesh carries shape only; its colour,
         /// roughness and grain layer are read per fragment from these two pyramids — the globe (the
@@ -7491,6 +7525,13 @@ mod app {
         appearance_build_key: Option<(crate::terra::pyramid::Window, i64)>,
         /// A window being made ready to open, and its day.
         appearance_filling: Option<(crate::terra::pyramid::Filling, i64)>,
+        /// When the window being made ready was begun (s), and the frames it has had.
+        appearance_fill_began: (f64, u32),
+        /// The last frame's window build, ms: the opening's upload, sampling, passing what was
+        /// sampled to the window being made ready, and the upload of what changed.
+        appearance_trace: [f64; 4],
+        /// What a build slice spends after its sampling stops, as a share of the sampling.
+        appearance_tail_ratio: f64,
         /// The tiles whose ground the build in hand has integrated or queued.
         appearance_tiles_built: std::collections::HashSet<crate::terra::tiles::TileId>,
         /// The ground of the window in hand that it did not take from the window before: work
@@ -7723,10 +7764,25 @@ mod app {
             if !self.surface_loaded {
                 return;
             }
-            // A window still being made ready is made ready whole, and opened.
+            // The window WANTED is made ready whole, and opened: a rig asks for the picture
+            // of where it stands, so a window in hand for somewhere it has left is dropped,
+            // and so is one still being uploaded.
+            let wanted = self.patch_window();
+            if self
+                .appearance_filling
+                .as_ref()
+                .is_some_and(|(f, _)| Some(f.window()) != wanted)
+            {
+                self.appearance_filling = None;
+            }
+            if self.appearance_build_key.map(|(w, _)| w) != wanted {
+                self.appearance_opening = None;
+            }
             let slice = std::mem::replace(&mut self.appearance_slice_ms, 0.0);
+            let target = self.appearance_frame_target_ms.take();
             self.refresh_appearance();
             self.appearance_slice_ms = slice;
+            self.appearance_frame_target_ms = target;
             // A rig's stream has ended when it asks for this: what was not answered will not be.
             self.queue_landed_tiles(true);
             while self.appearance_opening.is_some()
@@ -8043,12 +8099,20 @@ mod app {
                 flight_env,
                 cap_octave_budget: TERRA_OCTAVE_BUDGET,
                 appearance_slice_ms: APPEARANCE_SLICE_MS,
+                appearance_frame_target_ms: Some(FRAME_TARGET_MS),
+                frame_started_s: 0.0,
+                frame_after_ms: 0.0,
+                frame_phases_ms: [0.0; 6],
+                frame_pre_ms: [0.0; 4],
                 appearance,
                 ground_pipeline,
                 kinds: Vec::new(),
                 appearance_build: None,
                 appearance_build_key: None,
                 appearance_filling: None,
+                appearance_fill_began: (0.0, 0),
+                appearance_trace: [0.0; 4],
+                appearance_tail_ratio: 1.0,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
                 appearance_build_stats: PatchBuildStats::default(),
@@ -8642,6 +8706,7 @@ mod app {
         /// which a rig uses to read a complete patch. The default is `APPEARANCE_SLICE_MS`.
         pub fn set_appearance_slice_ms(&mut self, ms: f64) {
             self.appearance_slice_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+            self.appearance_frame_target_ms = None;
         }
 
         /// **Re-centre the surface mesh on the next frame**, whatever the view cache says — a rig's
@@ -8833,15 +8898,58 @@ mod app {
             }
             let window = self.patch_window();
             let key = window.map(|w| (w, day));
+            // ★ **Work done on a window is never thrown away because the camera moved**
+            // (docs/46 row 104). The frame's slice is one fixed budget. The window DRAWN
+            // keeps being built from it; a window being made ready is finished and opened
+            // even when the camera has asked for another since, and takes what the drawn
+            // one builds meanwhile; while both have work each has half. (A window being
+            // made ready was begun again whenever the wanted one changed, and the drawn one
+            // took no work until it opened: a camera that kept moving ended over ground
+            // nothing had built.)
+            let t_in = crate::clock::now_seconds();
+            if self.appearance_build.is_some() {
+                self.queue_landed_tiles(false);
+            }
+            let t_queued = crate::clock::now_seconds();
+            // ★ The slice is the frame's measured headroom (docs/46 row 104): what is left
+            // under the target after what this frame has already spent and what the last one
+            // spent after this point; the floor on a frame already slow. A rig's fixed slice
+            // is used as it is (0: unbounded).
+            let slice = match self.appearance_frame_target_ms {
+                Some(target) => {
+                    let spent = (crate::clock::now_seconds() - self.frame_started_s) * 1000.0;
+                    (target - spent - self.frame_after_ms.max(0.0)).max(APPEARANCE_SLICE_FLOOR_MS)
+                }
+                None => self.appearance_slice_ms,
+            };
+            self.frame_phases_ms[5] = slice;
+            let mut build_ms = Some(slice);
             if key != self.appearance_build_key {
                 match window {
+                    // A window still being uploaded is shown before the next is made ready.
+                    Some(_)
+                        if self
+                            .appearance_opening
+                            .as_ref()
+                            .is_some_and(|o| o.gpu.is_some()) => {}
+                    // A new window is not BEGUN on a frame that is already slow: laying out
+                    // its levels is 19 ms in the browser, in one piece (measured 2026-12-22,
+                    // on a frame that had already spent 34).
+                    Some(_)
+                        if self.appearance_filling.is_none()
+                            && self.appearance_frame_target_ms.is_some()
+                            && slice <= APPEARANCE_SLICE_FLOOR_MS => {}
                     Some(w) => {
-                        if !self.fill_appearance_patch(w, day) {
-                            // Not whole yet: the window before stays bound, and takes no new
-                            // work. Given the tiles that land meanwhile it built the first
-                            // rows of each before it was replaced, and the window after began
-                            // from those strips (seen as bars across Earth's descent).
-                            return;
+                        let drawn_has_work =
+                            self.appearance_build.as_ref().is_some_and(|b| b.pending());
+                        let fill_ms = if drawn_has_work { slice * 0.5 } else { slice };
+                        let t0 = crate::clock::now_seconds();
+                        if let Some(opened) = self.fill_appearance_patch(w, day, fill_ms) {
+                            self.appearance_build_key = Some((opened, day));
+                        }
+                        if slice > 0.0 {
+                            let left = slice - (crate::clock::now_seconds() - t0) * 1000.0;
+                            build_ms = (left > 0.0).then_some(left);
                         }
                     }
                     None => {
@@ -8851,13 +8959,28 @@ mod app {
                         self.appearance_tiles_built.clear();
                         self.appearance.patch = PyramidGpu::placeholder(&self.device, &self.queue);
                         self.appearance.rebind(&self.device);
+                        self.appearance_build_key = key;
                     }
                 }
-                self.appearance_build_key = key;
             }
-            if self.appearance_build.is_some() {
-                self.queue_landed_tiles(false);
-                self.advance_appearance_patch(self.appearance_slice_ms);
+            let t_filled = crate::clock::now_seconds();
+            self.appearance_trace = [0.0; 4];
+            if let (true, Some(ms)) = (self.appearance_build.is_some(), build_ms) {
+                self.advance_appearance_patch(ms);
+            }
+            // A frame whose window work ran far past its slice says where (docs/46 row 104).
+            let t_out = crate::clock::now_seconds();
+            let total = (t_out - t_in) * 1000.0;
+            if slice > 0.0 && total > 2.0 * slice + 10.0 {
+                let [opening, sampling, passing, upload] = self.appearance_trace;
+                log::info!(
+                    "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
+                     ready {:.0}, build {:.0} (opening {opening:.0}, sampling {sampling:.0}, \
+                     passing on {passing:.0}, upload {upload:.0})",
+                    (t_queued - t_in) * 1000.0,
+                    (t_filled - t_queued) * 1000.0,
+                    (t_out - t_filled) * 1000.0,
+                );
             }
         }
 
@@ -8866,32 +8989,41 @@ mod app {
         /// world-anchored grid, in the same season — are adopted, and the tiles wholly inside that
         /// shared ground stay built. The device texture is the window's size from here on; slices
         /// write into it.
-        /// **Make `window` ready to open, a slice this frame** (docs/46 row 102), and open it
-        /// when it is whole; whether it opened. An unbuilt texel shows what the far field shows
-        /// there, and where the window before this one covers, on another grid, ITS picture.
+        /// **Make a window ready to open, a slice this frame** (docs/46 row 102), and open it
+        /// when it is whole; the window opened, if one was. An unbuilt texel shows what the far
+        /// field shows there, and where the window drawn covers, on another grid, ITS picture.
         /// (Before the globe exists, the rule itself, at once.)
+        ///
+        /// The window made ready is the one already in hand, if there is one: `wanted` begins
+        /// the next only when none is (docs/46 row 104).
         fn fill_appearance_patch(
             &mut self,
-            window: crate::terra::pyramid::Window,
+            wanted: crate::terra::pyramid::Window,
             day: i64,
-        ) -> bool {
+            slice_ms: f64,
+        ) -> Option<crate::terra::pyramid::Window> {
             use crate::terra::pyramid::{Build, Filling, Unbuilt};
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
             let Some(far) = self.appearance_globe_look.as_ref() else {
                 let epoch = self.celestial_epoch_s();
                 let build = Build::new(
-                    window,
+                    wanted,
                     self.planet_radius,
                     self.appearance_point_by_row(epoch),
                 );
                 self.appearance_filling = None;
                 self.open_appearance_patch(build, same_day);
-                return true;
+                return Some(wanted);
             };
             let mut filling = match self.appearance_filling.take() {
-                Some((f, d)) if d == day && f.window() == window => f,
-                _ => Filling::new(window, self.planet_radius),
+                Some((f, d)) if d == day => f,
+                _ => {
+                    self.appearance_fill_began = (crate::clock::now_seconds(), 0);
+                    Filling::new(wanted, self.planet_radius)
+                }
             };
+            self.appearance_fill_began.1 += 1;
+            let window = filling.window();
             let before = self
                 .appearance_build
                 .as_ref()
@@ -8899,7 +9031,6 @@ mod app {
                 .filter(|p| {
                     same_day && (p.window.base != window.base || p.window.sub != window.sub)
                 });
-            let slice_ms = self.appearance_slice_ms;
             let until = crate::clock::now_seconds() + slice_ms / 1000.0;
             let whole = filling.advance(
                 |la, lo, deg| {
@@ -8917,11 +9048,75 @@ mod app {
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
             if whole {
+                let (t0, frames) = self.appearance_fill_began;
+                log::info!(
+                    "appearance: window {}x{} sub {} made ready over {frames} frames, {:.2} s; \
+                     the window wanted now is sub {}{}",
+                    window.w,
+                    window.h,
+                    window.sub,
+                    crate::clock::now_seconds() - t0,
+                    wanted.sub,
+                    if wanted == window { ", this one" } else { "" }
+                );
                 self.open_appearance_patch(filling.finish(), same_day);
+                Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
+                None
             }
-            whole
+        }
+
+        /// **What the window drawn has just built, given to the window being made ready**
+        /// (docs/46 row 104): the pieces of ground in `built` (level, rect of that level of the
+        /// drawn window) are asked again of the drawn window as it stands now. A window on the
+        /// drawn one's own grid needs none of it: it adopts those texels when it opens.
+        fn pass_built_to_filling(
+            &mut self,
+            drawn: &crate::terra::pyramid::Pyramid,
+            built: &[(u32, crate::terra::pyramid::Rect)],
+        ) {
+            use crate::terra::pyramid::Unbuilt;
+            let Some((mut filling, day)) = self.appearance_filling.take() else {
+                return;
+            };
+            let window = filling.window();
+            let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
+            let other_grid = drawn.window.base != window.base || drawn.window.sub != window.sub;
+            if let (true, true, Some(far)) =
+                (same_day, other_grid, self.appearance_globe_look.as_ref())
+            {
+                for (l, r) in built {
+                    let lw = drawn.window.at_level(*l);
+                    let dpt = lw.deg_per_texel();
+                    let north = lw.north_deg() - r.y as f64 * dpt[1];
+                    let west = lw.west_deg() + r.x as f64 * dpt[0];
+                    // `Pyramid::read` answers a texel from the drawn level at least as wide
+                    // as it: a level of the new window narrower than half this pass's texel
+                    // reads levels this pass did not change.
+                    let changed_above = if *l == 0 { 0.0 } else { dpt[1] * 0.5 };
+                    filling.reread(
+                        north - r.h as f64 * dpt[1],
+                        north,
+                        west,
+                        west + r.w as f64 * dpt[0],
+                        changed_above,
+                        |la, lo, deg| {
+                            drawn.read(la, lo, deg).unwrap_or_else(|| {
+                                let (albedo, material) = far.at(la, lo);
+                                let (mean_slope, slope_var) = far.shape_at(la, lo);
+                                Unbuilt {
+                                    albedo,
+                                    material,
+                                    mean_slope,
+                                    slope_var,
+                                }
+                            })
+                        },
+                    );
+                }
+            }
+            self.appearance_filling = Some((filling, day));
         }
 
         fn open_appearance_patch(
@@ -8930,28 +9125,50 @@ mod app {
             same_day: bool,
         ) {
             let window = build.pyramid.window;
+            // ★ What the window shows when it opens (docs/46 row 104): the level its first
+            // picture is complete at. From the window before, that is the level IT showed,
+            // moved by the two windows' texels (a window twice as fine holds the same picture
+            // one level up); from the far field alone, the level whose texel is the far
+            // field's. Ground is then sampled from that level down.
+            let top = window.levels() - 1;
+            let own_deg = window.deg_per_texel()[1];
+            let level_of = |deg: f64| (deg / own_deg).log2().ceil().clamp(0.0, top as f64) as u32;
+            let from_far = self
+                .appearance_grid()
+                .map_or(top, |(_, h)| level_of(180.0 / h as f64));
+            let old_whole = self.appearance_build.as_ref().is_some_and(|b| !b.pending());
+            let shown = match (self.appearance_build.as_ref(), same_day) {
+                (Some(b), true) => {
+                    level_of(b.pyramid.window.deg_per_texel()[1] * f64::from(1u32 << b.shown()))
+                }
+                _ => from_far,
+            };
+            build.set_shown(shown);
             let old = self.appearance_build.take().map(|b| b.pyramid);
             let shared = match (&old, same_day) {
                 (Some(p), true) => build.adopt(p),
                 _ => None,
             };
-            let keep: std::collections::HashSet<crate::terra::tiles::TileId> = match shared {
-                Some(r) => self
-                    .appearance_tiles_built
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        let (s, n, w, e) = id.bounds_deg();
-                        window.rect_covering_deg(s, n, w, e).is_some_and(|t| {
-                            t.x >= r.x
-                                && t.y >= r.y
-                                && t.x + t.w <= r.x + r.w
-                                && t.y + t.h <= r.y + r.h
+            // A tile's ground is kept as built only when the window before had finished every
+            // level of it; otherwise it is asked for again, from the level shown down.
+            let keep: std::collections::HashSet<crate::terra::tiles::TileId> =
+                match shared.filter(|_| old_whole) {
+                    Some(r) => self
+                        .appearance_tiles_built
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            let (s, n, w, e) = id.bounds_deg();
+                            window.rect_covering_deg(s, n, w, e).is_some_and(|t| {
+                                t.x >= r.x
+                                    && t.y >= r.y
+                                    && t.x + t.w <= r.x + r.w
+                                    && t.y + t.h <= r.y + r.h
+                            })
                         })
-                    })
-                    .collect(),
-                None => std::collections::HashSet::new(),
-            };
+                        .collect(),
+                    None => std::collections::HashSet::new(),
+                };
             self.appearance_tiles_built = keep;
             let whole = crate::terra::pyramid::Rect {
                 x: 0,
@@ -8959,7 +9176,7 @@ mod app {
                 w: window.w,
                 h: window.h,
             };
-            self.appearance_field_todo = match shared {
+            self.appearance_field_todo = match shared.filter(|_| old_whole) {
                 Some(r) => rect_minus(whole, r),
                 None => vec![whole],
             };
@@ -8984,7 +9201,12 @@ mod app {
                     y += hh;
                 }
             }
-            self.appearance_opening = Some(PatchOpening { gpu, todo });
+            let mut gpu = gpu;
+            gpu.shown = build.shown();
+            self.appearance_opening = Some(PatchOpening {
+                gpu: Some(gpu),
+                todo,
+            });
             build.take_touched(); // every texel is in the opening's list
             self.appearance_build = Some(build);
             self.appearance_build_stats = PatchBuildStats {
@@ -9148,24 +9370,53 @@ mod app {
             // spent, then the swap. A piece is encoded from the build as it stands NOW, so texels
             // built meanwhile are in it.
             if let Some(mut opening) = self.appearance_opening.take() {
+                // ★ At the pace it always had, however much headroom the frame has (docs/46
+                // row 104): given the whole of a 25 ms slice the browser took 0.3–0.5 s over
+                // one of these frames, eight times the texture data in one go (measured
+                // 2026-12-22, seven windows of a descent). Texture transfer is not the
+                // frame's own compute and is not paced by it.
                 let until = if slice_ms > 0.0 {
-                    t0 + slice_ms / 1000.0
+                    t0 + slice_ms.min(APPEARANCE_SLICE_MS) / 1000.0
                 } else {
                     f64::INFINITY
                 };
-                while let Some((l, r)) = opening.todo.pop_front() {
+                loop {
+                    // Bound as soon as the levels it shows are in.
+                    let shown_in = opening
+                        .todo
+                        .front()
+                        .map_or(true, |(l, _)| *l < build.shown());
+                    if shown_in {
+                        if let Some(gpu) = opening.gpu.take() {
+                            self.appearance.patch = gpu;
+                            self.appearance.rebind(&self.device);
+                        }
+                    }
+                    let Some((l, r)) = opening.todo.pop_front() else {
+                        break;
+                    };
                     opening
                         .gpu
+                        .as_ref()
+                        .unwrap_or(&self.appearance.patch)
                         .write_rect(&self.queue, l, r, &build.pyramid.levels[l as usize]);
-                    if crate::clock::now_seconds() >= until {
+                    // The last piece is followed by the binding even when the slice is spent:
+                    // a window whose upload ended exactly on a slice's end was dropped unbound,
+                    // and its texels were then written into the window before's textures.
+                    if crate::clock::now_seconds() >= until && !opening.todo.is_empty() {
                         break;
                     }
                 }
-                if opening.todo.is_empty() {
-                    self.appearance.patch = opening.gpu;
-                    self.appearance.rebind(&self.device);
-                } else {
+                let bound = opening.gpu.is_none();
+                if bound {
+                    self.appearance.patch.uploaded_to =
+                        opening.todo.front().map_or(0, |(l, _)| l + 1);
+                }
+                self.appearance_trace[0] = (crate::clock::now_seconds() - t0) * 1000.0;
+                if !opening.todo.is_empty() {
                     self.appearance_opening = Some(opening);
+                }
+                if !bound {
                     self.appearance_build_stats.last_slice_ms =
                         (crate::clock::now_seconds() - t0) * 1000.0;
                     self.appearance_build_stats.last_slice_texels = 0;
@@ -9176,10 +9427,14 @@ mod app {
             let was_pending = build.pending();
             let mut stopped_at = f64::NAN;
             let done = if was_pending {
-                // Stop sampling early by what the last slices spent after their deadline, so the
-                // whole share — samples, re-coarsening, upload — fits the slice (measured 2026-11-07:
-                // without the reserve every 3 ms slice took 3.8–4.8 ms).
-                let reserve_s = self.appearance_build_stats.tail_ms.min(slice_ms * 0.5) / 1000.0;
+                // Stop sampling early by what sampling costs AFTER it stops, so the whole
+                // share — samples, re-coarsening, passing on, upload — fits the slice. The cost
+                // after is in proportion to the sampling (the texels touched are uploaded), so
+                // it is kept as a ratio and kept from one window to the next: an absolute
+                // reserve learnt on one slice was wrong on the next, now that the slice is the
+                // frame's headroom, and every window began with none (61 ms on a 25 ms slice).
+                let reserve_s = slice_ms / 1000.0 * self.appearance_tail_ratio
+                    / (1.0 + self.appearance_tail_ratio);
                 let deadline = if slice_ms > 0.0 {
                     t0 + slice_ms / 1000.0 - reserve_s
                 } else {
@@ -9187,11 +9442,10 @@ mod app {
                 };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
-                // The window samples the ground at its own texel: the height field answers over
+                // A level samples the ground at its own texel: the height field answers over
                 // that footprint, and what lies beneath it comes back as roughness.
-                let footprint = build.pyramid.window.texel_m(self.planet_radius, 0)[1];
                 build.advance(
-                    |la, lo| {
+                    |la, lo, footprint| {
                         let s = self.surface_over(la, lo, None, Some(footprint));
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
@@ -9228,6 +9482,16 @@ mod app {
             } else {
                 Vec::new()
             };
+            let sampled = build.take_sampled();
+            self.pass_built_to_filling(&build.pyramid, &sampled);
+            let t_passed = crate::clock::now_seconds();
+            if !self
+                .appearance_opening
+                .as_ref()
+                .is_some_and(|o| o.gpu.is_some())
+            {
+                self.appearance.patch.shown = build.shown().max(self.appearance.patch.uploaded_to);
+            }
             for (l, r) in touched {
                 self.appearance.patch.write_rect(
                     &self.queue,
@@ -9238,6 +9502,9 @@ mod app {
             }
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
+            self.appearance_trace[1] = (t_sampled - t0) * 1000.0;
+            self.appearance_trace[2] = (t_passed - t_sampled) * 1000.0;
+            self.appearance_trace[3] = (end - t_passed) * 1000.0;
             if trace && ms > slice_ms + 1.0 {
                 println!(
                     "slice {ms:.2} ms: {done} texels, sampled until +{:.2} ms (deadline +{:.2}, stopped                      +{:.2}), coarsen {:.2} ms, upload {:.2} ms · touched {}",
@@ -9253,6 +9520,10 @@ mod app {
             let st = &mut self.appearance_build_stats;
             st.last_slice_ms = ms;
             st.last_slice_texels = done;
+            if stopped_at.is_finite() && stopped_at > t0 {
+                let ratio = ((end - stopped_at) / (stopped_at - t0)).min(4.0);
+                self.appearance_tail_ratio = 0.5 * self.appearance_tail_ratio + 0.5 * ratio;
+            }
             if stopped_at.is_finite() {
                 let tail = (end - stopped_at) * 1000.0;
                 st.tail_ms = if st.tail_ms > 0.0 {
@@ -9422,10 +9693,22 @@ mod app {
                 window2: p
                     .window
                     .map_or([0.0; 4], |w| [w.w as f32, w.h as f32, p.levels as f32, 1.0]),
-                scale: [self.relief_exag as f32, 0.0, 0.0, 0.0],
+                scale: [self.relief_exag as f32, p.shown as f32, 0.0, 0.0],
             };
             self.queue
                 .write_buffer(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
+        }
+
+        /// **Where the last frame's time went**, ms: `[before the surface, tile and height
+        /// housekeeping, the mesh, the window build, after it, the slice the build was given,
+        /// the patch level shown, and of the time before the surface: the camera against the
+        /// ground, the plants, the sun and sky, asking for the tile patch]` — for rigs (docs/46
+        /// row 104).
+        pub fn frame_phases(&self) -> Vec<f64> {
+            let mut v = self.frame_phases_ms.to_vec();
+            v.push(f64::from(self.appearance.patch.shown));
+            v.extend_from_slice(&self.frame_pre_ms);
+            v
         }
 
         /// Measured build costs: `[patch ms (summed over its slices), patch texels built, globe ms]`
@@ -10197,6 +10480,7 @@ mod app {
         }
 
         pub fn render(&mut self) -> Result<(), JsValue> {
+            self.frame_started_s = crate::clock::now_seconds();
             let r_disp = self.planet_radius * display_scale(); // = 1.0 for Earth
                                                                // docs/43 Phase 4/5 — the fly camera builds the frame (absolute + camera-relative
                                                                // view·projection, the f64 eye, and the tangent frame). The terrain height under the camera
@@ -10279,7 +10563,9 @@ mod app {
             }
 
             let ground_disp = self.ground_disp_at(self.fly.lat, self.fly.lon);
+            let t_flora0 = crate::clock::now_seconds();
             self.build_flora();
+            let t_flora1 = crate::clock::now_seconds();
             // An externally supplied pose is the authority when there is one; otherwise the fly camera.
             // (docs/59 observer/universe, PR #81 — Sean's branch predates it and dropped the whole arm.)
             let view = match self.cam_pose {
@@ -10394,6 +10680,7 @@ mod app {
                 self.detail.angular_resolution,
             );
             let _ = cap_start_alt;
+            let t_want0 = crate::clock::now_seconds();
             // **Ask for the measured elevation this view needs** (docs/46 row 27). The zoom is the docs/49
             // angular budget asked of a tile pyramid — the same "how fine can this viewer resolve" that
             // sizes everything else — and the patch is a bounded 3x3 that follows the camera, so a descent
@@ -10432,6 +10719,12 @@ mod app {
                 let reach = if self.tiles_url.is_some() { 1 } else { 2 };
                 self.tiles.want_patch(self.fly.lat, self.fly.lon, z, reach);
             }
+            self.frame_pre_ms = [
+                (t_flora0 - self.frame_started_s) * 1000.0,
+                (t_flora1 - t_flora0) * 1000.0,
+                (t_want0 - t_flora1) * 1000.0,
+                (crate::clock::now_seconds() - t_want0) * 1000.0,
+            ];
             self.heights_eye = (
                 self.fly.lat,
                 self.fly.lon,
@@ -10442,13 +10735,28 @@ mod app {
             // **THE one surface** (docs/63): a segment whose extent is simply what is visible from here.
             if self.surface_loaded {
                 // The tiles' own housekeeping first: a band of terrace smoothing, if one waits.
+                let t0 = crate::clock::now_seconds();
                 self.advance_tile_smoothing();
                 self.advance_heights();
-                // Its appearance next (docs/73): the pyramids are keyed on their inputs — the
-                // tiles held, the patch asked for, the season, the probe budget — and rebuilt only
-                // when one of those moved. The mesh that follows carries shape alone.
-                self.refresh_appearance();
+                let t1 = crate::clock::now_seconds();
+                // The mesh: shape alone.
                 self.build_segment(&view, sun_light, anchor);
+                let t2 = crate::clock::now_seconds();
+                // Its appearance LAST of the frame's sliced work (docs/73; docs/46 row 104): the
+                // pyramids are keyed on their inputs — the tiles held, the patch asked for, the
+                // season — and the window's build takes the headroom the frame has left, which
+                // it can only know once the mesh has taken its share. (It ran before the mesh,
+                // on a fixed slice, and a frame in which the mesh was rebuilt paid both.)
+                self.refresh_appearance();
+                let t3 = crate::clock::now_seconds();
+                let ms = |a: f64, b: f64| (b - a) * 1000.0;
+                self.frame_phases_ms[..4].copy_from_slice(&[
+                    ms(self.frame_started_s, t0),
+                    ms(t0, t1),
+                    ms(t1, t2),
+                    ms(t2, t3),
+                ]);
+                self.frame_after_ms = -t3;
             }
 
             // **The engine advances its own matter.** Terra's part is a wall-clock dt and the environment
@@ -10771,6 +11079,12 @@ mod app {
                 }
             }
             output.present();
+            // How long the frame ran after its window build: what the next one leaves room for.
+            if self.frame_after_ms < 0.0 {
+                self.frame_after_ms =
+                    (crate::clock::now_seconds() + self.frame_after_ms).max(0.0) * 1000.0;
+                self.frame_phases_ms[4] = self.frame_after_ms;
+            }
             Ok(())
         }
 
@@ -11167,7 +11481,16 @@ mod app {
             let mask_sea = field.is_none() && sampler.mask_sea_at(lat, lon);
             // The rings at this point, asked once; the height, the datums and the slope's trust
             // are all read from the one answer.
-            let stack = self.tiles.stack_at(lat, lon);
+            // Over the footprint when one is asked for (docs/46 row 104): the rings answer as
+            // the field does, the mean of what lies under the texel, not one pixel of it.
+            let stack = match footprint_m {
+                Some(f) => self.tiles.stack_over(
+                    lat,
+                    lon,
+                    f * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+                ),
+                None => self.tiles.stack_at(lat, lon),
+            };
             let (elev_m, base_feature_m) = Self::ground_elev_from(
                 &stack,
                 self.elevation.as_ref(),
@@ -13604,6 +13927,11 @@ first undrawable member at {:?}",
             for _ in 0..4 {
                 terra.render().expect("a frame");
             }
+            // The ground is whole before the pictures are compared: a window is built over
+            // many frames and shows each stage (docs/46 row 104), so two frames a moment
+            // apart differed in ground that no plant stands on.
+            terra.finish_appearance();
+            terra.render().expect("a frame");
             let model = terra.frame_pixels().expect("the frame is readable");
             let turned = terra.senescence_at(LAT);
             let sun_deg = terra.sun_elevation_deg(LAT, LON);
@@ -15076,40 +15404,48 @@ first undrawable member at {:?}",
     /// Answer a headless scene's `data_wanted` the way the host does, from a folder written by
     /// `tools/body-heights`, until it asks for no more of the height field. The finer tile set
     /// is answered as not there (no network here). Returns how many height tiles it took.
+    /// One answer to everything the scene wants now: `(height tiles taken, height items asked)`.
+    fn feed_body_heights_once(terra: &mut app::Terra, dir: &str) -> (usize, usize) {
+        let mut fed = 0;
+        let wanted: Vec<serde_json::Value> =
+            serde_json::from_str(&terra.data_wanted()).expect("a list of items");
+        let mut heights = 0;
+        for item in wanted {
+            let (id, url, kind) = (
+                item["id"].as_str().expect("an id"),
+                item["url"].as_str().expect("a url"),
+                item["as"].as_str().expect("a decoding"),
+            );
+            let Some(at) = url.find("/height/").filter(|_| id.starts_with("height/")) else {
+                terra.add_data(id, &[], 0);
+                continue;
+            };
+            heights += 1;
+            let path = format!("{dir}{}", &url[at + "/height".len()..]);
+            if kind == "bytes" {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                terra.add_data(id, &bytes, 0);
+                continue;
+            }
+            let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                .read_info()
+                .expect("a PNG");
+            let mut buf = vec![0; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf).expect("a decoded tile");
+            buf.truncate(info.buffer_size());
+            terra.add_data(id, &buf, info.width);
+            fed += 1;
+        }
+        (fed, heights)
+    }
+
     fn feed_body_heights(terra: &mut app::Terra, dir: &str) -> usize {
         let mut fed = 0;
         loop {
             terra.render().expect("a frame");
-            let wanted: Vec<serde_json::Value> =
-                serde_json::from_str(&terra.data_wanted()).expect("a list of items");
-            let mut heights = 0;
-            for item in wanted {
-                let (id, url, kind) = (
-                    item["id"].as_str().expect("an id"),
-                    item["url"].as_str().expect("a url"),
-                    item["as"].as_str().expect("a decoding"),
-                );
-                let Some(at) = url.find("/height/").filter(|_| id.starts_with("height/")) else {
-                    terra.add_data(id, &[], 0);
-                    continue;
-                };
-                heights += 1;
-                let path = format!("{dir}{}", &url[at + "/height".len()..]);
-                if kind == "bytes" {
-                    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-                    terra.add_data(id, &bytes, 0);
-                    continue;
-                }
-                let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-                let mut reader = png::Decoder::new(std::io::BufReader::new(file))
-                    .read_info()
-                    .expect("a PNG");
-                let mut buf = vec![0; reader.output_buffer_size()];
-                let info = reader.next_frame(&mut buf).expect("a decoded tile");
-                buf.truncate(info.buffer_size());
-                terra.add_data(id, &buf, info.width);
-                fed += 1;
-            }
+            let (took, heights) = feed_body_heights_once(terra, dir);
+            fed += took;
             if heights == 0 {
                 break;
             }
@@ -15119,6 +15455,72 @@ first undrawable member at {:?}",
             terra.render().expect("a frame");
         }
         fed
+    }
+
+    /// ★★ **A DESCENT THAT NEVER STOPS STILL ENDS WITH BUILT GROUND UNDER THE EYE** (docs/46 row
+    /// 104). The rule: work done on a window is never thrown away because the camera moved. A
+    /// window being made ready was begun again whenever the wanted window changed, and the
+    /// window drawn took no work meanwhile; when making one ready took more frames than the
+    /// camera allowed between two windows, nothing was ever built, for as long as the camera
+    /// kept moving (seen in the browser: Earth's whole descent with the window never built).
+    ///
+    /// The Moon, 3,000 km to 2 km in 1,200 frames without a pause, on a slice short enough
+    /// that making a window ready takes longer than an octave of the descent. Texels must be
+    /// built all the way down, and the window drawn at the end must have built ground in it.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_descent_that_never_stops_still_builds_the_ground() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1024, 768)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.set_epoch_sun_over_lon(lon + 60.0);
+        terra.place_camera(lat, lon, 3.0e6, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        let slice_ms: f64 = std::env::var("DESCENT_SLICE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.25);
+        terra.set_appearance_slice_ms(slice_ms);
+        const FRAMES: usize = 1200;
+        let (top, bottom) = (3.0e6f64, 2.0e3f64);
+        let mut built = [0usize; 4];
+        let mut windows = 0;
+        let mut last_shape = None;
+        let mut worst_ms = 0.0f64;
+        for f in 0..FRAMES {
+            let alt = top * (bottom / top).powf(f as f64 / (FRAMES - 1) as f64);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            terra.render().expect("a frame");
+            feed_body_heights_once(&mut terra, &dir);
+            let (ms, texels) = terra.appearance_last_slice();
+            built[f * 4 / FRAMES] += texels;
+            worst_ms = worst_ms.max(ms);
+            let shape = terra.appearance_patch_shape();
+            if shape != last_shape {
+                windows += 1;
+                last_shape = shape;
+            }
+        }
+        println!(
+            "slice {slice_ms} ms: texels built by quarter of the descent {built:?}; {windows} \
+             window shapes; worst slice {worst_ms:.2} ms"
+        );
+        for (q, n) in built.iter().enumerate() {
+            assert!(
+                *n > 0,
+                "nothing was built in quarter {q} of the descent: {built:?}"
+            );
+        }
     }
 
     /// ★★ **A BODY'S OWN HEIGHT FIELD IS THE GROUND BENEATH THE RINGS, STREAMED BY DISTANCE**
@@ -16224,10 +16626,13 @@ first undrawable member at {:?}",
             cost[1] / window_texels,
             cost[1]
         );
+        // Since row 104 ground is sampled coarse to fine: once at EACH level, a quarter of
+        // the texels each step up, so the whole is at most 4/3 of the window (measured 1.34
+        // with the rims). Still once per level: the same allowance on that total.
         assert!(
-            cost[1] <= 1.10 * window_texels,
+            cost[1] <= 1.10 * (4.0 / 3.0) * window_texels,
             "the build integrated {} texels for a window of {window_texels} — ground was built \
-             more than once",
+             more than once a level",
             cost[1]
         );
         assert!(
