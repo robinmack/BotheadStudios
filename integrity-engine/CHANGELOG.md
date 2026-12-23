@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **A frame draws the window it was told of** (`docs/46` row 104): the shader's window
+  uniform is written after the window's work. Written before it, the frame a window was
+  bound was black on the Moon (introduced and fixed within row 104; never deployed).
 - **Ground is built while the camera moves** (`docs/46` row 104): a detail window is built
   coarse to fine over its whole extent, a piece of ground arriving whole at each level, and
   keeps its work when the camera moves; the slice comes from the frame's measured headroom.

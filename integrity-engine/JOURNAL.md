@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — a frame draws the window it was told of (row 104, second PR)
+
+**What.** The shader's word of the detail window (place, size, level count, level shown) is
+written after the window's work each frame, not with the mesh before it.
+
+**Why.** The first frame-stepped Moon clip had eleven black frames in 2,220, one per window
+bound. Row 104's first PR had moved the window's work after the mesh and left the uniform
+behind, so a newly bound window's textures were drawn at the old window's place for a frame.
+It was merged (PR #188) and not deployed. The real-time clips held three to five of these a
+run and I had not seen them; a clip with every frame in it showed all of them at once.
+
+**Verified.** `a_frame_draws_the_window_it_was_told_of` (GPU gate, a Moon descent a frame at
+a time), red before and green after. Suite 745 passed, 65 skipped; 28/28 picture gates. The
+re-recorded frame-stepped clips of both bodies have no black frame. One real-time run a body:
+every band within the bounds. The rig now prints the page's errors and warnings (none).
+
 ## 2026-12-22 — a window is built in motion, and the clips are frame-stepped (row 104)
 
 **What.** A detail window is now built coarse to fine over its whole extent and keeps its work
