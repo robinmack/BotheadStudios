@@ -534,5 +534,9 @@ and nothing changes for it.
 `tools/body-cover` writes the pyramid from a survey through an adapter. Earth's is the
 Copernicus 100 m cover fractions (2019): fifteen channels, levels 4–6, 342 MB.
 
-Not yet read by any frame. Next: the data route, the channel mixtures in the body
-definition, and colour from the interpolated fractions.
+**Read by the picture (row 111).** The land's colour is the measured fractions over the
+footprint asked, each channel coloured as the mixture the body gives its name, laid over
+the class map's colour by share and by say. A small coarsest level (a third the size of
+the last that halves) is held for the whole body, so the far field and a window take
+their colour from one pyramid and there is no altitude at which the rule changes. Open:
+the material at a point and where plants are scattered are still the class map's.

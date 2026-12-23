@@ -3,6 +3,34 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — the ground coloured by its measured cover (row 111)
+
+**What.** Where a body's cover pyramid answers, the land's colour is the measured
+fractions over the footprint asked, each channel coloured as the mixture the body's
+definition gives its name, laid over the class map's colour by share and by say. The
+cover is asked for and answered through `data_wanted` / `add_data`. A coarsest level a
+third the size of the last that halves (`--then-by 3`, 23 tiles) is held for the whole
+body, so the far field and the window read one pyramid. Earth's fourteen channel mixtures
+are in `assets/bodies/earth.json`. The tiles are hosted under `bodies/earth/cover/`
+(333 MB; bodies/ 1,444 MB of 2 GB).
+
+**Why.** One class per 19.5 km was the colour of the land at every altitude. Without the
+whole level the window would have been coloured by one map and the far field by another.
+
+**Verified.**
+- Gate `the_ground_takes_its_colour_from_its_measured_cover`: the scene's colour equals
+  the colour worked out from the tile's bytes, far and near; fails with the footprint
+  dropped and with the cover not laid. My first version of it compared a desert and an ice
+  sheet, which the class map already coloured the same; its own guard said so.
+- Browser, three descents a body: Earth p99 27.0–30.7 ms in every band, worst frame 42 ms
+  once; Moon p99 at most 29.2 ms, worst 37 ms.
+- Stills with and without the cover at six altitudes, looked at. The first set "with"
+  had none: the preview server answered the cover manifest with the site's HTML page and
+  a 200. The dev-server plugin now serves `cover/` too.
+
+**Not done.** The material at a point and plant placement are still the class map's.
+Six mixtures are declared stand-ins (docs/46 row 111). One season, one site looked at.
+
 ## 2026-12-23 — a body's cover as a pyramid of fractions: the data and its reader (row 110)
 
 **What.** `terra::cover` (the pyramid: reduction, tile layout, manifest, store, interpolated
