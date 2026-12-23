@@ -1675,6 +1675,15 @@ impl TileStore {
         // the nearest where one is nearest, within 8 % of it where two tie, and with a continuous
         // gradient everywhere — the fade still reaches 1 a tile's width from unmeasured ground and
         // 0 at its edge.
+        //
+        // ★ **AND EACH DISTANCE COUNTS BY HOW FAR IT IS INSIDE ONE TILE** (docs/46 row 109).
+        // The sum was `Σ dᵢ⁻⁸` over the distances under one tile, so a corner counted as 1
+        // just inside one tile and as nothing at it: where another edge was also unmeasured
+        // the weight stepped across a quarter circle a tile in radius (0.02 of the reach
+        // there; the ground everything stands on, stepping where no ground steps — found by
+        // the device comparison of row 108). Now `reach = (1 + Σ (dᵢ⁻⁸ − 1))^(−1/8)`: a
+        // distance of one tile adds nothing, so there is no step; one distance alone still
+        // gives itself; and the reach is 0 at unmeasured ground and 1 a tile from all of it.
         // Every neighbour held: nothing to fade toward, and the weight is exactly 1.
         if tile.around == 0xFF {
             return Some((e, 1.0));
@@ -1685,13 +1694,13 @@ impl TileStore {
         // Distance, in tiles, to each piece of ground that is NOT measured: a missing side neighbour
         // is a half-plane (distance to the edge), a missing corner neighbour a quadrant (distance to
         // the corner). 1.0 and more means nothing unmeasured within a tile's width.
-        let mut inv8 = 0.0f64;
+        let mut excess = 0.0f64;
         let mut consider = |d: f64| {
             let d = d.clamp(0.0, 1.0);
             if d <= 0.0 {
-                inv8 = f64::INFINITY;
+                excess = f64::INFINITY;
             } else if d < 1.0 {
-                inv8 += d.powi(-8);
+                excess += d.powi(-8) - 1.0;
             }
         };
         // In the order of `AROUND`.
@@ -1719,11 +1728,7 @@ impl TileStore {
         if !held(7) {
             consider((1.0 - ux).hypot(1.0 - uy));
         }
-        let reach = if inv8 == 0.0 {
-            1.0
-        } else {
-            inv8.powf(-1.0 / 8.0)
-        };
+        let reach = (1.0 + excess).powf(-1.0 / 8.0);
         let t = reach.clamp(0.0, 1.0);
         let w = t * t * (3.0 - 2.0 * t); // smoothstep, so the seam has no visible crease
         Some((e, w))
@@ -1892,46 +1897,6 @@ pub struct DeviceAxes {
 }
 
 impl DeviceRings {
-    /// **Is this point on a threshold of the fade?** A corner of a tile whose diagonal
-    /// neighbour is not held counts toward the fade only while it is nearer than one tile
-    /// ([`TileStore::answer_at_zoom`]), and there it counts as 1 of the sum of inverse eighth
-    /// powers, not 0: the weight steps across that quarter circle wherever another edge is
-    /// also unmeasured (docs/46 row 108, found by the device comparison). Within `eps` tiles
-    /// of the circle two precisions may fall on different sides of the step.
-    pub fn on_a_fade_threshold(
-        &self,
-        axes: &DeviceAxes,
-        w: usize,
-        h: usize,
-        x: usize,
-        y: usize,
-        eps: f64,
-    ) -> bool {
-        (0..self.zooms.len()).any(|i| {
-            let [cx, ux] = axes.cols[i * w + x];
-            let [cy, uy, _, _] = axes.rows[i * h + y];
-            if cx < 0.0 || cy < 0.0 {
-                return false;
-            }
-            let [_, _, gw, _, off] = self.grids[i];
-            let cell = self.cells[off as usize + cy as usize * gw as usize + cx as usize];
-            if cell[1] & DEVICE_HELD == 0 {
-                return false;
-            }
-            let around = (cell[1] >> 16) & 0xFF;
-            let (ux, uy) = (f64::from(ux), f64::from(uy));
-            [
-                ux.hypot(uy),
-                (1.0 - ux).hypot(uy),
-                ux.hypot(1.0 - uy),
-                (1.0 - ux).hypot(1.0 - uy),
-            ]
-            .iter()
-            .enumerate()
-            .any(|(k, d)| around & (16 << k) == 0 && (d - 1.0).abs() <= eps)
-        })
-    }
-
     /// **What a device computes from this, in `f64`** — `(height, trust)` at column `x`, row
     /// `y` of the grid `axes` describes, `w` columns wide, over a raster of 0: the text the
     /// shader `rings.wgsl` follows line for line, kept so the layout can be held to
@@ -2013,7 +1978,7 @@ impl DeviceRings {
             let weight = if around == 0xFF {
                 1.0
             } else {
-                let mut inv8 = 0.0f64;
+                let mut excess = 0.0f64;
                 let ds = [
                     ux,
                     1.0 - ux,
@@ -2030,21 +1995,17 @@ impl DeviceRings {
                     }
                     let d = d.clamp(0.0, 1.0);
                     if d <= 0.0 {
-                        inv8 = f64::INFINITY;
+                        excess = f64::INFINITY;
                     } else if d < 1.0 {
                         // Three squarings and three roots: a device's `pow` is not held to
                         // any accuracy, its multiply and square root are.
                         let r = 1.0 / d;
                         let r2 = r * r;
                         let r4 = r2 * r2;
-                        inv8 += r4 * r4;
+                        excess += r4 * r4 - 1.0;
                     }
                 }
-                let reach = if inv8 == 0.0 {
-                    1.0
-                } else {
-                    1.0 / inv8.sqrt().sqrt().sqrt()
-                };
+                let reach = 1.0 / (1.0 + excess).sqrt().sqrt().sqrt();
                 let t = reach.clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             };
@@ -2971,6 +2932,71 @@ mod tests {
         assert!(
             spread_point > 50.0,
             "the point answer must alias: {spread_point}"
+        );
+    }
+
+    /// ★ **The fade has no step** (docs/46 row 109). A tile with its west neighbour and its
+    /// south-east neighbour unheld: the corner's distance reaches one tile along a quarter
+    /// circle through the tile, and the weight on one side of that circle is the weight on
+    /// the other. (The corner was counted as 1 in the sum of inverse eighth powers until
+    /// its distance reached one tile and as nothing from there: a step of 0.02 in the reach
+    /// at this point, where no ground steps.)
+    #[test]
+    fn the_fade_has_no_step_where_a_corner_is_one_tile_away() {
+        let z = 14;
+        let (lat, lon) = (54.34, 158.23);
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, z, 1);
+        let (fx, fy) = tile_coords(lat, lon, z);
+        let (tx, ty) = (fx.floor() as i64, fy.floor() as i64);
+        for (dx, dy) in [(0, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1)] {
+            store.insert(flat_tile(
+                TileId {
+                    z,
+                    x: (tx + dx) as u32,
+                    y: (ty + dy) as u32,
+                },
+                300.0,
+            ));
+        }
+        // The point of the centre tile at (ux, uy), by bisection on the projection.
+        let n = f64::from(1u32 << z);
+        let at = |ux: f64, uy: f64| -> (f64, f64) {
+            let lo = (tx as f64 + ux) / n * 360.0 - 180.0;
+            let (mut north, mut south) = (85.0f64, -85.0f64);
+            for _ in 0..80 {
+                let mid = 0.5 * (north + south);
+                if tile_coords(mid, lo, z).1 < ty as f64 + uy {
+                    north = mid;
+                } else {
+                    south = mid;
+                }
+            }
+            (0.5 * (north + south), lo)
+        };
+        let weight = |r: f64, theta: f64| -> f64 {
+            let (la, lo) = at(1.0 - r * theta.cos(), 1.0 - r * theta.sin());
+            store
+                .elevation_at_zoom(z, la, lo)
+                .expect("the tile is held")
+                .1
+        };
+        let mut faded = 0;
+        for k in 1..40 {
+            let theta = k as f64 / 40.0 * std::f64::consts::FRAC_PI_2;
+            let (inside, outside) = (weight(1.0 - 1e-7, theta), weight(1.0 + 1e-7, theta));
+            // Two points 2e-7 of a tile apart: the weight's slope is at most 1.5 a tile.
+            assert!(
+                (inside - outside).abs() < 1e-6,
+                "at {theta:.3} rad round the corner the weight steps from {inside} to {outside}"
+            );
+            if inside > 0.01 && inside < 0.99 {
+                faded += 1;
+            }
+        }
+        assert!(
+            faded > 10,
+            "the circle must cross the fade: {faded} of 39 points in it"
         );
     }
 

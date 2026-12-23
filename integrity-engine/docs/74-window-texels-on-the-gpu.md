@@ -146,7 +146,7 @@ Below about 25,000 texels a dispatch costs its 0.13 ms floor whatever it compute
 browser is not measured.
 
 **What the comparison found that was not about the device:** a step in the fade on the CPU
-(row 108 open item 1), and a backend whose `%` on a negative integer is not the truncated
+(row 108 open item 1; removed by row 109, in all three texts of the rule), and a backend whose `%` on a negative integer is not the truncated
 remainder.
 
 **What is left before a window texel can be made on the device:** the body's height field

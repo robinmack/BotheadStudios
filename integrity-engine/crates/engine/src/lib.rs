@@ -10149,6 +10149,31 @@ mod app {
             v
         }
 
+        /// **The ground's height on a grid about a place**, metres above the datum, row-major
+        /// from the north-west: `n × n` points over a square `2 × half_m` on a side, asked of
+        /// the one surface rule at the model's floor — what the gun, a plant or a shot stands
+        /// on there. For comparing the surface before and after a change to the rule.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn ground_heights_about(&self, lat: f64, lon: f64, half_m: f64, n: usize) -> Vec<f64> {
+            let dlat = (half_m / self.planet_radius).to_degrees();
+            let dlon = dlat / lat.to_radians().cos().max(1e-6);
+            let f = |k: usize| (k as f64 + 0.5) / n as f64 * 2.0 - 1.0;
+            let mut out = Vec::with_capacity(n * n);
+            for j in 0..n {
+                for i in 0..n {
+                    out.push(
+                        self.surface_here(
+                            lat - f(j) * dlat,
+                            lon + f(i) * dlon,
+                            GROUND_DETAIL_FLOOR_M,
+                        )
+                        .height_m,
+                    );
+                }
+            }
+            out
+        }
+
         /// The adapter this scene draws on, as it names itself.
         pub fn adapter_name(&self) -> String {
             self.adapter_name.clone()
@@ -10157,13 +10182,12 @@ mod app {
         /// ★ **The rings' answer for the window in hand, on the device and on the CPU**
         /// (docs/74): every level of the window is asked of `shaders/rings.wgsl` in one
         /// dispatch and of [`tiles::TileStore::stack_over`](crate::terra::tiles::TileStore)
-        /// point by point, and the two are compared texel for texel. Rows of twelve. First
+        /// point by point, and the two are compared texel for texel. Rows of ten. First
         /// `[ms to lay the store out, ms to upload it, bytes uploaded, tiles' steepest pixel
         /// step m, greatest |height| m]`; then for each level `[level, texels, CPU µs a
         /// texel, ms to place the grid in the rings (f64), device ms (median of `reps`),
         /// device ms lowest, device ms highest, greatest |Δ height| m, greatest |Δ trust|,
-        /// texels where one says ground and the other none, texels on a step of the fade,
-        /// greatest |Δ trust| among those]`.
+        /// texels where one says ground and the other none]`.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn rings_on_device(&self, reps: usize) -> Vec<f64> {
             use crate::terra::rings_gpu::{read_answer, RingsPass};
@@ -10210,7 +10234,7 @@ mod app {
                 step,
                 high,
             ];
-            out.resize(12, 0.0);
+            out.resize(10, 0.0);
             for l in 0..window.levels() {
                 let lw = window.at_level(l);
                 let (w, h) = (lw.w as usize, lw.h as usize);
@@ -10248,16 +10272,7 @@ mod app {
                 }
                 let cpu_us = t.elapsed().as_secs_f64() * 1e6 / (w * h) as f64;
                 let (mut dh, mut dt, mut presence) = (0.0f64, 0.0f64, 0usize);
-                let (mut on_threshold, mut step_dt) = (0usize, 0.0f64);
-                for (i, (g, c)) in got.iter().zip(&want).enumerate() {
-                    // On a step of the fade the two precisions may stand on different
-                    // sides of it (2⁻²¹ of a tile, four times what `f32` can misplace a
-                    // distance by): counted, and held to the step, not to the rounding.
-                    if image.on_a_fade_threshold(&axes, w, h, i % w, i / w, 2.0f64.powi(-21)) {
-                        on_threshold += 1;
-                        step_dt = step_dt.max((f64::from(g[1]) - c.1).abs());
-                        continue;
-                    }
+                for (g, c) in got.iter().zip(&want) {
                     if (g[1] > 0.0) != (c.1 > 0.0) {
                         presence += 1;
                         continue;
@@ -10276,8 +10291,6 @@ mod app {
                     dh,
                     dt,
                     presence as f64,
-                    on_threshold as f64,
-                    step_dt,
                 ]);
             }
             out
@@ -17513,6 +17526,64 @@ first undrawable member at {:?}",
         );
     }
 
+    /// **The ground at every declared scene site, written out** — the four gun sites of
+    /// `web/yarr.html` in the pose the page takes (3 m above the gun), and the descent rig's
+    /// site at 7 km: a grid of heights 12 km on a side, 50 m apart, to the file `SITES_OUT`
+    /// names. Run before and after a change to the surface rule and compare the files; it
+    /// asserts nothing. `#[ignore]`: needs a GPU and the tiles.
+    #[test]
+    #[ignore]
+    fn the_ground_at_the_declared_scene_sites_written_out() {
+        let Ok(out) = std::env::var("SITES_OUT") else {
+            println!("SITES_OUT is not set: nothing written");
+            return;
+        };
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let mut text = String::new();
+        for (name, lat, lon, alt, bearing) in [
+            ("Ireland", 53.868f64, -9.829f64, 3.0f64, 205.0f64),
+            ("Chile", -51.0, -75.0, 3.0, 250.0),
+            ("Mumbai", 19.05, 72.80, 3.0, 220.0),
+            ("Sydney", -33.80, 151.30, 3.0, 80.0),
+            ("Kamchatka", 54.34, 158.23, 7000.0, 0.0),
+        ] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.place_camera(lat, lon, alt, bearing.to_radians(), -0.1);
+            let (rounds, landed) = land_the_tiles(&mut terra, &cache);
+            let n = 240;
+            let heights = terra.ground_heights_about(lat, lon, 6000.0, n);
+            println!(
+                "{name}: {landed} tiles in {rounds} rounds, {} heights",
+                heights.len()
+            );
+            text.push_str(&format!("{name} {lat} {lon} {n}"));
+            for h in heights {
+                text.push_str(&format!(" {h:.4}"));
+            }
+            text.push('\n');
+        }
+        std::fs::write(&out, text).expect("the heights written");
+    }
+
     /// ★★ **THE RINGS' ANSWER ON THE DEVICE IS THE CPU'S, TEXEL FOR TEXEL** (docs/74, docs/46
     /// row 108). The first part of the surface rule evaluated on the device for the picture:
     /// what the streamed rings say over a texel's footprint. Over Kamchatka at three
@@ -17567,8 +17638,8 @@ first undrawable member at {:?}",
             terra.place_camera(lat, lon, alt, 0.0, -1.5);
             land_the_tiles(&mut terra, &cache);
             let report = terra.rings_on_device(20);
-            assert!(report.len() > 12, "no window in hand at {alt} m");
-            let head = &report[..12];
+            assert!(report.len() > 10, "no window in hand at {alt} m");
+            let head = &report[..10];
             let (step, high) = (head[3], head[4]);
             let ulp = 2.0f64.powi(-24);
             let trust_bound = 7.0 * 24.0 * ulp;
@@ -17584,16 +17655,15 @@ first undrawable member at {:?}",
                 head[2] / 1e6,
             );
             let (mut cpu_ms, mut dev_ms, mut axes_ms) = (0.0, 0.0, 0.0);
-            for row in report[12..].chunks(12) {
+            for row in report[10..].chunks(10) {
                 let (level, texels, cpu_us, axes, med, lo, hi, dh, dt, presence) = (
                     row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9],
                 );
-                let (on_threshold, step_dt) = (row[10], row[11]);
                 println!(
                     "  level {level:.0}: {texels:>8.0} texels · CPU {cpu_us:.2} µs a texel \
                      ({:.0} ms) · placed in {axes:.2} ms · device {med:.2} ms ({lo:.2}–{hi:.2}), \
                      {:.4} µs a texel · |Δheight| {dh:.5} m · |Δtrust| {dt:.2e} · ground-or-none \
-                     differs at {presence:.0} · on a step of the fade {on_threshold:.0} (|Δtrust| {step_dt:.2e})",
+                     differs at {presence:.0}",
                     cpu_us * texels / 1e3,
                     med * 1e3 / texels,
                 );
@@ -17603,16 +17673,6 @@ first undrawable member at {:?}",
                 assert_eq!(
                     presence, 0.0,
                     "level {level}: the device and the CPU disagree on where there is ground"
-                );
-                // On a step of the fade (see `DeviceRings::on_a_fade_threshold`) the two
-                // may stand on different sides. The step in a ring's reach is at most
-                // 1 − 2^(−1/8) (a corner at one tile beside one other distance of one
-                // tile), its weight moves by at most 1.5 times that, and seven rings stack.
-                let step_bound = 7.0 * 1.5 * (1.0 - 2.0f64.powf(-0.125));
-                assert!(
-                    step_dt <= step_bound,
-                    "level {level}: trust on a step of the fade differs by {step_dt:e}, \
-                     bound {step_bound:e}"
                 );
                 assert!(
                     dt <= trust_bound,
