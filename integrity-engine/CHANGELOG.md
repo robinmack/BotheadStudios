@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The rings' answer can be computed on the GPU** (`docs/46` row 108, `docs/74` §9): an
+  evaluation step, not yet used by any frame. It agrees with the CPU to 5 mm of height at
+  every texel checked and computes a whole detail window's rings in about 2 ms natively
+  (2 s on the CPU).
 - **The ground in view is built first** (`docs/46` row 107): on a descent the detail under
   the camera is at the window's finest or second-finest level at every altitude (it was the
   third or fourth from 30 km to 1 km), still inside 33.3 ms a frame. Regions built to
