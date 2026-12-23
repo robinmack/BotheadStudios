@@ -590,7 +590,7 @@ impl Store {
     /// Where a point falls in a level: the cell of four texel centres around it — the tile that
     /// holds all four, the north-west one's row and column in that tile, and the fractions east
     /// and south.
-    fn cell(grid: &Grid, lat: f64, lon: f64) -> (u32, u32, usize, usize, f64, f64) {
+    pub(crate) fn cell(grid: &Grid, lat: f64, lon: f64) -> (u32, u32, usize, usize, f64, f64) {
         let u = ((lon - grid.west_deg) / 360.0).rem_euclid(1.0) * grid.w as f64 - 0.5;
         let v = ((90.0 - lat) / 180.0 * grid.h as f64 - 0.5).clamp(0.0, grid.h as f64 - 1.0);
         let x0 = u.floor();
@@ -809,59 +809,7 @@ impl Store {
     /// first: all of the coarsest level, then each finer level out to where its texel covers
     /// [`TEXEL_PIXELS`] pixels. `pixel_rad` is the angle one pixel subtends.
     pub fn needed(&self, lat: f64, lon: f64, altitude_m: f64, pixel_rad: f64) -> Vec<TileKey> {
-        let mut out = Vec::new();
-        let last = self.manifest.levels.len() - 1;
-        let eye = unit(lat, lon);
-        for (k, info) in self.manifest.levels.iter().enumerate().rev() {
-            let g = &info.grid;
-            let (across, down) = tiles_of(g);
-            let texel = g.texel_m(g.h / 2)[1];
-            let r = g.radius_m;
-            // How far along the ground the level is needed: where a texel seen from the eye is
-            // a pixel across, and never past the horizon.
-            let reach = texel / (pixel_rad * TEXEL_PIXELS).max(1e-12);
-            let arc = if k == last {
-                std::f64::consts::PI
-            } else if reach <= altitude_m {
-                continue;
-            } else {
-                let horizon = (r / (r + altitude_m.max(0.0))).clamp(-1.0, 1.0).acos();
-                // ...and past that by the fade: a tile gives way to the level above within
-                // `EDGE_FADE_TEXELS` of an edge with nothing held beyond it, so the tiles that
-                // far past the needed ground are what keep the needed ground the level's own.
-                ((reach * reach - altitude_m * altitude_m).sqrt() / r).min(horizon)
-                    + EDGE_FADE_TEXELS * texel / r
-            };
-            let mut level: Vec<(f64, TileKey)> = Vec::new();
-            for row in 0..down {
-                let lat_n = 90.0 - (row * TILE) as f64 * 180.0 / g.h as f64;
-                let lat_s = (90.0 - ((row + 1) * TILE) as f64 * 180.0 / g.h as f64).max(-90.0);
-                for col in 0..across {
-                    let lon_w = g.west_deg + (col * TILE) as f64 * 360.0 / g.w as f64;
-                    let lon_e = (g.west_deg + ((col + 1) * TILE) as f64 * 360.0 / g.w as f64)
-                        .min(g.west_deg + 360.0);
-                    // The tile's nearest point to the eye, by clamping the eye into its box.
-                    let near_lat = lat.clamp(lat_s, lat_n);
-                    let mid = 0.5 * (lon_w + lon_e);
-                    let off = (lon - mid + 180.0).rem_euclid(360.0) - 180.0;
-                    let near_lon = mid + off.clamp(-0.5 * (lon_e - lon_w), 0.5 * (lon_e - lon_w));
-                    let d = eye.dot(unit(near_lat, near_lon)).clamp(-1.0, 1.0).acos();
-                    if d <= arc {
-                        level.push((
-                            d,
-                            TileKey {
-                                level: info.level,
-                                row,
-                                col,
-                            },
-                        ));
-                    }
-                }
-            }
-            level.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            out.extend(level.into_iter().map(|(_, k)| k));
-        }
-        out
+        tiles_needed(&self.manifest.levels, true, lat, lon, altitude_m, pixel_rad)
     }
 
     /// The ground a tile's texels speak for, `(south, north, west, east)` degrees, one texel
@@ -904,6 +852,76 @@ impl Store {
         }
         gone.len()
     }
+}
+
+/// **Which tiles of a pyramid to hold for an eye**, nearest first within each level, coarsest
+/// level first: each level out to where its texel covers [`TEXEL_PIXELS`] pixels, and when
+/// `whole_coarsest` all of the coarsest. `pixel_rad` is the angle one pixel subtends. The
+/// rule is the pyramid's, whatever its texels hold: heights ([`Store::needed`]) and cover
+/// (`terra::cover`) ask the same one.
+pub fn tiles_needed(
+    levels: &[LevelInfo],
+    whole_coarsest: bool,
+    lat: f64,
+    lon: f64,
+    altitude_m: f64,
+    pixel_rad: f64,
+) -> Vec<TileKey> {
+    let mut out = Vec::new();
+    let Some(last) = levels.len().checked_sub(1) else {
+        return out;
+    };
+    let eye = unit(lat, lon);
+    for (k, info) in levels.iter().enumerate().rev() {
+        let g = &info.grid;
+        let (across, down) = tiles_of(g);
+        let texel = g.texel_m(g.h / 2)[1];
+        let r = g.radius_m;
+        // How far along the ground the level is needed: where a texel seen from the eye is
+        // a pixel across, and never past the horizon.
+        let reach = texel / (pixel_rad * TEXEL_PIXELS).max(1e-12);
+        let arc = if k == last && whole_coarsest {
+            std::f64::consts::PI
+        } else if reach <= altitude_m {
+            continue;
+        } else {
+            let horizon = (r / (r + altitude_m.max(0.0))).clamp(-1.0, 1.0).acos();
+            // ...and past that by the fade: a tile gives way to the level above within
+            // `EDGE_FADE_TEXELS` of an edge with nothing held beyond it, so the tiles that
+            // far past the needed ground are what keep the needed ground the level's own.
+            ((reach * reach - altitude_m * altitude_m).sqrt() / r).min(horizon)
+                + EDGE_FADE_TEXELS * texel / r
+        };
+        let mut level: Vec<(f64, TileKey)> = Vec::new();
+        for row in 0..down {
+            let lat_n = 90.0 - (row * TILE) as f64 * 180.0 / g.h as f64;
+            let lat_s = (90.0 - ((row + 1) * TILE) as f64 * 180.0 / g.h as f64).max(-90.0);
+            for col in 0..across {
+                let lon_w = g.west_deg + (col * TILE) as f64 * 360.0 / g.w as f64;
+                let lon_e = (g.west_deg + ((col + 1) * TILE) as f64 * 360.0 / g.w as f64)
+                    .min(g.west_deg + 360.0);
+                // The tile's nearest point to the eye, by clamping the eye into its box.
+                let near_lat = lat.clamp(lat_s, lat_n);
+                let mid = 0.5 * (lon_w + lon_e);
+                let off = (lon - mid + 180.0).rem_euclid(360.0) - 180.0;
+                let near_lon = mid + off.clamp(-0.5 * (lon_e - lon_w), 0.5 * (lon_e - lon_w));
+                let d = eye.dot(unit(near_lat, near_lon)).clamp(-1.0, 1.0).acos();
+                if d <= arc {
+                    level.push((
+                        d,
+                        TileKey {
+                            level: info.level,
+                            row,
+                            col,
+                        },
+                    ));
+                }
+            }
+        }
+        level.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.extend(level.into_iter().map(|(_, k)| k));
+    }
+    out
 }
 
 fn unit(lat_deg: f64, lon_deg: f64) -> glam::DVec3 {

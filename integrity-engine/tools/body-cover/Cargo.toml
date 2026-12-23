@@ -1,0 +1,21 @@
+# Standalone (NOT a workspace member — its own [workspace] table), like the other tools here.
+# Turns a body's measured surface cover into the pyramid of fraction tiles the engine streams
+# (docs/73 §8.8): the reduction and the tile layout are the engine's own (`engine::terra::cover`),
+# so the tool cannot disagree with the reader.
+[package]
+name = "body-cover"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+engine = { path = "../../crates/engine" }
+flate2 = "1"
+png = "0.17"
+serde_json = "1"
+
+[[bin]]
+name = "body-cover"
+path = "src/main.rs"

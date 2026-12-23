@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — a body's cover as a pyramid of fractions: the data and its reader (row 110)
+
+**What.** `terra::cover` (the pyramid: reduction, tile layout, manifest, store, interpolated
+fractions over a footprint), `heights::tiles_needed` (the tile-need rule, now shared by
+heights and cover), and `tools/body-cover` (bakes the pyramid; one adapter, the Copernicus
+100 m cover-fraction layers of 2019). Levels 4–6 baked: 2,041 tiles, 342 MB.
+
+**Why.** Earth's colour comes from one class per 19.5 km texel. The picture below about
+100 km altitude needs what is measured at 100 m, as fractions (docs/73 §8 rule 1). Ordered
+ahead of the rest of the GPU port by the Claude on Robin's Mac under her delegation.
+
+**Verified.**
+- Four unit tests in `terra::cover`; the fade test fails with the fade switched off.
+- Baked tiles read at six places agree with the ground there (docs/46 row 110).
+- The manifest the tool writes is parsed back by the engine's reader before it is saved.
+- Suite 756 passed, 68 skipped; `mod app` compiles.
+
+**Not done.** No frame reads it. Shrub, crops and moss/lichen have no catalogued material.
+The estimate given earlier was 232 MB; the bake is 342 MB (tree type as six channels).
+
 ## 2026-12-23 — the fade has no step (row 109)
 
 **What.** A ring's trust near unmeasured ground was `smoothstep((Σ dᵢ⁻⁸)^(−1/8))` over the
