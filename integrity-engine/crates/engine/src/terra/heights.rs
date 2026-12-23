@@ -73,6 +73,10 @@ impl Grid {
 #[derive(Clone, Debug)]
 pub struct Level {
     pub grid: Grid,
+    /// The part of the grid this level holds, `(first column, first row, columns, rows)`,
+    /// where a measurement covers only part of a body; `None` when it holds the whole grid.
+    /// Heights, slopes and variances are stored for that part alone, row-major.
+    pub part: Option<(u32, u32, u32, u32)>,
     pub height_m: Vec<f32>,
     pub mean_slope: Vec<[f32; 2]>,
     pub slope_var: Vec<f32>,
@@ -84,15 +88,43 @@ impl Level {
         assert_eq!(height_m.len(), grid.w as usize * grid.h as usize);
         Level {
             grid,
+            part: None,
             height_m,
             mean_slope: Vec::new(),
             slope_var: Vec::new(),
         }
     }
 
+    /// **The measured part of a grid** (docs/46 row 115): `height_m` is the `w × h` texels
+    /// whose north-west one is column `x0`, row `y0` of `grid`. Slopes at the part's east
+    /// column and north row have no neighbour and are taken as flat there, so a caller
+    /// writes only tiles that keep clear of those edges.
+    pub fn measured_part(grid: Grid, part: (u32, u32, u32, u32), height_m: Vec<f32>) -> Level {
+        let (x0, y0, w, h) = part;
+        assert!(x0 + w <= grid.w && y0 + h <= grid.h);
+        assert_eq!(height_m.len(), w as usize * h as usize);
+        Level {
+            grid,
+            part: Some(part),
+            height_m,
+            mean_slope: Vec::new(),
+            slope_var: Vec::new(),
+        }
+    }
+
+    /// Whether the level holds texel `(x, y)` of its grid.
+    #[inline]
+    pub fn holds(&self, x: u32, y: u32) -> bool {
+        self.part
+            .is_none_or(|(x0, y0, w, h)| x >= x0 && x < x0 + w && y >= y0 && y < y0 + h)
+    }
+
     #[inline]
     fn idx(&self, x: u32, y: u32) -> usize {
-        y as usize * self.grid.w as usize + x as usize
+        match self.part {
+            None => y as usize * self.grid.w as usize + x as usize,
+            Some((x0, y0, w, _)) => (y - y0) as usize * w as usize + (x - x0) as usize,
+        }
     }
 
     #[inline]
@@ -127,8 +159,13 @@ impl Level {
     fn measured_slope(&self, x: u32, y: u32, size: [f64; 2]) -> [f64; 2] {
         let k = self.grid.east_stride(y);
         let here = self.height_m[self.idx(x, y)] as f64;
-        let east = self.height_m[self.idx((x + k) % self.grid.w, y)] as f64;
-        let north = if y == 0 {
+        let east_x = (x + k) % self.grid.w;
+        let east = if self.holds(east_x, y) {
+            self.height_m[self.idx(east_x, y)] as f64
+        } else {
+            here
+        };
+        let north = if y == 0 || !self.holds(x, y - 1) {
             here
         } else {
             self.height_m[self.idx(x, y - 1)] as f64
@@ -144,7 +181,19 @@ impl Level {
     /// on how.
     pub fn reduce(&self) -> Option<Level> {
         let up = self.grid.coarser()?;
-        let (uw, uh) = (up.w as usize, up.h as usize);
+        // A part halves with its grid, and must sit on even texels to do so.
+        let part = match self.part {
+            None => None,
+            Some((x0, y0, w, h)) => {
+                if x0 % 2 != 0 || y0 % 2 != 0 || w % 2 != 0 || h % 2 != 0 || w < 2 || h < 2 {
+                    return None;
+                }
+                Some((x0 / 2, y0 / 2, w / 2, h / 2))
+            }
+        };
+        let (ux0, uy0, uw, uh) = part.map_or((0, 0, up.w as usize, up.h as usize), |p| {
+            (p.0, p.1, p.2 as usize, p.3 as usize)
+        });
         let mut height_m = vec![0f32; uw * uh];
         let mut mean_slope = vec![[0f32; 2]; uw * uh];
         let mut slope_var = vec![0f32; uw * uh];
@@ -164,14 +213,15 @@ impl Level {
                         .zip(vs.chunks_mut(uw))
                         .enumerate()
                     {
-                        let y = (part * rows_each + r) as u32;
-                        self.reduce_row(y, hrow, srow, vrow);
+                        let y = uy0 + (part * rows_each + r) as u32;
+                        self.reduce_row(ux0, y, hrow, srow, vrow);
                     }
                 });
             }
         });
         Some(Level {
             grid: up,
+            part,
             height_m,
             mean_slope,
             slope_var,
@@ -179,13 +229,21 @@ impl Level {
     }
 
     /// Row `y` of the level above: each texel from its four children.
-    fn reduce_row(&self, y: u32, height: &mut [f32], slope: &mut [[f32; 2]], var: &mut [f32]) {
+    fn reduce_row(
+        &self,
+        x0: u32,
+        y: u32,
+        height: &mut [f32],
+        slope: &mut [[f32; 2]],
+        var: &mut [f32],
+    ) {
         // A northern child is narrower than a southern one (or wider, south of the equator).
         let (t_n, t_s) = (self.grid.texel_m(2 * y), self.grid.texel_m(2 * y + 1));
         let (a_n, a_s) = (t_n[0] * t_n[1], t_s[0] * t_s[1]);
         let total = 2.0 * (a_n + a_s);
         let measured = self.mean_slope.is_empty();
-        for x in 0..height.len() as u32 {
+        for at in 0..height.len() as u32 {
+            let x = x0 + at;
             let kids = [
                 (2 * x, 2 * y, a_n, t_n),
                 (2 * x + 1, 2 * y, a_n, t_n),
@@ -204,9 +262,9 @@ impl Level {
                 moments[k] = (s, self.var_at(cx, cy) as f64, a);
             }
             let (mean, v) = crate::terra::pyramid::combine_slopes(&moments);
-            height[x as usize] = h as f32;
-            slope[x as usize] = [mean[0] as f32, mean[1] as f32];
-            var[x as usize] = v as f32;
+            height[at as usize] = h as f32;
+            slope[at as usize] = [mean[0] as f32, mean[1] as f32];
+            var[at as usize] = v as f32;
         }
     }
 }
@@ -277,7 +335,7 @@ pub fn tile_bytes(level: &Level, enc: Encoding, tx: u32, ty: u32) -> Vec<u8> {
         let y = ((ty * TILE + r) as i64 - 1).clamp(0, g.h as i64 - 1) as u32;
         for c in 0..TILE_SPAN {
             let x = (tx * TILE + c) % g.w;
-            let i = y as usize * g.w as usize + x as usize;
+            let i = level.idx(x, y);
             let h = enc.height_code(level.height_m[i] as f64).to_be_bytes();
             out.extend_from_slice(&[h[0], h[1], Encoding::var_code(level.var_at(x, y) as f64)]);
         }
@@ -293,9 +351,23 @@ pub fn tiles_of(grid: &Grid) -> (u32, u32) {
 /// One level of a written pyramid, as its manifest states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelInfo {
-    /// The level's number in the pyramid (0 = the measured grid). It names the tiles' folder.
-    pub level: u32,
+    /// The level's number in the pyramid. It names the tiles' folder. 0 is the grid measured
+    /// over the whole body; each level above it is half the one before, and a NEGATIVE level
+    /// is a finer measurement, twice the one above it (docs/46 row 115).
+    pub level: i32,
     pub grid: Grid,
+    /// The tiles the level has, `(first row, last row, first column, last column)`, where a
+    /// measurement covers only part of the body; `None` where it has them all. No tile
+    /// outside it is ever asked for.
+    pub held: Option<(u32, u32, u32, u32)>,
+}
+
+impl LevelInfo {
+    /// Whether the level has this tile at all.
+    pub fn has(&self, row: u32, col: u32) -> bool {
+        self.held
+            .is_none_or(|(r0, r1, c0, c1)| row >= r0 && row <= r1 && col >= c0 && col <= c1)
+    }
 }
 
 /// **What a written pyramid says about itself** (`manifest.json` beside the tiles): the datum,
@@ -339,8 +411,27 @@ impl Manifest {
             .and_then(|x| x.as_array())
             .ok_or("height manifest: no `levels`")?
         {
+            let held = match l.get("held") {
+                None => None,
+                Some(h) => {
+                    let pair = |k: &str| -> Result<(u32, u32), String> {
+                        let a = h
+                            .get(k)
+                            .and_then(|x| x.as_array())
+                            .filter(|a| a.len() == 2)
+                            .ok_or(format!("height manifest: `held` wants `{k}` [first, last]"))?;
+                        match (a[0].as_u64(), a[1].as_u64()) {
+                            (Some(lo), Some(hi)) if lo <= hi => Ok((lo as u32, hi as u32)),
+                            _ => Err(format!("height manifest: `held.{k}` is not a range")),
+                        }
+                    };
+                    let (rows, cols) = (pair("rows")?, pair("cols")?);
+                    Some((rows.0, rows.1, cols.0, cols.1))
+                }
+            };
             levels.push(LevelInfo {
-                level: num(l, "level")? as u32,
+                held,
+                level: num(l, "level")? as i32,
                 grid: Grid {
                     w: num(l, "width")? as u32,
                     h: num(l, "height")? as u32,
@@ -365,7 +456,7 @@ impl Manifest {
 /// A tile's name: the level's number, then the tile's row and column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileKey {
-    pub level: u32,
+    pub level: i32,
     pub row: u32,
     pub col: u32,
 }
@@ -489,7 +580,7 @@ impl Store {
         self.tiles.is_empty()
     }
 
-    fn info(&self, level: u32) -> Option<&LevelInfo> {
+    fn info(&self, level: i32) -> Option<&LevelInfo> {
         self.manifest.levels.iter().find(|l| l.level == level)
     }
 
@@ -825,7 +916,7 @@ impl Store {
     }
 
     /// A level's texel, metres north to south.
-    pub fn texel_m(&self, level: u32) -> Option<f64> {
+    pub fn texel_m(&self, level: i32) -> Option<f64> {
         self.info(level).map(|l| l.grid.texel_m(l.grid.h / 2)[1])
     }
 
@@ -893,10 +984,17 @@ pub fn tiles_needed(
                 + EDGE_FADE_TEXELS * texel / r
         };
         let mut level: Vec<(f64, TileKey)> = Vec::new();
-        for row in 0..down {
+        // Only the tiles the level has: a measurement of part of a body is asked for there
+        // and nowhere else.
+        let (row0, row1, col0, col1) = info
+            .held
+            .map_or((0, down - 1, 0, across - 1), |(r0, r1, c0, c1)| {
+                (r0, r1.min(down - 1), c0, c1.min(across - 1))
+            });
+        for row in row0..=row1 {
             let lat_n = 90.0 - (row * TILE) as f64 * 180.0 / g.h as f64;
             let lat_s = (90.0 - ((row + 1) * TILE) as f64 * 180.0 / g.h as f64).max(-90.0);
-            for col in 0..across {
+            for col in col0..=col1 {
                 let lon_w = g.west_deg + (col * TILE) as f64 * 360.0 / g.w as f64;
                 let lon_e = (g.west_deg + ((col + 1) * TILE) as f64 * 360.0 / g.w as f64)
                     .min(g.west_deg + 360.0);
@@ -1126,14 +1224,18 @@ mod tests {
         assert!((at(40, 256) - fine.height_m[fine.idx(0, 39)] as f64).abs() <= 0.5);
     }
 
-    fn manifest_of(levels: &[(u32, Grid)], step: f64) -> Manifest {
+    fn manifest_of(levels: &[(i32, Grid)], step: f64) -> Manifest {
         Manifest {
             enc: Encoding {
                 height_step_m: step,
             },
             levels: levels
                 .iter()
-                .map(|&(level, grid)| LevelInfo { level, grid })
+                .map(|&(level, grid)| LevelInfo {
+                    level,
+                    grid,
+                    held: None,
+                })
                 .collect(),
         }
     }
@@ -1146,7 +1248,7 @@ mod tests {
         (fine, coarse, store)
     }
 
-    fn feed(store: &mut Store, level: &Level, n: u32, row: u32, col: u32) {
+    fn feed(store: &mut Store, level: &Level, n: i32, row: u32, col: u32) {
         let key = TileKey { level: n, row, col };
         assert!(store.insert(key, &tile_bytes(level, store.manifest.enc, col, row), 3));
     }
@@ -1422,6 +1524,131 @@ mod tests {
         assert!(!fine_asked.iter().any(|k| (k.row, k.col) == (arow, acol)));
         assert!(arc < std::f64::consts::PI);
         let _ = coarse;
+    }
+
+    /// **A part of a grid reduces to what the whole grid does there** (docs/46 row 115): the
+    /// same heights everywhere in the part, the same slope variance clear of its east and
+    /// north edges (where the part has no neighbour to difference against).
+    #[test]
+    fn a_part_of_a_grid_reduces_as_the_whole_does_there() {
+        let whole = rough(grid(1024, 512));
+        let (x0, y0, w, h) = (256u32, 128u32, 512u32, 256u32);
+        let mut cut = Vec::with_capacity((w * h) as usize);
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                cut.push(whole.height_m[whole.idx(x, y)]);
+            }
+        }
+        let part = Level::measured_part(whole.grid, (x0, y0, w, h), cut);
+        let (up, up_part) = (whole.reduce().unwrap(), part.reduce().unwrap());
+        assert_eq!(up_part.part, Some((128, 64, 256, 128)));
+        let (up2, up2_part) = (up.reduce().unwrap(), up_part.reduce().unwrap());
+        let mut compared = 0;
+        for (a, b, margin) in [(&up, &up_part, 2u32), (&up2, &up2_part, 2)] {
+            let (px, py, pw, ph) = b.part.unwrap();
+            for y in py..py + ph {
+                for x in px..px + pw {
+                    assert_eq!(a.height_m[a.idx(x, y)], b.height_m[b.idx(x, y)]);
+                    if x + margin < px + pw && y >= py + margin {
+                        assert_eq!(a.var_at(x, y), b.var_at(x, y), "variance at {x}, {y}");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared > 30_000);
+        // A part that does not sit on even texels cannot be halved.
+        let odd = Level::measured_part(whole.grid, (1, 0, 2, 2), vec![0.0; 4]);
+        assert!(odd.reduce().is_none());
+    }
+
+    /// ★ **A MEASUREMENT OF PART OF A BODY IS A LEVEL WITH SOME OF ITS TILES** (docs/46 row
+    /// 115): a level finer than the body-wide grid carries a negative number and says which
+    /// tiles it has. The eye asks for those where it would ask for any level, and for no
+    /// tile outside them; where the level is held its own heights answer, and beyond its
+    /// last tile the level above does.
+    #[test]
+    fn a_level_holding_part_of_a_body_is_asked_for_only_there() {
+        let json = r#"{"datum_radius_m":1737400.0,"west_deg":0.0,
+            "tile":{"texels":256,"written":257},
+            "texel":{"height":{"step_m":0.5},"slope_variance":{"min":1e-8,"max":100.0}},
+            "levels":[{"level":0,"width":512,"height":256},
+                      {"level":-1,"width":1024,"height":512,
+                       "held":{"rows":[1,1],"cols":[2,3]}}]}"#;
+        let m = Manifest::parse(json).expect("a manifest");
+        assert_eq!(
+            m.levels.iter().map(|l| l.level).collect::<Vec<_>>(),
+            [-1, 0]
+        );
+        assert_eq!(m.levels[0].held, Some((1, 1, 2, 3)));
+        assert_eq!(m.levels[1].held, None);
+        assert!(m.levels[0].has(1, 2) && !m.levels[0].has(0, 2) && !m.levels[0].has(1, 1));
+
+        let (fine, coarse, _) = two_levels();
+        let mut store = Store::new(Manifest {
+            enc: Encoding {
+                height_step_m: 0.25,
+            },
+            levels: vec![
+                LevelInfo {
+                    level: -1,
+                    grid: fine.grid,
+                    held: Some((1, 1, 2, 3)),
+                },
+                LevelInfo {
+                    level: 0,
+                    grid: coarse.grid,
+                    held: None,
+                },
+            ],
+        });
+        let texel = fine.grid.texel_m(fine.grid.h / 2)[1];
+        let pixel = 1.0e-3;
+        let alt = texel / pixel * 0.05;
+        // Over the held tiles (row 1 is 0 to 90 S, columns 2 and 3 are 0 to 180 E on this
+        // grid, whose column 0 starts at 180 W): asked.
+        let over = store.needed(-45.0, 70.0, alt, pixel);
+        let asked: Vec<_> = over.iter().filter(|k| k.level == -1).collect();
+        assert!(!asked.is_empty());
+        assert!(asked
+            .iter()
+            .all(|k| k.row == 1 && (k.col == 2 || k.col == 3)));
+        // From the same height over ground it does not hold: nothing of it is asked.
+        let away = store.needed(85.0, -90.0, alt, pixel);
+        assert!(away.iter().all(|k| k.level == 0));
+        // Held, its own heights answer deep inside it; outside it, the level above's.
+        for row in 0..tiles_of(&coarse.grid).1 {
+            for col in 0..tiles_of(&coarse.grid).0 {
+                feed(&mut store, &coarse, 0, row, col);
+            }
+        }
+        let outside = store.height_at(45.0, -60.0, None).expect("held").0;
+        feed(&mut store, &fine, -1, 1, 2);
+        feed(&mut store, &fine, -1, 1, 3);
+        assert_eq!(store.height_at(45.0, -60.0, None).expect("held").0, outside);
+        let (la, lo) = (-45.0 + 0.5 * 180.0 / 512.0, 90.0 + 0.5 * 360.0 / 1024.0);
+        let own = fine.height_m[{
+            let (x, y) = (
+                ((lo + 180.0) / 360.0 * 1024.0) as usize,
+                ((90.0 - la) / 180.0 * 512.0) as usize,
+            );
+            y * 1024 + x
+        }] as f64;
+        let got = store.height_at(la, lo, None).expect("held").0;
+        let coarse_only = {
+            let mut c = Store::new(manifest_of(&[(0, coarse.grid)], 0.25));
+            for row in 0..tiles_of(&coarse.grid).1 {
+                for col in 0..tiles_of(&coarse.grid).0 {
+                    feed(&mut c, &coarse, 0, row, col);
+                }
+            }
+            c.height_at(la, lo, None).expect("held").0
+        };
+        assert!(
+            (got - own).abs() < (coarse_only - own).abs(),
+            "inside the held tiles the answer {got} is nearer the fine level's own {own} \
+             than the coarse level's {coarse_only}"
+        );
     }
 
     /// ★ **WHAT THE EYE NEEDS INCLUDES THE FADE** (docs/46 row 102). A finer tile gives way to

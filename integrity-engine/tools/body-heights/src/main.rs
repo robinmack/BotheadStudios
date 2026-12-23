@@ -14,6 +14,16 @@
 //! level half the one before) as `OUT/<level>/<row>/<col>.png`, with `OUT/manifest.json` saying
 //! how to read them and `OUT/README.md` saying how they were made.
 //!
+//! **A measurement of part of a body** (a finer grid over one region) is given as the part
+//! it is of a whole grid: `--part-of GWxGH --at COL,ROW` says the input's north-west texel is
+//! column `COL`, row `ROW` of a grid `GW × GH` over the whole body, and `--input-level N`
+//! gives that grid's number (0 is the grid measured over the whole body; a finer one is
+//! negative, each level half the one before). Only tiles the part holds whole, clear of its
+//! edges, are written, and the manifest says which. `--add` merges the levels into the
+//! `manifest.json` already in `OUT` (which must agree on the datum and the encoding) and
+//! adds to its README, so one pyramid can hold several measurements, each with its source.
+//! The source data is never altered: a level is the input, or the input reduced.
+//!
 //! Every level is reduced from the input by `engine::terra::heights` — mean height, and slope
 //! variance by the law of total variance — whether or not it is written, so a coarse level knows
 //! the roughness of everything below it.
@@ -39,7 +49,12 @@ struct Args {
     west_deg: f64,
     radius_m: f64,
     step_m: f64,
-    levels: (u32, u32),
+    levels: (i32, i32),
+    /// `(GW, GH, COL, ROW)`: the input is this part of a whole grid.
+    part_of: Option<(u32, u32)>,
+    at: (u32, u32),
+    input_level: i32,
+    add: bool,
     out: PathBuf,
     body: String,
     source: String,
@@ -94,6 +109,28 @@ fn parse() -> Result<Args, String> {
                     hi.parse().map_err(|_| "bad --levels")?,
                 );
             }
+            "--part-of" => {
+                let v = need(&mut it, &k)?;
+                let (w, h) = v.split_once('x').ok_or("--part-of wants GWxGH")?;
+                a.part_of = Some((
+                    w.parse().map_err(|_| "bad --part-of")?,
+                    h.parse().map_err(|_| "bad --part-of")?,
+                ));
+            }
+            "--at" => {
+                let v = need(&mut it, &k)?;
+                let (c, r) = v.split_once(',').ok_or("--at wants COL,ROW")?;
+                a.at = (
+                    c.parse().map_err(|_| "bad --at")?,
+                    r.parse().map_err(|_| "bad --at")?,
+                );
+            }
+            "--input-level" => {
+                a.input_level = need(&mut it, &k)?
+                    .parse()
+                    .map_err(|_| "bad --input-level")?
+            }
+            "--add" => a.add = true,
             "--out" => a.out = need(&mut it, &k)?.into(),
             "--body" => a.body = need(&mut it, &k)?,
             "--source" => a.source = need(&mut it, &k)?,
@@ -107,8 +144,11 @@ fn parse() -> Result<Args, String> {
     if !(a.radius_m > 0.0) || a.out.as_os_str().is_empty() || a.body.is_empty() {
         return Err("--radius-m, --out and --body are required".into());
     }
-    if a.levels.0 > a.levels.1 {
-        return Err("--levels A..B wants A <= B".into());
+    if a.levels.0 > a.levels.1 || a.levels.0 < a.input_level {
+        return Err("--levels A..B wants --input-level <= A <= B".into());
+    }
+    if a.part_of.is_some() && a.raw.is_none() {
+        return Err("--part-of is read with --raw-i16-le".into());
     }
     Ok(a)
 }
@@ -292,16 +332,38 @@ fn run() -> Result<(), String> {
             a.step_m
         ));
     }
-    let grid = Grid {
-        w,
-        h,
-        west_deg: a.west_deg,
-        radius_m: a.radius_m,
+    let mut level = match a.part_of {
+        None => Level::measured(
+            Grid {
+                w,
+                h,
+                west_deg: a.west_deg,
+                radius_m: a.radius_m,
+            },
+            heights,
+        ),
+        Some((gw, gh)) => {
+            if a.at.0 + w > gw || a.at.1 + h > gh {
+                return Err(format!(
+                    "a part {w} x {h} at {},{} does not fit a grid {gw} x {gh}",
+                    a.at.0, a.at.1
+                ));
+            }
+            Level::measured_part(
+                Grid {
+                    w: gw,
+                    h: gh,
+                    west_deg: a.west_deg,
+                    radius_m: a.radius_m,
+                },
+                (a.at.0, a.at.1, w, h),
+                heights,
+            )
+        }
     };
-    let mut level = Level::measured(grid, heights);
     let mut written = Vec::new();
-    for l in 0..=a.levels.1 {
-        if l > 0 {
+    for l in a.input_level..=a.levels.1 {
+        if l > a.input_level {
             let t = std::time::Instant::now();
             level = level.reduce().ok_or(format!(
                 "level {} ({} x {}) cannot be halved",
@@ -320,12 +382,31 @@ fn run() -> Result<(), String> {
             continue;
         }
         let (tx_n, ty_n) = heights::tiles_of(&level.grid);
+        // The tiles to write, `(first row, last row, first column, last column)`: all of a
+        // whole grid; of a part, those it holds whole with their apron (the row north, the
+        // column east) and one texel more, so no written slope variance was differenced
+        // against the part's own edge.
+        let (ty0, ty1, tx0, tx1) = match level.part {
+            None => (0, ty_n - 1, 0, tx_n - 1),
+            Some((x0, y0, pw, ph)) => {
+                let ty0 = (y0 + 2).div_ceil(TILE);
+                let tx0 = x0.div_ceil(TILE);
+                let ty_end = (y0 + ph) / TILE;
+                let tx_end = (x0 + pw).saturating_sub(2) / TILE;
+                if ty_end <= ty0 || tx_end <= tx0 {
+                    return Err(format!("level {l}: the part holds no whole tile"));
+                }
+                (ty0, ty_end - 1, tx0, tx_end - 1)
+            }
+        };
+        let ty_from = ty0;
+        let (ty_n, tx_range) = (ty1 + 1, tx0..=tx1);
         // Tile rows are independent: share them among the machine's threads.
-        for ty in 0..ty_n {
+        for ty in ty_from..ty_n {
             let dir = a.out.join(l.to_string()).join(ty.to_string());
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let next = std::sync::atomic::AtomicU32::new(0);
+        let next = std::sync::atomic::AtomicU32::new(ty_from);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let (level_ref, out_dir) = (&level, &a.out);
         let sizes: Vec<Result<u64, String>> = std::thread::scope(|scope| {
@@ -339,7 +420,7 @@ fn run() -> Result<(), String> {
                                 return Ok(bytes);
                             }
                             let dir = out_dir.join(l.to_string()).join(ty.to_string());
-                            for tx in 0..tx_n {
+                            for tx in tx_range.clone() {
                                 let rgb = heights::tile_bytes(level_ref, enc, tx, ty);
                                 bytes += write_tile(&dir.join(format!("{tx}.png")), &rgb)?;
                             }
@@ -357,14 +438,66 @@ fn run() -> Result<(), String> {
         let var_max = level.slope_var.iter().fold(0f32, |m, &v| m.max(v));
         eprintln!(
             "  level {l}: {} tiles, {:.1} MB, largest slope variance {var_max:.4}",
-            tx_n * ty_n,
+            (tx1 - tx0 + 1) * (ty1 - ty0 + 1),
             bytes as f64 / 1e6
         );
-        written.push(serde_json::json!({
+        let mut entry = serde_json::json!({
             "level": l, "width": level.grid.w, "height": level.grid.h,
-            "tiles_across": tx_n, "tiles_down": ty_n,
+            "tiles_across": tx_n, "tiles_down": heights::tiles_of(&level.grid).1,
             "texel_m_at_equator": texel_m[1], "bytes": bytes,
-        }));
+        });
+        if level.part.is_some() {
+            entry["held"] = serde_json::json!({ "rows": [ty0, ty1], "cols": [tx0, tx1] });
+            entry["source"] = serde_json::json!(a.source);
+        }
+        written.push(entry);
+    }
+    let command: Vec<String> = std::env::args()
+        .map(|arg| match Path::new(&arg).file_name() {
+            Some(name) if arg.contains('/') => name.to_string_lossy().into_owned(),
+            _ => arg,
+        })
+        .collect();
+    if a.add {
+        // Into a pyramid that exists: the same datum and encoding, or nothing is written.
+        let path = a.out.join("manifest.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut m: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let same = m["datum_radius_m"].as_f64() == Some(a.radius_m)
+            && m["west_deg"].as_f64() == Some(a.west_deg)
+            && m.pointer("/texel/height/step_m").and_then(|x| x.as_f64()) == Some(a.step_m)
+            && m.pointer("/tile/texels").and_then(|x| x.as_u64()) == Some(TILE as u64);
+        if !same {
+            return Err(format!(
+                "{}: its datum, first column, height step or tile is not this run's",
+                path.display()
+            ));
+        }
+        let levels = m["levels"].as_array_mut().ok_or("the manifest has no levels")?;
+        for w in &written {
+            levels.retain(|l| l["level"] != w["level"]);
+        }
+        levels.extend(written);
+        levels.sort_by_key(|l| l["level"].as_i64().unwrap_or(0));
+        let mut more = m["more_sources"].as_array().cloned().unwrap_or_default();
+        more.retain(|x| x["source"] != serde_json::json!(a.source));
+        more.push(serde_json::json!({ "source": a.source, "attribution": a.attribution }));
+        m["more_sources"] = serde_json::Value::Array(more);
+        std::fs::write(&path, serde_json::to_string_pretty(&m).unwrap()).map_err(|e| e.to_string())?;
+        let readme = a.out.join("README.md");
+        let mut text = std::fs::read_to_string(&readme).unwrap_or_default();
+        text.push_str(&format!(
+            "\n## Added: a finer measurement of part of the body\n\nAlso made by \
+             `tools/body-heights`, from the source below, untouched; the levels it wrote \
+             say which tiles they hold in `manifest.json`:\n\n```\n{}\n```\n\nSource: \
+             {}\n\nAttribution: {}\n",
+            command.join(" "),
+            a.source,
+            a.attribution
+        ));
+        std::fs::write(&readme, text).map_err(|e| e.to_string())?;
+        eprintln!("added in {:.0} s", t0.elapsed().as_secs_f64());
+        return Ok(());
     }
     let manifest = serde_json::json!({
         "body": a.body,
@@ -389,13 +522,7 @@ fn run() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     // The README is served beside the tiles, so it names files, not where this machine keeps
-    // them.
-    let command: Vec<String> = std::env::args()
-        .map(|arg| match Path::new(&arg).file_name() {
-            Some(name) if arg.contains('/') => name.to_string_lossy().into_owned(),
-            _ => arg,
-        })
-        .collect();
+    // them (`command`, above).
     std::fs::write(
         a.out.join("README.md"),
         format!(
