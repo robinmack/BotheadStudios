@@ -9172,30 +9172,62 @@ mod app {
             let water_idx = materials::index_of(&self.mats, "water");
             let water_albedo = self.mats[water_idx].albedo;
             let n_kinds = self.kinds.len();
-            let row = std::cell::RefCell::new((
-                f64::NAN,
-                0.0f64,
-                vec![None::<[f32; 3]>; n_kinds],
-                vec![None::<[f32; 3]>; self.cover_kinds.len()],
-            ));
+            // What is remembered along a row: its latitude and how far its season has
+            // turned, each material's colour at that turn (an integral over its spectrum,
+            // and the mixtures share a handful of materials: docs/46 row 112), and each
+            // kind's and each cover channel's colour.
+            struct Row {
+                lat: f64,
+                turned: f64,
+                materials: Vec<Option<[f32; 3]>>,
+                kinds: Vec<Option<[f32; 3]>>,
+                channels: Vec<Option<[f32; 3]>>,
+            }
+            let row = std::cell::RefCell::new(Row {
+                lat: f64::NAN,
+                turned: 0.0,
+                materials: vec![None; self.mats.len()],
+                kinds: vec![None; n_kinds],
+                channels: vec![None; self.cover_kinds.len()],
+            });
             move |s, la, lo| {
                 if s.is_water || n_kinds == 0 {
                     return (water_albedo, water_idx as u16);
                 }
                 let mut r = row.borrow_mut();
-                if r.0 != la {
-                    r.0 = la;
-                    r.1 = crate::solar::senescence_fraction(la, epoch_s);
-                    r.2.iter_mut().for_each(|e| *e = None);
-                    r.3.iter_mut().for_each(|e| *e = None);
+                if r.lat != la {
+                    r.lat = la;
+                    r.turned = crate::solar::senescence_fraction(la, epoch_s);
+                    r.materials.iter_mut().for_each(|e| *e = None);
+                    r.kinds.iter_mut().for_each(|e| *e = None);
+                    r.channels.iter_mut().for_each(|e| *e = None);
                 }
-                let turned = r.1;
-                let (_, _, memo, cover_memo) = &mut *r;
+                let Row {
+                    turned,
+                    materials: of_material,
+                    kinds: memo,
+                    channels: cover_memo,
+                    ..
+                } = &mut *r;
+                let turned = *turned;
+                let material = std::cell::RefCell::new(of_material);
+                let colour_of = |mixture: &materials::Composition| {
+                    materials::aggregate_albedo_of(mixture, |mi| {
+                        let mut m = material.borrow_mut();
+                        match m[mi] {
+                            Some(a) => a,
+                            None => {
+                                let a = self.mats[mi].albedo_when_turned(turned);
+                                m[mi] = Some(a);
+                                a
+                            }
+                        }
+                    })
+                };
                 let albedo = self.land_albedo(la, lo, s.class, |k| match memo[k] {
                     Some(a) => a,
                     None => {
-                        let a =
-                            materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned);
+                        let a = colour_of(&self.kinds[k]);
                         memo[k] = Some(a);
                         a
                     }
@@ -9204,11 +9236,7 @@ mod app {
                     self.cover_over(la, lo, s.footprint_m, albedo, |c| match cover_memo[c] {
                         Some(a) => a,
                         None => {
-                            let a = materials::aggregate_albedo_turned(
-                                &self.cover_kinds[c],
-                                &self.mats,
-                                turned,
-                            );
+                            let a = colour_of(&self.cover_kinds[c]);
                             cover_memo[c] = Some(a);
                             a
                         }

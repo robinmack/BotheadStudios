@@ -1437,6 +1437,17 @@ pub fn aggregate_albedo_turned(
     materials: &[Material],
     turned: f64,
 ) -> [f32; 3] {
+    aggregate_albedo_of(composition, |mi| materials[mi].albedo_when_turned(turned))
+}
+
+/// [`aggregate_albedo_turned`] with each constituent's colour asked of `of_material` (by its
+/// index), so a caller that colours many mixtures in one season works each material's colour
+/// out once: a turned colour is an integral over a spectrum, and the mixtures of a body's
+/// cover share a handful of materials (docs/46 row 112).
+pub fn aggregate_albedo_of(
+    composition: &Composition,
+    mut of_material: impl FnMut(usize) -> [f32; 3],
+) -> [f32; 3] {
     let total: f32 = composition.iter().map(|&(_, f)| f.max(0.0)).sum();
     if total <= 0.0 {
         return [0.0, 0.0, 0.0];
@@ -1444,7 +1455,7 @@ pub fn aggregate_albedo_turned(
     let mut acc = [0.0f32; 3];
     for &(mi, f) in composition {
         let w = f.max(0.0) / total;
-        let a = materials[mi].albedo_when_turned(turned);
+        let a = of_material(mi);
         for c in 0..3 {
             acc[c] += a[c] * w;
         }
@@ -1479,6 +1490,33 @@ mod mixture_season_tests {
             m_change > 0.0 && m_change < d_change,
             "a mixed forest must turn LESS than a pure deciduous one: {m_change:.4} vs {d_change:.4}"
         );
+    }
+
+    /// ★ **A mixture coloured from remembered material colours is the same colour**, to the
+    /// bit, and each constituent is asked once (docs/46 row 112): a caller colouring many
+    /// mixtures in one season works each material's turned colour out once. Before this the
+    /// window build worked the integral out again for every mixture that held the material,
+    /// on every row.
+    #[test]
+    fn a_mixture_from_remembered_material_colours_is_the_same_colour() {
+        let mats = load();
+        let (broad, conif, dirt) = (
+            index_of(&mats, "broadleaf_foliage"),
+            index_of(&mats, "conifer_foliage"),
+            index_of(&mats, "dirt"),
+        );
+        let mixed = [(conif, 0.35), (broad, 0.35), (dirt, 0.30)];
+        for turned in [0.0, 0.37, 1.0] {
+            let mut asked = Vec::new();
+            let remembered: Vec<[f32; 3]> =
+                mats.iter().map(|m| m.albedo_when_turned(turned)).collect();
+            let got = aggregate_albedo_of(&mixed, |mi| {
+                asked.push(mi);
+                remembered[mi]
+            });
+            assert_eq!(got, aggregate_albedo_turned(&mixed, &mats, turned));
+            assert_eq!(asked, [conif, broad, dirt]);
+        }
     }
 
     /// **Matter with no season is untouched**, whatever fraction is passed — so barren, ice and open

@@ -328,10 +328,15 @@ impl Fractions {
 pub struct Store {
     pub manifest: Manifest,
     infos: Vec<LevelInfo>,
+    /// Each level's texel, metres north to south (worked out once, not at every reading).
+    texels: Vec<f64>,
     tiles: std::collections::HashMap<TileKey, Held>,
     generation: u64,
     /// Whether the coarsest level is asked for whole, from anywhere.
     hold_whole: bool,
+    /// How many level readings have been made (a test's count of the work).
+    #[cfg(test)]
+    level_reads: std::sync::atomic::AtomicU64,
 }
 
 impl Store {
@@ -346,10 +351,17 @@ impl Store {
             .is_some_and(|l| l.present.iter().filter(|p| **p).count() <= whole_max_tiles);
         Store {
             infos: manifest.levels.iter().map(|l| l.info).collect(),
+            texels: manifest
+                .levels
+                .iter()
+                .map(|l| l.info.grid.texel_m(l.info.grid.h / 2)[1])
+                .collect(),
             manifest,
             tiles: Default::default(),
             generation: 0,
             hold_whole,
+            #[cfg(test)]
+            level_reads: Default::default(),
         }
     }
 
@@ -504,23 +516,27 @@ impl Store {
         gone.len()
     }
 
-    /// One level's answer at a point: the mapped share, each channel's area, and how much say
-    /// the level has there. `None` where its tile was written and has not arrived.
-    fn level_at(
-        &self,
-        info: &LevelInfo,
-        lat: f64,
-        lon: f64,
-    ) -> Option<(f64, [f32; MAX_CHANNELS], f64)> {
+    /// One level's reading at a point: the tile and the four samples around the point with
+    /// their weights, and how much say the level has there. `None` where its tile was
+    /// written and has not arrived.
+    fn level_at(&self, info: &LevelInfo, lat: f64, lon: f64) -> Option<Reading<'_>> {
+        #[cfg(test)]
+        self.level_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (row, col, r, c, fx, fy) = HeightStore::cell(&info.grid, lat, lon);
         let key = TileKey {
             level: info.level,
             row,
             col,
         };
-        let mut area = [0.0f32; MAX_CHANNELS];
         if !self.present(key) {
-            return Some((0.0, area, 1.0));
+            return Some(Reading {
+                planes: &[],
+                at: [0; 4],
+                weight: [0.0; 4],
+                mapped: 0.0,
+                say: 1.0,
+            });
         }
         let t = self.tiles.get(&key)?;
         let span = TILE_SPAN as usize;
@@ -535,18 +551,11 @@ impl Store {
         // The AREAS are what is interpolated: a sample's mapped share, and that share times
         // each channel's share of it. Interpolating the shares of mapped ground themselves
         // would let a sample with almost nothing mapped count as much as a whole one.
-        let m: [f64; 4] = at.map(|j| f64::from(t.planes[j]) / 255.0);
-        let mapped: f64 = (0..4).map(|k| w[k] * m[k]).sum();
-        let plane = span * span;
-        for (ch, a) in area
-            .iter_mut()
-            .enumerate()
-            .take(self.manifest.channels.len())
-        {
-            let p = &t.planes[(ch + 1) * plane..(ch + 2) * plane];
-            *a = (0..4)
-                .map(|k| w[k] * m[k] * f64::from(p[at[k]]) / 255.0)
-                .sum::<f64>() as f32;
+        let mut weight = [0.0f64; 4];
+        let mut mapped = 0.0f64;
+        for k in 0..4 {
+            weight[k] = w[k] * (f64::from(t.planes[at[k]]) / 255.0);
+            mapped += weight[k];
         }
         // As a height tile's say: in from each side with nothing known beyond it.
         let (x, y) = (c as f64 + 0.5 + fx, r as f64 - 0.5 + fy);
@@ -559,7 +568,13 @@ impl Store {
                 say = say.min(s * s * (3.0 - 2.0 * s));
             }
         }
-        Some((mapped, area, say))
+        Some(Reading {
+            planes: &t.planes,
+            at,
+            weight,
+            mapped,
+            say,
+        })
     }
 
     /// **What covers the ground at a point**, from the finest level held there, each level
@@ -579,9 +594,15 @@ impl Store {
         let Some(last) = self.infos.len().checked_sub(1) else {
             return out;
         };
-        // Coarsest first, each finer level laid over what is beneath by its say.
-        for (k, info) in self.infos.iter().enumerate().rev() {
-            let texel = info.grid.texel_m(info.grid.h / 2)[1];
+        // Each finer level is laid over what is beneath it by its say; where nothing is
+        // beneath, a level is the answer whole and the say is its own. Read FINEST FIRST,
+        // each level's weight being its say times what the finer ones left: the same sum,
+        // and a level with the whole say ends the reading (docs/46 row 112: read coarsest
+        // first, every level was looked up at every texel).
+        let mut left = 1.0f64;
+        let mut beneath: Option<Reading<'_>> = None;
+        for (k, info) in self.infos.iter().enumerate() {
+            let texel = self.texels[k];
             let mut over = 1.0;
             if let Some(f) = footprint_m {
                 if k == last {
@@ -590,23 +611,62 @@ impl Store {
                     continue;
                 }
             }
-            let Some((mapped, area, say)) = self.level_at(info, lat, lon) else {
+            if over <= 0.0 {
+                continue;
+            }
+            let Some(reading) = self.level_at(info, lat, lon) else {
                 continue;
             };
-            let say = say * over;
+            let say = reading.say * over;
             if say <= 0.0 {
                 continue;
             }
-            // Laid over what is beneath; where nothing is beneath, this level is the answer
-            // and the say is its own.
-            let share = if out.say > 0.0 { say } else { 1.0 };
-            out.mapped += (mapped - out.mapped) * share;
-            for c in 0..n {
-                out.area[c] += (area[c] - out.area[c]) * share as f32;
+            reading.add_to(&mut out, left * say);
+            left *= 1.0 - say;
+            beneath = Some(reading);
+            if left <= 0.0 {
+                break;
             }
-            out.say = 1.0 - (1.0 - out.say) * (1.0 - say);
         }
+        // The lowest level that answered is the answer whole where nothing is beneath it.
+        if let Some(reading) = beneath.filter(|_| left > 0.0) {
+            reading.add_to(&mut out, left);
+        }
+        out.say = 1.0 - left;
         out
+    }
+}
+
+/// One level's samples around a point ([`Store::level_at`]).
+struct Reading<'a> {
+    /// The tile's planes; empty where the tile was never written (nothing mapped).
+    planes: &'a [u8],
+    /// The four samples' places in a plane, and each one's weight times its mapped share.
+    at: [usize; 4],
+    weight: [f64; 4],
+    mapped: f64,
+    say: f64,
+}
+
+impl Reading<'_> {
+    /// Add this reading's areas, times `share`, to an answer.
+    fn add_to(&self, out: &mut Fractions, share: f64) {
+        out.mapped += self.mapped * share;
+        if self.planes.is_empty() {
+            return;
+        }
+        let plane = (TILE_SPAN as usize) * (TILE_SPAN as usize);
+        let (at, w) = (self.at, self.weight);
+        for c in 0..out.n {
+            let p = &self.planes[(c + 1) * plane..(c + 2) * plane];
+            let (p0, p1, p2, p3) = (p[at[0]], p[at[1]], p[at[2]], p[at[3]]);
+            if p0 | p1 | p2 | p3 == 0 {
+                continue;
+            }
+            let area = (w[0] * f64::from(p0) + w[1] * f64::from(p1))
+                + (w[2] * f64::from(p2) + w[3] * f64::from(p3));
+            out.area[c] += (area / 255.0 * share) as f32;
+        }
     }
 }
 
@@ -823,6 +883,48 @@ mod tests {
         assert_eq!(at(2.0), 1.0);
         assert!((at(2.0 * 2f64.sqrt()) - 0.5).abs() < 1e-9);
         assert_eq!(at(4.0), 0.0);
+    }
+
+    /// ★ **A level with the whole say is the only one read** (docs/46 row 112). Three levels
+    /// held; well inside the finest, a point's answer is the finest level's alone, so one
+    /// reading is made, not three. In the fade toward a missing tile two are read (the
+    /// finest and the one beneath it, which has the whole say), and the answer is the same
+    /// mix as before. Read coarsest first, every level was read at every point, and a
+    /// window texel cost 7.3 µs against 4.1 without cover.
+    #[test]
+    fn a_level_with_the_whole_say_is_the_only_one_read() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let a = fine();
+        let b = a.reduce().expect("a level above");
+        let c = b.reduce().expect("and one above that");
+        let missing = TileKey {
+            level: 0,
+            row: 2,
+            col: 3,
+        };
+        let store = store_of(&[(0, &a), (1, &b), (2, &c)], &[missing]);
+        let g = a.grid;
+        let (dlat, dlon) = (180.0 / g.h as f64, 360.0 / g.w as f64);
+        let centre = |x: f64, y: f64| (90.0 - (y + 0.5) * dlat, -180.0 + (x + 0.5) * dlon);
+        let reads = |x: f64| {
+            let before = store.level_reads.load(Relaxed);
+            let (la, lo) = centre(x, 600.0);
+            let f = store.fractions_at(la, lo, None);
+            (f, store.level_reads.load(Relaxed) - before)
+        };
+        let (inside, n) = reads(600.0);
+        assert_eq!(n, 1, "well inside the finest level");
+        assert_eq!(inside.say, 1.0);
+        assert!((inside.area[2] - 1.0).abs() < 1e-6);
+        // Half way through the fade (64 texels wide, from x = 767.5 inward).
+        let (fading, n) = reads(767.0 - 31.5);
+        assert_eq!(n, 2, "in the fade: the finest and the one beneath");
+        assert_eq!(fading.say, 1.0);
+        assert!(
+            (fading.area[2] - 0.75).abs() < 0.02,
+            "half the finer (1) and half the coarser (0.5): {}",
+            fading.area[2]
+        );
     }
 
     /// ★ **A level three times coarser is still the integral, and the coarsest level is held

@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Detail arrives as soon with measured cover as without** (`docs/46` row 112): colouring
+  the land from measured cover had made each texel of a detail window cost 1.8 times as
+  much, so the ground sharpened later on a descent. A material's colour in season is now
+  worked out once a row. A texel costs 3.75 µs (4.1 before cover, 7.3 with it).
 - **Earth's land is coloured from measured cover fractions** (`docs/46` row 111): the
   Copernicus 100 m survey, at 21 km a texel from orbit down to 1.8 km near the ground, in
   place of one class per 19.5 km. Still inside 33.3 ms a frame on the descent. Plant
