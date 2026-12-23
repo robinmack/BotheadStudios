@@ -10707,23 +10707,19 @@ mod app {
             // sizes everything else — and the patch is a bounded 3x3 that follows the camera, so a descent
             // walks the ladder down instead of downloading a planet. Costs nothing until a host answers.
             {
-                // ★ A body with NO finer set has no data whose resolution the patch must match:
-                // the patch only says where the detail window lies. So it is sized by the view
-                // (docs/46 row 102): a tile at most HALF as wide as the ground the frame spans
-                // straight down and more than a quarter (the zoom is a whole number), five tiles
-                // by five, so the patch reaches at least half that span every way from the eye
-                // and the window's texel is at most two pixels. Sized by the grain, as below, the
-                // window was an eighth of the frame across and everything round it was the far
-                // field's one level, whatever finer levels of the height field were held.
-                let (want_m, scheme) = if self.tiles_url.is_some() {
-                    (self.detail.camera_grain_radius(alt_m.max(1e-3)), 1.0)
-                } else {
-                    let across_m = 2.0 * alt_m.max(1e-3) * (0.5 * cam_fov_y).tan() * aspect;
-                    (
-                        0.5 * across_m / 256.0,
-                        crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
-                    )
-                };
+                // ★ **The patch is sized by the VIEW, on every body** (docs/46 rows 102, 105):
+                // a tile at most HALF as wide as the ground the frame spans straight down and
+                // more than a quarter (the zoom is a whole number), five tiles by five, so the
+                // patch reaches at least half that span every way from the eye and the
+                // window's texel is at most two pixels. A body with a finer tile set was sized
+                // by its finest resolvable grain instead, three tiles by three: its window was
+                // texels of under half a pixel over a quarter of the frame (Earth at 20 km:
+                // 8.6 km of a 31 km view), and everything round it the far field's one level.
+                let across_m = 2.0 * alt_m.max(1e-3) * (0.5 * cam_fov_y).tan() * aspect;
+                let (want_m, scheme) = (
+                    0.5 * across_m / 256.0,
+                    crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+                );
                 let z =
                     crate::terra::tiles::zoom_for_ground_size(want_m * scheme, self.fly.lat, 256);
                 // ★ No deeper than the DATA goes here (docs/46 row 89): the set publishes to zoom 15
@@ -10737,8 +10733,7 @@ mod app {
                 } else {
                     z
                 };
-                let reach = if self.tiles_url.is_some() { 1 } else { 2 };
-                self.tiles.want_patch(self.fly.lat, self.fly.lon, z, reach);
+                self.tiles.want_patch(self.fly.lat, self.fly.lon, z, 2);
             }
             self.frame_pre_ms = [
                 (t_flora0 - self.frame_started_s) * 1000.0,

@@ -67,8 +67,18 @@ p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push
 p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`));
 // Errors and warnings the page prints are part of the run: a WebGPU validation error drops the
 // whole frame (the canvas shows black for it) and says so only here.
+let peakTiles = 0;
 const complaints = [];
 p.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') complaints.push([(Date.now() - t0) / 1000, m.text().slice(0, 400)]); });
+// What the descent asked of the network: tiles of the body's own height pyramid (served from
+// this origin under /bodies/) and tiles of a finer set from anywhere else. Counted from the
+// first frame of the descent; a tile held is its picture, its heights and its smoothed surface.
+const fetched = { body: 0, set: 0, bytes: 0 };
+p.on('requestfinished', async (r) => {
+  const u = r.url(); if (!/\.png(\?|$)/.test(u)) return;
+  if (/\/bodies\//.test(u)) fetched.body++; else if (!u.startsWith(`http://127.0.0.1:${PORT}/`) || /\/tiles\//.test(u)) fetched.set++; else return;
+  try { fetched.bytes += (await r.sizes()).responseBodySize; } catch { /* a cached answer has none */ }
+});
 await p.goto(URL, { waitUntil: 'load' });
 await p.waitForFunction(() => !!window.__terra, { timeout: 90000 });
 await p.waitForTimeout(10000);
@@ -155,6 +165,7 @@ if (!process.env.STILLS_ONLY) {
   }, { LAT, LON, TOP, BOTTOM, SECS });
   await p.waitForTimeout((SECS + 25) * 1000);
   const f = await p.evaluate(() => window.__f);
+  peakTiles = Math.max(...f.map((x) => x[4]));
   if (process.env.CLIP) {
     const { writeFileSync, appendFileSync } = await import('node:fs');
     const n = await p.evaluate(async () => { window.__rec.stop(); await window.__clipDone; window.__blob = new Blob(window.__clip, { type: 'video/webm' }); return window.__blob.size; });
@@ -214,6 +225,8 @@ if (!process.env.NO_STILLS) {
     console.log(`still ${alt} m → ${name} | ${hud}`);
   }
 }
+const TILE_BYTES = 256 * 256 * (4 + 4 + 4);
+console.log(`fetched: ${fetched.set} tiles of the finer set, ${fetched.body} of the body's height pyramid, ${(fetched.bytes / 1e6).toFixed(1)} MB over the wire; most tiles of the finer set held at once: ${peakTiles} (about ${(peakTiles * TILE_BYTES / 1e6).toFixed(0)} MB held)`);
 console.log(`page errors and warnings: ${complaints.length}`);
 for (const [t, line] of complaints.slice(0, 12)) console.log(`  [console] +${t.toFixed(1)} s  ${line}`);
 await b.close();
