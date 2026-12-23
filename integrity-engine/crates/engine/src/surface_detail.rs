@@ -252,9 +252,94 @@ pub fn micro_relief_stacked_m(
     relief
 }
 
+/// **The most [`micro_relief_stacked_m`] can be, either way, anywhere** with these datums:
+/// each rung's amplitude at a whole slope fraction, as far as the rung is not measured, the
+/// noise at its extreme. No position, no noise: what a caller needs to know that ground
+/// standing this far above a liquid's level cannot be brought under it by its relief
+/// (docs/46 row 114), on any body and for any liquid.
+pub fn micro_relief_bound_m(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if octaves <= 0.0 || base_feature_m <= 0.0 {
+        return 0.0;
+    }
+    let whole = octaves.floor() as u32;
+    let frac = octaves - whole as f64;
+    let mut bound = 0.0;
+    for i in 0..=whole.min(24) {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let weight = if i == whole { frac } else { 1.0 };
+        // The noise is within a half of zero, and the rung is twice its amplitude times it.
+        bound += relief_amplitude_m(wavelength, mu, h_crit_m) * weight * unmeasured;
+    }
+    bound
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The relief never exceeds its bound** (docs/46 row 114): 20,000 places, slope
+    /// fractions and datum stacks, on sand and on granite.
+    #[test]
+    fn the_relief_is_within_its_bound_everywhere() {
+        let mats = crate::materials::load();
+        let unit = |i: u64, k: u64| {
+            let mut h =
+                i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ k.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            h ^= h >> 29;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 32;
+            (h >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut nearest = 0.0f64;
+        for name in ["sand", "granite"] {
+            let m = &mats[crate::materials::index_of(&mats, name)];
+            let mu = m.friction_coefficient as f64;
+            let h_crit =
+                crate::granular::critical_bank_height(m.fracture_strength, m.density, 9.81) as f64;
+            for i in 0..10_000u64 {
+                let base = 19_546.0;
+                let octaves = unit(i, 1) * 18.0;
+                let datums = [
+                    (20.0 + unit(i, 2) * 40.0, unit(i, 3)),
+                    (90.0 + unit(i, 4) * 400.0, unit(i, 5).min(1.0)),
+                ];
+                let n = (unit(i, 6) * 3.0) as usize;
+                let r = micro_relief_stacked_m(
+                    (unit(i, 7) - 0.5) * 2.0e7,
+                    (unit(i, 8) - 0.5) * 1.0e7,
+                    base,
+                    octaves,
+                    mu,
+                    h_crit,
+                    unit(i, 9),
+                    unit(i, 10),
+                    &datums[..n],
+                );
+                let bound = micro_relief_bound_m(base, octaves, mu, h_crit, &datums[..n]);
+                assert!(
+                    r.abs() <= bound,
+                    "{name}: relief {r} past its bound {bound}"
+                );
+                if bound > 0.0 {
+                    nearest = nearest.max(r.abs() / bound);
+                }
+            }
+        }
+        // Not asserted, said: how near the bound the relief came.
+        println!("the relief came to {nearest:.3} of its bound");
+    }
 
     /// ★★★ **A FADE BAND MUST NOT MOVE THE NOISE LATTICE** (docs/46 row 89). The old blend handed the
     /// relief law a base feature that varied with the fade weight, so the octave wavelengths varied
