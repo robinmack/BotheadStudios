@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — what moved at Sydney, and the Moon's bands (row 113; measurements only)
+
+**What.** Three questions measured; no engine change.
+
+- **Sydney, 14 m under the new fade.** Old rule against new with the generated relief off:
+  still 14.33 m, so the relief takes no part. The finer ring's weight moved 0.956 → 0.981;
+  the two rings there say 237 m and −320 m. The provider's tiles hold bad pixels at that
+  spot (−741 to 2,170 m in a tile whose ground is under 150 m). Ireland and Chile: weights
+  moved 0.03–0.06, rings 35 m and 173 m apart, both plausible ground.
+- **The Moon's bands.** North–south with the sun east or west, gone with the sun on the
+  meridian, and present in the raw LOLA samples under plain bilinear shading. They are the
+  altimeter's track pattern in LDEM_64, magnified below 30 km.
+- **Below 474 m on the Moon.** The ground things stand on gets generated relief by the same
+  law as Earth. The picture's window gets none, on any body. The law uses 9.81 m/s² for
+  every body.
+
+**How.** Temporary switches and probes in the working tree, reverted; four runs of
+`the_ground_at_the_declared_scene_sites_written_out`; rig stills at three sun positions;
+a hillshade of the level-0 tiles.
+
 ## 2026-12-23 — the cover made the window late; a material's colour once a row (row 112)
 
 **What.** Along a row of a window each material's colour in season is worked out once and
