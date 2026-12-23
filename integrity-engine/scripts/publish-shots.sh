@@ -26,11 +26,12 @@ cd "$(dirname "$0")/.."
 
 DEST="${DEST:-/var/www/integrity/shots}"
 SOURCES=("${RIGSHOT_DIR:-/tmp/rigshot}" "web/shots")
-# ★ A BOUND, and it is REPORTED rather than silent (AGENTS.md: no silent caps). Rig runs accumulate —
-# 155 MB and 400 PNGs on this box after one session — and a public gallery that ships all of it is
-# slow to load and mostly stale. The bound applies to the GALLERY after the publish (what it had plus
-# what arrived), newest first by mtime, and the run names every shot it dropped.
-KEEP="${SHOTS_KEEP:-160}"
+# ★★ NO BOUND BY DEFAULT: THE GALLERY KEEPS EVERYTHING (Robin, 2026-12-23: *"Keep them all"* and
+# *"we can extend gallery cap"*). The live directory is the only copy of most of what it shows, and a
+# publish used to remove the oldest shots past 160. It removes nothing now. A bound exists only when
+# it is asked for on the command line (`SHOTS_KEEP=N`), and then the run names every shot it dropped
+# (AGENTS.md: no silent caps). Removing evidence is Robin's decision, not a publish's.
+KEEP="${SHOTS_KEEP:-}"
 
 mkdir -p "$DEST"
 
@@ -88,12 +89,14 @@ rm -f "$tmp_list"
 
 # The bound, applied to the whole gallery and said out loud, by name.
 dropped=0
-while IFS=$'\t' read -r _mt f; do
+[ -n "$KEEP" ] && while IFS=$'\t' read -r _mt f; do
   [ -n "$f" ] || continue
   echo "  dropped (older than the $KEEP newest; SHOTS_KEEP=$KEEP): $(basename "$f")"
   rm -f "$f"
   dropped=$((dropped + 1))
 done < <(find "$DEST" -maxdepth 1 \( -name '*.png' -o -name '*.mp4' \) -printf '%T@\t%p\n' | sort -rn | tail -n +"$((KEEP + 1))")
+# (With no bound the loop above does not run, and the `&&` leaves a non-zero status behind.)
+true
 
 # The manifest: name, url, mtime, and a GROUP taken from the filename's stem before the first digit or
 # dash-number, so `flora-3m` / `flora-120m` land together and `season-maine-oct` with its siblings.
