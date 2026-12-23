@@ -508,3 +508,14 @@ The ground mesh is rebuilt for landed tiles when the stream pauses, not for each
 The Moon's vertical bands at 3 km–300 m are not the mesh normals: lit from the window's
 slope alone they are unchanged.
 
+### 8.7 The ground in view first (row 107, 2026-12-23)
+
+The window keeps, block by block, the finest level that is complete, and samples the ground
+in view before the rest. The shader reads that map between blocks, so regions at different
+levels blend. The device is sent a fine level of a block when the block may first be looked
+at there, not the whole window when it opens. None of this names a body: the view is the
+camera's, the blocks are texels of the window, and the Moon and Earth run the same code.
+
+On Earth's descent the level under the eye is 0–1 at every band (it was 2–3 from 30 km to
+1 km), inside 33.3 ms a frame. What remains of "soft in motion" is the time a whole window
+takes, which is what docs/74 (window texels on the GPU) is for.
