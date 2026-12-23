@@ -10832,8 +10832,16 @@ mod app {
             let mut part = id.split('/');
             let kind = part.next().unwrap_or("");
             let rest: Vec<&str> = part.collect();
-            let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
-            match (kind, rest.as_slice(), nums.as_slice()) {
+            // A level's number is signed (a level finer than the body-wide grid is negative);
+            // rows and columns are not.
+            let nums: Vec<i64> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+            let tile = match nums.as_slice() {
+                &[level, row, col] if row >= 0 && col >= 0 => {
+                    Some((level as i32, row as u32, col as u32))
+                }
+                _ => None,
+            };
+            match (kind, rest.as_slice(), tile) {
                 ("height", ["manifest"], _) => {
                     self.heights_manifest_answered = true;
                     if let Ok(json) = std::str::from_utf8(data) {
@@ -10842,7 +10850,7 @@ mod app {
                         }
                     }
                 }
-                ("height", _, &[level, row, col]) => {
+                ("height", _, Some((level, row, col))) => {
                     if data.is_empty() {
                         self.heights_refused.insert(crate::terra::heights::TileKey {
                             level,
@@ -10861,7 +10869,7 @@ mod app {
                         }
                     }
                 }
-                ("cover", _, &[level, row, col]) => {
+                ("cover", _, Some((level, row, col))) => {
                     let key = crate::terra::heights::TileKey { level, row, col };
                     if data.is_empty() || width == 0 {
                         self.cover_refused.insert(key);
@@ -10869,7 +10877,8 @@ mod app {
                         self.add_cover_tile(key, data, width);
                     }
                 }
-                ("ring", _, &[z, x, y]) => {
+                ("ring", _, Some((z, x, y))) if z >= 0 => {
+                    let z = z as u32;
                     if data.is_empty() || width == 0 {
                         // The provider's own encoding of "no measurement" (docs/46 row 98).
                         self.add_tile(z, x, y, &[0, 0, 0], 1);
@@ -10981,7 +10990,7 @@ mod app {
         }
 
         /// Hand back a height tile: the decoded PNG's bytes, three or four to a texel.
-        pub fn add_height_tile(&mut self, level: u32, row: u32, col: u32, data: &[u8]) {
+        pub fn add_height_tile(&mut self, level: i32, row: u32, col: u32, data: &[u8]) {
             let Some(store) = self.heights.as_mut() else {
                 return;
             };
@@ -16720,7 +16729,7 @@ first undrawable member at {:?}",
         // `before` is there, from the tile's bytes.
         let span = crate::terra::heights::TILE_SPAN as usize;
         let tile = crate::terra::heights::TILE as usize;
-        let texel_of = |level: u32, lat: f64, lon: f64| {
+        let texel_of = |level: i32, lat: f64, lon: f64| {
             let g = manifest
                 .levels
                 .iter()
@@ -17104,7 +17113,12 @@ first undrawable member at {:?}",
         let (lat, lon) = site.split_once(',').expect("lat,lon");
         let (lat, lon): (f64, f64) = (lat.parse().expect("lat"), lon.parse().expect("lon"));
         // The sun 60° east of the site: a low morning light across the crater.
-        terra.set_epoch_sun_over_lon(lon + 60.0);
+        // (`MOON_SUN_EAST` moves it: the control that separates unlit slopes from stripes in the data.)
+        let sun_east: f64 = std::env::var("MOON_SUN_EAST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60.0);
+        terra.set_epoch_sun_over_lon(lon + sun_east);
         // The descent rig's pitch. (Exactly straight down is a singular pose near the ground:
         // the view's up is the local vertical there, parallel to the line of sight, and nothing
         // is rasterised. Measured here 2026-12-22 as a black frame below 3.3 km, on any body.)

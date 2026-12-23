@@ -3,6 +3,29 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — a body measured more finely in part: Tycho at 59 m (row 114)
+
+The Moon's bands (row 113) are in the 64 px/deg LOLA grid, and measured data is not to be
+altered in the engine. So the answer is better data where it exists: SLDEM2015 at 512 px/deg,
+one tile, the 10° × 10° about Tycho, as three finer levels of the same pyramid.
+
+- The pyramid's levels are signed now (0 = the body-wide grid, negative = finer) and a level
+  says which tiles it holds. The reader asks only there. No body or place is named.
+- The baker reduces a part of a grid exactly as it would the whole grid there (tested), and
+  merges the new levels into an existing manifest only if datum and encoding agree.
+- The source has lone samples hundreds of metres off every neighbour. One declared repair, in
+  the tool only: a sample steeper than 50° (the top of the friction angles measured for lunar
+  soil, Apollo 16) to all eight neighbours, all one way, becomes their median. 89 samples of
+  26.4 million; every one is listed with its measured value beside the tiles. The north–south
+  stripes are measurement and stay.
+- Looked at: sharper at 30 km, no smear. The black patches below 10 km move with the sun
+  (1.66 % dark sun east, 0 % overhead, 0.16 % west): unlit slopes, not data.
+- Not the integral across the join: SLDEM averaged to 64 px/deg differs from LOLA's grid by
+  20.8 m (standard deviation). Declared.
+
+Lesson: I had the blobs down as "maybe stripes". One switch (the sun's side) settled it in
+two renders; I should have run it before describing them at all.
+
 ## 2026-12-23 — what moved at Sydney, and the Moon's bands (row 113; measurements only)
 
 **What.** Three questions measured; no engine change.

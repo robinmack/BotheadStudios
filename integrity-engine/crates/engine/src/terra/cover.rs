@@ -223,7 +223,8 @@ impl Manifest {
             .ok_or("cover manifest: no `levels`")?
         {
             let info = LevelInfo {
-                level: num(l, "level")? as u32,
+                held: None,
+                level: num(l, "level")? as i32,
                 grid: Grid {
                     w: num(l, "width")? as u32,
                     h: num(l, "height")? as u32,
@@ -393,7 +394,7 @@ impl Store {
         self.tiles.is_empty()
     }
 
-    fn level(&self, level: u32) -> Option<&CoverLevel> {
+    fn level(&self, level: i32) -> Option<&CoverLevel> {
         self.manifest.levels.iter().find(|l| l.info.level == level)
     }
 
@@ -706,11 +707,11 @@ mod tests {
         s
     }
 
-    fn store_of(levels: &[(u32, &Sums)], skip: &[TileKey]) -> Store {
+    fn store_of(levels: &[(i32, &Sums)], skip: &[TileKey]) -> Store {
         store_holding(levels, skip, 0)
     }
 
-    fn store_holding(levels: &[(u32, &Sums)], skip: &[TileKey], whole: usize) -> Store {
+    fn store_holding(levels: &[(i32, &Sums)], skip: &[TileKey], whole: usize) -> Store {
         let manifest = Manifest {
             channels: ["west", "south", "rows"][..levels[0].1.channels]
                 .iter()
@@ -722,6 +723,7 @@ mod tests {
                     let (across, down) = tiles_of(&s.grid);
                     CoverLevel {
                         info: LevelInfo {
+                            held: None,
                             level: *level,
                             grid: s.grid,
                         },
