@@ -114,6 +114,30 @@ fn vs_main(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location
     return o;
 }
 
+// **A plant as an instance of its kind's mesh** (docs/73 step 4): the instance carries the
+// matrix that stands this plant on its ground, about the meadow's anchor; `u.model` then carries
+// the anchor to the eye, as it does for a mesh whose vertices were placed on the CPU. The same
+// two multiplications in the same order, so the picture is the placed mesh's.
+@vertex
+fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location(2) col : vec3<f32>,
+                @location(3) mat : u32, @location(4) rough : f32,
+                @location(5) m0 : vec4<f32>, @location(6) m1 : vec4<f32>,
+                @location(7) m2 : vec4<f32>, @location(8) m3 : vec4<f32>) -> VOut {
+    var o : VOut;
+    let place = mat4x4<f32>(m0, m1, m2, m3);
+    let placed = (place * vec4<f32>(pos, 1.0)).xyz;
+    let n = (place * vec4<f32>(nrm, 0.0)).xyz;
+    let len = length(n);
+    let world = u.model * vec4<f32>(placed, 1.0);
+    o.clip = u.view_proj * world;
+    o.wpos = world.xyz;
+    o.normal = (u.model * vec4<f32>(select(vec3<f32>(0.0), n / len, len > 0.0), 0.0)).xyz;
+    o.col = col;
+    o.mat = mat;
+    o.rough = rough;
+    return o;
+}
+
 // One texture tile per 8 metres, expressed in DISPLAY units (Terra's positions are scaled so the planet
 // radius is 1). Without the conversion the relief would tile once per 8 planet-radii and be invisible.
 const EARTH_RADIUS_M : f32 = 6371000.0;
