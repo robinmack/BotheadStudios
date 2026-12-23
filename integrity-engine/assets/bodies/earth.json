@@ -50,6 +50,23 @@
     ],
     "relief_exaggeration": 1.0,
     "landcover_url": "/bodies/earth/landcover.png",
+    "cover_url": "/bodies/earth/cover",
+    "cover": {
+      "tree_untyped": [["conifer_foliage", 0.5], ["broadleaf_foliage", 0.5]],
+      "tree_evergreen_needleleaf": [["conifer_foliage", 1.0]],
+      "tree_evergreen_broadleaf": [["broadleaf_foliage", 1.0]],
+      "tree_deciduous_needleleaf": [["conifer_foliage", 1.0]],
+      "tree_deciduous_broadleaf": [["broadleaf_foliage", 1.0]],
+      "tree_mixed": [["conifer_foliage", 0.5], ["broadleaf_foliage", 0.5]],
+      "shrub": [["broadleaf_foliage", 1.0]],
+      "grass": [["grass", 1.0]],
+      "crops": [["grass", 0.75], ["dirt", 0.25]],
+      "bare": [["sand", 0.6], ["granite", 0.4]],
+      "built_up": [["concrete", 1.0]],
+      "snow": [["snow", 1.0]],
+      "permanent_water": [["water", 1.0]],
+      "seasonal_water": [["water", 0.5], ["grass", 0.5]]
+    },
     "sea_level_m": 0,
     "biomes": {
       "0": [

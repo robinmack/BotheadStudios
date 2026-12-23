@@ -57,22 +57,37 @@ impl Sums {
     /// **The level above: every texel the sum of its four.** Sums of areas and counts add, so
     /// a level made this way is exactly the integral of the one below it.
     pub fn reduce(&self) -> Option<Sums> {
-        let grid = self.grid.coarser()?;
-        let (w, fw) = (grid.w as usize, self.grid.w as usize);
+        self.reduce_by(2)
+    }
+
+    /// **A level `k` times coarser each way: every texel the sum of its `k × k`.** For a grid
+    /// that no longer halves (one with an odd side) and still divides by `k`.
+    pub fn reduce_by(&self, k: u32) -> Option<Sums> {
+        if k < 2 || self.grid.w % k != 0 || self.grid.h % k != 0 {
+            return None;
+        }
+        let grid = Grid {
+            w: self.grid.w / k,
+            h: self.grid.h / k,
+            ..self.grid
+        };
+        let (w, fw, k) = (grid.w as usize, self.grid.w as usize, k as usize);
         let n = w * grid.h as usize;
-        let four = |plane: &[u32], out: &mut [u32]| {
+        let sum = |plane: &[u32], out: &mut [u32]| {
             for y in 0..grid.h as usize {
-                for x in 0..w {
-                    let i = 2 * y * fw + 2 * x;
-                    out[y * w + x] = plane[i] + plane[i + 1] + plane[i + fw] + plane[i + fw + 1];
+                for dy in 0..k {
+                    let row = &plane[(k * y + dy) * fw..(k * y + dy + 1) * fw];
+                    for x in 0..w {
+                        out[y * w + x] += row[k * x..k * x + k].iter().sum::<u32>();
+                    }
                 }
             }
         };
-        let mut out = Sums::empty(grid, self.channels, self.full * 4, self.unit);
-        four(&self.mapped, &mut out.mapped);
+        let mut out = Sums::empty(grid, self.channels, self.full * (k * k) as u32, self.unit);
+        sum(&self.mapped, &mut out.mapped);
         let fine = self.grid.w as usize * self.grid.h as usize;
         for c in 0..self.channels {
-            four(
+            sum(
                 &self.area[c * fine..(c + 1) * fine],
                 &mut out.area[c * n..(c + 1) * n],
             );
@@ -258,6 +273,56 @@ pub struct Fractions {
     pub n: usize,
 }
 
+impl Fractions {
+    /// **The colour of this cover laid over the colour that was there before it.**
+    ///
+    /// `of_channel` gives a channel's colour, or `None` for a channel the body's definition
+    /// says nothing about. Each channel with a colour takes its share of the footprint; the
+    /// rest of the footprint (unmapped ground, and channels with no colour) keeps `before`;
+    /// and the whole is taken by how much the cover has to say here. The colour of a mixture
+    /// is the area-weighted mean of its parts, so this is the colour of the interpolated
+    /// mixture and no second rule.
+    ///
+    /// A survey's layers are measured one by one and may claim more than the whole of a
+    /// texel between them (4% of wholly mapped Copernicus texels by more than 0.03). Then
+    /// each is taken in proportion: DECLARED (docs/46 row 111), the survey does not say
+    /// which layer over-counts.
+    pub fn over(
+        &self,
+        before: [f32; 3],
+        mut of_channel: impl FnMut(usize) -> Option<[f32; 3]>,
+    ) -> [f32; 3] {
+        if self.say <= 0.0 {
+            return before;
+        }
+        let (mut acc, mut total) = ([0.0f32; 3], 0.0f32);
+        for c in 0..self.n {
+            let a = self.area[c];
+            if a <= 0.0 {
+                continue;
+            }
+            let Some(col) = of_channel(c) else {
+                continue;
+            };
+            total += a;
+            for k in 0..3 {
+                acc[k] += a * col[k];
+            }
+        }
+        if total <= 0.0 {
+            return before;
+        }
+        let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+        let (covered, say) = (total * scale, self.say as f32);
+        let mut out = before;
+        for k in 0..3 {
+            let laid = acc[k] * scale + (1.0 - covered) * before[k];
+            out[k] = before[k] + say * (laid - before[k]);
+        }
+        out
+    }
+}
+
 /// **The cover tiles that have arrived**, and which to ask for next. The host fetches; this
 /// decides.
 pub struct Store {
@@ -265,16 +330,42 @@ pub struct Store {
     infos: Vec<LevelInfo>,
     tiles: std::collections::HashMap<TileKey, Held>,
     generation: u64,
+    /// Whether the coarsest level is asked for whole, from anywhere.
+    hold_whole: bool,
 }
 
 impl Store {
-    pub fn new(manifest: Manifest) -> Store {
+    /// `whole_max_tiles`: the coarsest level is held whole, from anywhere, when it was
+    /// written as no more tiles than this; then there is an answer everywhere it is mapped
+    /// for a footprint as wide as its texel. A pyramid whose coarsest level is larger is
+    /// held near the eye only.
+    pub fn new(manifest: Manifest, whole_max_tiles: usize) -> Store {
+        let hold_whole = manifest
+            .levels
+            .last()
+            .is_some_and(|l| l.present.iter().filter(|p| **p).count() <= whole_max_tiles);
         Store {
             infos: manifest.levels.iter().map(|l| l.info).collect(),
             manifest,
             tiles: Default::default(),
             generation: 0,
+            hold_whole,
         }
+    }
+
+    /// Whether the coarsest level is held whole: every tile of it that was written.
+    pub fn covers_the_body(&self) -> bool {
+        let Some(l) = self.manifest.levels.last().filter(|_| self.hold_whole) else {
+            return false;
+        };
+        let (across, _) = tiles_of(&l.info.grid);
+        l.present.iter().enumerate().all(|(i, p)| {
+            !p || self.tiles.contains_key(&TileKey {
+                level: l.info.level,
+                row: i as u32 / across,
+                col: i as u32 % across,
+            })
+        })
     }
 
     /// Counts every change to what is held.
@@ -357,9 +448,28 @@ impl Store {
 
     /// **Which tiles to hold for this eye** ([`tiles_needed`]), of those that were written.
     pub fn needed(&self, lat: f64, lon: f64, altitude_m: f64, pixel_rad: f64) -> Vec<TileKey> {
-        let mut out = tiles_needed(&self.infos, false, lat, lon, altitude_m, pixel_rad);
+        let mut out = tiles_needed(
+            &self.infos,
+            self.hold_whole,
+            lat,
+            lon,
+            altitude_m,
+            pixel_rad,
+        );
         out.retain(|k| self.present(*k));
         out
+    }
+
+    /// The ground a tile's texels speak for, `(south, north, west, east)` degrees, one texel
+    /// wider each way (a reader's interpolation reaches that far).
+    pub fn bounds_deg(&self, key: TileKey) -> Option<(f64, f64, f64, f64)> {
+        let g = &self.level(key.level)?.info.grid;
+        let (dlat, dlon) = (180.0 / g.h as f64, 360.0 / g.w as f64);
+        let north = 90.0 - (key.row * TILE) as f64 * dlat + dlat;
+        let south = 90.0 - ((key.row + 1) * TILE) as f64 * dlat - dlat;
+        let west = g.west_deg + (key.col * TILE) as f64 * dlon - dlon;
+        let east = g.west_deg + ((key.col + 1) * TILE) as f64 * dlon + dlon;
+        Some((south.max(-90.0), north.min(90.0), west, east))
     }
 
     /// The tiles of `needed` not yet held, in its order.
@@ -537,8 +647,15 @@ mod tests {
     }
 
     fn store_of(levels: &[(u32, &Sums)], skip: &[TileKey]) -> Store {
+        store_holding(levels, skip, 0)
+    }
+
+    fn store_holding(levels: &[(u32, &Sums)], skip: &[TileKey], whole: usize) -> Store {
         let manifest = Manifest {
-            channels: vec!["west".into(), "south".into(), "rows".into()],
+            channels: ["west", "south", "rows"][..levels[0].1.channels]
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
             levels: levels
                 .iter()
                 .map(|(level, s)| {
@@ -557,7 +674,7 @@ mod tests {
                 .collect(),
         };
         let manifest = Manifest::parse(&manifest.to_json().to_string()).expect("its own manifest");
-        let mut store = Store::new(manifest);
+        let mut store = Store::new(manifest, whole);
         for (level, s) in levels {
             let (across, down) = tiles_of(&s.grid);
             for ty in 0..down {
@@ -708,6 +825,92 @@ mod tests {
         assert_eq!(at(4.0), 0.0);
     }
 
+    /// ★ **A level three times coarser is still the integral, and the coarsest level is held
+    /// whole when it is small enough.** 2048 × 1024 does not divide by three, so the grid
+    /// here is 1536 × 768 summed to 512 × 256: two tiles by one. Held whole it is asked for
+    /// from any height, it answers a footprint of its own texel everywhere, and the store
+    /// says it covers the body once both tiles are in.
+    #[test]
+    fn a_level_three_times_coarser_is_the_integral_and_is_held_whole() {
+        let g = grid(1536, 768);
+        let mut a = Sums::empty(g, 1, 1, 100);
+        for y in 0..g.h {
+            for x in 0..g.w {
+                let i = (y * g.w + x) as usize;
+                a.mapped[i] = 1;
+                a.area[i] = (x % 3) * 50;
+            }
+        }
+        assert!(a.reduce_by(5).is_none(), "1536 is not five of anything");
+        let b = a.reduce_by(3).expect("a level a third the size");
+        assert_eq!((b.grid.w, b.grid.h, b.full), (512, 256, 9));
+        assert_eq!(
+            a.area.iter().map(|v| u64::from(*v)).sum::<u64>(),
+            b.area.iter().map(|v| u64::from(*v)).sum::<u64>()
+        );
+        assert!(b.mapped.iter().all(|m| *m == 9));
+        assert!(b.area.iter().all(|v| *v == 3 * 150));
+        let manifest = store_holding(&[(7, &b)], &[], 2).manifest;
+        let mut store = Store::new(manifest.clone(), 2);
+        let from_far = store.needed(10.0, 20.0, 5.0e8, 1.0e-3);
+        assert_eq!(from_far.len(), 2, "both tiles, from any height");
+        assert!(!store.covers_the_body());
+        for k in &from_far {
+            assert!(store.insert(*k, &b.tile_planes(k.col, k.row), 1));
+        }
+        assert!(store.covers_the_body());
+        let texel = b.grid.texel_m(b.grid.h / 2)[1];
+        let f = store.fractions_at(-33.0, 151.0, Some(texel));
+        assert_eq!(f.say, 1.0);
+        assert!((f.area[0] - 0.5).abs() < 1.0 / 255.0);
+        // Too large to hold whole: asked for near the eye only, and never "the body".
+        let near_only = Store::new(manifest, 1);
+        assert!(near_only.needed(10.0, 20.0, 5.0e8, 1.0e-3).is_empty());
+        assert!(!near_only.covers_the_body());
+    }
+
+    /// ★ **Cover is laid over what was there by its share and its say.** Whole cover of one
+    /// channel is that channel's colour; half mapped is half the colour before; a channel
+    /// the definition does not colour leaves its share as it was; no say changes nothing;
+    /// and layers that claim more than the whole are taken in proportion.
+    #[test]
+    fn cover_is_laid_over_what_was_there_by_share_and_say() {
+        let before = [0.2, 0.4, 0.6];
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let of = |c: usize| [Some(red), Some(blue), None][c];
+        let f = |say: f64, mapped: f64, a: [f32; 3]| {
+            let mut area = [0.0; MAX_CHANNELS];
+            area[..3].copy_from_slice(&a);
+            Fractions {
+                say,
+                mapped,
+                area,
+                n: 3,
+            }
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-6);
+        assert!(near(f(1.0, 1.0, [1.0, 0.0, 0.0]).over(before, of), red));
+        assert!(near(
+            f(1.0, 0.5, [0.5, 0.0, 0.0]).over(before, of),
+            [0.6, 0.2, 0.3]
+        ));
+        assert!(near(f(1.0, 1.0, [0.0, 0.0, 1.0]).over(before, of), before));
+        assert!(near(
+            f(1.0, 1.0, [0.25, 0.25, 0.5]).over(before, of),
+            [0.35, 0.2, 0.55]
+        ));
+        assert!(near(f(0.0, 1.0, [1.0, 0.0, 0.0]).over(before, of), before));
+        assert!(near(
+            f(0.5, 1.0, [1.0, 0.0, 0.0]).over(before, of),
+            [0.6, 0.2, 0.3]
+        ));
+        // Two layers each claiming the whole texel: half each, nothing left of before.
+        assert!(near(
+            f(1.0, 1.0, [1.0, 1.0, 0.0]).over(before, of),
+            [0.5, 0.0, 0.5]
+        ));
+    }
+
     /// ★ **Only what was written is asked for, and nothing is asked for from far away.** A
     /// level is needed out to where its texel is a pixel; from high enough none is.
     #[test]
@@ -715,7 +918,7 @@ mod tests {
         let a = fine();
         let b = a.reduce().expect("a level above");
         let manifest = store_of(&[(0, &a), (1, &b)], &[]).manifest;
-        let store = Store::new(manifest);
+        let store = Store::new(manifest, 0);
         let pixel_rad = 1.0e-3;
         let texel0 = a.grid.texel_m(a.grid.h / 2)[1];
         // From where even the finer texel is under a pixel: nothing.

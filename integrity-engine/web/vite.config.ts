@@ -129,9 +129,10 @@ const BUILD_REL = (() => {
   }
 })();
 
-// **A body's height pyramid is served by the site, not built into it** (docs/73 §8.3): on the server
-// it sits at `bodies/<body>/height/`, outside the bundle. For the dev and preview servers, name the
-// folder that holds `<body>/height/` in BODY_HEIGHTS_ROOT and this serves it at the same URL; left
+// **A body's height and cover pyramids are served by the site, not built into it** (docs/73 §8.3,
+// §8.8): on the server they sit at `bodies/<body>/height/` and `bodies/<body>/cover/`, outside the
+// bundle. For the dev and preview servers, name the folder that holds `<body>/height/` (and
+// `<body>/cover/`) in BODY_HEIGHTS_ROOT and this serves both at the same URLs; left
 // unset, the requests fall through (a 404) and a scene runs on what it had before.
 function bodyHeights(): Plugin {
   const held = process.env.BODY_HEIGHTS_ROOT;
@@ -140,9 +141,9 @@ function bodyHeights(): Plugin {
     res: { statusCode: number; setHeader(k: string, v: string): void; end(b?: Buffer): void },
     next: () => void,
   ) => {
-    const m = /^\/bodies\/([a-z0-9-]+)\/height\/((?:\d+\/\d+\/\d+\.png)|manifest\.json)(?:\?.*)?$/.exec(req.url ?? "");
+    const m = /^\/bodies\/([a-z0-9-]+)\/(height|cover)\/((?:\d+\/\d+\/\d+\.png)|manifest\.json)(?:\?.*)?$/.exec(req.url ?? "");
     if (!held || !m) return next();
-    const file = resolve(held, m[1], "height", m[2]);
+    const file = resolve(held, m[1], m[2], m[3]);
     if (!existsSync(file)) return next();
     res.statusCode = 200;
     res.setHeader("content-type", file.endsWith(".png") ? "image/png" : "application/json");

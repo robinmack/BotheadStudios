@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Earth's land is coloured from measured cover fractions** (`docs/46` row 111): the
+  Copernicus 100 m survey, at 21 km a texel from orbit down to 1.8 km near the ground, in
+  place of one class per 19.5 km. Still inside 33.3 ms a frame on the descent. Plant
+  placement is unchanged.
 - **A body's surface cover can be supplied as a pyramid of measured fractions** (`docs/46`
   row 110, `docs/73` §8.8): `terra::cover` reads it and `tools/body-cover` bakes it (Earth:
   Copernicus 100 m cover fractions, 2019, CC BY 4.0). Not yet used by any frame.

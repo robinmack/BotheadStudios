@@ -513,6 +513,15 @@ pub struct Surface {
     /// mixture over a footprint — with nothing to average.
     #[serde(default)]
     pub biomes: HashMap<String, Vec<(String, f32)>>,
+    /// Where the body's measured surface cover is served from (docs/73 §8.8): the folder
+    /// holding `manifest.json` and the levels' tiles, as `tools/body-cover` writes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    /// What each channel of that cover IS: channel name → mixture of catalogued materials.
+    /// The engine knows no channel; a channel not named here colours nothing, and the ground
+    /// it covers keeps what the surface said without it.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub cover: HashMap<String, Vec<(String, f32)>>,
 }
 
 impl Surface {
@@ -533,6 +542,23 @@ impl Surface {
     /// The index is dense from 0 to the highest class the raster can hold, because a land-cover raster
     /// stores a class number and the lookup is by that number. A class nobody mapped falls back to
     /// `granite` — bare rock, the honest "I do not know what grows here", never a plausible guess.
+    /// The cover channels' mixtures, by channel name, as material indices.
+    pub fn cover_mixtures(
+        &self,
+        mats: &[crate::materials::Material],
+    ) -> HashMap<String, Vec<(usize, f32)>> {
+        self.cover
+            .iter()
+            .map(|(name, mix)| {
+                let mix = mix
+                    .iter()
+                    .map(|(id, f)| (crate::materials::index_of(mats, id), *f))
+                    .collect();
+                (name.clone(), mix)
+            })
+            .collect()
+    }
+
     pub fn biome_mixtures(&self, mats: &[crate::materials::Material]) -> Vec<Vec<(usize, f32)>> {
         let max_idx = self
             .biomes

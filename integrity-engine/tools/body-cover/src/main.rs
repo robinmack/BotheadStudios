@@ -13,7 +13,9 @@
 //! ```
 //!
 //! then `--levels A..B` (level 0 is the source grid, each level half the one before; A is the
-//! level the source is first summed to, and no finer level is kept in memory), `--out DIR`,
+//! level the source is first summed to, and no finer level is kept in memory), optionally
+//! `--then-by K` (one more level, numbered B+1, K times coarser each way than level B: the
+//! small level a reader holds whole, for a grid that no longer halves), `--out DIR`,
 //! `--radius-m`, `--body`, `--source`, `--attribution`, `--licence`. Output:
 //! `OUT/<level>/<row>/<col>.png` for every tile with anything mapped, `OUT/manifest.json`
 //! and `OUT/README.md`.
@@ -39,6 +41,7 @@ fn main() {
 struct Args {
     cgls: Option<PathBuf>,
     levels: (u32, u32),
+    then_by: Option<u32>,
     out: PathBuf,
     radius_m: f64,
     body: String,
@@ -62,6 +65,7 @@ fn parse() -> Result<Args, String> {
                     hi.parse().map_err(|_| "--levels A..B")?,
                 );
             }
+            "--then-by" => a.then_by = Some(v()?.parse().map_err(|_| "--then-by: a number")?),
             "--out" => a.out = v()?.into(),
             "--radius-m" => a.radius_m = v()?.parse().map_err(|_| "--radius-m: a number")?,
             "--body" => a.body = v()?,
@@ -396,8 +400,17 @@ fn run() -> Result<(), String> {
     let channels: Vec<String> = CGLS_CHANNELS.iter().map(|c| c.to_string()).collect();
     let mut levels = Vec::new();
     let mut sizes = Vec::new();
-    for l in a.levels.0..=a.levels.1 {
-        if l > a.levels.0 {
+    let last = a.levels.1 + u32::from(a.then_by.is_some());
+    for l in a.levels.0..=last {
+        if l > a.levels.1 {
+            let k = a.then_by.expect("one more level only when asked");
+            level = level.reduce_by(k).ok_or(format!(
+                "level {} ({} x {}) does not divide by {k}",
+                l - 1,
+                level.grid.w,
+                level.grid.h
+            ))?;
+        } else if l > a.levels.0 {
             level = level.reduce().ok_or(format!(
                 "level {} ({} x {}) cannot be halved",
                 l - 1,

@@ -7423,6 +7423,8 @@ mod app {
         /// (land, with relief wanted); a caller that wants the slopes too reads them from here
         /// instead of asking again (the mesh did, per vertex: docs/46 row 99).
         pub slopes: Option<(f64, f64, f64)>,
+        /// The footprint this answer was asked over, if one was (`surface_over`).
+        pub footprint_m: Option<f64>,
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -7735,6 +7737,23 @@ mod app {
         /// tiles the server did not have, which are not asked for again.
         heights_manifest_answered: bool,
         heights_refused: std::collections::HashSet<crate::terra::heights::TileKey>,
+        /// **The body's measured surface cover** (docs/73 §8.8), as the heights are held: where
+        /// it is served, whether its manifest was answered, the store once it was read, the
+        /// tiles the server did not have, and each channel's mixture: by name as the
+        /// definition states them, and by the manifest's channel order once that is known.
+        cover_url: Option<String>,
+        cover_manifest_answered: bool,
+        cover: Option<crate::terra::cover::Store>,
+        cover_refused: std::collections::HashSet<crate::terra::heights::TileKey>,
+        cover_mix: std::collections::HashMap<String, Vec<(usize, f32)>>,
+        cover_kinds: Vec<Vec<(usize, f32)>>,
+        /// The ground cover tiles have landed over and the picture has not caught up with,
+        /// and the frames since the last landed and since the first.
+        cover_landed: Vec<(f64, f64, f64, f64)>,
+        cover_quiet_frames: u32,
+        cover_waiting_frames: u32,
+        /// Whether the far field was built with the cover's whole level in hand.
+        cover_in_far_field: bool,
         /// Where the eye was last frame, for [`heights_wanted`](Self::heights_wanted):
         /// latitude, longitude, altitude (m) and the angle one pixel subtends.
         heights_eye: (f64, f64, f64, f64),
@@ -8555,6 +8574,16 @@ mod app {
                 has_liquid: true,
                 heights_manifest_answered: false,
                 heights_refused: Default::default(),
+                cover_url: None,
+                cover_manifest_answered: false,
+                cover: None,
+                cover_refused: Default::default(),
+                cover_mix: Default::default(),
+                cover_kinds: Vec::new(),
+                cover_landed: Vec::new(),
+                cover_quiet_frames: 0,
+                cover_waiting_frames: 0,
+                cover_in_far_field: false,
                 heights_quiet_frames: 0,
                 heights_waiting_frames: 0,
                 heights_in_far_field: false,
@@ -8706,6 +8735,16 @@ mod app {
             self.heights = None;
             self.heights_manifest_answered = false;
             self.heights_refused.clear();
+            self.cover_url = body_surface.as_ref().and_then(|s| s.cover_url.clone());
+            self.cover_mix = body_surface
+                .as_ref()
+                .map(|s| s.cover_mixtures(&self.mats))
+                .unwrap_or_default();
+            self.cover = None;
+            self.cover_kinds.clear();
+            self.cover_manifest_answered = false;
+            self.cover_refused.clear();
+            self.cover_landed.clear();
             // The kinds of ground this world's pyramids integrate over: its classes' mixtures, then
             // open water. A new world is a new appearance, so both pyramids are built afresh.
             self.kinds =
@@ -9133,7 +9172,12 @@ mod app {
             let water_idx = materials::index_of(&self.mats, "water");
             let water_albedo = self.mats[water_idx].albedo;
             let n_kinds = self.kinds.len();
-            let row = std::cell::RefCell::new((f64::NAN, 0.0f64, vec![None::<[f32; 3]>; n_kinds]));
+            let row = std::cell::RefCell::new((
+                f64::NAN,
+                0.0f64,
+                vec![None::<[f32; 3]>; n_kinds],
+                vec![None::<[f32; 3]>; self.cover_kinds.len()],
+            ));
             move |s, la, lo| {
                 if s.is_water || n_kinds == 0 {
                     return (water_albedo, water_idx as u16);
@@ -9143,9 +9187,10 @@ mod app {
                     r.0 = la;
                     r.1 = crate::solar::senescence_fraction(la, epoch_s);
                     r.2.iter_mut().for_each(|e| *e = None);
+                    r.3.iter_mut().for_each(|e| *e = None);
                 }
                 let turned = r.1;
-                let memo = &mut r.2;
+                let (_, _, memo, cover_memo) = &mut *r;
                 let albedo = self.land_albedo(la, lo, s.class, |k| match memo[k] {
                     Some(a) => a,
                     None => {
@@ -9155,6 +9200,19 @@ mod app {
                         a
                     }
                 });
+                let albedo =
+                    self.cover_over(la, lo, s.footprint_m, albedo, |c| match cover_memo[c] {
+                        Some(a) => a,
+                        None => {
+                            let a = materials::aggregate_albedo_turned(
+                                &self.cover_kinds[c],
+                                &self.mats,
+                                turned,
+                            );
+                            cover_memo[c] = Some(a);
+                            a
+                        }
+                    });
                 (albedo, s.material as u16)
             }
         }
@@ -9185,7 +9243,39 @@ mod app {
             let albedo = self.land_albedo(lat, lon, s.class, |k| {
                 materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned)
             });
+            let albedo = self.cover_over(lat, lon, s.footprint_m, albedo, |c| {
+                materials::aggregate_albedo_turned(&self.cover_kinds[c], &self.mats, turned)
+            });
             (albedo, s.material as u16)
+        }
+
+        /// ★ **THE LAND'S COLOUR WHERE ITS COVER HAS BEEN MEASURED** (docs/46 row 111, docs/73
+        /// §8.8): the measured fractions over the footprint the surface was asked over
+        /// ([`cover::Store::fractions_at`](crate::terra::cover::Store::fractions_at)), each
+        /// channel coloured as the mixture the body's definition says it is, laid over
+        /// `before` (the colour by the coarser class map) by their share and by how much the
+        /// cover has to say here ([`Fractions::over`](crate::terra::cover::Fractions::over)).
+        /// Where no cover is held, or the body has none, `before` stands.
+        ///
+        /// `of_channel` yields a channel's colour in this latitude's season; it is asked only
+        /// for channels with a mixture.
+        ///
+        /// ★ OPEN, same row: the MATERIAL index and the mixture the plants are scattered from
+        /// are still the class map's.
+        fn cover_over(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: Option<f64>,
+            before: [f32; 3],
+            mut of_channel: impl FnMut(usize) -> [f32; 3],
+        ) -> [f32; 3] {
+            let Some(cover) = self.cover.as_ref().filter(|c| !c.is_empty()) else {
+                return before;
+            };
+            cover.fractions_at(lat, lon, footprint_m).over(before, |c| {
+                (!self.cover_kinds[c].is_empty()).then(|| of_channel(c))
+            })
         }
 
         /// ★★ **THE COLOUR OF THE LAND AT A POINT — LAND COVER READ AS SAMPLES** (docs/46 row 100).
@@ -10021,6 +10111,7 @@ mod app {
                 )
             };
             self.heights_in_far_field = self.heights.as_ref().is_some_and(|h| h.covers_the_body());
+            self.cover_in_far_field = self.cover.as_ref().is_some_and(|c| c.covers_the_body());
             let ms = (crate::clock::now_seconds() - t0) * 1000.0;
             self.appearance_globe_look = Some(GlobeLook {
                 w: p.levels[0].w as usize,
@@ -10147,6 +10238,17 @@ mod app {
             });
             v.push(self.flora_stage_code);
             v
+        }
+
+        /// **The colour of the ground at a place, asked over a footprint** (`None`: as finely
+        /// as it is known), by the one appearance rule: red, green, blue, then 1 under a liquid.
+        /// Native diagnostics.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn ground_colour_at(&self, lat: f64, lon: f64, footprint_m: Option<f64>) -> Vec<f32> {
+            let s = self.surface_over(lat, lon, None, footprint_m);
+            let water_idx = materials::index_of(&self.mats, "water");
+            let (a, _) = self.appearance_of(&s, lat, lon, self.celestial_epoch_s(), water_idx);
+            vec![a[0], a[1], a[2], f32::from(u8::from(s.is_water))]
         }
 
         /// **The ground's height on a grid about a place**, metres above the datum, row-major
@@ -10630,6 +10732,31 @@ mod app {
                     }
                 }
             }
+            let mut cover: Vec<String> = Vec::new();
+            if let Some(root) = self.cover_url.clone() {
+                if !self.cover_manifest_answered {
+                    cover.push(format!(
+                        r#"{{"id":"cover/manifest","url":"{root}/manifest.json","as":"bytes"}}"#
+                    ));
+                } else if let Some(store) = self.cover.as_mut() {
+                    // Asked for and let go by the heights' rule, from the same eye.
+                    let (lat, lon, alt_m, pixel_rad) = self.heights_eye;
+                    let needed = store.needed(lat, lon, alt_m, pixel_rad);
+                    let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
+                    store.keep_only(&keep);
+                    for k in store
+                        .missing(&needed)
+                        .iter()
+                        .filter(|k| !self.cover_refused.contains(k))
+                        .take(8)
+                    {
+                        cover.push(format!(
+                            r#"{{"id":"cover/{0}/{1}/{2}","url":"{root}/{0}/{1}/{2}.png","as":"pixels"}}"#,
+                            k.level, k.row, k.col
+                        ));
+                    }
+                }
+            }
             let mut rings: Vec<String> = Vec::new();
             let missing = self.tiles.missing();
             match self.tiles_url.clone() {
@@ -10650,14 +10777,14 @@ mod app {
                 }
             }
             let mut out = String::from("[");
-            let (mut a, mut b) = (rings.into_iter(), heights.into_iter());
+            let (mut a, mut b, mut c) = (rings.into_iter(), heights.into_iter(), cover.into_iter());
             let mut first = true;
             loop {
-                let (x, y) = (a.next(), b.next());
-                if x.is_none() && y.is_none() {
+                let (x, y, z) = (a.next(), b.next(), c.next());
+                if x.is_none() && y.is_none() && z.is_none() {
                     break;
                 }
-                for item in [x, y].into_iter().flatten() {
+                for item in [x, y, z].into_iter().flatten() {
                     if !first {
                         out.push(',');
                     }
@@ -10698,6 +10825,22 @@ mod app {
                         self.add_height_tile(level, row, col, data);
                     }
                 }
+                ("cover", ["manifest"], _) => {
+                    self.cover_manifest_answered = true;
+                    if let Ok(json) = std::str::from_utf8(data) {
+                        if !data.is_empty() {
+                            self.set_cover_manifest(json);
+                        }
+                    }
+                }
+                ("cover", _, &[level, row, col]) => {
+                    let key = crate::terra::heights::TileKey { level, row, col };
+                    if data.is_empty() || width == 0 {
+                        self.cover_refused.insert(key);
+                    } else {
+                        self.add_cover_tile(key, data, width);
+                    }
+                }
                 ("ring", _, &[z, x, y]) => {
                     if data.is_empty() || width == 0 {
                         // The provider's own encoding of "no measurement" (docs/46 row 98).
@@ -10707,6 +10850,105 @@ mod app {
                     }
                 }
                 _ => log::warn!("add_data: nothing asked for `{id}`"),
+            }
+        }
+
+        /// **The body's cover says what it holds** (`manifest.json` of the cover pyramid). Each
+        /// channel it names takes the mixture the body's definition gives that name; a channel
+        /// the definition does not name has none and colours nothing.
+        fn set_cover_manifest(&mut self, json: &str) -> bool {
+            match crate::terra::cover::Manifest::parse(json) {
+                Ok(m) => {
+                    self.cover_kinds = m
+                        .channels
+                        .iter()
+                        .map(|name| self.cover_mix.get(name).cloned().unwrap_or_default())
+                        .collect();
+                    self.cover = Some(crate::terra::cover::Store::new(
+                        m,
+                        HEIGHTS_WHOLE_TILES as usize,
+                    ));
+                    self.cover_in_far_field = false;
+                    true
+                }
+                Err(e) => {
+                    log::warn!("{e}");
+                    false
+                }
+            }
+        }
+
+        /// Hand back a cover tile: the decoded picture, `width` across, one to four bytes a
+        /// pixel.
+        fn add_cover_tile(&mut self, key: crate::terra::heights::TileKey, data: &[u8], width: u32) {
+            let Some(store) = self.cover.as_mut() else {
+                return;
+            };
+            let planes = store.manifest.channels.len() + 1;
+            let pixels = width as usize * width as usize * planes;
+            if pixels == 0 || !store.insert(key, data, data.len() / pixels) {
+                return;
+            }
+            if let Some(bounds) = store.bounds_deg(key) {
+                // The picture follows once the stream pauses (`advance_cover`).
+                self.cover_landed.push(bounds);
+                self.cover_quiet_frames = 0;
+            }
+        }
+
+        /// How many cover tiles are held.
+        pub fn cover_tile_count(&self) -> usize {
+            self.cover.as_ref().map_or(0, |c| c.len())
+        }
+
+        /// **The picture catches up with the cover**, as it does with the heights
+        /// ([`advance_heights`](Self::advance_heights)) and on the same counts: once no tile
+        /// has landed for a while, the far field is built again the first time the cover's
+        /// whole level is in, and the window's texels under the landed tiles are built again.
+        /// Colour alone: the mesh is not touched.
+        fn advance_cover(&mut self) {
+            if self.cover_landed.is_empty() {
+                return;
+            }
+            self.cover_quiet_frames += 1;
+            self.cover_waiting_frames += 1;
+            if self.cover_quiet_frames < HEIGHTS_SETTLE_FRAMES
+                && self.cover_waiting_frames < HEIGHTS_WAIT_FRAMES
+            {
+                return;
+            }
+            let landed = std::mem::take(&mut self.cover_landed);
+            self.cover_waiting_frames = 0;
+            // The far field, the first time the cover's whole level is in.
+            if !self.cover_in_far_field && self.cover.as_ref().is_some_and(|c| c.covers_the_body())
+            {
+                self.appearance_globe_key = None;
+            }
+            self.rebuild_window_under(landed);
+        }
+
+        /// Build again the texels of the window in hand that lie under each of these boxes
+        /// `(south, north, west, east)`, degrees.
+        fn rebuild_window_under(&mut self, boxes: Vec<(f64, f64, f64, f64)>) {
+            let Some(build) = self.appearance_build.as_mut() else {
+                return;
+            };
+            let lon = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
+            for (s, n, w, e) in boxes {
+                let (w, e) = if e - w >= 360.0 {
+                    (-180.0, 180.0)
+                } else {
+                    (lon(w), lon(e))
+                };
+                if let Some(r) = build.pyramid.window.rect_covering_deg(s, n, w, e) {
+                    let x0 = r.x.saturating_sub(1);
+                    build.enqueue(crate::terra::pyramid::Rect {
+                        x: x0,
+                        y: r.y,
+                        w: r.w + (r.x - x0),
+                        h: r.h + 1,
+                    });
+                }
             }
         }
 
@@ -10762,28 +11004,14 @@ mod app {
             {
                 self.appearance_globe_key = None;
             }
-            if let Some(build) = self.appearance_build.as_mut() {
+            if let Some(build) = self.appearance_build.as_ref() {
                 let footprint = build.pyramid.window.texel_m(self.planet_radius, 0)[1];
-                let lon = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
-                for (texel, (s, n, w, e)) in landed {
-                    if texel < footprint {
-                        continue;
-                    }
-                    let (w, e) = if e - w >= 360.0 {
-                        (-180.0, 180.0)
-                    } else {
-                        (lon(w), lon(e))
-                    };
-                    if let Some(r) = build.pyramid.window.rect_covering_deg(s, n, w, e) {
-                        let x0 = r.x.saturating_sub(1);
-                        build.enqueue(crate::terra::pyramid::Rect {
-                            x: x0,
-                            y: r.y,
-                            w: r.w + (r.x - x0),
-                            h: r.h + 1,
-                        });
-                    }
-                }
+                let under = landed
+                    .into_iter()
+                    .filter(|(texel, _)| *texel >= footprint)
+                    .map(|(_, b)| b)
+                    .collect();
+                self.rebuild_window_under(under);
             }
         }
 
@@ -11394,6 +11622,7 @@ mod app {
                     self.invalidate_segment();
                 }
                 self.advance_heights();
+                self.advance_cover();
                 let t1 = crate::clock::now_seconds();
                 // The mesh: shape alone.
                 self.build_segment(&view, sun_light, anchor);
@@ -12243,6 +12472,7 @@ mod app {
                 relief_m
             });
             SurfaceHere {
+                footprint_m,
                 elev_m,
                 base_feature_m,
                 relief_m: if is_water { 0.0 } else { relief_m },
@@ -16337,6 +16567,243 @@ first undrawable member at {:?}",
             fed += 1;
         }
         (fed, heights)
+    }
+
+    /// As [`feed_body_heights`], and the body's cover from a folder written by
+    /// `tools/body-cover` too, until the scene asks for no more of either. Returns how many
+    /// cover tiles it took.
+    fn feed_body_data(terra: &mut app::Terra, heights_dir: &str, cover_dir: &str) -> usize {
+        let mut fed = 0;
+        loop {
+            terra.render().expect("a frame");
+            let wanted: Vec<serde_json::Value> =
+                serde_json::from_str(&terra.data_wanted()).expect("a list of items");
+            let mut asked = 0;
+            for item in wanted {
+                let (id, url, kind) = (
+                    item["id"].as_str().expect("an id"),
+                    item["url"].as_str().expect("a url"),
+                    item["as"].as_str().expect("a decoding"),
+                );
+                let path = match (
+                    id.split('/').next(),
+                    url.find("/height/"),
+                    url.find("/cover/"),
+                ) {
+                    (Some("height"), Some(at), _) => {
+                        format!("{heights_dir}{}", &url[at + "/height".len()..])
+                    }
+                    (Some("cover"), _, Some(at)) => {
+                        format!("{cover_dir}{}", &url[at + "/cover".len()..])
+                    }
+                    _ => {
+                        terra.add_data(id, &[], 0);
+                        continue;
+                    }
+                };
+                asked += 1;
+                if kind == "bytes" {
+                    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                    terra.add_data(id, &bytes, 0);
+                    continue;
+                }
+                let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                    .read_info()
+                    .expect("a PNG");
+                let mut buf = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut buf).expect("a decoded tile");
+                buf.truncate(info.buffer_size());
+                terra.add_data(id, &buf, info.width);
+                fed += usize::from(id.starts_with("cover/"));
+            }
+            if asked == 0 {
+                break;
+            }
+        }
+        for _ in 0..40 {
+            terra.render().expect("a frame");
+        }
+        fed
+    }
+
+    /// ★★ **THE GROUND TAKES ITS COLOUR FROM ITS MEASURED COVER, AT EVERY DISTANCE** (docs/46
+    /// row 111, docs/73 §8.8). Earth's cover pyramid as `tools/body-cover` wrote it, fed the
+    /// way the host feeds it, beside a second scene fed the heights alone. What is expected
+    /// is worked out here from a tile's own bytes: at a texel's centre the cover is that
+    /// texel's, so the colour is each channel's share of the texel times the colour of the
+    /// mixture the body says the channel is, and the rest of the texel as the scene without
+    /// cover colours it. What must hold:
+    ///
+    /// - from 20,000 km the view asks for the whole level and nothing finer, and the ground
+    ///   over the far field's own footprint is that colour at a texel of the whole level on
+    ///   the Tibetan plateau, and it is not the class map's colour there (by 0.02, five
+    ///   codes of an eight-bit colour, or the test shows nothing);
+    /// - where the survey maps nothing (80 S) the colour is the other scene's;
+    /// - from 100 km over the same place finer levels are asked for, and the ground as finely
+    ///   as it is known is that colour by the finest level's texel, while over the far field's
+    ///   footprint it is still the whole level's texel.
+    ///
+    /// The bound is f32 rounding over the sum: 64 ulps of 1.
+    ///
+    /// Needs a GPU and the tiles: `BODY_HEIGHTS_DIR`, `BODY_COVER_DIR` (default the server's
+    /// folders). `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_ground_takes_its_colour_from_its_measured_cover() {
+        let heights = std::env::var("BODY_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/height".into());
+        let cover = std::env::var("BODY_COVER_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/cover".into());
+        let (json, lm, ev, lc) = shipped_earth();
+        const EPOCH: f64 = 1_750_000_000.0;
+        let scene = || {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(1024, 768)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_draw_flora(false);
+            terra.set_epoch(EPOCH);
+            terra
+        };
+        let (mut terra, mut plain) = (scene(), scene());
+        let mats = materials::load();
+        let surface = crate::planet::body("earth")
+            .surface
+            .expect("Earth's surface");
+        let manifest = crate::terra::cover::Manifest::parse(
+            &std::fs::read_to_string(format!("{cover}/manifest.json")).expect("the manifest"),
+        )
+        .expect("a cover manifest");
+        // The texel of a level that holds a place: its centre, and what the cover laid over
+        // `before` is there, from the tile's bytes.
+        let span = crate::terra::heights::TILE_SPAN as usize;
+        let tile = crate::terra::heights::TILE as usize;
+        let texel_of = |level: u32, lat: f64, lon: f64| {
+            let g = manifest
+                .levels
+                .iter()
+                .find(|l| l.info.level == level)
+                .expect("the level")
+                .info
+                .grid;
+            let x = ((lon - g.west_deg) / 360.0 * g.w as f64).floor() as usize;
+            let y = ((90.0 - lat) / 180.0 * g.h as f64).floor() as usize;
+            let centre = (
+                90.0 - (y as f64 + 0.5) * 180.0 / g.h as f64,
+                g.west_deg + (x as f64 + 0.5) * 360.0 / g.w as f64,
+            );
+            let path = format!("{cover}/{level}/{}/{}.png", y / tile, x / tile);
+            let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                .read_info()
+                .expect("a PNG");
+            let mut buf = vec![0; reader.output_buffer_size()];
+            reader.next_frame(&mut buf).expect("a decoded tile");
+            let at = (y % tile + 1) * span + x % tile;
+            let codes: Vec<f32> = (0..=manifest.channels.len())
+                .map(|p| f32::from(buf[p * span * span + at]) / 255.0)
+                .collect();
+            (centre, codes)
+        };
+        let laid = |codes: &[f32], lat: f64, before: [f32; 3]| {
+            let turned = crate::solar::senescence_fraction(lat, EPOCH);
+            let (mut acc, mut total) = ([0.0f32; 3], 0.0f32);
+            for (c, name) in manifest.channels.iter().enumerate() {
+                let Some(mix) = surface.cover.get(name) else {
+                    continue;
+                };
+                let mix: Vec<(usize, f32)> = mix
+                    .iter()
+                    .map(|(id, f)| (materials::index_of(&mats, id), *f))
+                    .collect();
+                let col = materials::aggregate_albedo_turned(&mix, &mats, turned);
+                let area = codes[0] * codes[1 + c];
+                total += area;
+                for k in 0..3 {
+                    acc[k] += area * col[k];
+                }
+            }
+            let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+            [0, 1, 2].map(|k| acc[k] * scale + (1.0 - total * scale) * before[k])
+        };
+        let colour = |t: &app::Terra, (la, lo): (f64, f64), over: Option<f64>| {
+            let c = t.ground_colour_at(la, lo, over);
+            assert_eq!(c[3], 0.0, "{la}, {lo} is land");
+            [c[0], c[1], c[2]]
+        };
+        let bound = 64.0 * f32::EPSILON;
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() <= bound);
+        let apart = |a: [f32; 3], b: [f32; 3]| (0..3).any(|k| (a[k] - b[k]).abs() > 0.02);
+        let (plateau, south) = ((33.0, 88.0), (-80.0, 0.0));
+        let pitch = -std::f64::consts::FRAC_PI_2;
+        let far = std::f64::consts::PI * 6_371_000.0 / lc.h as f64;
+        let whole_level = manifest.levels.last().expect("a level").info.level;
+
+        // From 20,000 km.
+        for t in [&mut terra, &mut plain] {
+            t.place_camera(plateau.0, plateau.1, 20_000_000.0, 0.0, pitch);
+        }
+        feed_body_heights(&mut plain, &heights);
+        let whole = feed_body_data(&mut terra, &heights, &cover);
+        assert_eq!(whole, terra.cover_tile_count());
+        assert!(
+            (1..=32).contains(&whole),
+            "the whole level and nothing finer from 20,000 km: {whole} tiles"
+        );
+        let (centre, codes) = texel_of(whole_level, plateau.0, plateau.1);
+        let before = colour(&plain, centre, Some(far));
+        let want = laid(&codes, centre.0, before);
+        let got = colour(&terra, centre, Some(far));
+        println!("far: without cover {before:?}, by the tile {want:?}, the scene {got:?}");
+        assert!(
+            apart(before, want),
+            "the cover says what the class map said: the test shows nothing"
+        );
+        assert!(near(got, want), "{got:?} is not the tile's {want:?}");
+        assert_eq!(
+            colour(&terra, south, Some(far)),
+            colour(&plain, south, Some(far)),
+            "unmapped ground keeps its colour"
+        );
+
+        // From 100 km.
+        for t in [&mut terra, &mut plain] {
+            t.place_camera(plateau.0, plateau.1, 100_000.0, 0.0, pitch);
+        }
+        feed_body_heights(&mut plain, &heights);
+        let finer = feed_body_data(&mut terra, &heights, &cover);
+        assert!(finer > 0, "finer cover is asked for from 100 km");
+        let finest = manifest.levels[0].info.level;
+        let (centre, codes) = texel_of(finest, plateau.0, plateau.1);
+        let before = colour(&plain, centre, None);
+        let want = laid(&codes, centre.0, before);
+        let got = colour(&terra, centre, None);
+        println!("near: without cover {before:?}, by the tile {want:?}, the scene {got:?}");
+        assert!(apart(before, want));
+        assert!(near(got, want), "{got:?} is not the tile's {want:?}");
+        // ...and over the far field's footprint it is still the whole level's texel, with
+        // finer levels held at the same place.
+        let (centre, codes) = texel_of(whole_level, plateau.0, plateau.1);
+        let before = colour(&plain, centre, Some(far));
+        let want = laid(&codes, centre.0, before);
+        let got = colour(&terra, centre, Some(far));
+        let fine = colour(&terra, centre, None);
+        println!("near, over the far footprint: by the tile {want:?}, the scene {got:?}; as finely as known {fine:?}");
+        assert!(near(got, want), "{got:?} is not the whole level's {want:?}");
     }
 
     fn feed_body_heights(terra: &mut app::Terra, dir: &str) -> usize {
