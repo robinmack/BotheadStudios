@@ -7659,6 +7659,13 @@ mod app {
         flora_spent_ms: f64,
         flora_uni: Option<UniformSlot>,
         flora_kinds: Vec<crate::terra::flora::Kind>,
+        /// The plant kinds, shortest first, each with its foliage's place in the catalogue:
+        /// the order crowns are laid in ([`Self::crowns_over`]).
+        flora_shortest_first: Vec<(usize, usize)>,
+        /// Whether a plant's place is open water, by place, with the ground it was asked of
+        /// ([`Self::a_plant_would_stand_in_water`]).
+        #[allow(clippy::type_complexity)]
+        plant_water: std::cell::RefCell<((u64, u64), std::collections::HashMap<(u64, u64), bool>)>,
         /// What the current flora mesh was built FROM — the cache key that decides when it is stale.
         flora_at: Option<crate::terra::flora::Built>,
         /// Where the flora mesh's vertices are measured FROM (display units).
@@ -8515,6 +8522,20 @@ mod app {
                 segment_gpu,
                 cannon_gpu,
                 cannon_uni,
+                plant_water: Default::default(),
+                flora_shortest_first: {
+                    let mut order: Vec<(usize, usize)> = flora_kinds
+                        .iter()
+                        .enumerate()
+                        .map(|(ki, k)| (ki, materials::index_of(&mats, &k.foliage)))
+                        .collect();
+                    order.sort_by(|a, b| {
+                        flora_kinds[a.0]
+                            .height_m
+                            .total_cmp(&flora_kinds[b.0].height_m)
+                    });
+                    order
+                },
                 flora_kinds,
                 flora_uni,
                 cannon_at: None,
@@ -9241,6 +9262,17 @@ mod app {
                             a
                         }
                     });
+                let albedo = self.crowns_over(la, lo, s.footprint_m, s.class, albedo, |mi| {
+                    let mut m = material.borrow_mut();
+                    match m[mi] {
+                        Some(a) => a,
+                        None => {
+                            let a = self.mats[mi].albedo_when_turned(turned);
+                            m[mi] = Some(a);
+                            a
+                        }
+                    }
+                });
                 (albedo, s.material as u16)
             }
         }
@@ -9274,6 +9306,9 @@ mod app {
             let albedo = self.cover_over(lat, lon, s.footprint_m, albedo, |c| {
                 materials::aggregate_albedo_turned(&self.cover_kinds[c], &self.mats, turned)
             });
+            let albedo = self.crowns_over(lat, lon, s.footprint_m, s.class, albedo, |mi| {
+                self.mats[mi].albedo_when_turned(turned)
+            });
             (albedo, s.material as u16)
         }
 
@@ -9304,6 +9339,122 @@ mod app {
             cover.fractions_at(lat, lon, footprint_m).over(before, |c| {
                 (!self.cover_kinds[c].is_empty()).then(|| of_channel(c))
             })
+        }
+
+        /// ★★ **THE CROWNS BEYOND THE PLANTS THAT ARE INSTANCED** (docs/73 §2b and §3 option A,
+        /// docs/46 row 114). Where a footprint is finer than two cells of a plant kind's
+        /// lattice, the ground's colour there is no longer the footprint's mixture: under a
+        /// crown ([`flora::crown_share_over`](crate::terra::flora::crown_share_over), the
+        /// lattice the instances are sited on, asked the cover the scatter asks) it is the
+        /// plant's foliage in season, and between crowns it is what the mixture's colour
+        /// leaves once the crowns' mean share is taken out, so the mean over the ground is
+        /// `before`, the colour of the level above. A footprint of two cells or more is
+        /// `before` untouched. Kinds are laid shortest first.
+        ///
+        /// `of_material` yields a material's colour in this latitude's season.
+        fn crowns_over(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: Option<f64>,
+            class: usize,
+            before: [f32; 3],
+            mut of_material: impl FnMut(usize) -> [f32; 3],
+        ) -> [f32; 3] {
+            let Some(footprint_m) = footprint_m else {
+                return before;
+            };
+            if self.biome_mix.is_empty() {
+                return before;
+            }
+            let frac_of = |class: usize, fol: usize| -> f64 {
+                self.biome_mix.get(class).map_or(0.0, |m| {
+                    m.iter()
+                        .find(|&&(mi, _)| mi == fol)
+                        .map_or(0.0, |&(_, f)| f as f64)
+                })
+            };
+            let mut out = before;
+            for &(ki, fol) in &self.flora_shortest_first {
+                let kind = &self.flora_kinds[ki];
+                if footprint_m >= 2.0 * kind.crown_m2.sqrt() {
+                    continue;
+                }
+                let frac_here = frac_of(class, fol);
+                let landcover = self.landcover.as_ref();
+                if frac_here <= 0.0 {
+                    // No cover of it here: a crown can still reach in from a class beside
+                    // this one, but only if one of the classes within a crown's reach has
+                    // any. The classes are samples far wider than a crown, so the four
+                    // corners of the reach meet every one of them.
+                    let reach_m =
+                        (kind.crown_m2 / std::f64::consts::PI).sqrt() * 1.25 + footprint_m * 0.5;
+                    let dlat = reach_m / 111_320.0;
+                    let dlon = dlat / lat.to_radians().cos().abs().max(1e-6);
+                    let any = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+                        .iter()
+                        .any(|&(a, b)| {
+                            let class = landcover
+                                .map_or(0, |r| r.biome_at(lat + a * dlat, lon + b * dlon) as usize);
+                            frac_of(class, fol) > 0.0
+                        });
+                    if !any {
+                        continue;
+                    }
+                }
+                let share = crate::terra::flora::crown_share_over(
+                    kind,
+                    ki,
+                    lat,
+                    lon,
+                    footprint_m,
+                    frac_here,
+                    |la, lo| {
+                        // As the scatter asks it: the class where the plant would stand, and
+                        // nothing grows in open water.
+                        let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
+                        let frac = frac_of(class, fol);
+                        if frac <= 0.0 || self.a_plant_would_stand_in_water(la, lo) {
+                            0.0
+                        } else {
+                            frac
+                        }
+                    },
+                );
+                let mean = crate::terra::flora::mean_crown_share(frac_here) as f32;
+                if share <= 0.0 && mean <= 0.0 {
+                    continue;
+                }
+                let crown = of_material(fol);
+                let share = share as f32;
+                for k in 0..3 {
+                    let between = if mean < 1.0 {
+                        ((out[k] - mean * crown[k]) / (1.0 - mean)).max(0.0)
+                    } else {
+                        crown[k]
+                    };
+                    out[k] = between + share * (crown[k] - between);
+                }
+            }
+            out
+        }
+
+        /// Whether the place a plant would stand is open water, by the rule the scatter uses
+        /// (`surface_here` at the model's floor), remembered by place for as long as the
+        /// ground is the same: a crown covers hundreds of texels and each asks about the one
+        /// plant, and the answer costs three times a texel (measured: 16.9 µs a texel asking
+        /// every time, docs/46 row 114).
+        fn a_plant_would_stand_in_water(&self, lat: f64, lon: f64) -> bool {
+            let stamp = self.flora_ground_stamp();
+            let mut known = self.plant_water.borrow_mut();
+            if known.0 != stamp || known.1.len() > 200_000 {
+                known.0 = stamp;
+                known.1.clear();
+            }
+            *known
+                .1
+                .entry((lat.to_bits(), lon.to_bits()))
+                .or_insert_with(|| self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water)
         }
 
         /// ★★ **THE COLOUR OF THE LAND AT A POINT — LAND COVER READ AS SAMPLES** (docs/46 row 100).

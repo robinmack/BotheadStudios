@@ -108,6 +108,124 @@ fn cell_unit(x: i64, z: i64, salt: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// The mean of a plant's size multiplier squared: sizes run evenly from 0.75 to 1.25 of the
+/// assembly's own ([`Scatter::advance`]), so a crown covers 49/48 of the kind's on average.
+pub const MEAN_SCALE_SQUARED: f64 = 49.0 / 48.0;
+
+/// **The share of the ground a kind's crowns cover where its foliage has cover `frac`**: one
+/// cell in `frac` holds a plant and its crown is the cell's own area times its size squared.
+/// Crowns that overlap are counted twice here (DECLARED, docs/46 row 114).
+pub fn mean_crown_share(frac: f64) -> f64 {
+    (frac * MEAN_SCALE_SQUARED).clamp(0.0, 1.0)
+}
+
+/// ★★ **IS THIS GROUND UNDER A CROWN** (docs/73 §2b, docs/46 row 114): the share of a footprint
+/// `footprint_m` across, centred at a point, that lies under a crown of kind `ki`, from the
+/// SAME lattice [`Scatter::advance`] sites plants on: the same cells, jitter, sizes and
+/// occupancy draw. So what a texture draws beyond the plants that are instanced is those
+/// plants' own crowns, in their own places. A crown is a disc of the kind's crown area times
+/// the plant's size squared. `frac_at` is the kind's foliage cover at a point, asked where a
+/// plant would stand, as the scatter asks it.
+///
+/// A footprint of zero asks about the point itself (1 under a crown, else 0); a wider one
+/// softens the crown's edge over its own width.
+pub fn crown_share(
+    kind: &Kind,
+    ki: usize,
+    lat: f64,
+    lon: f64,
+    footprint_m: f64,
+    mut frac_at: impl FnMut(f64, f64) -> f64,
+) -> f64 {
+    if kind.crown_m2 <= 0.0 {
+        return 0.0;
+    }
+    let m_per_deg_lat = 111_320.0;
+    let cell_m = kind.crown_m2.sqrt();
+    let d_lat = cell_m / m_per_deg_lat;
+    let salt = |n: u64| ki as u64 * 16 + n;
+    let r0 = (kind.crown_m2 / std::f64::consts::PI).sqrt();
+    let soft = footprint_m.max(0.0);
+    // The farthest a plant can stand and still reach the footprint: its largest crown.
+    let reach = r0 * 1.25 + soft * 0.5;
+    let n = (reach / cell_m).ceil() as i64;
+    let cz_here = (lat / d_lat).floor() as i64;
+    let mut best = 0.0f64;
+    for cz in cz_here - n..=cz_here + n {
+        let lat_row = cz as f64 * d_lat;
+        // A row whose whole band of ground is out of reach holds no plant that matters.
+        let north_south_m = (lat - lat_row).max(lat_row + d_lat - lat).max(0.0) - d_lat;
+        if north_south_m.max(0.0) * m_per_deg_lat >= reach {
+            continue;
+        }
+        let m_per_deg_lon = m_per_deg_lat * lat_row.to_radians().cos().abs().max(1e-6);
+        let d_lon = cell_m / m_per_deg_lon;
+        let cx_here = (lon / d_lon).floor() as i64;
+        for cx in cx_here - n..=cx_here + n {
+            // And a cell whose whole width is out of reach.
+            let west = cx as f64 * d_lon;
+            let east_west_m = (lon - west).max(west + d_lon - lon).max(0.0) - d_lon;
+            if east_west_m.max(0.0) * m_per_deg_lon >= reach {
+                continue;
+            }
+            let jx = cell_unit(cx, cz, salt(1)) - 0.5;
+            let jz = cell_unit(cx, cz, salt(2)) - 0.5;
+            let plant_lat = (cz as f64 + 0.5 + jz) * d_lat;
+            let plant_lon = (cx as f64 + 0.5 + jx) * d_lon;
+            let dz = (plant_lat - lat) * m_per_deg_lat;
+            let dx = (plant_lon - lon) * m_per_deg_lon;
+            let d = (dx * dx + dz * dz).sqrt();
+            if d >= reach {
+                continue;
+            }
+            let r = r0 * (0.75 + 0.5 * cell_unit(cx, cz, salt(4)));
+            let share = if soft > 0.0 {
+                ((r - d) / soft + 0.5).clamp(0.0, 1.0)
+            } else if d < r {
+                1.0
+            } else {
+                0.0
+            };
+            if share <= best {
+                continue;
+            }
+            let frac = frac_at(plant_lat, plant_lon);
+            if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac {
+                continue;
+            }
+            best = share;
+        }
+    }
+    best
+}
+
+/// **[`crown_share`] over any footprint**: the crowns themselves while the footprint is
+/// under half a cell of the kind's lattice, their mean share of the ground
+/// ([`mean_crown_share`] of `frac_here`) once it is two cells or more, and between the two a
+/// blend even in the footprint's logarithm, so a level of a pyramid tends to the mean of the
+/// one below it and nothing steps between them.
+pub fn crown_share_over(
+    kind: &Kind,
+    ki: usize,
+    lat: f64,
+    lon: f64,
+    footprint_m: f64,
+    frac_here: f64,
+    frac_at: impl FnMut(f64, f64) -> f64,
+) -> f64 {
+    if kind.crown_m2 <= 0.0 {
+        return 0.0;
+    }
+    let cell_m = kind.crown_m2.sqrt();
+    let t = (((footprint_m.max(1e-9) / cell_m).log2() + 1.0) / 2.0).clamp(0.0, 1.0);
+    let mean = mean_crown_share(frac_here);
+    if t >= 1.0 {
+        return mean;
+    }
+    let crowns = crown_share(kind, ki, lat, lon, footprint_m, frac_at);
+    crowns + t * (mean - crowns)
+}
+
 /// **Resolve the plants standing within `radius_m` of a coordinate.**
 ///
 /// `mixture_at` answers what a point's land cover is made of — the same mixture the ground's albedo
@@ -485,6 +603,83 @@ mod tests {
             ],
             mats,
         )
+    }
+
+    /// ★★ **THE CROWNS A TEXTURE DRAWS ARE THE SCATTERED PLANTS' OWN** (docs/73 §2b, docs/46
+    /// row 114). Every plant the scatter sites, with cover that changes across the stand: a
+    /// point of ground is under a crown, by `crown_share`, exactly when it is inside the disc
+    /// of one of those plants. 4,000 points over the stand, each checked against every plant.
+    #[test]
+    fn ground_is_under_a_crown_exactly_where_a_scattered_plant_stands() {
+        let (k, mats) = kinds();
+        let oak = &k[0];
+        let fol = crate::materials::index_of(&mats, &oak.foliage);
+        let (lat0, lon0) = (53.27f64, -9.05f64);
+        // Cover falls from 0.8 in the west to 0.2 in the east.
+        let frac = |_la: f64, lo: f64| 0.5 - (lo - lon0) * 200.0;
+        let plants = scatter(
+            lat0,
+            lon0,
+            400.0,
+            &k[..1],
+            &mats,
+            |la, lo| vec![(fol, frac(la, lo).clamp(0.0, 1.0) as f32)],
+            1.7,
+            1_000_000,
+        );
+        assert!(
+            plants.len() > 300,
+            "a stand to test against: {}",
+            plants.len()
+        );
+        let r0 = (oak.crown_m2 / std::f64::consts::PI).sqrt();
+        let m_lat = 111_320.0;
+        let (mut under, mut n) = (0, 0);
+        for i in 0..4000 {
+            // Within 150 m of the centre, well inside the 400 m the plants were sited over.
+            let la = lat0 + (cell_unit(i, 7, 900) - 0.5) * 300.0 / m_lat;
+            let lo = lon0 + (cell_unit(i, 9, 901) - 0.5) * 300.0 / (m_lat * la.to_radians().cos());
+            let by_plants = plants.iter().any(|p| {
+                let m_lon = m_lat
+                    * ((p.lat_deg / (oak.crown_m2.sqrt() / m_lat)).floor()
+                        * (oak.crown_m2.sqrt() / m_lat))
+                        .to_radians()
+                        .cos();
+                let (dz, dx) = ((p.lat_deg - la) * m_lat, (p.lon_deg - lo) * m_lon);
+                (dx * dx + dz * dz).sqrt() < r0 * p.scale
+            });
+            let share = crown_share(oak, 0, la, lo, 0.0, |a, b| {
+                frac(a, b).clamp(0.0, 1.0) as f32 as f64
+            });
+            assert_eq!(share == 1.0, by_plants, "at {la}, {lo}: share {share}");
+            assert!(share == 0.0 || share == 1.0);
+            n += 1;
+            under += by_plants as usize;
+        }
+        // And the share of ground under crowns is no more than the crowns' summed area.
+        let mean = under as f64 / n as f64;
+        assert!(mean > 0.2 && mean <= mean_crown_share(0.5) + 0.03, "{mean}");
+    }
+
+    /// **A footprint wider than the crowns takes their mean share, and nothing steps on the
+    /// way**: from a hundredth of a cell to four cells, the share at one point moves by less
+    /// than 0.1 between footprints 5% apart, and ends at the mean.
+    #[test]
+    fn a_wide_footprint_takes_the_crowns_mean_share() {
+        let (k, _) = kinds();
+        let oak = &k[0];
+        let cell = oak.crown_m2.sqrt();
+        for (la, lo) in [(53.27, -9.05), (53.2701, -9.0502), (-33.8, 151.3)] {
+            let mut f = cell * 0.01;
+            let mut last = crown_share_over(oak, 0, la, lo, f, 0.6, |_, _| 0.6);
+            while f < cell * 4.0 {
+                f *= 1.05;
+                let s = crown_share_over(oak, 0, la, lo, f, 0.6, |_, _| 0.6);
+                assert!((s - last).abs() < 0.1, "a step of {} at {f} m", s - last);
+                last = s;
+            }
+            assert_eq!(last, mean_crown_share(0.6));
+        }
     }
 
     /// **The density is the class's own cover fraction, not a dial.**
