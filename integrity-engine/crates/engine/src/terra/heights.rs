@@ -415,9 +415,12 @@ pub struct Answer {
     pub slope_var: f64,
     /// The levels that answered, finest first: each one's texel and how much say it has here.
     /// The last has a whole say. The relief law reads these as its datums (docs/46 row 97).
-    pub datums: [(f64, f64); 4],
+    pub datums: [(f64, f64); MAX_DATUMS],
     pub n_datums: usize,
 }
+
+/// The most levels one [`Answer`] names as datums.
+pub const MAX_DATUMS: usize = 4;
 
 /// **A height for LIGHT between two samples `p1` and `p2`, `f` of the way along, with their
 /// neighbours `p0` and `p3`** (docs/46 row 103): the uniform cubic B-spline over the four.

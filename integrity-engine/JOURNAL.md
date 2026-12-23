@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-22 — one ladder, one patch rule, and what a sample costs (row 105)
+
+**What.** The tile rings are a ladder fixed to the world, at most four times apart. The patch
+is sized by the view on every body, three tiles by three, by one tested function. A
+footprint's taps are read from the tile directly. The mesh takes half its budget while the
+window has work. A datum array the ladder overflowed is sized for every ring and level. One
+gate's reference integral was corrected and its roughness bound restated for a ring's fade.
+docs/74 proposes evaluating window texels on the GPU.
+
+**Why.** The zoom-descent-9 sheet: Earth's window sharp inside a blurred far field. Sizing
+Earth's patch by the view drew rays; the guess was under-filtering across rings sixteen
+apart, and three switches in the browser showed it. Five tiles by five was built first and
+measured worse than three by three on every count, so it was replaced.
+
+**Verified.** Suite 748 passed, 65 skipped; mod app compiles; 28 GPU gates. Three browser
+descents a body: Moon every band inside 33.3 ms (highest p99 28.6); Earth over in 10–30 km
+(44.5 / 46.5 / 43.7), 3–10 km once (44.0) and 1–3 km once (38.6), each the plant rebuild.
+Fetched per Earth descent 140 fine tiles (main 234), 63 held (main 53). **Not fixed:** the
+ground is soft while the camera moves (window level 2–3 from 30 km to 1 km); the Moon's
+bands; Earth's 10–30 km band is further over than on main.
+
 ## 2026-12-22 — a frame draws the window it was told of (row 104, second PR)
 
 **What.** The shader's word of the detail window (place, size, level count, level shown) is

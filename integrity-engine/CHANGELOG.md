@@ -9,6 +9,13 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **One patch rule for every body, sized by the view; rings four times apart on a ladder
+  fixed to the world** (`docs/46` row 105): Earth's detail no longer sits as a sharp island
+  inside the far field between 30 km and 1 km, and a descent fetches 140 fine tiles instead
+  of 234. A surface sample over a footprint is cheaper (window build 5.65 → 4.4 µs a texel
+  in the browser). Earth's frames between 30 km and 1 km still exceed 33.3 ms where the
+  plants are rebuilt, and the ground there is still soft while the camera moves.
+- `docs/74`: a design note on evaluating window texels on the GPU. A proposal; not built.
 - **A frame draws the window it was told of** (`docs/46` row 104): the shader's window
   uniform is written after the window's work. Written before it, the frame a window was
   bound was black on the Moon (introduced and fixed within row 104; never deployed).
