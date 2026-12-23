@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — the fade has no step (row 109)
+
+**What.** A ring's trust near unmeasured ground was `smoothstep((Σ dᵢ⁻⁸)^(−1/8))` over the
+distances under one tile. It is now `smoothstep((1 + Σ (dᵢ⁻⁸ − 1))^(−1/8))`. Changed in
+`answer_at_zoom`, `DeviceRings::answer` and `shaders/rings.wgsl` together.
+
+**Why.** A corner counted as 1 in the old sum just inside one tile and as nothing at it, so
+the weight stepped across a quarter circle wherever another edge was also unmeasured (row
+108 found it). Decided by the Claude on Robin's Mac under her delegation: a surface that
+steps where nothing physical steps is a fault in the rule.
+
+**Verified.**
+- `the_fade_has_no_step_where_a_corner_is_one_tile_away`: red on the old rule, green on
+  the new.
+- Device gate: every texel now held to the rounding bounds (trust 7.5e-8, height 4.7 mm).
+- Scene sites, before and after (12 km about each, 50 m apart): 0 at every site itself;
+  within 700 m Ireland 67 cm, Chile 18 cm, Sydney 0.8 cm, Mumbai and Kamchatka 0; within
+  6 km up to 14.4 m (Sydney, 4.2 km west). Median change 0–0.5 cm. No scene adjusted.
+
 ## 2026-12-23 — the rings' answer on the device, held to the CPU (row 108)
 
 **What.** The first step of docs/74, as an evaluation: what the streamed rings say over a

@@ -108,8 +108,9 @@ fn bilinear(r: Ring, sx: f32, sy: f32) -> Read {
     return Read(true, top * (1.0 - v) + bot * v);
 }
 
-// One distance to unmeasured ground, as its inverse eighth power (see `answer_at_zoom`).
-fn inv8_of(d_in: f32) -> f32 {
+// What one distance to unmeasured ground adds to the fade's sum: its inverse eighth power
+// less one, so a distance of one tile adds nothing (see `answer_at_zoom`).
+fn excess_of(d_in: f32) -> f32 {
     let d = clamp(d_in, 0.0, 1.0);
     if d <= 0.0 {
         return 1.0e38;
@@ -120,7 +121,7 @@ fn inv8_of(d_in: f32) -> f32 {
     let r = 1.0 / d;
     let r2 = r * r;
     let r4 = r2 * r2;
-    return min(r4 * r4, 1.0e38);
+    return min(r4 * r4, 1.0e38) - 1.0;
 }
 
 @compute @workgroup_size(8, 8)
@@ -183,20 +184,18 @@ fn cs_rings(@builtin(global_invocation_id) gid: vec3<u32>) {
         let around = (r.home.y >> 16u) & 0xFFu;
         var weight = 1.0;
         if around != 0xFFu {
-            var inv8 = 0.0;
-            if (around & 1u) == 0u { inv8 += inv8_of(ux); }
-            if (around & 2u) == 0u { inv8 += inv8_of(1.0 - ux); }
-            if (around & 4u) == 0u { inv8 += inv8_of(uy); }
-            if (around & 8u) == 0u { inv8 += inv8_of(1.0 - uy); }
-            if (around & 16u) == 0u { inv8 += inv8_of(length(vec2<f32>(ux, uy))); }
-            if (around & 32u) == 0u { inv8 += inv8_of(length(vec2<f32>(1.0 - ux, uy))); }
-            if (around & 64u) == 0u { inv8 += inv8_of(length(vec2<f32>(ux, 1.0 - uy))); }
-            if (around & 128u) == 0u { inv8 += inv8_of(length(vec2<f32>(1.0 - ux, 1.0 - uy))); }
-            var reach = 1.0;
-            if inv8 >= 1.0e38 {
-                reach = 0.0;
-            } else if inv8 > 0.0 {
-                reach = 1.0 / sqrt(sqrt(sqrt(inv8)));
+            var excess = 0.0;
+            if (around & 1u) == 0u { excess += excess_of(ux); }
+            if (around & 2u) == 0u { excess += excess_of(1.0 - ux); }
+            if (around & 4u) == 0u { excess += excess_of(uy); }
+            if (around & 8u) == 0u { excess += excess_of(1.0 - uy); }
+            if (around & 16u) == 0u { excess += excess_of(length(vec2<f32>(ux, uy))); }
+            if (around & 32u) == 0u { excess += excess_of(length(vec2<f32>(1.0 - ux, uy))); }
+            if (around & 64u) == 0u { excess += excess_of(length(vec2<f32>(ux, 1.0 - uy))); }
+            if (around & 128u) == 0u { excess += excess_of(length(vec2<f32>(1.0 - ux, 1.0 - uy))); }
+            var reach = 0.0;
+            if excess < 1.0e38 {
+                reach = 1.0 / sqrt(sqrt(sqrt(1.0 + excess)));
             }
             let t = clamp(reach, 0.0, 1.0);
             weight = t * t * (3.0 - 2.0 * t);

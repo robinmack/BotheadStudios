@@ -9,6 +9,11 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The ground no longer steps at the edge of streamed detail** (`docs/46` row 109): the
+  blend between a ring of elevation tiles and the one beneath it had a small step along
+  a quarter circle near a missing corner tile. The ground at each scene's own site is
+  unchanged; ground hundreds of metres to kilometres from the camera moves, typically by
+  centimetres, at most by metres.
 - **The rings' answer can be computed on the GPU** (`docs/46` row 108, `docs/74` §9): an
   evaluation step, not yet used by any frame. It agrees with the CPU to 5 mm of height at
   every texel checked and computes a whole detail window's rings in about 2 ms natively
