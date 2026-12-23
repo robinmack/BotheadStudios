@@ -199,6 +199,89 @@ pub fn crown_share(
     best
 }
 
+/// **The crowns of a kind that can reach a square `footprint_m` across** centred at a point:
+/// `(east m, north m, radius m)` of every plant [`crown_share`] would find there, from the
+/// same cells and draws. The reference a texture's crowns are held to (docs/46 row 114): a
+/// caller integrates these discs itself.
+pub fn crowns_reaching(
+    kind: &Kind,
+    ki: usize,
+    lat: f64,
+    lon: f64,
+    footprint_m: f64,
+    mut frac_at: impl FnMut(f64, f64) -> f64,
+) -> Vec<(f64, f64, f64)> {
+    let mut out = Vec::new();
+    if kind.crown_m2 <= 0.0 {
+        return out;
+    }
+    let m_per_deg_lat = 111_320.0;
+    let cell_m = kind.crown_m2.sqrt();
+    let d_lat = cell_m / m_per_deg_lat;
+    let salt = |n: u64| ki as u64 * 16 + n;
+    let r0 = (kind.crown_m2 / std::f64::consts::PI).sqrt();
+    // A square's corner is farther than its side.
+    let reach = r0 * 1.25 + footprint_m.max(0.0) * std::f64::consts::FRAC_1_SQRT_2;
+    let n = (reach / cell_m).ceil() as i64 + 1;
+    let cz_here = (lat / d_lat).floor() as i64;
+    for cz in cz_here - n..=cz_here + n {
+        let lat_row = cz as f64 * d_lat;
+        let m_per_deg_lon = m_per_deg_lat * lat_row.to_radians().cos().abs().max(1e-6);
+        let d_lon = cell_m / m_per_deg_lon;
+        let cx_here = (lon / d_lon).floor() as i64;
+        for cx in cx_here - n..=cx_here + n {
+            let jx = cell_unit(cx, cz, salt(1)) - 0.5;
+            let jz = cell_unit(cx, cz, salt(2)) - 0.5;
+            let plant_lat = (cz as f64 + 0.5 + jz) * d_lat;
+            let plant_lon = (cx as f64 + 0.5 + jx) * d_lon;
+            let dz = (plant_lat - lat) * m_per_deg_lat;
+            let dx = (plant_lon - lon) * m_per_deg_lon;
+            let r = r0 * (0.75 + 0.5 * cell_unit(cx, cz, salt(4)));
+            if (dx * dx + dz * dz).sqrt()
+                >= r + footprint_m.max(0.0) * std::f64::consts::FRAC_1_SQRT_2
+            {
+                continue;
+            }
+            let frac = frac_at(plant_lat, plant_lon);
+            if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac {
+                continue;
+            }
+            out.push((dx, dz, r));
+        }
+    }
+    out
+}
+
+/// ★ **HOW FAR [`crown_share`] CAN BE FROM THE SHARE OF THE FOOTPRINT REALLY UNDER CROWNS**
+/// (docs/46 row 114), for a square footprint `f` across that `crowns` crowns reach, the
+/// smallest of radius `r`. Derived, not measured:
+///
+/// - **No crown reaches:** both are 0.
+/// - **One crown.** `crown_share` is the ramp `(r - d)/f + 1/2`: exactly the share of the
+///   square behind a straight edge that lies along the square's sides. (a) Turned to any
+///   other angle the share differs most on the diagonal, where it is `1 - (1/√2 - u)²` for an
+///   edge `u·f` past the centre: the two differ by at most `(3 - 2√2)/4 = 0.0429`, at
+///   `u = 1/2` and `u = 1/√2 - 1/2`. (b) The crown's edge is an arc, not that straight edge:
+///   at `t` to the side of the line of centres it falls `r - √(r² - t²) <= t²/r` short, the
+///   square reaches `t <= f/√2`, so the area between is at most `2(f/√2)³/(3r)`, a share
+///   `f/(3√2·r)` of the square (needs `f/√2 <= r`; otherwise the bound is 1).
+/// - **Several crowns.** `crown_share` takes the LARGEST crown's share, and the truth is the
+///   share under their union, which lies between the largest and the sum: up to `1 - 1/n`
+///   more. That is not edge softening; it is the texture not knowing that two crowns meet
+///   inside one texel (DECLARED in the ledger), and the bound says so by being wide there.
+pub fn crown_share_error_bound(footprint_m: f64, crowns: usize, smallest_radius_m: f64) -> f64 {
+    if crowns == 0 || footprint_m <= 0.0 {
+        return 0.0;
+    }
+    let reach = footprint_m * std::f64::consts::FRAC_1_SQRT_2;
+    if reach > smallest_radius_m {
+        return 1.0;
+    }
+    let one = (3.0 - 2.0 * std::f64::consts::SQRT_2) / 4.0
+        + footprint_m / (3.0 * std::f64::consts::SQRT_2 * smallest_radius_m);
+    (one + 1.0 - 1.0 / crowns as f64).min(1.0)
+}
+
 /// **[`crown_share`] over any footprint**: the crowns themselves while the footprint is
 /// under half a cell of the kind's lattice, their mean share of the ground
 /// ([`mean_crown_share`] of `frac_here`) once it is two cells or more, and between the two a
@@ -659,6 +742,41 @@ mod tests {
         // And the share of ground under crowns is no more than the crowns' summed area.
         let mean = under as f64 / n as f64;
         assert!(mean > 0.2 && mean <= mean_crown_share(0.5) + 0.03, "{mean}");
+    }
+
+    /// **One crown's softened edge is within its derived bound of the share really under
+    /// it** (docs/46 row 114): 3,000 discs and squares, the share under the disc counted on
+    /// 200 exact chords, against the ramp `crown_share` uses.
+    #[test]
+    fn one_crowns_soft_edge_is_within_its_bound_of_the_share_under_it() {
+        let (mut nearest, mut worst) = (0.0f64, 0.0f64);
+        for i in 0..3000i64 {
+            let f = 0.5 + 4.0 * cell_unit(i, 1, 900);
+            let r = f * std::f64::consts::FRAC_1_SQRT_2 * (1.0 + 4.0 * cell_unit(i, 2, 900));
+            let d = (r - f) + 2.0 * f * cell_unit(i, 3, 900);
+            let ang = std::f64::consts::TAU * cell_unit(i, 4, 900);
+            let (cx, cz) = (d * ang.cos(), d * ang.sin());
+            let rows = 200;
+            let mut under = 0.0;
+            for j in 0..rows {
+                let z = ((j as f64 + 0.5) / rows as f64 - 0.5) * f;
+                let h2 = r * r - (z - cz) * (z - cz);
+                if h2 > 0.0 {
+                    let h = h2.sqrt();
+                    under += ((cx + h).min(f / 2.0) - (cx - h).max(-f / 2.0)).max(0.0);
+                }
+            }
+            let truth = under / (f * rows as f64);
+            let ramp = ((r - d.abs()) / f + 0.5).clamp(0.0, 1.0);
+            // The chords are exact along a row; across rows the midpoint rule is within the
+            // share's variation over a row spacing, at most 2/rows for one disc.
+            let bound = crown_share_error_bound(f, 1, r) + 2.0 / rows as f64;
+            let off = (ramp - truth).abs();
+            assert!(off <= bound, "f {f} r {r} d {d}: ramp {ramp} truth {truth}");
+            worst = worst.max(off);
+            nearest = nearest.max(off / bound);
+        }
+        println!("soft edge: worst {worst:.4}, {nearest:.2} of its bound at nearest");
     }
 
     /// **A footprint wider than the crowns takes their mean share, and nothing steps on the

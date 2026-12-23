@@ -12,7 +12,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 - **Plants no longer end at a rim** (`docs/46` row 114): beyond the plants drawn as
   bodies, the ground shows each further plant's crown in its own place, from the same
   rule that places the bodies. Near the ground, detail takes about a quarter longer to
-  sharpen (12.4 s against 10.0 s for the last step of a descent).
+  sharpen (11.9 s against 10.0 s for the last step of a descent).
 - **Detail arrives as soon with measured cover as without** (`docs/46` row 112): colouring
   the land from measured cover had made each texel of a detail window cost 1.8 times as
   much, so the ground sharpened later on a descent. A material's colour in season is now

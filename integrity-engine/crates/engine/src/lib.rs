@@ -6526,6 +6526,22 @@ mod app {
             out
         }
 
+        /// The liquid test at a point, three ways: `(the cheap test's answer, the full
+        /// surface rule's, whether the cheap test could answer without the relief)`. Native
+        /// diagnostics.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn liquid_test_probe(&self, lat: f64, lon: f64) -> (bool, bool, bool) {
+            let s = self.surface_over(lat, lon, None, None);
+            let without = s.is_water
+                || s.level_m
+                    .is_none_or(|l| s.elev_m - l > self.ground_relief_bound_m(&s));
+            (
+                self.under_liquid_at_the_floor(lat, lon),
+                self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water,
+                without,
+            )
+        }
+
         /// The one surface rule at a point, at the model's floor: `(measured ground m, what the
         /// eye meets m, is a liquid, slope variance below the measurement)`. Native diagnostics.
         #[cfg(not(target_arch = "wasm32"))]
@@ -7382,6 +7398,23 @@ mod app {
         })
     }
 
+    /// What [`Terra::a_plant_would_stand_in_water`] remembers: a table of a fixed size, one
+    /// answer a slot, a later place taking an earlier one's slot. Nothing in it grows or is
+    /// cleared, so no texel pays for more than its own answers (a growing map rehashed in the
+    /// middle of a window's slice: 7.6 ms in a 3 ms slice, docs/46 row 114).
+    #[derive(Default)]
+    pub(crate) struct PlantWater {
+        stamp: (u64, u64),
+        /// Starts at 1 with the first stamp, so an empty slot (age 0) is never an answer.
+        age: u64,
+        /// `(lat bits, lon bits, age, under liquid)`.
+        slots: Vec<(u64, u64, u64, bool)>,
+    }
+
+    impl PlantWater {
+        const SLOTS: usize = 1 << 16;
+    }
+
     // ---------------------------------------------------------------------------------------------
     // docs/43 — Terra: a planet/terrain scene built from a DATA "world" (the first worlds-as-data scene).
     // Phase 1 renders the Earth as the reused grain shell, recolored by the loaded world + its declared
@@ -7394,6 +7427,11 @@ mod app {
     /// rests here, and what the eye meets — the water at its level, or the ground.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct SurfaceHere {
+        /// The finer datums under the point and how far each is believed (`(pixel_m,
+        /// trust)`, the first `n_datums`): what the relief law generates beneath.
+        pub datums:
+            [(f64, f64); crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS],
+        pub n_datums: usize,
         /// Measured ground, metres above the datum sphere, UNCLAMPED (a sea floor is negative).
         pub elev_m: f64,
         /// The datum's feature size under the point: the raster step, or the tile's blend of it.
@@ -7665,7 +7703,7 @@ mod app {
         /// Whether a plant's place is open water, by place, with the ground it was asked of
         /// ([`Self::a_plant_would_stand_in_water`]).
         #[allow(clippy::type_complexity)]
-        plant_water: std::cell::RefCell<((u64, u64), std::collections::HashMap<(u64, u64), bool>)>,
+        plant_water: std::cell::RefCell<PlantWater>,
         /// What the current flora mesh was built FROM — the cache key that decides when it is stale.
         flora_at: Option<crate::terra::flora::Built>,
         /// Where the flora mesh's vertices are measured FROM (display units).
@@ -9439,22 +9477,224 @@ mod app {
             out
         }
 
-        /// Whether the place a plant would stand is open water, by the rule the scatter uses
-        /// (`surface_here` at the model's floor), remembered by place for as long as the
-        /// ground is the same: a crown covers hundreds of texels and each asks about the one
-        /// plant, and the answer costs three times a texel (measured: 16.9 µs a texel asking
-        /// every time, docs/46 row 114).
+        /// **The colour [`crowns_over`](Self::crowns_over) is an estimate of**, by direct
+        /// integration: over a square `footprint_m` across, the crowns of every kind the
+        /// texture draws at that footprint as HARD-EDGED discs
+        /// ([`flora::crowns_reaching`](crate::terra::flora::crowns_reaching)), laid on
+        /// `before` by the same rule. Exact along each of `rows` east-west lines (the discs'
+        /// chords), the midpoint rule across them. Returns the colour, per kind drawn
+        /// `(crowns reaching the footprint, smallest radius among them m, the largest
+        /// difference a channel has between crown and the ground between)`, and whether the
+        /// place is land. Native diagnostics: the reference of docs/46 row 114's gate.
+        #[cfg(not(target_arch = "wasm32"))]
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn crowns_integral_over(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: f64,
+            before: [f32; 3],
+            rows: usize,
+        ) -> ([f32; 3], Vec<(usize, f64, f32)>) {
+            let s = self.surface_over(lat, lon, None, Some(footprint_m));
+            if s.is_water || self.biome_mix.is_empty() || self.kinds.is_empty() {
+                return (before, Vec::new());
+            }
+            let turned = crate::solar::senescence_fraction(lat, self.celestial_epoch_s());
+            let frac_of = |class: usize, fol: usize| -> f64 {
+                self.biome_mix.get(class).map_or(0.0, |m| {
+                    m.iter()
+                        .find(|&&(mi, _)| mi == fol)
+                        .map_or(0.0, |&(_, f)| f as f64)
+                })
+            };
+            let landcover = self.landcover.as_ref();
+            // Per kind drawn: its crowns, its colour, its mean share here.
+            let mut drawn: Vec<(Vec<(f64, f64, f64)>, [f32; 3], f32)> = Vec::new();
+            let mut said = Vec::new();
+            let mut between_now = before;
+            for &(ki, fol) in &self.flora_shortest_first {
+                let kind = &self.flora_kinds[ki];
+                if footprint_m >= 2.0 * kind.crown_m2.sqrt() {
+                    continue;
+                }
+                let crowns = crate::terra::flora::crowns_reaching(
+                    kind,
+                    ki,
+                    lat,
+                    lon,
+                    footprint_m,
+                    |la, lo| {
+                        let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
+                        let frac = frac_of(class, fol);
+                        if frac <= 0.0 || self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water
+                        {
+                            0.0
+                        } else {
+                            frac
+                        }
+                    },
+                );
+                let mean = crate::terra::flora::mean_crown_share(frac_of(s.class, fol)) as f32;
+                if crowns.is_empty() && mean <= 0.0 {
+                    continue;
+                }
+                let crown = self.mats[fol].albedo_when_turned(turned);
+                let mut contrast = 0.0f32;
+                for k in 0..3 {
+                    let between = if mean < 1.0 {
+                        ((between_now[k] - mean * crown[k]) / (1.0 - mean)).max(0.0)
+                    } else {
+                        crown[k]
+                    };
+                    contrast = contrast.max((crown[k] - between).abs());
+                    // What a later kind is laid on, at worst: either of the two.
+                    between_now[k] = between.max(crown[k]);
+                }
+                let smallest = crowns.iter().map(|c| c.2).fold(f64::INFINITY, f64::min);
+                said.push((crowns.len(), smallest, contrast));
+                drawn.push((crowns, crown, mean));
+            }
+            if drawn.is_empty() {
+                return (before, said);
+            }
+            let half = footprint_m * 0.5;
+            let mut sum = [0.0f64; 3];
+            for j in 0..rows {
+                let z = ((j as f64 + 0.5) / rows as f64 - 0.5) * footprint_m;
+                // Where any crown's edge crosses this line.
+                let mut cuts = vec![-half, half];
+                for (crowns, _, _) in &drawn {
+                    for &(dx, dz, r) in crowns {
+                        let h2 = r * r - (z - dz) * (z - dz);
+                        if h2 > 0.0 {
+                            let h = h2.sqrt();
+                            for x in [dx - h, dx + h] {
+                                if x > -half && x < half {
+                                    cuts.push(x);
+                                }
+                            }
+                        }
+                    }
+                }
+                cuts.sort_by(|a, b| a.total_cmp(b));
+                for w in cuts.windows(2) {
+                    let len = w[1] - w[0];
+                    if len <= 0.0 {
+                        continue;
+                    }
+                    let x = 0.5 * (w[0] + w[1]);
+                    let mut out = before;
+                    for (crowns, crown, mean) in &drawn {
+                        let under = crowns
+                            .iter()
+                            .any(|&(dx, dz, r)| (x - dx) * (x - dx) + (z - dz) * (z - dz) < r * r);
+                        for k in 0..3 {
+                            let between = if *mean < 1.0 {
+                                ((out[k] - mean * crown[k]) / (1.0 - mean)).max(0.0)
+                            } else {
+                                crown[k]
+                            };
+                            out[k] = if under { crown[k] } else { between };
+                        }
+                    }
+                    for k in 0..3 {
+                        sum[k] += out[k] as f64 * len;
+                    }
+                }
+            }
+            let area = footprint_m * rows as f64;
+            (
+                [
+                    (sum[0] / area) as f32,
+                    (sum[1] / area) as f32,
+                    (sum[2] / area) as f32,
+                ],
+                said,
+            )
+        }
+
+        /// ★ **Whether the ground at a point is under a liquid, at the model's floor**: the
+        /// answer `surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water` gives, without
+        /// generating the relief where it cannot matter (docs/46 row 114). The measured
+        /// ground at or below the liquid's level is under it; with no liquid resting here it
+        /// is not; and ground standing above the level by more than its relief can ever be
+        /// ([`ground_relief_bound_m`](Self::ground_relief_bound_m)) is not. Only ground
+        /// within that margin of the level is asked in full. Any body, any liquid: the level
+        /// is whatever rests there.
+        fn under_liquid_at_the_floor(&self, lat: f64, lon: f64) -> bool {
+            let s = self.surface_over(lat, lon, None, None);
+            if s.is_water {
+                return true;
+            }
+            let Some(level_m) = s.level_m else {
+                return false;
+            };
+            if s.elev_m - level_m > self.ground_relief_bound_m(&s) {
+                return false;
+            }
+            self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water
+        }
+
+        /// The most the generated relief can be at a surface already asked, either way, at
+        /// the model's floor: [`ground_relief_m`](Self::ground_relief_m)'s own material,
+        /// ladder and datums, at a whole slope fraction and the noise's extreme
+        /// ([`micro_relief_bound_m`](crate::surface_detail::micro_relief_bound_m)).
+        fn ground_relief_bound_m(&self, s: &SurfaceHere) -> f64 {
+            let base_feature_m = self.raster_step_m();
+            let m = &self.mats[s.material];
+            let mu = m.friction_coefficient as f64;
+            if mu <= 0.0 || base_feature_m <= 0.0 {
+                return 0.0;
+            }
+            let h_crit =
+                crate::granular::critical_bank_height(m.fracture_strength, m.density, 9.81) as f64;
+            // No fewer octaves than `ground_relief_m` can take at the floor.
+            let octaves = (base_feature_m / GROUND_DETAIL_FLOOR_M)
+                .max(1.0)
+                .log2()
+                .min(self.cap_octave_budget);
+            crate::surface_detail::micro_relief_bound_m(
+                base_feature_m,
+                octaves,
+                mu,
+                h_crit,
+                &s.datums[..s.n_datums],
+            )
+        }
+
+        /// Whether the place a plant would stand is under a liquid
+        /// ([`under_liquid_at_the_floor`](Self::under_liquid_at_the_floor), the scatter's
+        /// rule), remembered by place for as long as the ground is the same.
         fn a_plant_would_stand_in_water(&self, lat: f64, lon: f64) -> bool {
             let stamp = self.flora_ground_stamp();
+            let key = (lat.to_bits(), lon.to_bits());
+            let slot = {
+                let mut known = self.plant_water.borrow_mut();
+                if known.slots.is_empty() {
+                    known.slots = vec![(0, 0, 0, false); PlantWater::SLOTS];
+                    known.age = 1;
+                }
+                if known.stamp != stamp {
+                    // Other ground: every answer held is of an older age, none is cleared.
+                    known.stamp = stamp;
+                    known.age += 1;
+                }
+                let mut h = key.0 ^ key.1.rotate_left(29);
+                h ^= h >> 31;
+                h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let slot = (h >> 40) as usize % PlantWater::SLOTS;
+                let held = known.slots[slot];
+                if held.2 == known.age && (held.0, held.1) == key {
+                    return held.3;
+                }
+                slot
+            };
+            let wet = self.under_liquid_at_the_floor(lat, lon);
             let mut known = self.plant_water.borrow_mut();
-            if known.0 != stamp || known.1.len() > 200_000 {
-                known.0 = stamp;
-                known.1.clear();
-            }
-            *known
-                .1
-                .entry((lat.to_bits(), lon.to_bits()))
-                .or_insert_with(|| self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water)
+            let age = known.age;
+            known.slots[slot] = (key.0, key.1, age, wet);
+            wet
         }
 
         /// ★★ **THE COLOUR OF THE LAND AT A POINT — LAND COVER READ AS SAMPLES** (docs/46 row 100).
@@ -12651,6 +12891,8 @@ mod app {
                 relief_m
             });
             SurfaceHere {
+                datums,
+                n_datums,
                 footprint_m,
                 elev_m,
                 base_feature_m,
@@ -13018,7 +13260,7 @@ mod app {
                             mats,
                             |la, lo| {
                                 // Nothing grows in open water, whatever the biome raster says.
-                                if self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water {
+                                if self.under_liquid_at_the_floor(la, lo) {
                                     return Vec::new();
                                 }
                                 let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
@@ -17609,6 +17851,63 @@ first undrawable member at {:?}",
         }
     }
 
+    /// ★ **THE CHEAP LIQUID TEST IS THE SURFACE RULE'S OWN ANSWER** (docs/46 row 114). Whether a
+    /// plant's place is under a liquid is asked for every crown a texture draws and every
+    /// cell the scatter walks; generating the relief each time cost three texels. The cheap
+    /// test answers from the measured ground wherever the relief cannot change the answer
+    /// (ground above the level by more than the relief's bound). Across the Clew Bay shore,
+    /// 3 km on a side at 25 m steps, with the tiles held: the two agree at every point, both
+    /// answers occur, and the cheap path answers most of them.
+    #[test]
+    #[ignore]
+    fn the_cheap_liquid_test_is_the_surface_rules_own_answer() {
+        let (lat, lon) = (53.868f64, -9.829f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        terra.place_camera(lat, lon, 300.0, 0.0, -1.2);
+        land_the_tiles(&mut terra, &cache);
+        let m_per_deg_lat = std::f64::consts::PI * crate::planet::earth().radius() / 180.0;
+        let (mut n, mut wet, mut cheap, mut near_wet) = (0usize, 0usize, 0usize, 0usize);
+        for j in -60..=60 {
+            for i in -60..=60 {
+                let la = lat + j as f64 * 25.0 / m_per_deg_lat;
+                let lo = lon + i as f64 * 25.0 / (m_per_deg_lat * lat.to_radians().cos());
+                let (quick, full, without_relief) = terra.liquid_test_probe(la, lo);
+                assert_eq!(quick, full, "at {la:.5}, {lo:.5}");
+                n += 1;
+                wet += full as usize;
+                cheap += without_relief as usize;
+                near_wet += (!without_relief && full) as usize;
+            }
+        }
+        println!(
+            "liquid test over Clew Bay: {n} points, {wet} under water, {cheap} answered without              the relief, {near_wet} land by measurement and under water by their relief"
+        );
+        assert!(
+            wet > n / 20 && wet < n - n / 20,
+            "a shore: {wet} of {n} wet"
+        );
+        assert!(cheap * 2 > n, "the cheap path answers most: {cheap} of {n}");
+    }
+
     /// ★★ **A PATCH TEXEL IS THE INTEGRAL OVER ITS OWN FOOTPRINT** — docs/73 §5 step 2's clause,
     /// "with the vertex integral kept as the reference it must equal". The finest texel is at the
     /// data's step, so it IS the point sample the direct integral collapses to there — the same
@@ -17664,6 +17963,11 @@ first undrawable member at {:?}",
         let water_idx = materials::index_of(&crate::materials::load(), "water") as u32;
         let (mut checked, mut water, mut land, mut mixed) = (0usize, 0usize, 0usize, 0usize);
         let mut worst_albedo = 0.0f32;
+        // By how many crowns reach a texel (0, 1, 2 or more): texels, worst difference
+        // from the integral, widest bound.
+        let mut by_crowns = [(0usize, 0.0f32, 0.0f32); 3];
+        let mut l2_worst_over = 0.0f32;
+        let mut point_like = 0usize;
         let (mut l2_checked, mut l2_rough) = (0usize, 0usize);
         let (mut l2_worst_albedo, mut l2_worst_log_sigma) = (0.0f32, 0.0f64);
         let mut l2_mixed = 0usize;
@@ -17683,14 +17987,51 @@ first undrawable member at {:?}",
                 };
                 let (d_albedo, d_sigma, d_material) =
                     terra.appearance_integral_at(cla, clo, size_m, 16);
+                // The reference with its crowns: hard-edged discs, integrated over this
+                // texel's own footprint, and how far the texel's softened edges may be from it.
+                let rows = 1024;
+                let (with_crowns, said) =
+                    terra.crowns_integral_over(cla, clo, size_m[1], d_albedo, rows);
+                let bound_of = |said: &[(usize, f64, f32)], f: f64| -> f32 {
+                    said.iter()
+                        .map(|&(n, r, contrast)| {
+                            // The texel's share against the true one, and the reference's own
+                            // midpoint rule across its rows (a crown's chord rises and falls
+                            // by at most the footprint).
+                            (crate::terra::flora::crown_share_error_bound(f, n, r)
+                                + n as f64 / rows as f64) as f32
+                                * contrast
+                        })
+                        .sum::<f32>()
+                        + 1.0e-6
+                };
+                let reached = said.iter().map(|s| s.0).max().unwrap_or(0);
+                let off = (0..3)
+                    .map(|c| (albedo[c] - with_crowns[c]).abs())
+                    .fold(0.0f32, f32::max);
+                let bound = bound_of(&said, size_m[1]);
+                assert!(
+                    off <= bound,
+                    "texel at ({cla:.5}, {clo:.5}) is {off} from the integral over its \
+                     footprint; its crowns {said:?} allow {bound}"
+                );
+                by_crowns[reached.min(2)].0 += 1;
+                by_crowns[reached.min(2)].1 = by_crowns[reached.min(2)].1.max(off);
+                by_crowns[reached.min(2)].2 = by_crowns[reached.min(2)].2.max(bound);
+                let point_albedo = d_albedo;
+                let d_albedo = with_crowns;
+                let _ = d_albedo;
                 checked += 1;
                 if material == water_idx {
                     water += 1;
                 } else {
                     land += 1;
                 }
-                for c in 0..3 {
-                    worst_albedo = worst_albedo.max((albedo[c] - d_albedo[c]).abs());
+                if said.is_empty() {
+                    point_like += 1;
+                    for c in 0..3 {
+                        worst_albedo = worst_albedo.max((albedo[c] - point_albedo[c]).abs());
+                    }
                 }
                 assert_eq!(
                     material, d_material,
@@ -17706,6 +18047,29 @@ first undrawable member at {:?}",
                     terra.appearance_patch_level_at(2, la, lo)
                 {
                     let (da2, ds2, _) = terra.appearance_integral_at(c2la, c2lo, size2, 16);
+                    // The same integral with its crowns: over each of the sixteen data
+                    // steps this texel holds, the point's colour under hard-edged crowns.
+                    let (mut da2c, mut l2_bound) = ([0.0f32; 3], 0.0f32);
+                    for v in 0..4 {
+                        for u in 0..4 {
+                            let la = c2la - (v as f64 - 1.5) * size_m[1] / m_per_deg_lat;
+                            let lo = c2lo
+                                + (u as f64 - 1.5) * size_m[0]
+                                    / (m_per_deg_lat * c2la.to_radians().cos());
+                            let (point, _, _) = terra.appearance_integral_at(la, lo, size_m, 16);
+                            let (c, said) =
+                                terra.crowns_integral_over(la, lo, size_m[1], point, rows);
+                            for k in 0..3 {
+                                da2c[k] += c[k] / 16.0;
+                            }
+                            l2_bound += bound_of(&said, size_m[1]) / 16.0;
+                        }
+                    }
+                    let off = (0..3)
+                        .map(|c| (a2[c] - da2c[c]).abs())
+                        .fold(0.0f32, f32::max);
+                    l2_worst_over = l2_worst_over.max(off - l2_bound);
+                    let da2 = da2c;
                     l2_checked += 1;
                     if s2 > 0.0 {
                         l2_rough += 1;
@@ -17759,8 +18123,14 @@ first undrawable member at {:?}",
         }
         mixed += l2_mixed;
         println!(
+            "finest texels against the integral over their footprint with hard-edged crowns, by \
+             crowns reaching the texel (texels, worst difference, widest bound): none {:?}, one \
+             {:?}, more {:?} · level 2 past its bound by at most {l2_worst_over:.4}",
+            by_crowns[0], by_crowns[1], by_crowns[2]
+        );
+        println!(
             "patch texels over Clew Bay: {checked} points, {water} water-led, {land} land-led · \
-             level 0 vs the point sample: worst albedo difference {worst_albedo:.2e} · level 2 \
+             level 0 vs the point sample where nothing grows ({point_like} texels): worst albedo difference {worst_albedo:.2e} · level 2 \
              ({l2_checked} texels, {l2_rough} with a roughness, {l2_mixed} water-led texels mixed \
              with land) vs the direct integral at the data's step: worst albedo difference \
              {l2_worst_albedo:.4}, worst sigma ratio e^{l2_worst_log_sigma:.3}"
@@ -17773,6 +18143,24 @@ first undrawable member at {:?}",
         // `mixed` is printed, not asserted: at 2.4 m texels a 100 m sampling grid rarely lands on
         // the few shore texels that hold both, and a count of zero says so about the grid.
         let _ = mixed;
+        // ★ RESTATED 2026-12-23 (docs/46 row 114, decided by the Claude on Robin's Mac under
+        // her delegation). This gate used to say: a finest texel IS its point sample, equal
+        // to 1e-6, and a level-2 texel is within 0.08 of the integral of point samples. With
+        // plant crowns in the texture a finest texel that a crown's edge crosses is the
+        // share of its footprint under the crown, which no one point is. What it says now:
+        //   - where nothing grows (no kind has cover), the old statement, unchanged: equal;
+        //   - everywhere, a finest texel is within the DERIVED bound
+        //     (`flora::crown_share_error_bound`, times the crown's contrast with the ground
+        //     between) of the integral over its own footprint of the point's colour under
+        //     hard-edged crowns: asserted per texel above, zero where no crown reaches;
+        //   - a level-2 texel is within the mean of its sixteen texels' bounds of that
+        //     integral over its own sixteen data steps (the old 0.08 is gone with the
+        //     half-texel offset it covered).
+        assert!(point_like > 0, "some of the patch grows nothing");
+        assert!(
+            by_crowns[1].0 > 0,
+            "some texel is reached by a crown: the crowns are in the patch"
+        );
         // The same function at the same point: equal, not close.
         assert!(
             worst_albedo < 1.0e-6,
@@ -17783,10 +18171,14 @@ first undrawable member at {:?}",
             "at four data steps across, {l2_rough} of {l2_checked} texels carry a roughness — the \
              relief of Clew Bay is not in the pyramid (docs/46 row 95)"
         );
-        // The two lattices differ by half a texel; a shore texel can differ by a sliver of water.
+        // The integral is asked over the texel's own sixteen data steps, so no half-texel
+        // offset is left between the two lattices and the 0.08 the old statement allowed a
+        // shore texel is not needed: the mean of sixteen texels is within the mean of their
+        // bounds, and single-precision sums.
         assert!(
-            l2_worst_albedo < 0.08,
-            "a level-2 texel's colour differs from the integral over its footprint by {l2_worst_albedo}"
+            l2_worst_over < 1.0e-4,
+            "a level-2 texel is {l2_worst_over} past its crowns' bound from the integral \
+             (worst difference {l2_worst_albedo})"
         );
         // ★ RESTATED in row 105 (decided 2026-12-22): the roughness bound is held by every
         // texel where the finest ring is trusted in full. In a ring's fade, with the ring
