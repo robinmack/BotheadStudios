@@ -95,7 +95,7 @@ impl Level {
         }
     }
 
-    /// **The measured part of a grid** (docs/46 row 115): `height_m` is the `w × h` texels
+    /// **The measured part of a grid** (docs/46 row 114): `height_m` is the `w × h` texels
     /// whose north-west one is column `x0`, row `y0` of `grid`. Slopes at the part's east
     /// column and north row have no neighbour and are taken as flat there, so a caller
     /// writes only tiles that keep clear of those edges.
@@ -353,7 +353,7 @@ pub fn tiles_of(grid: &Grid) -> (u32, u32) {
 pub struct LevelInfo {
     /// The level's number in the pyramid. It names the tiles' folder. 0 is the grid measured
     /// over the whole body; each level above it is half the one before, and a NEGATIVE level
-    /// is a finer measurement, twice the one above it (docs/46 row 115).
+    /// is a finer measurement, twice the one above it (docs/46 row 114).
     pub level: i32,
     pub grid: Grid,
     /// The tiles the level has, `(first row, last row, first column, last column)`, where a
@@ -1526,7 +1526,7 @@ mod tests {
         let _ = coarse;
     }
 
-    /// **A part of a grid reduces to what the whole grid does there** (docs/46 row 115): the
+    /// **A part of a grid reduces to what the whole grid does there** (docs/46 row 114): the
     /// same heights everywhere in the part, the same slope variance clear of its east and
     /// north edges (where the part has no neighbour to difference against).
     #[test]

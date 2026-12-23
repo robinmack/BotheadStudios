@@ -22,7 +22,12 @@
 //! edges, are written, and the manifest says which. `--add` merges the levels into the
 //! `manifest.json` already in `OUT` (which must agree on the datum and the encoding) and
 //! adds to its README, so one pyramid can hold several measurements, each with its source.
-//! The source data is never altered: a level is the input, or the input reduced.
+//! The source data is not altered: a level is the input, or the input reduced. There is ONE
+//! exception, and it is asked for, never default: `--despike-beyond-deg ANGLE` replaces a lone
+//! sample that is steeper than ANGLE to every one of its eight neighbours (see `despike`).
+//! The angle is the body's own (a cited friction angle of its loose ground); every changed
+//! sample is written, with its measured value, to `OUT/despiked-level-<N>.csv`, and the
+//! manifest and README say the step was taken. The untouched source stays where it is kept.
 //!
 //! Every level is reduced from the input by `engine::terra::heights` — mean height, and slope
 //! variance by the law of total variance — whether or not it is written, so a coarse level knows
@@ -55,6 +60,8 @@ struct Args {
     at: (u32, u32),
     input_level: i32,
     add: bool,
+    /// Replace lone samples steeper than this angle (degrees) to every neighbour; see `despike`.
+    despike_deg: Option<f64>,
     out: PathBuf,
     body: String,
     source: String,
@@ -131,6 +138,15 @@ fn parse() -> Result<Args, String> {
                     .map_err(|_| "bad --input-level")?
             }
             "--add" => a.add = true,
+            "--despike-beyond-deg" => {
+                let v: f64 = need(&mut it, &k)?
+                    .parse()
+                    .map_err(|_| "bad --despike-beyond-deg")?;
+                if !(v > 0.0 && v < 90.0) {
+                    return Err("--despike-beyond-deg wants an angle between 0 and 90".into());
+                }
+                a.despike_deg = Some(v);
+            }
             "--out" => a.out = need(&mut it, &k)?.into(),
             "--body" => a.body = need(&mut it, &k)?,
             "--source" => a.source = need(&mut it, &k)?,
@@ -311,13 +327,135 @@ fn write_tile(path: &Path, rgb: &[u8]) -> Result<u64, String> {
     Ok(std::fs::metadata(path).map_or(0, |m| m.len()))
 }
 
+/// One sample `despike` replaced: where, what was measured, what was written.
+#[derive(Debug, PartialEq)]
+struct Despiked {
+    x: u32,
+    y: u32,
+    measured_m: f32,
+    written_m: f32,
+}
+/// **A lone sample no ground could be** (docs/46 row 114). A sample is replaced when the slope
+/// from it to EVERY one of its eight neighbours is beyond `tan_limit` and of one sign: a spire
+/// or a pit one sample wide whose every side is steeper than the body's loose ground can
+/// stand at (the limit is the caller's, from a cited angle; the distances are the grid's own,
+/// `dx_m(row)` east-west and `dy_m` north-south, so the test is stated in slope, not in
+/// metres of height). Such a sample is an error of the instrument or its processing, not
+/// relief: at these spacings relief has neighbours.
+///
+/// What is NOT touched: a sample on the input's edge (it has not eight neighbours); two or
+/// more bad samples side by side (neither is steeper than its bad neighbour); stripes along
+/// the instrument's tracks. Those are left as measured.
+///
+/// The replacement is the median of the eight neighbours. Every decision is taken from the
+/// measured values, never from one already replaced, so the order of the scan is nothing.
+fn despike(
+    h: &mut [f32],
+    w: usize,
+    rows: usize,
+    dx_m: impl Fn(usize) -> f64,
+    dy_m: f64,
+    tan_limit: f64,
+) -> Vec<Despiked> {
+    let measured = h.to_vec();
+    let mut out = Vec::new();
+    for y in 1..rows.saturating_sub(1) {
+        let dx = dx_m(y);
+        let diag = (dx * dx + dy_m * dy_m).sqrt();
+        for x in 1..w.saturating_sub(1) {
+            let c = measured[y * w + x] as f64;
+            let mut n = [0f32; 8];
+            let (mut above, mut below) = (true, true);
+            let mut k = 0;
+            for (oy, ox) in [
+                (-1i64, -1i64),
+                (-1, 0),
+                (-1, 1),
+                (0, -1),
+                (0, 1),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+            ] {
+                let v = measured[(y as i64 + oy) as usize * w + (x as i64 + ox) as usize];
+                let d = match (oy != 0, ox != 0) {
+                    (true, true) => diag,
+                    (true, false) => dy_m,
+                    _ => dx,
+                };
+                let slope = (c - v as f64) / d;
+                above &= slope > tan_limit;
+                below &= slope < -tan_limit;
+                n[k] = v;
+                k += 1;
+            }
+            if above || below {
+                n.sort_by(|a, b| a.total_cmp(b));
+                let written = 0.5 * (n[3] + n[4]);
+                h[y * w + x] = written;
+                out.push(Despiked {
+                    x: x as u32,
+                    y: y as u32,
+                    measured_m: measured[y * w + x],
+                    written_m: written,
+                });
+            }
+        }
+    }
+    out
+}
 fn run() -> Result<(), String> {
     let a = parse()?;
     let enc = Encoding {
         height_step_m: a.step_m,
     };
     let t0 = std::time::Instant::now();
-    let (w, h, heights) = load(&a)?;
+    let (w, h, mut heights) = load(&a)?;
+    // The declared repair, before anything is derived from the heights (see `despike`).
+    let mut despike_note: Option<serde_json::Value> = None;
+    if let Some(deg) = a.despike_deg {
+        let (gw, gh) = a.part_of.unwrap_or((w, h));
+        let (x0, y0) = if a.part_of.is_some() { a.at } else { (0, 0) };
+        let lat = |row: usize| 90.0 - (y0 as f64 + row as f64 + 0.5) * 180.0 / gh as f64;
+        let dy = std::f64::consts::PI * a.radius_m / gh as f64;
+        let dx = |row: usize| {
+            std::f64::consts::TAU * a.radius_m * lat(row).to_radians().cos() / gw as f64
+        };
+        let changed = despike(
+            &mut heights,
+            w as usize,
+            h as usize,
+            dx,
+            dy,
+            deg.to_radians().tan(),
+        );
+        let name = format!("despiked-level-{}.csv", a.input_level);
+        let mut csv = String::from("column,row,lat_deg,lon_deg_east,measured_m,written_m\n");
+        for c in &changed {
+            csv.push_str(&format!(
+                "{},{},{:.6},{:.6},{},{}\n",
+                x0 + c.x,
+                y0 + c.y,
+                lat(c.y as usize),
+                a.west_deg + (x0 as f64 + c.x as f64 + 0.5) * 360.0 / gw as f64,
+                c.measured_m,
+                c.written_m
+            ));
+        }
+        std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+        std::fs::write(a.out.join(&name), csv).map_err(|e| e.to_string())?;
+        eprintln!(
+            "  despike beyond {deg} deg: {} samples replaced, listed in {name}",
+            changed.len()
+        );
+        despike_note = Some(serde_json::json!({
+            "rule": "a sample steeper than the angle to every one of its eight neighbours, all                      of one sign, is replaced by their median; input-edge samples, runs of two                      or more, and track stripes are left as measured",
+            "beyond_deg": deg,
+            "input_level": a.input_level,
+            "samples_replaced": changed.len(),
+            "every_changed_sample": name,
+        }));
+    }
     let (lo, hi) = heights
         .iter()
         .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
@@ -461,7 +599,8 @@ fn run() -> Result<(), String> {
     if a.add {
         // Into a pyramid that exists: the same datum and encoding, or nothing is written.
         let path = a.out.join("manifest.json");
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut m: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         let same = m["datum_radius_m"].as_f64() == Some(a.radius_m)
             && m["west_deg"].as_f64() == Some(a.west_deg)
@@ -473,7 +612,9 @@ fn run() -> Result<(), String> {
                 path.display()
             ));
         }
-        let levels = m["levels"].as_array_mut().ok_or("the manifest has no levels")?;
+        let levels = m["levels"]
+            .as_array_mut()
+            .ok_or("the manifest has no levels")?;
         for w in &written {
             levels.retain(|l| l["level"] != w["level"]);
         }
@@ -481,16 +622,32 @@ fn run() -> Result<(), String> {
         levels.sort_by_key(|l| l["level"].as_i64().unwrap_or(0));
         let mut more = m["more_sources"].as_array().cloned().unwrap_or_default();
         more.retain(|x| x["source"] != serde_json::json!(a.source));
-        more.push(serde_json::json!({ "source": a.source, "attribution": a.attribution }));
+        let mut src = serde_json::json!({ "source": a.source, "attribution": a.attribution });
+        if let Some(d) = &despike_note {
+            src["despike"] = d.clone();
+        }
+        more.push(src);
         m["more_sources"] = serde_json::Value::Array(more);
-        std::fs::write(&path, serde_json::to_string_pretty(&m).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, serde_json::to_string_pretty(&m).unwrap())
+            .map_err(|e| e.to_string())?;
         let readme = a.out.join("README.md");
         let mut text = std::fs::read_to_string(&readme).unwrap_or_default();
         text.push_str(&format!(
             "\n## Added: a finer measurement of part of the body\n\nAlso made by \
-             `tools/body-heights`, from the source below, untouched; the levels it wrote \
+             `tools/body-heights`, from the source below{}; the levels it wrote \
              say which tiles they hold in `manifest.json`:\n\n```\n{}\n```\n\nSource: \
              {}\n\nAttribution: {}\n",
+            match &despike_note {
+                None => ", untouched".to_string(),
+                Some(d) => format!(
+                    ", altered in ONE declared way: {} lone samples steeper than {} degrees \
+                     to every neighbour were replaced by the median of their neighbours \
+                     (each is listed with its measured value in `{}`)",
+                    d["samples_replaced"],
+                    d["beyond_deg"],
+                    d["every_changed_sample"].as_str().unwrap_or("")
+                ),
+            },
             command.join(" "),
             a.source,
             a.attribution
@@ -499,7 +656,7 @@ fn run() -> Result<(), String> {
         eprintln!("added in {:.0} s", t0.elapsed().as_secs_f64());
         return Ok(());
     }
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "body": a.body,
         "datum_radius_m": a.radius_m,
         "west_deg": a.west_deg,
@@ -516,6 +673,9 @@ fn run() -> Result<(), String> {
         "source": a.source,
         "attribution": a.attribution,
     });
+    if let Some(d) = &despike_note {
+        manifest["despike"] = d.clone();
+    }
     std::fs::write(
         a.out.join("manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
@@ -539,4 +699,64 @@ fn run() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     eprintln!("done in {:.0} s", t0.elapsed().as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A smooth slope with one pit and one spire one sample wide: both go, each to the
+    /// median of its neighbours, and nothing else moves.
+    #[test]
+    fn a_lone_sample_steeper_than_the_limit_on_every_side_is_replaced() {
+        let (w, rows) = (9usize, 7usize);
+        let ground = |x: usize, y: usize| 10.0 * x as f32 + 3.0 * y as f32;
+        let mut h: Vec<f32> = (0..w * rows).map(|i| ground(i % w, i / w)).collect();
+        let before = h.clone();
+        h[2 * w + 2] -= 490.0;
+        h[4 * w + 6] += 300.0;
+        // 50 m samples, a limit of tan 50 deg: the ground's own slope is 0.2.
+        let changed = despike(&mut h, w, rows, |_| 50.0, 50.0, 50f64.to_radians().tan());
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!((changed[0].x, changed[0].y), (2, 2));
+        assert_eq!(changed[0].measured_m, ground(2, 2) - 490.0);
+        assert_eq!((changed[1].x, changed[1].y), (6, 4));
+        // On a plane the median of the eight neighbours is the plane's own value there.
+        assert_eq!(h, before);
+    }
+
+    /// What it must leave: a ridge one sample wide (two of its neighbours are as high), two
+    /// bad samples side by side, a sample on the edge, and a peak inside the limit.
+    #[test]
+    fn a_ridge_a_pair_an_edge_and_a_gentle_peak_are_left_as_measured() {
+        let (w, rows) = (9usize, 9usize);
+        let mut h = vec![0f32; w * rows];
+        for y in 0..rows {
+            h[y * w + 1] = 400.0; // a wall along a track
+        }
+        h[4 * w + 4] = 500.0; // a pair
+        h[4 * w + 5] = 500.0;
+        h[8] = 900.0; // the corner
+        h[7 * w + 6] = 55.0; // 55 m over 50 m: 47.7 deg, inside 50
+        let before = h.clone();
+        let changed = despike(&mut h, w, rows, |_| 50.0, 50.0, 50f64.to_radians().tan());
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(h, before);
+    }
+
+    /// The limit is a slope: the same height step is a spike on a fine grid and not on a
+    /// coarse one, and the diagonal neighbours are judged at their own distance.
+    #[test]
+    fn the_limit_is_a_slope_at_the_grids_own_spacing() {
+        let (w, rows) = (5usize, 5usize);
+        let mut h = vec![0f32; w * rows];
+        h[2 * w + 2] = 100.0;
+        let mut fine = h.clone();
+        assert_eq!(despike(&mut fine, w, rows, |_| 50.0, 50.0, 1.0).len(), 1);
+        // 100 m over 80 m is beyond 1 to the four near neighbours, 100 over 113 m is not to
+        // the diagonal ones: left.
+        let mut mid = h.clone();
+        assert!(despike(&mut mid, w, rows, |_| 80.0, 80.0, 1.0).is_empty());
+        assert!(despike(&mut h, w, rows, |_| 200.0, 200.0, 1.0).is_empty());
+    }
 }
