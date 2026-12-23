@@ -182,6 +182,28 @@ pub fn zoom_for_ground_size(target_m: f64, lat_deg: f64, tile_px: u32) -> u32 {
     z.clamp(0.0, MAX_ZOOM as f64) as u32
 }
 
+/// How far the finest ring reaches each way from the eye's tile: three tiles by three.
+pub const VIEW_REACH: i32 = 1;
+
+/// ★ **The zoom of the finest ring, from the VIEW — the one rule for every body** (docs/46
+/// rows 102, 105). `across_m` is the ground the frame spans straight down, on a body of
+/// `radius_m`. The tile is at most that span and more than half of it (the zoom is a whole
+/// number), so [`VIEW_REACH`] tiles each way reach at least half the span from the eye
+/// wherever it stands in its tile, and a tile's 256 pixels put at least 256 across the
+/// frame. Nothing here knows which body it is asked about: a tile spans an angle, and the
+/// radius turns the span into one.
+///
+/// ★ Measured against a tile of at most HALF the span, five by five (Earth, one browser
+/// descent each, 2026-12-22): 140 tiles fetched against 370, 63 held against 94, the
+/// window given 16–23 ms a frame at the median against 5–8 (every landing restarts the
+/// mesh), and the picture on the sheet as sharp or sharper while moving. Five by five
+/// also put the window over its texel ceiling away from the equator, where its finest
+/// texel was then coarser than the tiles (Clew Bay 4.8 m against 2.8 m) and two gates'
+/// premise fell.
+pub fn zoom_for_view(across_m: f64, lat_deg: f64, radius_m: f64) -> u32 {
+    zoom_for_ground_size(across_m / 256.0 * SCHEME_RADIUS_M / radius_m, lat_deg, 256)
+}
+
 /// The measured rings' answers at one point: `(height_m, weight, pixel_m)` for each ring that
 /// measures it with a weight above zero, finest first, ending at the first fully trusted one.
 /// Built by [`TileStore::stack_at`].
@@ -810,6 +832,11 @@ impl TileId {
 #[derive(Default)]
 pub struct TileStore {
     tiles: TileMap,
+    /// The pixels a side of a measuring tile of each zoom held, 0 where none is — kept with
+    /// the neighbour masks, whenever the set of tiles changes. Every ring's pixel size is asked
+    /// of every surface sample, and finding it by looking through the tiles held was a walk
+    /// over all of them, per ring, per sample (docs/46 row 105).
+    px_at_zoom: [u32; 32],
     /// The patch the engine last asked for — centre and zoom. Sampling blends OUT to the patch edge, so
     /// this is what says where the edge is.
     want: Option<(f64, f64, u32, i32)>, // lat, lon, zoom, radius
@@ -1359,49 +1386,28 @@ impl TileStore {
             };
             f64::from(1u32 << step)
         };
+        let pixel_of = |z: u32| self.pixel_at_zoom(z, lat);
         let mut first = 0;
         while first + 1 < zooms.len()
-            && self.pixel_at_zoom(zooms[first], lat) * ratio_at(first) <= footprint_m * (1.0 + 1e-9)
+            && pixel_of(zooms[first]) * ratio_at(first) <= footprint_m * (1.0 + 1e-9)
         {
             first += 1;
         }
         let mut out = Stack::default();
-        let m_per_deg = SCHEME_RADIUS_M.to_radians();
-        let cos = lat.to_radians().cos().abs().max(1e-6);
         for (i, &z) in zooms.iter().enumerate().skip(first) {
             if out.n == MAX_RINGS {
                 break;
             }
-            let Some((e, w)) = self.elevation_at_zoom(z, lat, lon) else {
+            let ratio = ratio_at(i);
+            let pixel = pixel_of(z);
+            let taps = (footprint_m / pixel).round().clamp(1.0, FOOTPRINT_TAPS) as usize;
+            let Some((e, w)) = self.answer_at_zoom(z, lat, lon, Some((footprint_m / pixel, taps)))
+            else {
                 continue;
             };
             if w <= 0.0 {
                 continue;
             }
-            let ratio = ratio_at(i);
-            let pixel = self.pixel_at_zoom(z, lat);
-            let n = (footprint_m / pixel).round().clamp(1.0, FOOTPRINT_TAPS) as usize;
-            let e = if n < 2 {
-                e
-            } else {
-                let (mut sum, mut taps) = (0.0, 0usize);
-                for j in 0..n {
-                    let dn = ((j as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
-                    for i in 0..n {
-                        let de = ((i as f64 + 0.5) / n as f64 - 0.5) * footprint_m;
-                        let (la, lo) = (lat + dn / m_per_deg, lon + de / (m_per_deg * cos));
-                        if let Some((t, _)) = self.elevation_at_zoom(z, la, lo) {
-                            sum += t;
-                            taps += 1;
-                        }
-                    }
-                }
-                if taps == 0 {
-                    e
-                } else {
-                    sum / taps as f64
-                }
-            };
             out.rings[out.n] = (e, w, pixel.max(footprint_m.min(pixel * ratio)));
             out.n += 1;
             if w >= 1.0 {
@@ -1528,11 +1534,10 @@ impl TileStore {
 
     /// The ground size of a pixel of a ring's tiles at this latitude.
     fn pixel_at_zoom(&self, z: u32, lat: f64) -> f64 {
-        let px = self
-            .tiles
-            .values()
-            .find(|t| t.id.z == z && !t.void)
-            .map_or(256, |t| t.px);
+        let px = match self.px_at_zoom.get(z as usize) {
+            Some(&px) if px > 0 => px,
+            _ => 256,
+        };
         pixel_ground_m(z, lat, px)
     }
 
@@ -1569,6 +1574,12 @@ impl TileStore {
                 t.around = m;
             }
         }
+        self.px_at_zoom = [0; 32];
+        for t in self.tiles.values().filter(|t| !t.void) {
+            if let Some(px) = self.px_at_zoom.get_mut(t.id.z as usize) {
+                *px = (*px).max(t.px);
+            }
+        }
     }
 
     /// **Measured elevation at one ring, and how much to trust it** — `(metres, weight)`, weight in
@@ -1579,6 +1590,25 @@ impl TileStore {
     /// already use, and at weight 0 the surface is exactly the ring beneath, so the two never
     /// disagree at the seam.
     pub fn elevation_at_zoom(&self, z: u32, lat: f64, lon: f64) -> Option<(f64, f64)> {
+        self.answer_at_zoom(z, lat, lon, None)
+    }
+
+    /// [`elevation_at_zoom`](Self::elevation_at_zoom), with the elevation taken as the mean
+    /// over a square of `span_px` of the ring's pixels, `taps` a side, when `over` says so.
+    /// The point is projected and its tile found ONCE, and the taps are read from there in
+    /// the tile's own pixels (the projection is conformal: a pixel is the same ground both
+    /// ways, and over a footprint of a few pixels the same size throughout). Each tap asked
+    /// as a point of its own — projected, its tile looked up, its fade weighed — was three
+    /// quarters of what a window texel cost (docs/46 row 105: 0.3 µs a tap natively, 1.6–3.1
+    /// µs of a 2.2–3.7 µs sample). A tap past a tile that is not held reads this tile's
+    /// edge, as every bilinear read does; the fade has let the ring go by there.
+    fn answer_at_zoom(
+        &self,
+        z: u32,
+        lat: f64,
+        lon: f64,
+        over: Option<(f64, usize)>,
+    ) -> Option<(f64, f64)> {
         let n = 1i64 << z;
         let (fx, fy) = tile_coords(lat, lon, z);
         let (tx, ty) = (fx.floor() as i64, fy.floor() as i64);
@@ -1591,14 +1621,31 @@ impl TileStore {
             return None; // held so it is not fetched again; answers like ground no tile covers
         }
         let px = tile.px as f64;
-        let e = self.bilinear_at_zoom(
-            z,
-            tx,
-            ty,
-            tile,
-            fx.fract() * px - 0.5,
-            fy.fract() * px - 0.5,
-        )?;
+        let (sx, sy) = (fx.fract() * px - 0.5, fy.fract() * px - 0.5);
+        let at_point = self.bilinear_at_zoom(z, tx, ty, tile, sx, sy)?;
+        let e = match over {
+            Some((span_px, taps)) if taps >= 2 => {
+                let off = |k: usize| ((k as f64 + 0.5) / taps as f64 - 0.5) * span_px;
+                let (mut sum, mut read) = (0.0, 0usize);
+                for j in 0..taps {
+                    for i in 0..taps {
+                        // North is up the tile: a tap to the north is that many rows less.
+                        if let Some(t) =
+                            self.bilinear_at_zoom(z, tx, ty, tile, sx + off(i), sy - off(j))
+                        {
+                            sum += t;
+                            read += 1;
+                        }
+                    }
+                }
+                if read == 0 {
+                    at_point
+                } else {
+                    sum / read as f64
+                }
+            }
+            _ => at_point,
+        };
 
         // ★★ **THE FADE IS A PROPERTY OF THE TILES HELD, NOT OF THE PATCH THAT WAS ASKED FOR**
         // (docs/46 row 89). It used to run from the camera POINT out to `radius + 0.5` tiles, while the
@@ -2550,6 +2597,28 @@ mod tests {
                 (at(la, lo, pixel * 0.5) - point).abs() < 1e-9,
                 "a footprint within a pixel"
             );
+            // The mean is the mean of the point answers at its taps, a pixel a tap.
+            for n in [2usize, 3] {
+                let f = pixel * n as f64;
+                let m_per_deg = SCHEME_RADIUS_M.to_radians();
+                let cos = la.to_radians().cos();
+                let mut sum = 0.0;
+                for j in 0..n {
+                    for i in 0..n {
+                        let off = |k: usize| ((k as f64 + 0.5) / n as f64 - 0.5) * f;
+                        sum += store
+                            .stack_at(la + off(j) / m_per_deg, lo + off(i) / (m_per_deg * cos))
+                            .blend(552.0, 19_500.0)
+                            .0;
+                    }
+                }
+                let mean = sum / (n * n) as f64;
+                assert!(
+                    (at(la, lo, f) - mean).abs() < 1e-3,
+                    "{n} taps a side: {} against {mean}",
+                    at(la, lo, f)
+                );
+            }
             let four = at(la, lo, pixel * 3.9);
             assert!(
                 (four - 232.0).abs() < 2.0,
@@ -2637,6 +2706,41 @@ mod tests {
         // And the weight is still 1 nowhere short of the interior of a surrounded tile, 0 at the edges.
         assert!(w_at(0.5, 0.5) > 0.0 && w_at(0.5, 0.5) < 1.0);
         assert!(w_at(1e-9, 0.5) < 1e-9 && w_at(0.5, 1.0 - 1e-6) < 1e-9);
+    }
+
+    /// ★ **ONE PATCH RULE FOR EVERY BODY: SIZED BY THE VIEW** (docs/46 row 105). Earth's
+    /// patch was sized by its finest grain, three tiles by three — a quarter of the frame
+    /// sharp and the far field's one level round it. For any span of view, at any latitude,
+    /// on a body of any size: a tile is at most the span and more than half of it, the
+    /// patch reaches at least half the span every way from the eye, and two bodies asked
+    /// about the same ANGLE of view get the same zoom.
+    #[test]
+    fn the_patch_is_sized_by_the_view_on_every_body() {
+        let (earth, moon) = (6_371_000.0, 1_737_400.0);
+        for lat in [0.0f64, 28.6, -43.3, 54.34, 70.0] {
+            for k in 0..40 {
+                let across_m = 3.0 * 1.37f64.powi(k); // 3 m to 650 km
+                for radius in [earth, moon] {
+                    let z = zoom_for_view(across_m, lat, radius);
+                    if z == MAX_ZOOM || z == 0 {
+                        continue;
+                    }
+                    let tile_m = pixel_ground_m(z, lat, 256) * 256.0 * radius / SCHEME_RADIUS_M;
+                    assert!(
+                        tile_m <= across_m * (1.0 + 1e-9) && tile_m > 0.5 * across_m,
+                        "a {tile_m:.1} m tile for a {across_m:.1} m view at {lat}°"
+                    );
+                    // From the worst place in its tile, an edge, the eye still has
+                    // `VIEW_REACH` whole tiles to that side.
+                    assert!(f64::from(VIEW_REACH) * tile_m >= 0.5 * across_m);
+                }
+                // The same angle of view on two bodies: the same tiles.
+                assert_eq!(
+                    zoom_for_view(across_m, lat, earth),
+                    zoom_for_view(across_m * moon / earth, lat, moon)
+                );
+            }
+        }
     }
 
     /// The coarsest ring is asked for first, nearest first within each ring.

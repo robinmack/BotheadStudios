@@ -1031,6 +1031,40 @@ mod app {
     /// frames. A scheduling budget, not a physical quantity: the mesh it produces is the same mesh.
     pub const MESH_SLICE_MS: f64 = 16.0;
 
+    /// ★ **What the mesh may take of this frame** (docs/46 row 105): its budget, halved while
+    /// the detail window has work of its own, less what the plants took, and never under an
+    /// eighth of [`MESH_SLICE_MS`]. The mesh is filled before the window in a frame, and took
+    /// its whole budget whenever it had work; a stream of tiles restarts it on every landing,
+    /// so on a body with a tile set it had work on most frames of a descent and the window was
+    /// left the floor (Earth, 10 km to 1 km: 5 ms a frame at the median, the picture four
+    /// levels coarser than the window's own; the Moon, with no stream: 25 ms and its finest).
+    /// One budget, halved between those with work, as the plants and the mesh already do.
+    pub fn mesh_share_ms(budget_ms: f64, plants_spent_ms: f64, window_has_work: bool) -> f64 {
+        let share = if window_has_work { 0.5 } else { 1.0 };
+        (budget_ms * share - plants_spent_ms).max(MESH_SLICE_MS / 8.0)
+    }
+
+    #[cfg(test)]
+    mod frame_share_tests {
+        use super::*;
+
+        #[test]
+        fn the_mesh_takes_half_its_budget_while_the_window_has_work() {
+            assert_eq!(mesh_share_ms(16.0, 0.0, false), 16.0);
+            assert_eq!(mesh_share_ms(16.0, 0.0, true), 8.0);
+            assert_eq!(
+                mesh_share_ms(16.0, 3.0, true),
+                5.0,
+                "less what the plants took"
+            );
+            assert_eq!(
+                mesh_share_ms(16.0, 40.0, true),
+                MESH_SLICE_MS / 8.0,
+                "never nothing"
+            );
+        }
+    }
+
     /// **How much of a frame the plants may take to build**, ms (docs/46 row 99). Resolving the
     /// plants near the eye is ~90 ms in a browser — finding them, placing 400,000 vertices, and
     /// handing 25 MB to the device — and it was done whole, in whichever frame the eye had moved
@@ -7196,7 +7230,7 @@ mod app {
     /// coarsens the picture, never crops the ground. The build's cost is one surface query per texel
     /// and is paid in per-frame slices (`APPEARANCE_SLICE_MS`), so this bounds memory (nine bytes a
     /// texel on the device, with mips) and nothing else. docs/46 row 95 is why it is no longer 128².
-    const APPEARANCE_PATCH_TEXELS: usize = 2048 * 1024;
+    pub const APPEARANCE_PATCH_TEXELS: usize = 2048 * 1024;
 
     /// `a` less `b`: the up-to-four rects of `a` outside `b`, each non-empty. Texel-grid
     /// arithmetic for the appearance build, which integrates a coarser ring's tile only where
@@ -9729,7 +9763,73 @@ mod app {
             let mut v = self.frame_phases_ms.to_vec();
             v.push(f64::from(self.appearance.patch.shown));
             v.extend_from_slice(&self.frame_pre_ms);
+            // What the window was doing when the frame ended: 1 being made ready, 2 being
+            // handed to the device, 3 building, 4 waiting for the tile stream to settle,
+            // 0 nothing left to do.
+            v.push(if self.appearance_filling.is_some() {
+                1.0
+            } else if self.appearance_opening.is_some() {
+                2.0
+            } else if self.appearance_build.as_ref().is_some_and(|b| b.pending()) {
+                3.0
+            } else if !self.tiles.settled() {
+                4.0
+            } else {
+                0.0
+            });
             v
+        }
+
+        /// **What one sample of the surface rule costs, by part**, in microseconds — the price
+        /// every window texel, mesh vertex and plant pays (docs/46 row 105). `n × n` points
+        /// over `span_deg` about a place, each asked over `footprint_m`:
+        /// `[the height field, the rings, the whole surface rule, the rule and its appearance]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn surface_cost_us(
+            &self,
+            lat: f64,
+            lon: f64,
+            span_deg: f64,
+            n: usize,
+            footprint_m: f64,
+        ) -> Vec<f64> {
+            let at = |k: usize| {
+                let (i, j) = ((k % n) as f64, (k / n) as f64);
+                let f = |t: f64| (t + 0.5) / n as f64 - 0.5;
+                (lat + f(j) * span_deg, lon + f(i) * span_deg)
+            };
+            let per = |f: &dyn Fn(f64, f64) -> f64| {
+                let t0 = std::time::Instant::now();
+                let mut sink = 0.0;
+                for k in 0..n * n {
+                    let (la, lo) = at(k);
+                    sink += f(la, lo);
+                }
+                std::hint::black_box(sink);
+                t0.elapsed().as_secs_f64() * 1e6 / (n * n) as f64
+            };
+            let scheme = crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius;
+            let epoch = self.celestial_epoch_s();
+            let by_row = self.appearance_by_row(epoch);
+            vec![
+                per(&|la, lo| {
+                    self.heights
+                        .as_ref()
+                        .and_then(|h| h.answer_at(la, lo, Some(footprint_m)))
+                        .map_or(0.0, |a| a.height_m)
+                }),
+                per(&|la, lo| {
+                    self.tiles
+                        .stack_over(la, lo, footprint_m * scheme)
+                        .blend(0.0, 1.0)
+                        .0
+                }),
+                per(&|la, lo| self.surface_over(la, lo, None, Some(footprint_m)).height_m),
+                per(&|la, lo| {
+                    let s = self.surface_over(la, lo, None, Some(footprint_m));
+                    f64::from(by_row(&s, la, lo).0[0]) + s.height_m
+                }),
+            ]
         }
 
         /// Measured build costs: `[patch ms (summed over its slices), patch texels built, globe ms]`
@@ -10707,21 +10807,15 @@ mod app {
             // sizes everything else — and the patch is a bounded 3x3 that follows the camera, so a descent
             // walks the ladder down instead of downloading a planet. Costs nothing until a host answers.
             {
-                // ★ **The patch is sized by the VIEW, on every body** (docs/46 rows 102, 105):
-                // a tile at most HALF as wide as the ground the frame spans straight down and
-                // more than a quarter (the zoom is a whole number), five tiles by five, so the
-                // patch reaches at least half that span every way from the eye and the
-                // window's texel is at most two pixels. A body with a finer tile set was sized
-                // by its finest resolvable grain instead, three tiles by three: its window was
-                // texels of under half a pixel over a quarter of the frame (Earth at 20 km:
-                // 8.6 km of a 31 km view), and everything round it the far field's one level.
+                // ★ **The patch is sized by the VIEW, on every body** (docs/46 rows 102, 105;
+                // `tiles::zoom_for_view`): a tile at most as wide as the ground the frame
+                // spans straight down, three tiles by three. A body with a finer tile set was
+                // sized by its finest resolvable grain instead: its window was texels of
+                // under half a pixel over a quarter of the frame (Earth at 20 km: 8.6 km of a
+                // 31 km view), and everything round it the far field's one level.
                 let across_m = 2.0 * alt_m.max(1e-3) * (0.5 * cam_fov_y).tan() * aspect;
-                let (want_m, scheme) = (
-                    0.5 * across_m / 256.0,
-                    crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
-                );
                 let z =
-                    crate::terra::tiles::zoom_for_ground_size(want_m * scheme, self.fly.lat, 256);
+                    crate::terra::tiles::zoom_for_view(across_m, self.fly.lat, self.planet_radius);
                 // ★ No deeper than the DATA goes here (docs/46 row 89): the set publishes to zoom 15
                 // everywhere and measures to zoom 15 only in places. A void tile, once seen, stops
                 // the ladder at the zoom above it instead of being drawn as ground at sea level.
@@ -10733,7 +10827,12 @@ mod app {
                 } else {
                     z
                 };
-                self.tiles.want_patch(self.fly.lat, self.fly.lon, z, 2);
+                self.tiles.want_patch(
+                    self.fly.lat,
+                    self.fly.lon,
+                    z,
+                    crate::terra::tiles::VIEW_REACH,
+                );
             }
             self.frame_pre_ms = [
                 (t_flora0 - self.frame_started_s) * 1000.0,
@@ -11524,7 +11623,10 @@ mod app {
                 field.map(|a| a.height_m),
             );
             // The datums the relief law stacks on: the rings', then the field's levels.
-            let mut datums = [(0.0, 0.0); 8];
+            // Room for every ring and every level of the field: seven rings and four levels
+            // do not fit the eight this once held (docs/46 row 105).
+            let mut datums =
+                [(0.0, 0.0); crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
             let mut n_datums = 0;
             {
                 let (rings, n_rings) = stack.datums();
@@ -12332,7 +12434,10 @@ mod app {
                         .segment_drawn
                         .is_some_and(|d| crate::terra::ground_cap::tier_covers(&d, &fresh));
                 // What the plants took of this frame comes out of the mesh's share of it.
-                let slice_ms = (self.mesh_slice_ms - self.flora_spent_ms).max(MESH_SLICE_MS / 8.0);
+                let window_has_work = self.appearance_filling.is_some()
+                    || self.appearance_build.as_ref().is_some_and(|b| b.pending());
+                let slice_ms =
+                    mesh_share_ms(self.mesh_slice_ms, self.flora_spent_ms, window_has_work);
                 let until = crate::clock::now_seconds() + slice_ms / 1000.0;
                 let rings_f = res.rings as f64;
                 // **ONE answer to "how high is the ground here, and how fine is the data that says
@@ -14850,6 +14955,24 @@ first undrawable member at {:?}",
 
     /// [`land_the_tiles`] without finishing the appearance patch — for the gate that watches the
     /// patch arrive in slices.
+    /// **A window's finest texel is no coarser than the data.** When it is, the window is at
+    /// its texel ceiling (`Window::covering` coarsens a window rather than cropping it), and
+    /// how far over is printed before the gate fails.
+    fn assert_reaches_the_data(pw: u32, ph: u32, texel_m: f64, px_m: f64) {
+        if texel_m > px_m * 1.0001 {
+            println!(
+                "the finest texel is {texel_m:.1} m north-south against a {px_m:.1} m tile \
+                 pixel; twice as fine would be {} texels, the ceiling is {}",
+                4 * pw as usize * ph as usize,
+                app::APPEARANCE_PATCH_TEXELS
+            );
+        }
+        assert!(
+            texel_m <= px_m * 1.0001,
+            "the finest texel ({texel_m:.1} m) is coarser than the data ({px_m:.1} m)"
+        );
+    }
+
     fn land_the_tiles_unfinished(terra: &mut app::Terra, cache: &str) -> (usize, usize) {
         let mut landed = 0usize;
         for round in 0..6 {
@@ -16132,10 +16255,7 @@ first undrawable member at {:?}",
             "patch over Clew Bay: {pw}x{ph} texels, {levels} levels, finest texel {texel_m:.1} m \
              against a {px_m:.1} m tile pixel"
         );
-        assert!(
-            texel_m <= px_m * 1.0001,
-            "the finest texel ({texel_m:.1} m) is coarser than the data ({px_m:.1} m)"
-        );
+        assert_reaches_the_data(pw, ph, texel_m, px_m);
         let water_idx = materials::index_of(&crate::materials::load(), "water") as u32;
         let (mut checked, mut water, mut land, mut mixed) = (0usize, 0usize, 0usize, 0usize);
         let mut worst_albedo = 0.0f32;
@@ -16189,6 +16309,15 @@ first undrawable member at {:?}",
                     }
                     for c in 0..3 {
                         l2_worst_albedo = l2_worst_albedo.max((a2[c] - da2[c]).abs());
+                    }
+                    let d = (0..3).map(|c| (a2[c] - da2[c]).abs()).fold(0.0f32, f32::max);
+                    if d > 0.05 {
+                        println!(
+                            "  level-2 texel at ({c2la:.5}, {c2lo:.5}), {:.1} m: {a2:?} material \
+                             {m2} against the integral {da2:?}; rings here {:?}",
+                            size2[1],
+                            terra.ground_parts_at(c2la, c2lo)
+                        );
                     }
                     if s2 > 0.02 && ds2 > 0.02 {
                         l2_worst_log_sigma =
@@ -16633,6 +16762,17 @@ first undrawable member at {:?}",
         };
         let mut sliced = open(slice_ms);
         land_the_tiles_unfinished(&mut sliced, &cache);
+        if std::env::var("SURFACE_COST").is_ok() {
+            sliced.finish_appearance();
+            for f in [9.5, 19.1, 76.0, 305.0, 2440.0] {
+                let c = sliced.surface_cost_us(lat, lon, 0.08, 300, f);
+                println!(
+                    "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule \
+                     {:.2} · with its appearance {:.2}",
+                    c[0], c[1], c[2], c[3]
+                );
+            }
+        }
         let (mut frames, mut max_slice, mut sum_slice) = (0u32, 0.0f64, 0.0f64);
         let mut slices: Vec<(f64, usize)> = Vec::new();
         while sliced.appearance_pending() {
@@ -16706,10 +16846,7 @@ first undrawable member at {:?}",
              more than once a level",
             cost[1]
         );
-        assert!(
-            texel_m <= px_m * 1.0001,
-            "the finest texel ({texel_m:.1} m) is coarser than the data ({px_m:.1} m)"
-        );
+        assert_reaches_the_data(w, h, texel_m, px_m);
         // Unbounded, in a second engine: the same patch, texel for texel, at every level.
         let mut whole = open(0.0);
         land_the_tiles(&mut whole, &cache);

@@ -191,13 +191,25 @@ if (!process.env.STILLS_ONLY) {
   row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
   // The window build's share of the frame, per band, and the slice it was given.
   if (f.some((x) => x[5])) {
-    console.log('  altitude band        build share of render() | build ms p50   p99 | slice given p50   min | mesh ms p99 | level shown (first → last)');
+    console.log('  altitude band        build share of render() | build ms p50   p99 | slice given p50   min | mesh ms p50   p99 | level shown (first → last)');
     for (const [lo, hi] of bands) {
       const fr = f.filter((x) => x[1] >= lo && x[1] < hi && x[5]);
       if (!fr.length) continue;
       const b = fr.map((x) => x[5][3]), sl = fr.map((x) => x[5][5]), me = fr.map((x) => x[5][2]);
       const share = 100 * b.reduce((a, c) => a + c, 0) / fr.reduce((a, c) => a + c[2], 0);
-      console.log(`  ${named(lo, hi).padEnd(20)} ${share.toFixed(0).padStart(22)}% | ${q(b, .5).toFixed(1).padStart(12)} ${q(b, .99).toFixed(1).padStart(5)} | ${q(sl, .5).toFixed(1).padStart(15)} ${Math.min(...sl).toFixed(1).padStart(5)} | ${q(me, .99).toFixed(1).padStart(11)} | ${fr[0][5][6]} → ${fr[fr.length - 1][5][6]}`);
+      console.log(`  ${named(lo, hi).padEnd(20)} ${share.toFixed(0).padStart(22)}% | ${q(b, .5).toFixed(1).padStart(12)} ${q(b, .99).toFixed(1).padStart(5)} | ${q(sl, .5).toFixed(1).padStart(15)} ${Math.min(...sl).toFixed(1).padStart(5)} | ${q(me, .5).toFixed(1).padStart(11)} ${q(me, .99).toFixed(1).padStart(11)} | ${fr[0][5][6]} → ${fr[fr.length - 1][5][6]}`);
+    }
+  }
+  // Where a frame's time goes at the median and the mean, per band: everything the window's
+  // slice is what is left after.
+  if (f.some((x) => x[5])) {
+    console.log('  altitude band        mean ms: before  housekeeping  mesh  window  after | render | frames with mesh work, with plant work | window: made ready, handed over, building, waiting for tiles, done');
+    for (const [lo, hi] of bands) {
+      const fr = f.filter((x) => x[1] >= lo && x[1] < hi && x[5]);
+      if (!fr.length) continue;
+      const mean = (k) => fr.reduce((a, x) => a + x[5][k], 0) / fr.length;
+      const plants = fr.filter((x) => x[5][8] > 0.5).length, mesh = fr.filter((x) => x[5][2] > 0.5).length;
+      console.log(`  ${named(lo, hi).padEnd(20)} ${mean(0).toFixed(1).padStart(15)} ${mean(1).toFixed(1).padStart(13)} ${mean(2).toFixed(1).padStart(5)} ${mean(3).toFixed(1).padStart(7)} ${mean(4).toFixed(1).padStart(6)} | ${(fr.reduce((a, x) => a + x[2], 0) / fr.length).toFixed(1).padStart(6)} | ${(100 * mesh / fr.length).toFixed(0)}%, ${(100 * plants / fr.length).toFixed(0)}% | ${[1, 2, 3, 4, 0].map((k) => (100 * fr.filter((x) => x[5][11] === k).length / fr.length).toFixed(0) + '%').join(', ')}`);
     }
   }
   const slow = f.slice().sort((m, n) => n[2] - m[2]).slice(0, 8);
