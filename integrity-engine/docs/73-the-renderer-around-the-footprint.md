@@ -466,3 +466,32 @@ display's pauses. `STEPPED=<file.mp4>` writes the clip to publish instead: the d
 by frame number, one picture per engine frame, 30 a second. Its timing is synthetic; the
 measured render() times from real-time runs are published beside it. The display is system
 configuration and is not ours to change from the repository.
+
+### 8.5 One ladder, one patch rule, and what bounds the picture in motion (row 105, 2026-12-22)
+
+**The rings** are a ladder fixed to the world: the zoom the view asks for, then every even
+zoom beneath it. No two are more than four times apart, so a footprint is always integrated
+by at most four taps a side of some ring, and a step of the zoom changes one ring.
+
+**The patch** is sized by the view on every body: a tile at most the ground the frame spans
+and more than half of it, three tiles by three (`tiles::zoom_for_view`). Nothing in it knows
+the body; the radius turns a tile's angle into ground.
+
+**Body-specific branches that remain** in the window and ladder code, and what closes each:
+
+| where | what it asks | closed when |
+|---|---|---|
+| `deepest_measured_zoom` (frame) | only a body with a tile set stops its ladder at the last measured zoom | "not measured here" is a property of the data (a void tile against an absent set), not of the body |
+| `lit_offset_m` (`surface_over`) | only a body with no tile set is lit from the field's smooth reading | Earth's lit reading with rings held is attributed (rows 102, 103) |
+
+**What bounds the picture while the camera moves** is texels built per second, not how the
+windows are arranged: a window is seconds of sampling and an octave of descent is three.
+Order of work from here: instanced plants and a mesh that is not restarted by every tile
+landing; the in-view part of a window built first; cover fractions (levels 4–6); a nest of
+windows, for what an oblique view sees beyond the first; the canopy term. Evaluating window
+texels on the GPU is [docs/74](74-window-texels-on-the-gpu.md): a proposal, Robin's decision.
+
+**Owed:** material over a footprint as a fraction — liquid cover is the share of the
+footprint under the liquid's level, and colour follows by the mixture rule. Today a texel is
+the rule at its footprint's mean height, and a coarser texel is the mean of those.
+
