@@ -7851,6 +7851,9 @@ mod app {
         /// (a view toward the horizon). The window samples the ground inside it first
         /// (docs/46 row 107): an order, never a choice of what is built.
         appearance_view_reach_m: Option<f64>,
+        /// The adapter this scene's device came from, as it names itself: every device
+        /// measurement prints it (two cards in one machine cannot be told apart otherwise).
+        adapter_name: String,
         /// The tiles whose ground the build in hand has integrated or queued.
         appearance_tiles_built: std::collections::HashSet<crate::terra::tiles::TileId>,
         /// The ground of the window in hand that it did not take from the window before: work
@@ -8266,6 +8269,7 @@ mod app {
                 )
                 .await
                 .map_err(|e| JsValue::from_str(&format!("request_device failed: {e}")))?;
+            let adapter_name = adapter.get_info().name;
             let (format, alpha_mode) = surface.formats(&adapter);
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -8457,6 +8461,7 @@ mod app {
                 appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
                 appearance_view_reach_m: None,
+                adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
                 appearance_build_stats: PatchBuildStats::default(),
@@ -10142,6 +10147,140 @@ mod app {
             });
             v.push(self.flora_stage_code);
             v
+        }
+
+        /// The adapter this scene draws on, as it names itself.
+        pub fn adapter_name(&self) -> String {
+            self.adapter_name.clone()
+        }
+
+        /// ★ **The rings' answer for the window in hand, on the device and on the CPU**
+        /// (docs/74): every level of the window is asked of `shaders/rings.wgsl` in one
+        /// dispatch and of [`tiles::TileStore::stack_over`](crate::terra::tiles::TileStore)
+        /// point by point, and the two are compared texel for texel. Rows of twelve. First
+        /// `[ms to lay the store out, ms to upload it, bytes uploaded, tiles' steepest pixel
+        /// step m, greatest |height| m]`; then for each level `[level, texels, CPU µs a
+        /// texel, ms to place the grid in the rings (f64), device ms (median of `reps`),
+        /// device ms lowest, device ms highest, greatest |Δ height| m, greatest |Δ trust|,
+        /// texels where one says ground and the other none, texels on a step of the fade,
+        /// greatest |Δ trust| among those]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn rings_on_device(&self, reps: usize) -> Vec<f64> {
+            use crate::terra::rings_gpu::{read_answer, RingsPass};
+            use crate::terra::tiles::DEVICE_VOID;
+            let Some(window) = self.patch_window() else {
+                return Vec::new();
+            };
+            let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+            let scheme = crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius;
+            let pass = RingsPass::new(&self.device);
+            let t = std::time::Instant::now();
+            let image = self.tiles.device_rings();
+            let layout_ms = ms(t);
+            let t = std::time::Instant::now();
+            let on = pass.upload(&self.device, &image);
+            self.queue.submit(std::iter::empty());
+            let _ = self.device.poll(wgpu::Maintain::Wait);
+            let upload_ms = ms(t);
+            // The steepest step between neighbouring pixels of any tile, and the greatest
+            // height: what the comparison's bound is made of.
+            let (mut step, mut high) = (0.0f64, 0.0f64);
+            for cell in image.cells.iter().filter(|c| c[1] >> 31 != 0) {
+                let px = (cell[1] & 0xFFFF) as usize;
+                let at = |x: usize, y: usize| image.pixels[cell[0] as usize + y * px + x];
+                for y in 0..px {
+                    for x in 0..px {
+                        let h = at(x, y);
+                        if h == DEVICE_VOID {
+                            continue;
+                        }
+                        high = high.max(f64::from(h.abs()));
+                        for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                            if nx < px && ny < px && at(nx, ny) != DEVICE_VOID {
+                                step = step.max(f64::from((at(nx, ny) - h).abs()));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out = vec![
+                layout_ms,
+                upload_ms,
+                (image.pixels.len() * 4 + image.cells.len() * 8) as f64,
+                step,
+                high,
+            ];
+            out.resize(12, 0.0);
+            for l in 0..window.levels() {
+                let lw = window.at_level(l);
+                let (w, h) = (lw.w as usize, lw.h as usize);
+                let lats: Vec<f64> = (0..lw.h).map(|y| lw.centre(0, y).0).collect();
+                let lons: Vec<f64> = (0..lw.w).map(|x| lw.centre(x, 0).1).collect();
+                let footprint = lw.texel_m(self.planet_radius, 0)[1] * scheme;
+                let t = std::time::Instant::now();
+                let axes = self.tiles.device_axes(&image, &lats, &lons, footprint);
+                let axes_ms = ms(t);
+                let run = pass.bind(&self.device, &on, &axes, lw.w, lw.h);
+                // Three times to warm the pipeline, then timed: record, submit, wait.
+                let mut times = Vec::with_capacity(reps);
+                for rep in 0..reps + 3 {
+                    let t = std::time::Instant::now();
+                    let mut enc = self
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    pass.record(&mut enc, &run);
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    let _ = self.device.poll(wgpu::Maintain::Wait);
+                    if rep >= 3 {
+                        times.push(ms(t));
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                let got = read_answer(&self.device, &self.queue, &run);
+                let t = std::time::Instant::now();
+                let mut want = Vec::with_capacity(w * h);
+                for &la in &lats {
+                    for &lo in &lons {
+                        let (e, trust, _) =
+                            self.tiles.stack_over(la, lo, footprint).blend(0.0, 1.0);
+                        want.push((e, trust));
+                    }
+                }
+                let cpu_us = t.elapsed().as_secs_f64() * 1e6 / (w * h) as f64;
+                let (mut dh, mut dt, mut presence) = (0.0f64, 0.0f64, 0usize);
+                let (mut on_threshold, mut step_dt) = (0usize, 0.0f64);
+                for (i, (g, c)) in got.iter().zip(&want).enumerate() {
+                    // On a step of the fade the two precisions may stand on different
+                    // sides of it (2⁻²¹ of a tile, four times what `f32` can misplace a
+                    // distance by): counted, and held to the step, not to the rounding.
+                    if image.on_a_fade_threshold(&axes, w, h, i % w, i / w, 2.0f64.powi(-21)) {
+                        on_threshold += 1;
+                        step_dt = step_dt.max((f64::from(g[1]) - c.1).abs());
+                        continue;
+                    }
+                    if (g[1] > 0.0) != (c.1 > 0.0) {
+                        presence += 1;
+                        continue;
+                    }
+                    dh = dh.max((f64::from(g[0]) - c.0).abs());
+                    dt = dt.max((f64::from(g[1]) - c.1).abs());
+                }
+                out.extend_from_slice(&[
+                    f64::from(l),
+                    (w * h) as f64,
+                    cpu_us,
+                    axes_ms,
+                    times[times.len() / 2],
+                    times[0],
+                    times[times.len() - 1],
+                    dh,
+                    dt,
+                    presence as f64,
+                    on_threshold as f64,
+                    step_dt,
+                ]);
+            }
+            out
         }
 
         /// **What one sample of the surface rule costs, by part**, in microseconds — the price
@@ -17372,6 +17511,123 @@ first undrawable member at {:?}",
             nine.as_secs_f64() * 1e3,
             nine.as_secs_f64() * 1e3 / 9.0
         );
+    }
+
+    /// ★★ **THE RINGS' ANSWER ON THE DEVICE IS THE CPU'S, TEXEL FOR TEXEL** (docs/74, docs/46
+    /// row 108). The first part of the surface rule evaluated on the device for the picture:
+    /// what the streamed rings say over a texel's footprint. Over Kamchatka at three
+    /// altitudes, with the real tiles held, every level of the window in hand is computed by
+    /// `shaders/rings.wgsl` in one dispatch and by `TileStore::stack_over` point by point.
+    ///
+    /// Asserted, a bound for each quantity, each from `f32` arithmetic on these inputs and
+    /// none measured:
+    ///
+    /// * **ground or none** agrees at every texel: which tile, which rings and how many taps
+    ///   are decided on the CPU in `f64` and handed over, so the device decides nothing;
+    /// * **trust** within `7 × 24 × 2⁻²⁴`: a ring's weight is a smoothstep (slope at most
+    ///   1.5) of a distance carried through a subtraction, a length, a reciprocal, three
+    ///   squarings, three square roots (16 units in the last place at most, with the 2.5 a
+    ///   device is allowed for a root), and at most seven rings are stacked;
+    /// * **height** within `2 × px × 2⁻²³ × G + 16 × 2⁻²⁴ × H + (trust bound) × 2H`, where
+    ///   `G` is the steepest step between neighbouring pixels of any tile held and `H` the
+    ///   greatest height: where a tap lands (a tile position of `f32`, times the pixels a
+    ///   side, on each axis), the sums' own rounding, and the weights' share of the range.
+    ///
+    /// Printed: the adapter, and for each level the texels, the CPU's cost a texel, the
+    /// device's time for the whole level (record, submit, wait; median and range of twenty
+    /// after three to warm), and the greatest differences found. `#[ignore]`: needs a GPU and
+    /// the tiles.
+    #[test]
+    #[ignore]
+    fn the_rings_answer_on_the_device_is_the_cpus_texel_for_texel() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [60_000.0f64, 7_000.0, 600.0] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            land_the_tiles(&mut terra, &cache);
+            let report = terra.rings_on_device(20);
+            assert!(report.len() > 12, "no window in hand at {alt} m");
+            let head = &report[..12];
+            let (step, high) = (head[3], head[4]);
+            let ulp = 2.0f64.powi(-24);
+            let trust_bound = 7.0 * 24.0 * ulp;
+            let height_bound =
+                2.0 * 256.0 * 2.0 * ulp * step + 16.0 * ulp * high + trust_bound * 2.0 * high;
+            println!(
+                "{alt:.0} m over Kamchatka on {}: the store laid out in {:.1} ms, uploaded in \
+                 {:.1} ms ({:.1} MB); steepest pixel step {step:.0} m, greatest height {high:.0} \
+                 m; bounds: height {height_bound:.4} m, trust {trust_bound:.2e}",
+                terra.adapter_name(),
+                head[0],
+                head[1],
+                head[2] / 1e6,
+            );
+            let (mut cpu_ms, mut dev_ms, mut axes_ms) = (0.0, 0.0, 0.0);
+            for row in report[12..].chunks(12) {
+                let (level, texels, cpu_us, axes, med, lo, hi, dh, dt, presence) = (
+                    row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9],
+                );
+                let (on_threshold, step_dt) = (row[10], row[11]);
+                println!(
+                    "  level {level:.0}: {texels:>8.0} texels · CPU {cpu_us:.2} µs a texel \
+                     ({:.0} ms) · placed in {axes:.2} ms · device {med:.2} ms ({lo:.2}–{hi:.2}), \
+                     {:.4} µs a texel · |Δheight| {dh:.5} m · |Δtrust| {dt:.2e} · ground-or-none \
+                     differs at {presence:.0} · on a step of the fade {on_threshold:.0} (|Δtrust| {step_dt:.2e})",
+                    cpu_us * texels / 1e3,
+                    med * 1e3 / texels,
+                );
+                cpu_ms += cpu_us * texels / 1e3;
+                dev_ms += med;
+                axes_ms += axes;
+                assert_eq!(
+                    presence, 0.0,
+                    "level {level}: the device and the CPU disagree on where there is ground"
+                );
+                // On a step of the fade (see `DeviceRings::on_a_fade_threshold`) the two
+                // may stand on different sides. The step in a ring's reach is at most
+                // 1 − 2^(−1/8) (a corner at one tile beside one other distance of one
+                // tile), its weight moves by at most 1.5 times that, and seven rings stack.
+                let step_bound = 7.0 * 1.5 * (1.0 - 2.0f64.powf(-0.125));
+                assert!(
+                    step_dt <= step_bound,
+                    "level {level}: trust on a step of the fade differs by {step_dt:e}, \
+                     bound {step_bound:e}"
+                );
+                assert!(
+                    dt <= trust_bound,
+                    "level {level}: trust differs by {dt:e}, bound {trust_bound:e}"
+                );
+                assert!(
+                    dh <= height_bound,
+                    "level {level}: height differs by {dh} m, bound {height_bound} m"
+                );
+            }
+            println!(
+                "  every level: CPU {cpu_ms:.0} ms · device {dev_ms:.1} ms and {axes_ms:.1} ms \
+                 of placing on the CPU"
+            );
+        }
     }
 
     /// ★★ **THE PATCH ARRIVES IN SLICES, AND NO FRAME PAYS MORE THAN ONE** (docs/46 row 95). The

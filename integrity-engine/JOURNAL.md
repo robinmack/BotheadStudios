@@ -3,6 +3,33 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-23 — the rings' answer on the device, held to the CPU (row 108)
+
+**What.** The first step of docs/74, as an evaluation: what the streamed rings say over a
+texel's footprint is computed for a whole grid of points in one compute dispatch
+(`shaders/rings.wgsl`, `terra::rings_gpu`), from the tile store laid out flat
+(`TileStore::device_rings`) and the grid's place in each ring worked out in `f64`
+(`device_axes`). Nothing a frame draws reads it yet.
+
+**Why.** Robin approved GPU evaluation of window texels (docs/74). A native probe put the
+rings at 50–75 % of a window texel, so they went first. Row 107 had already removed the
+soft ground under the eye; what the device now buys is the whole window's time and the
+ground out of view.
+
+**Verified.**
+- Suite: `the_rings_laid_out_for_a_device_say_what_the_store_says` — the layout's answer in
+  `f64` is `stack_over`'s across fades, seams, a missing tile and a void pixel at five
+  footprints. Made to fail by turning a tap offset.
+- Device gate `the_rings_answer_on_the_device_is_the_cpus_texel_for_texel` (RTX 5060 Ti,
+  real tiles, Kamchatka at 60 km, 7 km, 600 m, every level): ground-or-none differs at 0
+  texels; trust by at most 1.2e-7 (bound 1.0e-5); height by at most 4.7 mm (bound 0.384 m).
+  Made to fail the same way (36 m against the bound).
+- Time, native: every level of a window 1.7–1.9 ms on the device and 1.0–2.2 ms of placing
+  on the CPU, against 1.9–2.1 s on the CPU. Browser not measured.
+- Found by the comparison: the fade steps where a corner's distance reaches one tile (the
+  CPU rule; open, a question for Robin); `%` on a negative integer is not portable (the
+  shader's floor division no longer uses it).
+
 ## 2026-12-23 — the ground in view is built first (row 107)
 
 **What.** The detail window keeps the finest complete level block by block (16 texels a

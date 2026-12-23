@@ -1728,6 +1728,345 @@ impl TileStore {
         let w = t * t * (3.0 - 2.0 * t); // smoothstep, so the seam has no visible crease
         Some((e, w))
     }
+
+    /// ★ **The rings as a device reads them** (docs/74): every measuring tile's surface in one
+    /// array, and for each answering zoom a grid of cells saying which tile lies where and
+    /// which of its neighbours are held. Nothing is decided here that
+    /// [`stack_over`](Self::stack_over) does not decide; it is the same store, laid out flat.
+    pub fn device_rings(&self) -> DeviceRings {
+        let zooms: Vec<u32> = self.answering().to_vec();
+        let mut out = DeviceRings {
+            zooms: zooms.clone(),
+            ..DeviceRings::default()
+        };
+        for &z in &zooms {
+            let n = 1i64 << z;
+            let mut held: Vec<&Tile> = self
+                .tiles
+                .values()
+                .filter(|t| t.id.z == z && !t.void)
+                .collect();
+            held.sort_unstable_by_key(|t| (t.id.y, t.id.x));
+            let cell_off = out.cells.len() as u32;
+            if held.is_empty() {
+                out.grids.push([0, 0, 0, 0, cell_off]);
+                continue;
+            }
+            // The grid begins after the widest gap in the columns held, going round the world.
+            let mut xs: Vec<i64> = held.iter().map(|t| i64::from(t.id.x)).collect();
+            xs.sort_unstable();
+            xs.dedup();
+            let mut x0 = xs[0];
+            let mut widest = (xs[0] + n) - xs[xs.len() - 1];
+            for w in xs.windows(2) {
+                if w[1] - w[0] > widest {
+                    widest = w[1] - w[0];
+                    x0 = w[1];
+                }
+            }
+            let gw = xs
+                .iter()
+                .map(|x| (x - x0).rem_euclid(n) + 1)
+                .max()
+                .unwrap_or(1);
+            let y0 = i64::from(held[0].id.y);
+            let gh = i64::from(held[held.len() - 1].id.y) - y0 + 1;
+            out.cells
+                .resize(out.cells.len() + (gw * gh) as usize, [0, 0]);
+            for t in held {
+                let (cx, cy) = (
+                    (i64::from(t.id.x) - x0).rem_euclid(n),
+                    i64::from(t.id.y) - y0,
+                );
+                let at = out.pixels.len() as u32;
+                let px = t.px as usize;
+                for iy in 0..px {
+                    for ix in 0..px {
+                        out.pixels
+                            .push(t.surface_px(ix, iy).map_or(DEVICE_VOID, |h| h as f32));
+                    }
+                }
+                out.cells[(cell_off as i64 + cy * gw + cx) as usize] =
+                    [at, DEVICE_HELD | (u32::from(t.around) << 16) | t.px];
+            }
+            out.grids
+                .push([x0 as u32, y0 as u32, gw as u32, gh as u32, cell_off]);
+        }
+        out
+    }
+
+    /// ★ **Where each column and each row of a grid of points falls in each ring** (docs/74),
+    /// worked out in `f64` so that a device working in `f32` is never asked which tile a point
+    /// is in, or how many taps its footprint takes: those are decisions, and a decision made
+    /// twice at two precisions is made two ways. `lats` are the rows, `lons` the columns,
+    /// `footprint_m` the step of the grid in the tile scheme's metres.
+    pub fn device_axes(
+        &self,
+        rings: &DeviceRings,
+        lats: &[f64],
+        lons: &[f64],
+        footprint_m: f64,
+    ) -> DeviceAxes {
+        let zooms = &rings.zooms;
+        let mut out = DeviceAxes {
+            cols: Vec::with_capacity(zooms.len() * lons.len()),
+            rows: Vec::with_capacity(zooms.len() * lats.len()),
+        };
+        for (i, &z) in zooms.iter().enumerate() {
+            let n = 1i64 << z;
+            let [x0, y0, gw, gh, _] = rings.grids[i];
+            for &lon in lons {
+                let fx = tile_coords(0.0, lon, z).0;
+                let cx = (fx.floor() as i64 - i64::from(x0)).rem_euclid(n);
+                out.cols.push(if cx < i64::from(gw) {
+                    [cx as f32, fx.fract() as f32]
+                } else {
+                    [-1.0, 0.0]
+                });
+            }
+            let ratio_at = |i: usize| -> f64 {
+                let step = match zooms.get(i + 1) {
+                    Some(&below) => zooms[i] - below,
+                    None => RING_STEP,
+                };
+                f64::from(1u32 << step)
+            };
+            for &lat in lats {
+                let pixel_of = |z: u32| self.pixel_at_zoom(z, lat);
+                let mut first = 0;
+                while first + 1 < zooms.len()
+                    && pixel_of(zooms[first]) * ratio_at(first) <= footprint_m * (1.0 + 1e-9)
+                {
+                    first += 1;
+                }
+                let fy = tile_coords(lat, 0.0, z).1;
+                let cy = fy.floor() as i64 - i64::from(y0);
+                let pixel = pixel_of(z);
+                let taps = (footprint_m / pixel).round().clamp(1.0, FOOTPRINT_TAPS);
+                out.rows
+                    .push(if i < first || cy < 0 || cy >= i64::from(gh) {
+                        [-1.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [
+                            cy as f32,
+                            fy.fract() as f32,
+                            (footprint_m / pixel) as f32,
+                            taps as f32,
+                        ]
+                    });
+            }
+        }
+        out
+    }
+}
+
+/// A void pixel in [`DeviceRings::pixels`]: a device cannot be relied on to tell a NaN.
+pub const DEVICE_VOID: f32 = -1.0e30;
+/// The bit of a [`DeviceRings::cells`] entry that says a measuring tile is held there.
+pub const DEVICE_HELD: u32 = 1 << 31;
+
+/// [`TileStore::device_rings`].
+#[derive(Clone, Debug, Default)]
+pub struct DeviceRings {
+    /// The answering zooms, finest first.
+    pub zooms: Vec<u32>,
+    /// For each zoom: the grid's first tile `x`, `y`, its width and height in tiles, and
+    /// where its cells begin.
+    pub grids: Vec<[u32; 5]>,
+    /// Row-major in each grid: where the tile's pixels begin, and [`DEVICE_HELD`] with the
+    /// tile's neighbour mask in bits 16–23 and its pixels a side in the low sixteen.
+    pub cells: Vec<[u32; 2]>,
+    /// Every tile's surface, row-major, [`DEVICE_VOID`] where it has none.
+    pub pixels: Vec<f32>,
+}
+
+/// [`TileStore::device_axes`].
+#[derive(Clone, Debug, Default)]
+pub struct DeviceAxes {
+    /// For each zoom, for each column: the grid cell (−1 outside the grid) and where in it.
+    pub cols: Vec<[f32; 2]>,
+    /// For each zoom, for each row: the grid cell (−1 outside the grid, or where the ring is
+    /// passed over for this footprint), where in it, the footprint in the ring's pixels, and
+    /// the taps a side.
+    pub rows: Vec<[f32; 4]>,
+}
+
+impl DeviceRings {
+    /// **Is this point on a threshold of the fade?** A corner of a tile whose diagonal
+    /// neighbour is not held counts toward the fade only while it is nearer than one tile
+    /// ([`TileStore::answer_at_zoom`]), and there it counts as 1 of the sum of inverse eighth
+    /// powers, not 0: the weight steps across that quarter circle wherever another edge is
+    /// also unmeasured (docs/46 row 108, found by the device comparison). Within `eps` tiles
+    /// of the circle two precisions may fall on different sides of the step.
+    pub fn on_a_fade_threshold(
+        &self,
+        axes: &DeviceAxes,
+        w: usize,
+        h: usize,
+        x: usize,
+        y: usize,
+        eps: f64,
+    ) -> bool {
+        (0..self.zooms.len()).any(|i| {
+            let [cx, ux] = axes.cols[i * w + x];
+            let [cy, uy, _, _] = axes.rows[i * h + y];
+            if cx < 0.0 || cy < 0.0 {
+                return false;
+            }
+            let [_, _, gw, _, off] = self.grids[i];
+            let cell = self.cells[off as usize + cy as usize * gw as usize + cx as usize];
+            if cell[1] & DEVICE_HELD == 0 {
+                return false;
+            }
+            let around = (cell[1] >> 16) & 0xFF;
+            let (ux, uy) = (f64::from(ux), f64::from(uy));
+            [
+                ux.hypot(uy),
+                (1.0 - ux).hypot(uy),
+                ux.hypot(1.0 - uy),
+                (1.0 - ux).hypot(1.0 - uy),
+            ]
+            .iter()
+            .enumerate()
+            .any(|(k, d)| around & (16 << k) == 0 && (d - 1.0).abs() <= eps)
+        })
+    }
+
+    /// **What a device computes from this, in `f64`** — `(height, trust)` at column `x`, row
+    /// `y` of the grid `axes` describes, `w` columns wide, over a raster of 0: the text the
+    /// shader `rings.wgsl` follows line for line, kept so the layout can be held to
+    /// [`TileStore::stack_over`] without a device.
+    pub fn answer(&self, axes: &DeviceAxes, w: usize, h: usize, x: usize, y: usize) -> (f64, f64) {
+        let pixel = |cell: [u32; 2], ix: i64, iy: i64| -> Option<f64> {
+            let px = i64::from(cell[1] & 0xFFFF);
+            let v = self.pixels[(i64::from(cell[0]) + iy * px + ix) as usize];
+            (v != DEVICE_VOID).then_some(f64::from(v))
+        };
+        let mut rings = [(0.0f64, 0.0f64); MAX_RINGS];
+        let mut n = 0;
+        for i in 0..self.zooms.len() {
+            if n == MAX_RINGS {
+                break;
+            }
+            let [cx, ux] = axes.cols[i * w + x];
+            let [cy, uy, span_px, taps] = axes.rows[i * h + y];
+            if cx < 0.0 || cy < 0.0 {
+                continue;
+            }
+            let [_, _, gw, gh, off] = self.grids[i];
+            let (cx, cy) = (cx as i64, cy as i64);
+            let cell_at = |dx: i64, dy: i64| -> Option<[u32; 2]> {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= i64::from(gw) || y >= i64::from(gh) {
+                    return None;
+                }
+                let c = self.cells[(i64::from(off) + y * i64::from(gw) + x) as usize];
+                (c[1] & DEVICE_HELD != 0).then_some(c)
+            };
+            let Some(home) = cell_at(0, 0) else {
+                continue;
+            };
+            let px = i64::from(home[1] & 0xFFFF);
+            let clamped = |ix: i64, iy: i64| pixel(home, ix.clamp(0, px - 1), iy.clamp(0, px - 1));
+            let tap = |ix: i64, iy: i64| -> Option<f64> {
+                let (dx, dy) = (ix.div_euclid(px), iy.div_euclid(px));
+                if dx == 0 && dy == 0 {
+                    return pixel(home, ix, iy);
+                }
+                match cell_at(dx, dy) {
+                    Some(c) if i64::from(c[1] & 0xFFFF) == px => {
+                        pixel(c, ix.rem_euclid(px), iy.rem_euclid(px)).or_else(|| clamped(ix, iy))
+                    }
+                    _ => clamped(ix, iy),
+                }
+            };
+            let bilinear = |sx: f64, sy: f64| -> Option<f64> {
+                let (x0, y0) = (sx.floor() as i64, sy.floor() as i64);
+                let (u, v) = (sx - x0 as f64, sy - y0 as f64);
+                let top = tap(x0, y0)? * (1.0 - u) + tap(x0 + 1, y0)? * u;
+                let bot = tap(x0, y0 + 1)? * (1.0 - u) + tap(x0 + 1, y0 + 1)? * u;
+                Some(top * (1.0 - v) + bot * v)
+            };
+            let (ux, uy) = (f64::from(ux), f64::from(uy));
+            let (sx, sy) = (ux * px as f64 - 0.5, uy * px as f64 - 0.5);
+            let Some(at_point) = bilinear(sx, sy) else {
+                continue;
+            };
+            let taps = taps as usize;
+            let mut e = at_point;
+            if taps >= 2 {
+                let off = |k: usize| ((k as f64 + 0.5) / taps as f64 - 0.5) * f64::from(span_px);
+                let (mut sum, mut read) = (0.0, 0usize);
+                for j in 0..taps {
+                    for i in 0..taps {
+                        if let Some(t) = bilinear(sx + off(i), sy - off(j)) {
+                            sum += t;
+                            read += 1;
+                        }
+                    }
+                }
+                if read > 0 {
+                    e = sum / read as f64;
+                }
+            }
+            let around = (home[1] >> 16) & 0xFF;
+            let weight = if around == 0xFF {
+                1.0
+            } else {
+                let mut inv8 = 0.0f64;
+                let ds = [
+                    ux,
+                    1.0 - ux,
+                    uy,
+                    1.0 - uy,
+                    ux.hypot(uy),
+                    (1.0 - ux).hypot(uy),
+                    ux.hypot(1.0 - uy),
+                    (1.0 - ux).hypot(1.0 - uy),
+                ];
+                for (k, d) in ds.iter().enumerate() {
+                    if around & (1 << k) != 0 {
+                        continue;
+                    }
+                    let d = d.clamp(0.0, 1.0);
+                    if d <= 0.0 {
+                        inv8 = f64::INFINITY;
+                    } else if d < 1.0 {
+                        // Three squarings and three roots: a device's `pow` is not held to
+                        // any accuracy, its multiply and square root are.
+                        let r = 1.0 / d;
+                        let r2 = r * r;
+                        let r4 = r2 * r2;
+                        inv8 += r4 * r4;
+                    }
+                }
+                let reach = if inv8 == 0.0 {
+                    1.0
+                } else {
+                    1.0 / inv8.sqrt().sqrt().sqrt()
+                };
+                let t = reach.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            if weight <= 0.0 {
+                continue;
+            }
+            rings[n] = (e, weight);
+            n += 1;
+            if weight >= 1.0 {
+                break;
+            }
+        }
+        let mut acc = (0.0, 0.0);
+        for &(e, w) in rings[..n].iter().rev() {
+            acc = if w >= 1.0 {
+                (e, 1.0)
+            } else {
+                (acc.0 + w * (e - acc.0), 1.0 - (1.0 - w) * (1.0 - acc.1))
+            };
+        }
+        acc
+    }
 }
 
 #[cfg(test)]
@@ -2632,6 +2971,96 @@ mod tests {
         assert!(
             spread_point > 50.0,
             "the point answer must alias: {spread_point}"
+        );
+    }
+
+    /// ★ **The rings laid out for a device say what the store says** (docs/74). Three rings
+    /// over Kamchatka — a finest ring of relief with a tile missing and a void pixel, so
+    /// fades, seams between held tiles and a tap with no measurement are all in the grid — and
+    /// the layout's answer is `stack_over`'s at every point of a grid across them, at a
+    /// footprint within a pixel, at two and three pixels, and at one the ring beneath takes.
+    #[test]
+    fn the_rings_laid_out_for_a_device_say_what_the_store_says() {
+        let z = 14;
+        let (lat, lon) = (54.34, 158.23);
+        let mut store = TileStore::default();
+        store.want_patch(lat, lon, z, 1);
+        let px = 16usize;
+        let relief = |id: TileId| -> Vec<Option<f64>> {
+            (0..px * px)
+                .map(|i| {
+                    let (x, y) = ((i % px) as f64, (i / px) as f64);
+                    if id.x % 2 == 0 && i == 5 * px + 7 {
+                        return None;
+                    }
+                    Some(232.0 + 40.0 * (0.9 * x + f64::from(id.x)).sin() + 25.0 * (0.7 * y).cos())
+                })
+                .collect()
+        };
+        let ladder: Vec<u32> = store.ring_zooms();
+        assert!(ladder.len() >= 3, "three rings at least: {ladder:?}");
+        for (k, id) in tiles_around(lat, lon, z, 1).into_iter().enumerate() {
+            if k != 8 {
+                store.insert(tile_from_heights(id, px, &relief(id)));
+            }
+        }
+        for &rz in &ladder[1..3] {
+            for id in tiles_around(lat, lon, rz, 1) {
+                store.insert(tile_from_heights(id, px, &relief(id)));
+            }
+        }
+        let image = store.device_rings();
+        assert_eq!(image.zooms, store.answering().to_vec());
+        let (w, h) = (96usize, 80usize);
+        // Three tiles of the finest ring each way: past its edge on every side.
+        let span = 3.4 * 360.0 / f64::from(1u32 << z);
+        let lats: Vec<f64> = (0..h)
+            .map(|j| lat + (0.5 - (j as f64 + 0.5) / h as f64) * span * 0.6)
+            .collect();
+        let lons: Vec<f64> = (0..w)
+            .map(|i| lon + ((i as f64 + 0.5) / w as f64 - 0.5) * span)
+            .collect();
+        let pixel = pixel_ground_m(z, lat, px as u32);
+        let (mut faded, mut whole, mut beneath) = (0, 0, 0);
+        for f in [0.5, 2.0, 3.0, 6.0, 40.0] {
+            let footprint = pixel * f;
+            let axes = store.device_axes(&image, &lats, &lons, footprint);
+            for (y, &la) in lats.iter().enumerate() {
+                for (x, &lo) in lons.iter().enumerate() {
+                    let stack = store.stack_over(la, lo, footprint);
+                    let (want, trust, _) = stack.blend(0.0, 1.0);
+                    let (got, got_trust) = image.answer(&axes, w, h, x, y);
+                    // The layout carries where a point lies in its tile as `f32`: half a
+                    // unit in the last place, 2⁻²⁵ of a tile. A weight moves by at most 1.5
+                    // times the distance it is a smoothstep of, in each of three rings; a
+                    // height by that much of a pixel on each axis times the steepest pixel
+                    // step (54 m here), and by the weight's share of the 300 m a ring can
+                    // stand above the raster of 0. Both bounds with a factor of four in hand.
+                    let ulp = 2.0f64.powi(-25);
+                    let trust_bound = 4.0 * 3.0 * 1.5 * ulp;
+                    let height_bound =
+                        4.0 * (2.0 * px as f64 * ulp * 54.0 + 3.0 * 1.5 * ulp * 300.0);
+                    assert!(
+                        (got - want).abs() < height_bound
+                            && (got_trust - trust).abs() < trust_bound,
+                        "at {la}, {lo} over {f} pixels: {got} (trust {got_trust}) against \
+                         {want} (trust {trust})"
+                    );
+                    if f == 0.5 {
+                        match stack.n {
+                            1 if trust >= 1.0 => whole += 1,
+                            0 => {}
+                            _ if stack.rings[0].1 < 1.0 => faded += 1,
+                            _ => beneath += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            faded > 100 && whole > 100,
+            "the grid must cross fades and whole tiles: {faded} faded, {whole} whole, \
+             {beneath} other"
         );
     }
 
