@@ -16310,7 +16310,9 @@ first undrawable member at {:?}",
                     for c in 0..3 {
                         l2_worst_albedo = l2_worst_albedo.max((a2[c] - da2[c]).abs());
                     }
-                    let d = (0..3).map(|c| (a2[c] - da2[c]).abs()).fold(0.0f32, f32::max);
+                    let d = (0..3)
+                        .map(|c| (a2[c] - da2[c]).abs())
+                        .fold(0.0f32, f32::max);
                     if d > 0.05 {
                         println!(
                             "  level-2 texel at ({c2la:.5}, {c2lo:.5}), {:.1} m: {a2:?} material \
