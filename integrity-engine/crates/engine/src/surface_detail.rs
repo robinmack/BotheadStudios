@@ -303,6 +303,61 @@ fn value_noise_slope_moments() -> (f64, f64) {
     })
 }
 
+/// **The most [`micro_relief_stacked_m`] can differ between `octaves_carried` rungs and
+/// `octaves_all`** (m), at any point: the rungs one has and the other has not, each at its
+/// largest. Derived, not measured: a rung contributes `2·amp·weight·unmeasured·(n − ½)` with
+/// the lattice value `n` in `[0, 1]`, so at most `amp·weight·unmeasured`; the two calls weigh
+/// rung `i` by `w(i)` = 1 below their whole count, the fraction at it, 0 above; the difference
+/// is at most `Σ |w_all(i) − w_carried(i)|·ampᵢ·unmeasuredᵢ`. This is how far a picture that
+/// carries the ground down to its own texel may stand from the ground things stand on, and
+/// it is 0 when the two counts are equal (docs/46 row 115).
+#[allow(clippy::too_many_arguments)]
+pub fn relief_rungs_bound_m(
+    base_feature_m: f64,
+    octaves_carried: f64,
+    octaves_all: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if base_feature_m <= 0.0 {
+        return 0.0;
+    }
+    let weight = |octaves: f64, i: u32| {
+        if octaves <= 0.0 {
+            return 0.0;
+        }
+        let whole = octaves.floor() as u32;
+        match i.cmp(&whole.min(24)) {
+            std::cmp::Ordering::Less => 1.0,
+            std::cmp::Ordering::Equal if whole <= 24 => octaves - whole as f64,
+            _ => 0.0,
+        }
+    };
+    let mut bound = 0.0;
+    for i in 0..=24u32 {
+        let d = (weight(octaves_all, i) - weight(octaves_carried, i)).abs();
+        if d == 0.0 {
+            continue;
+        }
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
+            + believed
+                * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
+        bound += d * relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction * unmeasured;
+    }
+    bound
+}
+
 /// **The slope variance of the relief [`micro_relief_stacked_m`] generates in its first `octaves`
 /// rungs** — the same ladder, the same amplitudes, the same weights, each rung's slope variance
 /// in place of its height (rise over run squared, both axes summed), plus what adjacent rungs
@@ -360,6 +415,51 @@ pub fn relief_slope_variance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A picture that carries fewer rungs stands within the missing rungs of the ground**
+    /// (docs/46 row 115): over 20,000 points, two materials, measured datums present and
+    /// absent, the relief at `carried` rungs differs from the relief at `all` by no more than
+    /// [`relief_rungs_bound_m`], which is 0 when the counts agree; and the bound is not slack
+    /// by more than the lattice allows (somewhere the difference reaches half of it).
+    #[test]
+    fn fewer_rungs_stand_within_the_missing_rungs_of_the_same_ground() {
+        let base = 1900.0;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (mu, h_crit) in [(0.67, 0.0), (0.60, 400.0)] {
+            for datums in [&[][..], &[(59.0, 1.0), (237.0, 0.4)][..]] {
+                let mut nearest: f64 = 0.0;
+                for _ in 0..5_000 {
+                    let (x, z) = (rnd() * 4.0e6 - 2.0e6, rnd() * 4.0e6 - 2.0e6);
+                    let all = 6.0 + rnd() * 10.0;
+                    let carried = rnd() * all;
+                    let (fc, ff) = (rnd(), rnd());
+                    let r =
+                        |o: f64| micro_relief_stacked_m(x, z, base, o, mu, h_crit, fc, ff, datums);
+                    let bound =
+                        relief_rungs_bound_m(base, carried, all, mu, h_crit, fc, ff, datums);
+                    let gap = (r(all) - r(carried)).abs();
+                    assert!(
+                        gap <= bound + 1e-9,
+                        "{carried} of {all} rungs: {gap} m apart, bound {bound} m"
+                    );
+                    if bound > 0.0 {
+                        nearest = nearest.max(gap / bound);
+                    }
+                }
+                assert!(nearest > 0.5, "the bound is slack: nearest {nearest}");
+                assert_eq!(
+                    relief_rungs_bound_m(base, 7.3, 7.3, mu, h_crit, 0.5, 0.5, datums),
+                    0.0
+                );
+            }
+        }
+    }
 
     /// ★ **THE SLOPE VARIANCE OF GENERATED RELIEF IS THE VARIANCE OF ITS SLOPES** (docs/73 §8 rule
     /// 3; Law VII: pin the closed form to brute force). Differentiate the generated relief itself

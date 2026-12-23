@@ -6534,6 +6534,72 @@ mod app {
             (s.elev_m, s.height_m, s.is_water, s.slope_var_below)
         }
 
+        /// **The picture's ground against the ground things stand on, at one point** (native;
+        /// docs/46 row 115): `(the generated relief a window texel `footprint_m` across
+        /// carries, the relief `surface_here` answers at the model's floor, the most the two
+        /// may differ, this body's surface gravity)`. The bound is the rungs the texel does not
+        /// carry, each at its largest (`surface_detail::relief_rungs_bound_m`), asked with the
+        /// inputs the surface rule itself used. `None` under a liquid.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn picture_against_standing_ground(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: f64,
+        ) -> Option<(f64, f64, f64, f64)> {
+            let picture = self.surface_over(lat, lon, Some(footprint_m), Some(footprint_m));
+            let standing = self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M);
+            if picture.is_water || standing.is_water {
+                return None;
+            }
+            let (s_coarse, s_fine, _) = standing.slopes?;
+            let stack = self.tiles.stack_at(lat, lon);
+            let (rings, n_rings) = stack.datums();
+            let known = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, None));
+            let datums: Vec<(f64, f64)> = rings[..n_rings]
+                .iter()
+                .chain(known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]))
+                .copied()
+                .collect();
+            let water_idx = materials::index_of(&self.mats, "water");
+            let inputs = |finest_m: f64| {
+                Self::ground_relief_inputs(
+                    &self.mats,
+                    &self.detail,
+                    self.cap_octave_budget,
+                    self.surface_gravity,
+                    standing.material,
+                    water_idx,
+                    self.raster_step_m(),
+                    s_coarse,
+                    s_fine,
+                    finest_m,
+                )
+            };
+            let bound = match inputs(GROUND_DETAIL_FLOOR_M) {
+                None => 0.0,
+                Some((mu, h_crit, all, fc, ff)) => crate::surface_detail::relief_rungs_bound_m(
+                    self.raster_step_m(),
+                    inputs(footprint_m).map_or(0.0, |i| i.2),
+                    all,
+                    mu,
+                    h_crit,
+                    fc,
+                    ff,
+                    &datums,
+                ),
+            };
+            Some((
+                picture.relief_m,
+                standing.relief_m,
+                bound,
+                self.surface_gravity,
+            ))
+        }
+
         /// What the far field's finest level carries of the ground's shape: `(RMS of its
         /// texels' mean slope, RMS slope beneath a texel)`, over every texel. Native diagnostics.
         #[cfg(not(target_arch = "wasm32"))]
@@ -7409,6 +7475,10 @@ mod app {
         /// height field states it (rise over run squared, both axes summed); 0 under a liquid,
         /// and where a streamed ring measures the ground finer than the field does.
         pub slope_var_below: f64,
+        /// The slope variance of the GENERATED rungs finer than the band limit this answer was
+        /// asked at, down to the ground things stand on (`ground_relief_slope_var`); 0 where no
+        /// relief was asked for over a footprint, and under a liquid.
+        pub relief_slope_var_below: f64,
         /// What to add to `height_m` to read the ground's SLOPE for light: the body's height
         /// field reconstructed with a continuous slope, less the same samples as the ground
         /// reads them (`heights::Answer::lit_m`). 0 under a liquid, and on a body with a
@@ -7764,6 +7834,11 @@ mod app {
         mats: Vec<materials::Material>,
         fly: crate::terra::fly_camera::FlyCamera,
         planet_radius: f64,
+        /// **This body's own gravity at its surface** (m/s²), from its matter (`gravity_at` its
+        /// radius), set when the world loads. The ground's relief law reads it: how tall a bank
+        /// stands depends on the weight it carries, and 9.81 on every body was Earth's number on
+        /// the Moon (docs/46 rows 113, 115).
+        surface_gravity: f64,
         /// ★ **This body's air, held once** (docs/66) — the optical depth of its whole column, its scale
         /// height, and the surface it stands on. The sky, the aerial perspective over the ground and
         /// the blue marble all read THIS, so they cannot disagree about what the atmosphere is.
@@ -8593,6 +8668,7 @@ mod app {
                 mats,
                 fly,
                 planet_radius: earth_radius_m(),
+                surface_gravity: crate::planet::earth().gravity_at(earth_radius_m()),
                 atm_twilight,
                 air_column,
                 world_name: String::new(),
@@ -8638,7 +8714,16 @@ mod app {
             // `surface_pressure_pa` here was a docs/46 violation with a measured cost — Earth's world file
             // said 101,325 Pa while the emergent value is 99,049 Pa, so Terra's sky was a 2.2%-different
             // atmosphere from the one the terrain and orbit scenes render. Same planet, two airs.
-            let g_surface = crate::planet::earth().gravity_at(self.planet_radius);
+            // The body's own gravity, from its own matter. A body the engine has no definition for
+            // keeps Earth's matter at its declared radius, as the air below always did (declared).
+            let g_surface = crate::body_definition(
+                w.body
+                    .as_deref()
+                    .or_else(|| w.planet.as_ref().and_then(|p| p.profile.as_deref())),
+            )
+            .unwrap_or_else(crate::planet::earth)
+            .gravity_at(self.planet_radius);
+            self.surface_gravity = g_surface;
             let p_ratio = w
                 .atmosphere
                 .as_ref()
@@ -9942,13 +10027,17 @@ mod app {
                 // that footprint, and what lies beneath it comes back as roughness.
                 build.advance(
                     |la, lo, footprint| {
-                        let s = self.surface_over(la, lo, None, Some(footprint));
+                        // ★ The ground things stand on, band-limited to this texel: the same
+                        // generated relief, from the same function and lattice, down to the
+                        // texel's own size; the rungs below it come back as roughness
+                        // (docs/46 row 115).
+                        let s = self.surface_over(la, lo, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
-                            slope_var: s.slope_var_below as f32,
+                            slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
                         }
                     },
                     || {
@@ -10127,13 +10216,14 @@ mod app {
                     window,
                     self.planet_radius,
                     |lat, lon| {
-                        let s = self.surface_over(lat, lon, None, Some(footprint));
+                        // The same rule as a detail window (docs/46 row 115).
+                        let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
-                            slope_var: s.slope_var_below as f32,
+                            slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
                         }
                     },
                 )
@@ -10474,6 +10564,22 @@ mod app {
                 per(&|la, lo| {
                     let s = self.surface_over(la, lo, None, Some(footprint_m));
                     f64::from(by_row(&s, la, lo).0[0]) + s.height_m
+                }),
+                // What a window texel asks since row 115, and its parts.
+                per(&|la, lo| {
+                    self.surface_over(la, lo, Some(footprint_m), Some(footprint_m))
+                        .height_m
+                }),
+                per(&|la, lo| self.tiles.stack_at(la, lo).blend(0.0, 1.0).0),
+                per(&|la, lo| {
+                    self.heights
+                        .as_ref()
+                        .and_then(|h| h.answer_at(la, lo, None))
+                        .map_or(0.0, |a| a.height_m)
+                }),
+                per(&|la, lo| {
+                    let st = self.tiles.stack_at(la, lo);
+                    self.ground_slopes_from(&st, la, lo).0
                 }),
             ]
         }
@@ -12170,11 +12276,61 @@ mod app {
         ///
         /// An associated function taking its inputs, for the same reason `ground_elev_m` is: the
         /// segment builder holds pieces of `self` across a mutable borrow and must call THE SAME CODE.
+        /// **What the relief law is asked with at a point**: `(μ, critical bank height, rungs,
+        /// slope fraction over the raster's step, slope fraction over the finest ring's)`, or
+        /// `None` where nothing is generated (a liquid, a frictionless material, nothing finer
+        /// to reach). ONE place, because the height ([`Self::ground_relief_m`]) and the slope
+        /// variance of the rungs a texel does not carry ([`Self::ground_relief_slope_var`]) are
+        /// two readings of the same ground and must be asked with the same numbers.
+        #[allow(clippy::too_many_arguments)]
+        fn ground_relief_inputs(
+            mats: &[materials::Material],
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            gravity: f64,
+            material_idx: usize,
+            water_idx: usize,
+            base_feature_m: f64,
+            slope_coarse: f64,
+            slope_fine: f64,
+            finest_m: f64,
+        ) -> Option<(f64, f64, f64, f64, f64)> {
+            if material_idx == water_idx || finest_m <= 0.0 || base_feature_m <= 0.0 {
+                return None; // the sea is flat, and there is nothing finer than nothing
+            }
+            let m = &mats[material_idx];
+            let mu = m.friction_coefficient as f64;
+            if mu <= 0.0 {
+                return None;
+            }
+            // The body's own gravity: a bank stands as tall as its strength carries its weight.
+            let h_crit = crate::granular::critical_bank_height(
+                m.fracture_strength,
+                m.density,
+                gravity as f32,
+            ) as f64;
+            // Octaves down to `finest_m`, bounded by what the caller can carry and by the budget.
+            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
+                .min((base_feature_m / finest_m).max(1.0).log2())
+                .min(octave_budget);
+            if octaves <= 0.0 {
+                return None;
+            }
+            Some((
+                mu,
+                h_crit,
+                octaves,
+                (slope_coarse / mu).clamp(0.0, 1.0),
+                (slope_fine / mu).clamp(0.0, 1.0),
+            ))
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn ground_relief_m(
             mats: &[materials::Material],
             detail: &crate::resolution::ResolutionController,
             octave_budget: f64,
+            gravity: f64,
             material_idx: usize,
             water_idx: usize,
             planet_radius: f64,
@@ -12195,25 +12351,20 @@ mod app {
             // `surface_detail::micro_relief_stacked_m`).
             datums: &[(f64, f64)],
         ) -> f64 {
-            if material_idx == water_idx || finest_m <= 0.0 || base_feature_m <= 0.0 {
-                return 0.0; // the sea is flat, and there is nothing finer than nothing
-            }
-            let m = &mats[material_idx];
-            let mu = m.friction_coefficient as f64;
-            if mu <= 0.0 {
+            let Some((mu, h_crit, octaves, frac_coarse, frac_fine)) = Self::ground_relief_inputs(
+                mats,
+                detail,
+                octave_budget,
+                gravity,
+                material_idx,
+                water_idx,
+                base_feature_m,
+                slope_coarse,
+                slope_fine,
+                finest_m,
+            ) else {
                 return 0.0;
-            }
-            let h_crit =
-                crate::granular::critical_bank_height(m.fracture_strength, m.density, 9.81) as f64;
-            // Octaves down to `finest_m`, bounded by what the caller can carry and by the budget.
-            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
-                .min((base_feature_m / finest_m).max(1.0).log2())
-                .min(octave_budget);
-            if octaves <= 0.0 {
-                return 0.0;
-            }
-            let frac_coarse = (slope_coarse / mu).clamp(0.0, 1.0);
-            let frac_fine = (slope_fine / mu).clamp(0.0, 1.0);
+            };
             let px = lon.to_radians() * planet_radius * lat.to_radians().cos();
             let pz = lat.to_radians() * planet_radius;
             crate::surface_detail::micro_relief_stacked_m(
@@ -12227,6 +12378,54 @@ mod app {
                 frac_fine,
                 datums,
             )
+        }
+
+        /// **The slope variance of the generated rungs a texel `carried_m` across does not
+        /// carry** (docs/73 §8 rule 3; docs/46 row 115): everything the model generates down to
+        /// `GROUND_DETAIL_FLOOR_M`, the ground things stand on, less the rungs down to
+        /// `carried_m`, which the texel's own heights already hold. The same inputs as the
+        /// height beside it, the variance of the same ladder
+        /// (`surface_detail::relief_slope_variance`); never negative.
+        #[allow(clippy::too_many_arguments)]
+        fn ground_relief_slope_var(
+            mats: &[materials::Material],
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            gravity: f64,
+            material_idx: usize,
+            water_idx: usize,
+            base_feature_m: f64,
+            slope_coarse: f64,
+            slope_fine: f64,
+            carried_m: f64,
+            datums: &[(f64, f64)],
+        ) -> f64 {
+            let var_to = |finest_m: f64| {
+                Self::ground_relief_inputs(
+                    mats,
+                    detail,
+                    octave_budget,
+                    gravity,
+                    material_idx,
+                    water_idx,
+                    base_feature_m,
+                    slope_coarse,
+                    slope_fine,
+                    finest_m,
+                )
+                .map_or(0.0, |(mu, h_crit, octaves, fc, ff)| {
+                    crate::surface_detail::relief_slope_variance(
+                        base_feature_m,
+                        octaves,
+                        mu,
+                        h_crit,
+                        fc,
+                        ff,
+                        datums,
+                    )
+                })
+            };
+            (var_to(GROUND_DETAIL_FLOOR_M) - var_to(carried_m)).max(0.0)
         }
 
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
@@ -12483,18 +12682,48 @@ mod app {
             let class = sampler.class_at(lat, lon);
             let land_material = sampler.land_material_at(lat, lon) as usize;
             let mut relief_m = 0.0;
+            let mut relief_var_below = 0.0;
             let mut slopes = None;
             let (height_m, is_water) = crate::terra::hydro::surface(elev_m, level_m, || {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
-                let datums = &datums[..n_datums];
-                let (s_coarse, s_fine, s_trust) = self.ground_slopes_from(&stack, lat, lon);
+                // ★ **THE RELIEF IS ASKED WITH WHAT IS KNOWN AT THE POINT, WHATEVER THE
+                // FOOTPRINT** (docs/46 row 115). Over a footprint the measured height is the
+                // mean under the texel and the datums above are only the levels coarse enough
+                // to answer it; generated with THOSE, a rung a finer level has measured would
+                // be invented in the picture and absent from the ground things stand on. So
+                // the relief's datums and slopes are the point's, as `surface_here` asks them,
+                // and `finest_m` alone says how many rungs this texel carries: the picture is
+                // then the standing ground with its finest rungs left off, and nothing else.
+                let mut at_point = [(0.0, 0.0);
+                    crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
+                let mut n_at_point = 0;
+                let point_stack = footprint_m.map(|_| self.tiles.stack_at(lat, lon));
+                if let Some(ps) = &point_stack {
+                    let (rings, n_rings) = ps.datums();
+                    let known = self
+                        .heights
+                        .as_ref()
+                        .and_then(|h| h.answer_at(lat, lon, None));
+                    let levels = known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
+                    for d in rings[..n_rings].iter().chain(levels) {
+                        at_point[n_at_point] = *d;
+                        n_at_point += 1;
+                    }
+                }
+                let datums = match &point_stack {
+                    Some(_) => &at_point[..n_at_point],
+                    None => &datums[..n_datums],
+                };
+                let (s_coarse, s_fine, s_trust) =
+                    self.ground_slopes_from(point_stack.as_ref().unwrap_or(&stack), lat, lon);
                 slopes = Some((s_coarse, s_fine, s_trust));
                 relief_m = Self::ground_relief_m(
                     &self.mats,
                     &self.detail,
                     self.cap_octave_budget,
+                    self.surface_gravity,
                     land_material,
                     water_idx,
                     self.planet_radius,
@@ -12506,6 +12735,21 @@ mod app {
                     finest_m,
                     datums,
                 );
+                if footprint_m.is_some() {
+                    relief_var_below = Self::ground_relief_slope_var(
+                        &self.mats,
+                        &self.detail,
+                        self.cap_octave_budget,
+                        self.surface_gravity,
+                        land_material,
+                        water_idx,
+                        self.raster_step_m(),
+                        s_coarse,
+                        s_fine,
+                        finest_m,
+                        datums,
+                    );
+                }
                 relief_m
             });
             SurfaceHere {
@@ -12520,6 +12764,7 @@ mod app {
                     Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
                     _ => 0.0,
                 },
+                relief_slope_var_below: if is_water { 0.0 } else { relief_var_below },
                 // Only on a body with no streamed tile set — an OPEN gap, measured twice
                 // (docs/46 rows 102 and 103). The rule for a body with rings is written below
                 // and is the right one on paper: the same blend down the same stack, with the
@@ -17090,6 +17335,91 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **THE PICTURE'S GROUND IS THE GROUND THINGS STAND ON, WITH ITS FINEST RUNGS LEFT OFF**
+    /// (docs/46 row 115; the Claude on Robin's Mac under her delegation, 2026-12-23: "the
+    /// relief the picture draws must be the same generated ground that physics stands on, from
+    /// the same function and seed, not a second look-alike", "the body's own gravity"). On the
+    /// Moon about Tycho, 441 points, at seven texel sizes from the model's floor to 1.9 km:
+    ///
+    /// - asked at the floor, a window texel's generated relief IS the standing ground's;
+    /// - at any other size the two differ by no more than the rungs the texel does not carry,
+    ///   each at its largest (derived; `surface_detail::relief_rungs_bound_m`);
+    /// - the bank-height law is asked with the Moon's gravity, GM/R² of its own matter;
+    /// - CONTROL: a look-alike (the same law read 3 m away) breaks the bound at a 1 m texel.
+    ///
+    /// Needs a GPU and the tiles (`MOON_HEIGHTS_DIR`). `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_pictures_ground_is_the_ground_things_stand_on() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.place_camera(lat, lon, 1_000.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        let moon = crate::planet::body("moon");
+        let g = moon.gravity_at(moon.radius());
+        let floor = 0.01;
+        let (mut n, mut with_relief, mut worst, mut control_breaks) = (0, 0, 0f64, 0);
+        for j in 0..21 {
+            for i in 0..21 {
+                let la = lat + (j as f64 - 10.0) * 0.005;
+                let lo = lon + (i as f64 - 10.0) * 0.005;
+                for f in [floor, 1.0, 7.4, 59.2, 237.0, 474.0, 1_900.0] {
+                    let (picture, standing, bound, gravity) = terra
+                        .picture_against_standing_ground(la, lo, f)
+                        .expect("no liquid on the Moon");
+                    assert!(
+                        (gravity - g).abs() <= 1e-12 * g && (gravity - 1.62).abs() < 0.02,
+                        "the relief law is asked with {gravity} m/s², the Moon's is {g}"
+                    );
+                    if f == floor {
+                        assert_eq!(picture, standing, "at the floor they are one ground");
+                        assert_eq!(bound, 0.0);
+                    }
+                    assert!(
+                        (picture - standing).abs() <= bound + 1e-9,
+                        "({la},{lo}) at a {f} m texel: the picture's relief {picture} m, the \
+                         standing ground's {standing} m, bound {bound} m"
+                    );
+                    if bound > 0.0 {
+                        worst = worst.max((picture - standing).abs() / bound);
+                    }
+                    n += 1;
+                    with_relief += (standing != 0.0) as usize;
+                    if f == 1.0 {
+                        // The control: the same law, read 3 m to the north.
+                        let other = terra
+                            .picture_against_standing_ground(la + 3.0 / 30_323.0, lo, f)
+                            .expect("no liquid on the Moon")
+                            .0;
+                        control_breaks += ((other - standing).abs() > bound + 1e-9) as usize;
+                    }
+                }
+            }
+        }
+        println!(
+            "{n} comparisons, {with_relief} with generated relief; nearest to its bound \
+             {worst:.3}; the look-alike 3 m away breaks the bound at {control_breaks} of 441 \
+             points; gravity {g:.4} m/s²"
+        );
+        assert!(
+            with_relief * 2 > n,
+            "only {with_relief} of {n} had any relief to compare"
+        );
+        assert!(
+            control_breaks > 0,
+            "a look-alike ground would pass this gate"
+        );
+    }
+
     #[test]
     #[ignore]
     fn the_moon_descends_through_the_same_loader() {
@@ -18245,6 +18575,7 @@ first undrawable member at {:?}",
             sliced.finish_appearance();
             for f in [9.5, 19.1, 76.0, 305.0, 2440.0] {
                 let c = sliced.surface_cost_us(lat, lon, 0.08, 300, f);
+                println!("   with relief {:.2} · point stack {:.2} · point field {:.2} · stack+slopes {:.2}", c[4], c[5], c[6], c[7]);
                 println!(
                     "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule \
                      {:.2} · with its appearance {:.2}",
