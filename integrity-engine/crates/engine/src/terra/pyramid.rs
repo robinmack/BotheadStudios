@@ -798,13 +798,15 @@ pub struct Raising {
 
 impl Raising {
     pub fn new(window: Window) -> Raising {
-        let mut levels = vec![Level::blank(window.w, window.h)];
+        // Storage set aside, a row made as it is reached: made whole and zeroed here, a
+        // body's far field was 34 to 39 ms of one frame in the browser (docs/46 row 115).
+        let mut levels = vec![Level::reserved(window.w, window.h)];
         for _ in 1..window.levels() {
             let (w, h) = {
                 let below = levels.last().expect("a level");
                 (below.w / 2, below.h / 2)
             };
-            levels.push(Level::blank(w, h));
+            levels.push(Level::reserved(w, h));
         }
         Raising {
             pyramid: Pyramid { window, levels },
@@ -826,6 +828,7 @@ impl Raising {
         let (w, y) = (window.w as usize, self.rows);
         assert_eq!(samples.len(), w, "a row of the finest level");
         let l0 = &mut self.pyramid.levels[0];
+        l0.grow_rows(y + 1);
         let size = window.texel_m(radius_m, y);
         // East over as many columns as span one north–south step: one column over most of
         // the body, more toward a pole, where neighbouring columns are metres apart and
@@ -870,6 +873,7 @@ impl Raising {
             let (fine, coarse) = self.pyramid.levels.split_at_mut(l);
             let (fine, out) = (&fine[l - 1], &mut coarse[0]);
             while self.row < out.h {
+                out.grow_rows(self.row + 1);
                 for x in 0..out.w {
                     Pyramid::coarsen_one(fine, &below, radius_m, x, self.row, out);
                 }

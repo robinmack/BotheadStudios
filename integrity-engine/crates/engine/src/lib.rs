@@ -1671,6 +1671,9 @@ mod app {
         samp_patch: wgpu::Sampler,
         uni: wgpu::Buffer,
         globe: PyramidGpu,
+        /// The far field shown before this one, while the picture goes over from it
+        /// (`Terra::far_field_arriving`); a placeholder otherwise.
+        globe_before: PyramidGpu,
         patch: PyramidGpu,
         bind: wgpu::BindGroup,
     }
@@ -1716,6 +1719,9 @@ mod app {
                     tex(7, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(8, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(9, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(10, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(11, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(12, wgpu::TextureSampleType::Uint),
                 ],
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1749,12 +1755,14 @@ mod app {
                 mapped_at_creation: false,
             });
             let globe = PyramidGpu::placeholder(device, queue);
+            let globe_before = PyramidGpu::placeholder(device, queue);
             let patch = PyramidGpu::placeholder(device, queue);
             let bind = Self::make_bind(
                 device,
                 &layout,
                 &uni,
                 &globe,
+                &globe_before,
                 &patch,
                 &samp_globe,
                 &samp_patch,
@@ -1765,6 +1773,7 @@ mod app {
                 samp_patch,
                 uni,
                 globe,
+                globe_before,
                 patch,
                 bind,
             }
@@ -1775,6 +1784,7 @@ mod app {
             layout: &wgpu::BindGroupLayout,
             uni: &wgpu::Buffer,
             globe: &PyramidGpu,
+            globe_before: &PyramidGpu,
             patch: &PyramidGpu,
             samp_globe: &wgpu::Sampler,
             samp_patch: &wgpu::Sampler,
@@ -1823,6 +1833,18 @@ mod app {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(&patch.floor),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.look),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.slope),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.mat),
+                    },
                 ],
             })
         }
@@ -1834,6 +1856,7 @@ mod app {
                 &self.layout,
                 &self.uni,
                 &self.globe,
+                &self.globe_before,
                 &self.patch,
                 &self.samp_globe,
                 &self.samp_patch,
@@ -8487,6 +8510,11 @@ mod app {
     const HEIGHTS_WHOLE_TILES: u32 = 32;
     const HEIGHTS_SETTLE_FRAMES: u32 = 6;
     const HEIGHTS_WAIT_FRAMES: u32 = 30;
+    /// ★ **The frames over which a far field built in slices replaces the one before it**:
+    /// one second at the 30 Hz the engine is held to. The RENDERER's number (docs/68: how a
+    /// picture goes from one true state to the next, which nothing in the model reads); both
+    /// far fields are the model's, and the picture between them is a straight mix.
+    const FAR_FIELD_ARRIVES_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
     /// **What a frame aims to take in all, ms, when the window build fills it** (docs/46 row
     /// 104). The bound is 33.3 ms (30 Hz on this workstation); the build takes what the frame
@@ -8782,8 +8810,18 @@ mod app {
         frame_record_ms: f64,
         /// What the last window took to open, ms (`fill_appearance_patch`).
         appearance_open_ms: f64,
+        /// Frames since a far field built over several frames was bound, while the picture
+        /// goes over to it from the one before (`FAR_FIELD_ARRIVES_FRAMES`); `None` when
+        /// it has.
+        far_field_arriving: Option<u32>,
         /// The last frame's making-ready, ms: the storage, the filling, the opening.
         appearance_fill_trace: [f64; 3],
+        /// The last slice's time before its sampling, ms, by step.
+        appearance_pre_trace: [f64; 8],
+        /// The last slice's longest span between two looks at the clock: `[ms, samples in
+        /// it, kind * 10 + class, the longest span with no sample in it (a piece made
+        /// ready)]`.
+        appearance_look_trace: std::cell::Cell<[f64; 4]>,
         frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
@@ -9550,7 +9588,10 @@ mod app {
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
                 appearance_open_ms: 0.0,
+                far_field_arriving: None,
                 appearance_fill_trace: [0.0; 3],
+                appearance_pre_trace: [0.0; 8],
+                appearance_look_trace: Default::default(),
                 frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -10612,11 +10653,12 @@ mod app {
             #[cfg(not(target_arch = "wasm32"))]
             if slice > 0.0 && total > slice + 5.0 && std::env::var_os("SLOW_TRACE").is_some() {
                 println!(
-                    "SLOWTRACE {total:.1} ms on {slice:.1}: queue {:.1}, ready {:.1}, build {:.1} {:.1?}",
+                    "SLOWTRACE {total:.1} ms on {slice:.1}: queue {:.1}, ready {:.1}, build {:.1} {:.1?} looks {:.1?}",
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
                     (t_out - t_filled) * 1000.0,
-                    self.appearance_trace
+                    self.appearance_trace,
+                    self.appearance_look_trace.get()
                 );
             }
             if slice > 0.0 && total > slice + 8.0 {
@@ -10625,11 +10667,13 @@ mod app {
                     "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
                      ready {:.0} (storage, filling, opening {:.0?}), build {:.0} (opening \
                      {opening:.0}, sampling {sampling:.0}, passing on {passing:.0}, upload \
-                     {upload:.0})",
+                     {upload:.0}); longest between looks {:.1?}; before sampling {:.0?}",
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
                     self.appearance_fill_trace,
                     (t_out - t_filled) * 1000.0,
+                    self.appearance_look_trace.get(),
+                    self.appearance_pre_trace,
                 );
             }
         }
@@ -11112,6 +11156,14 @@ mod app {
                     return;
                 }
             }
+            let mut laps = [0.0f64; 8];
+            let mut lap_t = t0;
+            laps[0] += {
+                let n = crate::clock::now_seconds();
+                let d = (n - lap_t) * 1e3;
+                lap_t = n;
+                d
+            };
             let was_pending = build.pending();
             let mut stopped_at = f64::NAN;
             let done = if was_pending {
@@ -11170,6 +11222,12 @@ mod app {
                     }
                     // The body's height field, brought to the device as it arrives
                     // (docs/74 §11).
+                    laps[1] += {
+                        let n = crate::clock::now_seconds();
+                        let d = (n - lap_t) * 1e3;
+                        lap_t = n;
+                        d
+                    };
                     if let (Some(r), Some(h)) = (f.relief.as_mut(), self.heights.as_ref()) {
                         let base_m = r.base_m;
                         // A tile a frame where frames are sliced, as the rings' tiles go.
@@ -11185,10 +11243,22 @@ mod app {
                             f.field_cost = [ms, h.len() as f64, f.field_cost[2]];
                         }
                     }
+                    laps[2] += {
+                        let n = crate::clock::now_seconds();
+                        let d = (n - lap_t) * 1e3;
+                        lap_t = n;
+                        d
+                    };
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
+                    laps[3] += {
+                        let n = crate::clock::now_seconds();
+                        let d = (n - lap_t) * 1e3;
+                        lap_t = n;
+                        d
+                    };
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
                     f.behind += usize::from(!synced);
@@ -11216,6 +11286,12 @@ mod app {
                     f.events[4] += usize::from(changed.is_none() || f.device_epoch.is_none());
                     f.let_go(&self.tiles, window, changed.as_deref());
                     f.collect(&self.tiles);
+                    laps[4] += {
+                        let n = crate::clock::now_seconds();
+                        let d = (n - lap_t) * 1e3;
+                        lap_t = n;
+                        d
+                    };
                     if synced {
                         f.device_epoch = Some(store);
                     }
@@ -11271,6 +11347,12 @@ mod app {
                             }
                             named = (named * 4).min(MOST_ASKED_AHEAD);
                         };
+                        laps[5] += {
+                            let n = crate::clock::now_seconds();
+                            let d = (n - lap_t) * 1e3;
+                            lap_t = n;
+                            d
+                        };
                         let mut asked_to = 0usize;
                         for (i, (level, rect)) in upcoming.into_iter().enumerate() {
                             asked_to = i + 1;
@@ -11307,6 +11389,12 @@ mod app {
                                 axes.push((ask, rect.w + 1, rect.h + 1));
                             }
                         }
+                        laps[6] += {
+                            let n = crate::clock::now_seconds();
+                            let d = (n - lap_t) * 1e3;
+                            lap_t = n;
+                            d
+                        };
                         f.asked_ahead.push_back((f.frame, f.taken_total, asked_to));
                         while f.asked_ahead.len() > 64 {
                             f.asked_ahead.pop_front();
@@ -11355,7 +11443,15 @@ mod app {
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
                 let costs = &self.appearance_sample_costs;
+                laps[7] += {
+                    let n = crate::clock::now_seconds();
+                    let d = (n - lap_t) * 1e3;
+                    lap_t = n;
+                    d
+                };
                 let looked_at = std::cell::Cell::new(f64::NAN);
+                let worst_look = &self.appearance_look_trace;
+                worst_look.set([0.0; 4]);
                 let done = build.advance_pieces_timed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
@@ -11654,6 +11750,16 @@ mod app {
                     |look| {
                         // The clock, looked at by what samples have been measured to cost.
                         let now = crate::clock::now_seconds();
+                        let gap = (now - looked_at.get()) * 1e3;
+                        let mut w = worst_look.get();
+                        if look.since > 0 && gap > w[0] {
+                            w[0] = gap;
+                            w[1] = look.since as f64;
+                            w[2] = (look.kind * 10 + look.class) as f64;
+                        } else if look.since == 0 && !look.first && gap > w[3] {
+                            w[3] = gap;
+                        }
+                        worst_look.set(w);
                         let mut c = costs.get();
                         let chunk = crate::terra::pyramid::pace_by_cost(
                             &mut c,
@@ -11730,6 +11836,7 @@ mod app {
             }
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
+            self.appearance_pre_trace = laps;
             self.appearance_trace[1] = (t_sampled - t0) * 1000.0;
             self.appearance_trace[2] = (t_passed - t_sampled) * 1000.0;
             self.appearance_trace[3] = (end - t_passed) * 1000.0;
@@ -11867,6 +11974,13 @@ mod app {
             let epoch = self.celestial_epoch_s();
             // The build in hand, if it is this day's on this grid; otherwise a new one, which
             // notes what covers the body as it begins: what lands after is not in it.
+            let mut steps = [0.0f64; 6];
+            let mut lap_t = t0;
+            let mut lap = |k: usize| {
+                let n = crate::clock::now_seconds();
+                steps[k] += (n - lap_t) * 1e3;
+                lap_t = n;
+            };
             let mut b = match self.appearance_globe_build.take() {
                 Some(b) if b.day == day && b.grid == (w, h) => b,
                 _ => GlobeBuild {
@@ -11883,6 +11997,7 @@ mod app {
                     worst_ms: 0.0,
                 },
             };
+            lap(0);
             let until = within_ms.map(|ms| t0 + ms / 1000.0);
             let spent = || until.is_some_and(|u| crate::clock::now_seconds() >= u);
             // 1. The finest level, a sample a texel by the one surface rule.
@@ -11892,6 +12007,7 @@ mod app {
                 // footprint, the level's slopes are the differences of those heights, and what
                 // lies beneath a texel is its roughness (docs/73 §8 rule 3).
                 let footprint = window.texel_m(self.planet_radius, 0)[1];
+                lap(1);
                 'rows: while b.raising.rows() < h {
                     while (b.row.len() as u32) < w {
                         let (lat, lon) = window.centre(b.row.len() as u32, b.raising.rows());
@@ -11913,14 +12029,18 @@ mod app {
                         b.row.clear();
                     }
                 }
+                lap(2);
             }
             // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
             let mut whole = false;
-            if b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent) {
+            let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
+            lap(3);
+            if raised {
                 let p = &b.raising.pyramid;
                 let gpu = b.gpu.get_or_insert_with(|| {
                     PyramidGpu::create_to_write(&self.device, &self.queue, "appearance-globe", p)
                 });
+                lap(4);
                 whole = true;
                 'levels: while (b.write_at.0 as usize) < p.levels.len() {
                     let level = &p.levels[b.write_at.0 as usize];
@@ -11942,7 +12062,21 @@ mod app {
                     b.write_at = (b.write_at.0 + 1, 0);
                 }
             }
+            lap(5);
             let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            #[cfg(not(target_arch = "wasm32"))]
+            if within_ms.is_some_and(|ms| frame_ms > ms + 3.0)
+                && std::env::var_os("SLOW_TRACE").is_some()
+            {
+                println!("FARFIELD {frame_ms:.1} on {within_ms:?}: {steps:.1?}");
+            }
+            if within_ms.is_some_and(|ms| frame_ms > ms + 8.0) {
+                log::info!(
+                    "far field: SLOW {frame_ms:.0} ms on {:.1}: [begin, colours, samples, raise, \
+                     create, write] {steps:.0?}",
+                    within_ms.unwrap_or(0.0)
+                );
+            }
             b.spent_ms += frame_ms;
             b.frames += 1;
             b.worst_ms = b.worst_ms.max(frame_ms);
@@ -11974,7 +12108,20 @@ mod app {
                     ((mean / n).sqrt(), (below / n).sqrt())
                 },
             });
-            self.appearance.globe = b.gpu.expect("written above");
+            let before =
+                std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
+            // ★ A far field that took frames to build ARRIVES over frames (docs/46 row 115):
+            // the one before it stays bound and the picture goes over from it. One built
+            // whole in a frame (a rig's, or the first) is shown at once, and so is one on
+            // another grid.
+            let same_grid =
+                before.window.is_some() && before.window == self.appearance.globe.window;
+            if b.frames > 1 && same_grid {
+                self.appearance.globe_before = before;
+                self.far_field_arriving = Some(0);
+            } else {
+                self.far_field_arriving = None;
+            }
             self.appearance.rebind(&self.device);
             self.appearance_globe_key = Some(day);
             // What came to cover the body while this was being built is not in it.
@@ -12025,7 +12172,11 @@ mod app {
 
         fn write_appear_uniform(&self, eye: glam::DVec3) {
             let g = &self.appearance.globe;
-            let [window, window2, scale] = self.window_uniform();
+            let [window, window2, mut scale] = self.window_uniform();
+            // How far the picture has gone over to a far field just built: 1 when it has.
+            scale[2] = self
+                .far_field_arriving
+                .map_or(1.0, |n| n as f32 / FAR_FIELD_ARRIVES_FRAMES as f32);
             let u = AppearUniforms {
                 eye: [
                     eye.x as f32,
@@ -13724,6 +13875,17 @@ mod app {
                 // 104): written with the mesh, before it, the frame a window was bound drew
                 // its textures at the window before's place — a black frame on the Moon.
                 self.write_appear_uniform(view.eye);
+                if let Some(n) = self.far_field_arriving {
+                    self.far_field_arriving = if n >= FAR_FIELD_ARRIVES_FRAMES {
+                        // Gone over: the far field before is let go.
+                        self.appearance.globe_before =
+                            PyramidGpu::placeholder(&self.device, &self.queue);
+                        self.appearance.rebind(&self.device);
+                        None
+                    } else {
+                        Some(n + 1)
+                    };
+                }
                 let t3 = crate::clock::now_seconds();
                 let ms = |a: f64, b: f64| (b - a) * 1000.0;
                 self.frame_phases_ms[..4].copy_from_slice(&[

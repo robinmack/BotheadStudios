@@ -66,7 +66,7 @@ struct Appear {
     globe  : vec4<f32>,  // x = texels per degree of longitude, y = per degree of latitude, z = levels, w = radius (m)
     window : vec4<f32>,  // x = west edge (deg), y = north edge (deg), z = texels per degree lon, w = per degree lat
     window2: vec4<f32>,  // x = width (texels), y = height, z = levels, w = 1 when a patch is held
-    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read
+    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read, z = how far the picture has gone over from the far field before (1: all the way)
 };
 @group(1) @binding(0) var<uniform> ap : Appear;
 @group(1) @binding(1) var g_look : texture_2d<f32>;
@@ -86,6 +86,12 @@ struct Appear {
 // `pyramid::Build::floor_for_device`): one texel a block of sixteen patch texels, the level in
 // 1/255ths, read between blocks so two regions built to different levels meet in a blend.
 @group(1) @binding(9) var p_floor : texture_2d<f32>;
+// ★ The far field shown BEFORE this one (docs/46 row 115), on the same grid: a far field built
+// over several frames arrives over frames (`ap.scale.z` from 0 to 1), a straight mix of the two,
+// where it was a change of the whole body's picture in one frame.
+@group(1) @binding(10) var gb_look  : texture_2d<f32>;
+@group(1) @binding(11) var gb_slope : texture_2d<f32>;
+@group(1) @binding(12) var gb_mat   : texture_2d<u32>;
 
 struct VOut {
     @builtin(position) clip : vec4<f32>,
@@ -233,9 +239,26 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
         sg = textureSampleLevel(g_look, samp_g, uv_g, lod_g);
         g_slope_here = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
     }
+    out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
+    if (ap.scale.z < 1.0) {
+        var sb : vec4<f32>;
+        var slope_b : vec2<f32>;
+        if (lod_g_raw < 0.0) {
+            sb = smooth_read(gb_look, samp_g, uv_g, 0.0);
+            slope_b = smooth_read(gb_slope, samp_g, uv_g, 0.0).xy;
+        } else {
+            sb = textureSampleLevel(gb_look, samp_g, uv_g, lod_g);
+            slope_b = textureSampleLevel(gb_slope, samp_g, uv_g, lod_g).xy;
+        }
+        sg = mix(sb, sg, ap.scale.z);
+        g_slope_here = mix(slope_b, g_slope_here, ap.scale.z);
+        // A material is a kind, not a quantity: the one before until half way.
+        if (ap.scale.z < 0.5) {
+            out.mat = material_at(gb_mat, uv_g, i32(round(lod_g)));
+        }
+    }
     out.albedo = sg.rgb;
     out.sigma = sg.a * HALF_PI;
-    out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
     out.slope = g_slope_here;
     out.texel_m = g_texel_n * exp2(lod_g);
     out.window = 0.0;
