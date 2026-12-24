@@ -490,6 +490,36 @@ the footprint stack (0.59 µs of the 0.96), so that a texel is the device's whol
 * The far field carrying the same variance, and the two gates restated to the variance law,
   follow once the cost is right.
 
+### The derived bound (2026-12-25)
+
+The device's ladder against the CPU's was held to figures that had been measured. It is now
+held, at every sample of a window, to what `f32` rounding allows on the inputs in hand
+(`Terra::relief_device_check`, where each term is written out; ε = 2⁻²⁴ an operation):
+
+* **coarse slope**: `D = (√2·δh + 2⁻²¹·G) / run`, with `δh = 2⁻²²·G + 2⁻²¹·H` from the raster
+  and `2⁻¹⁹·G + 7·2⁻²¹·H` from a height field; `G` the greatest step between neighbouring
+  samples the device holds, `H` the greatest height, both read from what was sent.
+* **relief at a point**: `ΣA·w·U × (D/μ + 168ε)`, the sum over the rungs that point's ladder
+  adds (`surface_detail::relief_ladder_reach`), `μ` the least friction of any material.
+* **variance beneath at a point**: `2 (2 (D/μ + 112ε) + 30ε) (k + 2|cross|) Σ(P·w·U)²`.
+
+Asserted by `a_window_built_from_the_devices_rings_is_the_stores` (Kamchatka, 60 km, 7 km,
+600 m; 2.07–2.20 million points each) and `the_moons_window_with_the_ladder_from_the_device`
+(Tycho, the same three; 1.22–1.39 million), with an assertion that something did differ, so
+the check is not empty. Measured on the RTX 5060 Ti, native Vulkan, one run each:
+
+| | coarse slope, worst (bound) | relief, worst (of its bound) | variance, worst (of its bound) |
+|---|---|---|---|
+| Earth | 9.5e-9 (3.1e-7) | 7.4e-5 m | 2.9e-7 |
+| Moon | 7.2e-7 (1.3e-4) | 1.7e-4 m (2.9e-4) | 1.2e-6 (1.1e-4) |
+
+The bounds are loose by three to four orders: each counts every operation at its worst and
+takes the steepest step anywhere in the field for every point. They are derived, not fitted,
+and they catch a real fault: with the device's lattice fraction cut from 24 bits to 12 the
+Earth gate fails at 26 times the relief's bound. They would not catch a fault smaller than
+their slack; a bound taken from the steps around each point would be tighter and is not
+built.
+
 ## 11. The body's height field on the device (2026-12-24)
 
 Measured first (`what_a_sample_costs_on_the_moon`, Tycho, native, the store's path): the

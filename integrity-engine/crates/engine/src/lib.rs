@@ -7493,7 +7493,7 @@ mod app {
         /// Native check (`RELIEF_DEVICE_CHECK=1`): the largest difference seen between
         /// the device's ladder and the CPU's at a point, in relief (m), in the variance
         /// beneath, in the coarse slope; and how many points were compared.
-        relief_check: [f64; 4],
+        relief_check: [f64; 6],
         /// Seconds spent placing pieces for the device, the points placed, and the
         /// longest one piece took.
         ask_cost: [f64; 3],
@@ -7935,7 +7935,7 @@ mod app {
                 last_epoch: 0,
                 device_epoch: None,
                 relief: None,
-                relief_check: [0.0; 4],
+                relief_check: [0.0; 6],
                 ask_cost: [0.0; 3],
                 zooms: Vec::new(),
                 pieces: [0, 0],
@@ -8313,6 +8313,9 @@ mod app {
         pub slopes: Option<(f64, f64, f64)>,
         /// The footprint this answer was asked over, if one was (`surface_over`).
         pub footprint_m: Option<f64>,
+        /// `surface_detail::relief_ladder_reach` of the rungs carried and of the whole
+        /// ladder's slopes, where a gate is checking the device (else zero).
+        pub relief_reach: (f64, f64),
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -8725,6 +8728,11 @@ mod app {
         frame_started_s: f64,
         frame_after_ms: f64,
         frame_phases_ms: [f64; 6],
+        /// A gate's switch: every ladder answer of the device is checked against the CPU's
+        /// (`relief_device_check`). Doubles a sample's cost.
+        relief_device_checking: bool,
+        #[cfg(not(target_arch = "wasm32"))]
+        relief_slack_for: std::cell::Cell<Option<(Option<u64>, [f64; 3])>>,
         /// The time the last frame spent inside device writes, ms (`clock::TimedWrites`).
         frame_writes_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
@@ -9478,6 +9486,9 @@ mod app {
                 frame_started_s: 0.0,
                 frame_after_ms: 0.0,
                 frame_phases_ms: [0.0; 6],
+                relief_device_checking: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                relief_slack_for: Default::default(),
                 frame_writes_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -11195,6 +11206,7 @@ mod app {
                 let relief_check = {
                     static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     *CHECK.get_or_init(|| std::env::var_os("RELIEF_DEVICE_CHECK").is_some())
+                        || self.relief_device_checking
                 };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
@@ -11246,10 +11258,33 @@ mod app {
                                 foot.as_ref(),
                                 None,
                             );
+                            // (The feed is out of `self` while the window builds.)
+                            let relief_slack = f
+                                .borrow()
+                                .0
+                                .relief
+                                .as_ref()
+                                .map(|r| self.relief_slack_of(r));
                             let c = &mut f.borrow_mut().0.relief_check;
-                            c[0] = c[0].max((s.relief_m - cpu.relief_m).abs());
-                            c[1] = c[1]
-                                .max((s.relief_slope_var_below - cpu.relief_slope_var_below).abs());
+                            let (dr, dv) = (
+                                (s.relief_m - cpu.relief_m).abs(),
+                                (s.relief_slope_var_below - cpu.relief_slope_var_below).abs(),
+                            );
+                            c[0] = c[0].max(dr);
+                            c[1] = c[1].max(dv);
+                            // Of its bound at this point; a difference where the bound is
+                            // nothing is beyond any.
+                            if let Some(slack) = relief_slack {
+                                let of = |d: f64, bound: f64| {
+                                    if d == 0.0 {
+                                        0.0
+                                    } else {
+                                        d / bound
+                                    }
+                                };
+                                c[4] = c[4].max(of(dr, cpu.relief_reach.0 * slack[1]));
+                                c[5] = c[5].max(of(dv, cpu.relief_reach.1 * slack[2]));
+                            }
                             if let (Some(a), Some(b)) = (s.slopes, cpu.slopes) {
                                 c[2] = c[2].max((a.0 - b.0).abs());
                             }
@@ -14166,6 +14201,134 @@ mod app {
             self.rings_feed = Some(feed);
         }
 
+        /// A gate's switch: check every ladder answer of the device against the CPU's.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_relief_device_check(&mut self, on: bool) {
+            self.relief_device_checking = on;
+        }
+
+        /// **The device's ladder against the CPU's, and what `f32` allows between them**
+        /// (docs/74 §10, "the derived bound"). `[the most the relief differed (m), the most
+        /// the variance beneath differed, the most the coarse slope differed, points
+        /// checked, the most the relief's difference was OF ITS BOUND at a point, the same
+        /// for the variance, the coarse slope's bound]`. Every bound is from `f32` rounding
+        /// on these inputs, ε = 2⁻²⁴ an operation, and none is measured:
+        ///
+        /// * **the coarse slope.** A height read on the device is a bilinear reading of
+        ///   `f32` heights at an `f32` place: off by the place's rounding times the
+        ///   greatest step between neighbouring samples `G`, and by the rounding of the
+        ///   products and sums times the greatest height `H`. From the raster (a place
+        ///   within 2⁻²³ of a texel, eight rounded operations): `δh = 2⁻²²·G + 2⁻²¹·H`. From
+        ///   a height field (the neighbour's place is worked out on the device, up to
+        ///   eight texels off at a finer level, so within 2⁻²⁰; and up to three levels are
+        ///   blended by a say that is within 2⁻²¹, each over at most `2H`): `δh = 2⁻¹⁹·G +
+        ///   7·2⁻²¹·H`. Two readings over twice the run on each axis, the two axes in
+        ///   quadrature, and three rounded operations on a slope of at most `G / run`:
+        ///   `D = (√2·δh + 2⁻²¹·G) / run`.
+        /// * **the relief.** A rung is `A·F·U·w·(2·noise − 1)`. The slope fraction `F = ff
+        ///   + (1 − U)(fc − ff)` is within `D/μ + 58ε` (the coarse slope over the friction;
+        ///   the unmeasured share `U`, a product of up to eight `1 − trust`, within `48ε`,
+        ///   four of the trusts being a height field's say worked out on the device); the
+        ///   noise within `15ε` (a place in the cell cut to 24 bits, a smoothstep, three
+        ///   interpolations); seven more rounded operations in the product and 25 in the
+        ///   sum. So `|Δrelief| ≤ ΣA·w·U × (D/μ + 168ε)` at a point: the sum over the rungs
+        ///   its ladder adds, at full slope (`surface_detail::relief_ladder_reach`), `μ` the
+        ///   least friction of any material. (Held a point at a time: over every material's
+        ///   whole ladder `ΣA` is kilometres and the bound metres, which holds nothing.)
+        /// * **the variance beneath.** A rung's slope is `P·F·U·w`, `P = 2A/λ`, within `P ×
+        ///   (D/μ + 112ε)`; the variance is `Σ k·p² + 2·cross·p·p'` over two ladders, each
+        ///   term's rounding and the sum's another 30ε of itself. So `|Δvar| ≤ 2 × (2(D/μ +
+        ///   112ε) + 30ε) × (k + 2|cross|) × Σ(P·w·U)²` at a point.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn relief_device_check(&self) -> Vec<f64> {
+            let Some(f) = self.rings_feed.as_ref() else {
+                return vec![0.0; 7];
+            };
+            let mut out = f.relief_check.to_vec();
+            out.push(self.relief_slack().map_or(0.0, |s| s[0]));
+            out
+        }
+
+        /// What the bounds above are made of, for the device's tables and the field as held:
+        /// `[D, D/μ + 168ε, 2 (2 (D/μ + 112ε) + 30ε) (k + 2|cross|)]`: the coarse slope's
+        /// bound, and what a point's reach and its slopes' squares are multiplied by.
+        /// Worked out once for a state of the height field.
+        #[cfg(not(target_arch = "wasm32"))]
+        fn relief_slack(&self) -> Option<[f64; 3]> {
+            let r = self.rings_feed.as_ref()?.relief.as_ref()?;
+            Some(self.relief_slack_of(r))
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn relief_slack_of(&self, r: &crate::terra::rings_gpu::ReliefOnDevice) -> [f64; 3] {
+            let generation = self.heights.as_ref().map(|h| h.generation());
+            if let Some((g, slack)) = self.relief_slack_for.get() {
+                if g == generation {
+                    return slack;
+                }
+            }
+            use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
+            let eps = 2f64.powi(-24);
+            let rungs = RELIEF_TABLE_FLOATS - 1;
+            let mu_least = r.fixed[..self.mats.len() * RELIEF_TABLE_FLOATS]
+                .chunks(RELIEF_TABLE_FLOATS)
+                .map(|t| f64::from(t[rungs]))
+                .filter(|&mu| mu > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let [rw, rh, off] = r.raster.map(|v| v as usize);
+            let slope_bound = if rw > 0 {
+                let h = &r.fixed[off..off + rw * rh];
+                let (mut g, mut top) = (0.0f64, 0.0f64);
+                for y in 0..rh {
+                    for x in 0..rw {
+                        // As the device reads it: floored at zero.
+                        let v = f64::from(h[y * rw + x]).max(0.0);
+                        top = top.max(v);
+                        let east = f64::from(h[y * rw + (x + 1) % rw]).max(0.0);
+                        g = g.max((east - v).abs());
+                        if y + 1 < rh {
+                            g = g.max((f64::from(h[(y + 1) * rw + x]).max(0.0) - v).abs());
+                        }
+                    }
+                }
+                let dh = 2f64.powi(-22) * g + 2f64.powi(-21) * top;
+                (std::f64::consts::SQRT_2 * dh + 2f64.powi(-21) * g) / r.base_m.max(1.0)
+            } else if let Some(store) = self.heights.as_ref() {
+                let step = store.manifest.enc.height_step_m;
+                let span = crate::terra::heights::TILE_SPAN as usize;
+                let (mut g, mut top) = (0i32, 0i32);
+                for (_, codes, _) in store.held() {
+                    for y in 0..span {
+                        for x in 0..span {
+                            let v = i32::from(codes[y * span + x]);
+                            top = top.max(v.abs());
+                            if x + 1 < span {
+                                g = g.max((i32::from(codes[y * span + x + 1]) - v).abs());
+                            }
+                            if y + 1 < span {
+                                g = g.max((i32::from(codes[(y + 1) * span + x]) - v).abs());
+                            }
+                        }
+                    }
+                }
+                let (g, top) = (f64::from(g) * step, f64::from(top) * step);
+                let dh = 2f64.powi(-19) * g + 7.0 * 2f64.powi(-21) * top;
+                (std::f64::consts::SQRT_2 * dh + 2f64.powi(-21) * g)
+                    / store.finest_texel_m().max(1.0)
+            } else {
+                0.0
+            };
+            let of_slope = slope_bound / mu_least;
+            let (k, cross) = r.moments;
+            let slack = [
+                slope_bound,
+                of_slope + 168.0 * eps,
+                2.0 * (2.0 * (of_slope + 112.0 * eps) + 30.0 * eps) * (k + 2.0 * cross.abs()),
+            ];
+            self.relief_slack_for.set(Some((generation, slack)));
+            slack
+        }
+
         /// A gate's instrument (docs/74 §13): take the device's answers no sooner than
         /// `frames` after they were asked, as a browser's read-back does.
         #[cfg(not(target_arch = "wasm32"))]
@@ -14967,6 +15130,7 @@ mod app {
             let land_material = sampler.land_material_at(lat, lon) as usize;
             let mut relief_m = 0.0;
             let mut relief_var_below = 0.0;
+            let mut relief_reach = (0.0, 0.0);
             let mut slopes = None;
             let (height_m, is_water) = crate::terra::hydro::surface(elev_m, level_m, || {
                 let Some(finest_m) = finest_m else {
@@ -15090,6 +15254,17 @@ mod app {
                                 datums,
                             );
                         relief_var_below = (to_floor - to_carried).max(0.0);
+                        if self.relief_device_checking {
+                            let reach = |o: f64| {
+                                crate::surface_detail::relief_ladder_reach(
+                                    base_feature_m,
+                                    o,
+                                    &read,
+                                    datums,
+                                )
+                            };
+                            relief_reach = (reach(carried.map_or(0.0, |c| c.2)).0, reach(all).1);
+                        }
                     }
                 }
                 relief_m
@@ -15107,6 +15282,7 @@ mod app {
                     _ => 0.0,
                 },
                 relief_slope_var_below: if is_water { 0.0 } else { relief_var_below },
+                relief_reach,
                 // Only on a body with no streamed tile set — an OPEN gap, measured twice
                 // (docs/46 rows 102 and 103). The rule for a body with rings is written below
                 // and is the right one on paper: the same blend down the same stack, with the
@@ -20187,6 +20363,9 @@ first undrawable member at {:?}",
         let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
             .expect("the shipped Moon world");
         let (lat, lon) = (-43.3, -11.4);
+        // `MOON_COST=1` leaves the check off, which doubles a sample's cost: the costs
+        // printed are then the device's own.
+        let check = std::env::var_os("MOON_COST").is_none();
         for alt in [60_000.0, 7_000.0, 600.0] {
             for device in [true, false] {
                 let mut terra =
@@ -20196,6 +20375,7 @@ first undrawable member at {:?}",
                     .expect("a body with no rasters loads");
                 terra.set_alt_bounds(0.05, 8.0e10);
                 terra.set_rings_from_device(device);
+                terra.set_relief_device_check(device && check);
                 terra.set_appearance_slice_ms(3.0);
                 terra.place_camera(lat, lon, alt, 0.0, -1.5);
                 feed_body_heights(&mut terra, &dir);
@@ -20204,6 +20384,9 @@ first undrawable member at {:?}",
                     terra.render().expect("a frame");
                     frames += 1;
                     assert!(frames < 200_000, "the window never finishes");
+                }
+                if device && check {
+                    assert_the_devices_ladder_is_the_cpus(&terra, "Tycho", alt);
                 }
                 let cost = terra.appearance_cost();
                 let pieces = terra.rings_feed_pieces();
@@ -21454,6 +21637,46 @@ first undrawable member at {:?}",
         }
     }
 
+    /// The device's ladder against the CPU's at every sample checked, within the bounds
+    /// `Terra::relief_device_check` derives from `f32` rounding (docs/74 §10).
+    fn assert_the_devices_ladder_is_the_cpus(terra: &app::Terra, site: &str, alt: f64) {
+        let c = terra.relief_device_check();
+        // Not vacuous: `f32` does differ from `f64` somewhere, and that was held to a bound.
+        assert!(
+            c[0] > 0.0 && c[4] > 0.0,
+            "nothing was held to a bound: {c:?}"
+        );
+        println!(
+            "  the ladder at {alt:.0} m over {site}, {:.0} points: relief within {:.2e} m, \
+             {:.2e} of its bound at the worst point; variance beneath within {:.2e}, {:.2e} of \
+             its bound; coarse slope within {:.2e} (bound {:.2e})",
+            c[3], c[0], c[4], c[1], c[5], c[2], c[6]
+        );
+        assert!(
+            c[3] > 10_000.0,
+            "the ladder was the device's at {} points only",
+            c[3]
+        );
+        assert!(
+            c[2] <= c[6],
+            "the coarse slope differs by {:e}, bound {:e}",
+            c[2],
+            c[6]
+        );
+        assert!(
+            c[4] <= 1.0,
+            "the relief differs by {:e} m, {} of its bound",
+            c[0],
+            c[4]
+        );
+        assert!(
+            c[5] <= 1.0,
+            "the variance beneath differs by {:e}, {} of its bound",
+            c[1],
+            c[5]
+        );
+    }
+
     /// **A window built from the device's rings is the window built from the store's**
     /// (docs/74 §10, docs/46 row 115): the same descent stop over Kamchatka built twice,
     /// every piece of one from the device's answer and every piece of the other from the
@@ -21488,11 +21711,15 @@ first undrawable member at {:?}",
                 terra.set_epoch_sun_over_lon(lon);
                 terra.set_draw_flora(false);
                 terra.set_rings_from_device(device);
+                terra.set_relief_device_check(device);
                 terra.place_camera(lat, lon, alt, 0.0, -1.5);
                 land_the_tiles(&mut terra, &cache);
                 let t = std::time::Instant::now();
                 terra.finish_appearance();
                 let s = t.elapsed().as_secs_f64();
+                if device {
+                    assert_the_devices_ladder_is_the_cpus(&terra, "Kamchatka", alt);
+                }
                 let (_, _, levels, _) = terra.appearance_patch_shape().expect("a window");
                 let all: Vec<Vec<f32>> = (0..levels)
                     .map(|l| terra.appearance_window_level(l))

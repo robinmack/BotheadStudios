@@ -304,6 +304,39 @@ pub fn micro_relief_stacked_from(
     relief
 }
 
+/// **How far a ladder can reach at full slope**, for a bound (docs/74 §10): over the rungs
+/// [`micro_relief_stacked_from`] sums with these datums, `(Σ A·w·U, Σ (2·A·w·U / λ)²)`: the
+/// amplitudes it would add at a slope fraction of one and a noise of ±½, and the squares of
+/// their slopes. What a difference in the slope fraction or a rounding of the sum is
+/// multiplied by.
+pub fn relief_ladder_reach(
+    base_feature_m: f64,
+    octaves: f64,
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    datums: &[(f64, f64)],
+) -> (f64, f64) {
+    if octaves <= 0.0 || base_feature_m <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let whole = octaves.floor() as u32;
+    let frac = octaves - whole as f64;
+    let (mut reach, mut slopes) = (0.0, 0.0);
+    for i in 0..=whole.min(24) {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let weight = if i == whole { frac } else { 1.0 };
+        let a = amplitude(i as usize, wavelength) * weight * unmeasured;
+        reach += a;
+        slopes += (2.0 * a / wavelength).powi(2);
+    }
+    (reach, slopes)
+}
+
 /// **The mean squared gradient of [`crate::world::value_noise`] at unit frequency**, both axes
 /// summed — a property of that one function, MEASURED from it (central differences over 128×128
 /// lattice cells) and not typed here, so it cannot drift from the lattice it describes. An octave
