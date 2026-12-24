@@ -142,10 +142,10 @@ fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @loc
     return o;
 }
 
-// One texture tile per 8 metres, expressed in DISPLAY units (Terra's positions are scaled so the planet
-// radius is 1). Without the conversion the relief would tile once per 8 planet-radii and be invisible.
-const EARTH_RADIUS_M : f32 = 6371000.0;
-const GLOBE_TEX_SCALE : f32 = EARTH_RADIUS_M / 8.0;
+// One texture tile per 8 metres, expressed in DISPLAY units: the metres in a display unit are the
+// scene's own (`u.air2.w`), so no body's radius is written here. Without the conversion the relief
+// would tile once per 8 display units and be invisible.
+const TEX_TILE_M : f32 = 8.0;
 const DEG : f32 = 0.017453292519943295;
 const HALF_PI : f32 = 1.5707963267948966;
 
@@ -322,7 +322,7 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     // cross-fade); the anchor restores surface-fixed texture coordinates modulo the tile period.
     // `base_n` is the surface's normal at the scale its shape is being stated at: the mesh's for a
     // mesh that carries its shape, the pyramid's for the ground (see `fs_ground`).
-    let n = surface_normal_triplanar(i.wpos + u.emissive.xyz, base_n, mat, GLOBE_TEX_SCALE);
+    let n = surface_normal_triplanar(i.wpos + u.emissive.xyz, base_n, mat, u.air2.w / TEX_TILE_M);
     let l = normalize(u.light_dir.xyz);
     // Positions are camera-relative (eye at the origin), so the direction back to the eye is -wpos.
     let view = normalize(-i.wpos);
@@ -346,7 +346,7 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     // and the texture contributes only its unit-mean GRAIN: the sample divided by that texture's own
     // mean, which is its 1×1 mip. The grain pattern still switches where the material does; that is
     // sub-footprint detail, not colour, and no base is involved.
-    let grain = surface_albedo_triplanar(i.wpos + u.emissive.xyz, n, mat, GLOBE_TEX_SCALE);
+    let grain = surface_albedo_triplanar(i.wpos + u.emissive.xyz, n, mat, u.air2.w / TEX_TILE_M);
     let levels = textureNumLevels(tex);
     let mean = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), mat, f32(levels - 1u)).rgb;
     let detail = grain / max(mean, vec3<f32>(1.0 / 255.0));

@@ -6383,7 +6383,8 @@ mod app {
         // Never read: with tau = 0 the integral returns before it looks at any of this.
         up: [0.0, 1.0, 0.0],
         alt_m: 0.0,
-        metres_per_display: 1.0,
+        // Not stated: the scene's own display unit (`write_space_uniform`).
+        metres_per_display: 0.0,
     };
 
     /// What `camera_follow` is riding. An assembly the engine can point at — today that is anything in
@@ -7061,7 +7062,13 @@ mod app {
                 air.scale_height_m,
                 air.radius_m,
                 air.top_m,
-                air.metres_per_display,
+                // Read by the ground's texture tile too (`globe.wgsl`), air or no air: where
+                // no view of the air stated it, the scene's display unit.
+                if air.metres_per_display > 0.0 {
+                    air.metres_per_display
+                } else {
+                    (1.0 / display_scale()) as f32
+                },
             ],
             sky_ambient: [
                 air.sky.ambient[0],
@@ -8556,6 +8563,9 @@ mod app {
         mats: Vec<materials::Material>,
         fly: crate::terra::fly_camera::FlyCamera,
         planet_radius: f64,
+        /// The body's own day (s): its world's `rotation_period_s`. `None` where the world
+        /// states none.
+        body_day_s: Option<f64>,
         /// **This body's own gravity at its surface** (m/s²), from its matter (`gravity_at` its
         /// radius), set when the world loads. The ground's relief law reads it: how tall a bank
         /// stands depends on the weight it carries, and 9.81 on every body was Earth's number on
@@ -9413,6 +9423,7 @@ mod app {
                 mats,
                 fly,
                 planet_radius: earth_radius_m(),
+                body_day_s: None,
                 surface_gravity: crate::planet::earth().gravity_at(earth_radius_m()),
                 atm_twilight,
                 air_column,
@@ -9455,6 +9466,11 @@ mod app {
             self.planet_radius = crate::declared_planet_radius(&w).ok_or_else(|| {
                 JsValue::from_str("Terra world names no body and declares no radius")
             })?;
+            self.body_day_s = w
+                .planet
+                .as_ref()
+                .and_then(|p| p.rotation_period_s)
+                .filter(|d| d.is_finite() && *d > 0.0);
             // ONE SOURCE for surface pressure: the declared atmosphere MASS, weighed. Reading a declared
             // `surface_pressure_pa` here was a docs/46 violation with a measured cost — Earth's world file
             // said 101,325 Pa while the emergent value is 99,049 Pa, so Terra's sky was a 2.2%-different
@@ -9978,10 +9994,17 @@ mod app {
             }
         }
 
-        /// The day the scene is drawn for — the key the pyramids' season is taken under. A season
-        /// moves by less than a code of the texture in a day.
+        /// The day the scene is drawn for — the key the pyramids' season is taken under: the
+        /// BODY's own day, from its world. A world that states no rotation is counted in the
+        /// day that is a unit of time (d = 86,400 s), nobody's rotation.
+        ///
+        /// ★ The season itself is still Earth's: `solar::senescence_fraction` reads Earth's
+        /// orbit and tilt whatever body this is (declared, docs/74 §12). On a body with no
+        /// foliage it colours nothing.
         fn epoch_day(&self) -> i64 {
-            (self.celestial_epoch_s() / 86_400.0).floor() as i64
+            /// The day, the unit of time accepted for use with the SI.
+            const DAY_UNIT_S: f64 = 86_400.0;
+            (self.celestial_epoch_s() / self.body_day_s.unwrap_or(DAY_UNIT_S)).floor() as i64
         }
 
         /// ★ [`appearance_point`](Self::appearance_point) with the season and each kind's colour
@@ -14804,6 +14827,7 @@ mod app {
             let biome_mix = &self.biome_mix;
             let landcover = self.landcover.as_ref();
             let sited = crate::terra::flora::scatter(
+                crate::world::metres_per_degree(self.planet_radius),
                 lat,
                 lon,
                 reach_m,
@@ -14952,6 +14976,7 @@ mod app {
             let fresh = crate::terra::flora::Built {
                 lat,
                 lon,
+                m_per_deg: crate::world::metres_per_degree(self.planet_radius),
                 ground_m: self.ground_disp_at(lat, lon) / display_scale(),
                 alt_m: alt,
                 turned,
@@ -14988,6 +15013,7 @@ mod app {
                         frames: 0,
                         spent_ms: 0.0,
                         stage: FloraStage::Scatter(crate::terra::flora::Scatter::new(
+                            crate::world::metres_per_degree(self.planet_radius),
                             lat,
                             lon,
                             radius_m,
@@ -20444,6 +20470,59 @@ first undrawable member at {:?}",
             nine.as_secs_f64() * 1e3,
             nine.as_secs_f64() * 1e3 / 9.0
         );
+    }
+
+    /// **The plants at every declared scene site, counted** — the stand the page resolves 3 m
+    /// above each site. Run before and after a change to where plants stand and compare; it
+    /// asserts nothing. `#[ignore]`: needs a GPU and the tiles.
+    #[test]
+    #[ignore]
+    fn the_plants_at_the_declared_scene_sites_counted() {
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for (name, lat, lon, bearing) in [
+            ("Ireland", 53.868f64, -9.829f64, 205.0f64),
+            ("Chile", -51.0, -75.0, 250.0),
+            ("Mumbai", 19.05, 72.80, 220.0),
+            ("Sydney", -33.80, 151.30, 80.0),
+            ("Kamchatka", 54.34, 158.23, 0.0),
+        ] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.place_camera(lat, lon, 3.0, bearing.to_radians(), -0.1);
+            land_the_tiles(&mut terra, &cache);
+            let mut frames = 0;
+            loop {
+                terra.render().expect("a frame");
+                frames += 1;
+                if (frames > 3 && !terra.flora_pending()) || frames > 5000 {
+                    break;
+                }
+            }
+            println!(
+                "{name}: {} plants, the farthest {:.1} m, of a reach of {:.1} m ({frames} frames)",
+                terra.flora_count(),
+                terra.flora_far_m(),
+                terra.flora_cap_m()
+            );
+        }
     }
 
     /// **The ground at every declared scene site, written out** — the four gun sites of
