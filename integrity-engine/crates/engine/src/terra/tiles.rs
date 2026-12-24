@@ -217,6 +217,12 @@ pub struct Stack {
     n: usize,
 }
 
+/// **What lies beneath the rings where nothing is measured there** (docs/74 §12): a body
+/// with neither raster nor height field has a datum sphere beneath its tiles and that states
+/// no feature size. Handed to [`Stack::blend`] as the size beneath, it is never blended
+/// with: a ring that answers states its own pixel, and where none answers there is none.
+pub const NO_DATUM_M: f64 = f64::INFINITY;
+
 impl Stack {
     /// ★★ **The measured surface, down the whole stack** (docs/46 row 97):
     /// `(height_m, trust, base_feature_m)`. Each ring answers `(e, w)`; the height is
@@ -232,7 +238,13 @@ impl Stack {
                 (
                     below + w * (e - below),
                     1.0 - (1.0 - w) * (1.0 - trust),
-                    base * (px / base).powf(w),
+                    // Beneath a ring there may be no size at all (`NO_DATUM_M`): the
+                    // ring's pixel is then the only one stated.
+                    if base.is_finite() {
+                        base * (px / base).powf(w)
+                    } else {
+                        px
+                    },
                 )
             };
         }

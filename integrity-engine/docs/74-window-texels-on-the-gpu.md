@@ -550,18 +550,27 @@ on the Moon (177 tiles) and 1.1 s on Earth. Now a sliced frame sends one tile, a
 rings' tiles go, and an outgrown buffer is copied to the larger one by the device. Until
 every tile held is there the copy is not asked.
 
-**Still open, browser only, this workstation:** over ten Earth descents one or two frames
-a descent of 70–270 ms remain (before the field: none over 39 ms). Each was timed to ONE
-call: a single write of 260–350 kB to the device (a field tile, or a batch's lattice
-words, which were written before the field too). By switch: with the buffer made and no
-tile sent, three descents, worst 33–36 ms; with tiles sent and the shader not reading
-them, worst 99, 41, 92 ms. So it follows the bytes written, not the shader. A native
-write is a copy and the native gates show nothing. This display's page stops for
-250–450 ms about once a second with the engine idle (the frame-gap column at the bottom
-of every descent, live included), and a write that has to wait for the browser's GPU
-process would inherit that; that is a guess until the Mac's worst frame on this build is
-read. If the Mac shows it too, the tile goes over in fewer bytes (two codes a word) or in
-parts.
+**Browser overhead on this workstation, not the engine's cost** (the second kind in
+Robin's rule; decided 2026-12-24 on the Mac's numbers). Over ten Earth descents here one or
+two frames a descent took 70–270 ms, and one Moon frame 402 ms (before the field: none
+over 39 ms). Each was timed to ONE call: a single write of 260–350 kB to the device (a
+field tile, or a batch's lattice words, which were written before the field too). By
+switch: with the buffer made and no tile sent, three descents, worst 33–36 ms; with tiles
+sent and the shader not reading them, worst 99, 41, 92 ms. So it follows the bytes
+written, not the shader. The same build on Robin's Mac mini, three descents a body:
+`render()` worst 30 / 31 / 30 ms on the Moon and 30 / 29 / 29 ms on Earth, the field's
+copy at most 1.0 and 2.0 ms of a frame. A native write is a copy and the native gates
+show nothing. This display stops a page holding a WebGPU canvas for 250–450 ms about once
+a second with the engine idle (docs/46 row 104), and a write that waits on the browser's
+GPU process inherits it. The tile writes are NOT shrunk or split for it.
+
+**How the 33.3 ms bound is shown on this card, given that.** Two tables for the merge
+record, three descents each. (1) Native, where no browser stands between the engine and
+the device: `render()` by altitude band from the native descent. (2) The browser here,
+with the time each frame spent INSIDE device writes counted by the engine and shown
+beside the frame's whole time, so a frame over the bound is either the engine's (its time
+outside the writes is over) or the display's (it is not), and nothing is left out of
+either column. The Mac's browser table stands beside them.
 
 ## 12. The Earth figures in code that is meant for any body (2026-12-24)
 
@@ -595,17 +604,31 @@ difference's third-order term, two interpolated readings, two codes of the encod
 Made to fail both ways: with the store's sizes left in the scheme's metres, and with only
 the slope's baseline left there.
 
-**Found and NOT changed** (each is a decision, not a figure):
+**No measured ground, no generated relief** (decided 2026-12-24). A body with neither
+raster nor height field stated Earth's 90 m as its coarsest datum. Now `raster_step_m` is
+absent there. Its readers: the relief law's inputs generate nothing where no size is stated;
+the ladder is not put on the device and the rings are not asked of it; the store's blend
+is handed `NO_DATUM_M` for what lies beneath the rings and takes a ring's own pixel where
+a ring answers. Gate `a_body_with_no_measured_ground_is_a_smooth_sphere`: the Moon's
+world with no field fed stands on the datum sphere, states no datum, draws and builds its
+window; with the field fed its ground over Tycho runs −2,723 to −657 m. (The standing
+ground was already the sphere: the law's amplitude goes with the slope and a sphere has
+none. What changed is that no size is stated.) Not handled: a body with tiles and nothing
+beneath them would lose its relief in one step where a ring's trust reaches zero; no such
+body exists.
+
+**The plant test restated** (decided 2026-12-24): `the_budget_buys_what_can_be_seen_not_what_is_underfoot`
+read "more than 20 oaks" where the rule expects 20.0; it now asserts that every oak
+standing in the disc is in the picture, and that the number standing is within three
+standard deviations of a Poisson count of the rule's own expectation.
+
+**Found and NOT changed in this branch** (the next body branch, docs/73 §8.9):
 
 - **Pressure.** 101,325 Pa as a divisor is the unit. But `rayleigh_tau(P/P₀)` is a fit for
   Earth's air under Earth's gravity: optical depth goes with the column's molecules,
   `M/(4πR²)`, not with its weight, so on a body of other gravity the same air is given the
   wrong depth (Mars-like: 2.6 times too little). And a world that declares no atmosphere
   mass is given Earth's pressure (`Terra::load_world`). Shipped worlds all declare a mass.
-- **A body with neither raster nor height field** still states 90 m (`raster_step_m`). The
-  Moon is in that state until its manifest lands. Absence has to be carried through the
-  stack's blend (`base·(px/base)^w`) and sixteen readers; what the readers do then is the
-  question (no generated relief at all is the candidate).
 - **The season and the Sun are Earth's on every body**: `solar::senescence_fraction` and
   `orbit::solar_direction_earth_fixed` read Earth's orbit, tilt and rotation; `sky::gmst_rad`
   turns the stars by Earth's day.

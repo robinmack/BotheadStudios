@@ -540,3 +540,22 @@ the class map's colour by share and by say. A small coarsest level (a third the 
 the last that halves) is held for the whole body, so the far field and a window take
 their colour from one pyramid and there is no altitude at which the rule changes. Open:
 the material at a point and where plants are scattered are still the class map's.
+
+### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
+
+Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,
+and Earth unchanged to rounding wherever the law is the same law. What each would move
+on Earth is stated so it can be checked when done; none is measured yet.
+
+| What | Today | By the rule | Would move on Earth |
+|---|---|---|---|
+| Rayleigh depth (`atmosphere::rayleigh_tau`) | `0.0088·(P/P₀)`, a fit for Earth's air under Earth's gravity | from the column's mass `M/(4πR²)` against the fit's own column (101,325 Pa under 9.80665 m/s²) | by the ratio of Earth's surface gravity from its matter to 9.80665 (a fraction of a percent of the depth); to be measured |
+| A world that declares no atmosphere mass | Earth's pressure | no air | nothing: every shipped world declares a mass |
+| The Sun's direction (`orbit::solar_direction_earth_fixed`), the stars' turning (`sky::gmst_rad`) | Earth's orbit, tilt and day on every body | the body's own orbit and rotation from its world | nothing if Earth's world states what the code now assumes |
+| The season (`solar::senescence_fraction`) | Earth's tilt and year | the body's | as above |
+| The air's temperature (`AIR_TEMP_K`, `AirColumn::of_body`) | 288 K | the body's, declared or derived | nothing if Earth's is declared as 288 K |
+| Gravity of a body the engine has no definition for | Earth's matter at the declared radius | no such fallback: a body states its matter | nothing |
+| Shared physics and the other scene, unexamined | `gravity: 9.81` (`lib.rs`), `matter.rs`, `pile.rs` (9.81), `solar.rs` (a day of insolation), `flight.rs`, `ballistics.rs` (288 K), 86,164 s | to be read first | unknown |
+
+101,325 Pa as a divisor is the standard atmosphere, a unit, and stays.
+

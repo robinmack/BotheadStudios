@@ -6574,7 +6574,7 @@ mod app {
                     self.surface_gravity,
                     standing.material,
                     water_idx,
-                    self.raster_step_m(),
+                    self.step_beneath(),
                     s_coarse,
                     s_fine,
                     finest_m,
@@ -6583,7 +6583,7 @@ mod app {
             let bound = match inputs(GROUND_DETAIL_FLOOR_M) {
                 None => 0.0,
                 Some((mu, h_crit, all, fc, ff)) => crate::surface_detail::relief_rungs_bound_m(
-                    self.raster_step_m(),
+                    self.step_beneath(),
                     inputs(footprint_m).map_or(0.0, |i| i.2),
                     all,
                     mu,
@@ -8844,7 +8844,7 @@ mod app {
                 .map_or(0.0, |r| r.elevation_m_at(lat, lon, lo, hi));
             let (beneath, _, _) =
                 self.tiles
-                    .blend_beneath_finest(lat, lon, raster, self.raster_step_m().max(1e-3));
+                    .blend_beneath_finest(lat, lon, raster, self.step_beneath().max(1e-3));
             let finest = self.tiles.ring_zooms().first().copied();
             (
                 beneath,
@@ -10807,14 +10807,16 @@ mod app {
                 // build does, so a gate's window is the device's throughout.
                 let window = build.pyramid.window;
                 let mut feed = None;
-                if self.rings_from_device {
+                // With nothing measured beneath the rings there is no size to hand the
+                // device (`step_beneath`): such a body's window is the store's.
+                if self.rings_from_device && self.raster_step_m().is_some() {
                     let mut f = self
                         .rings_feed
                         .take()
                         .unwrap_or_else(|| RingsFeed::new(&self.device));
                     // The ladder's tables are the body's as it is now: its base feature
                     // changes when a body with no raster learns its height field's grid.
-                    if f.relief.as_ref().map(|r| r.base_m) != Some(self.raster_step_m()) {
+                    if f.relief.as_ref().map(|r| r.base_m) != self.raster_step_m() {
                         let t = crate::clock::now_seconds();
                         f.relief = self.relief_on_device();
                         f.field_cost[2] =
@@ -10928,7 +10930,7 @@ mod app {
                                 f.relief.as_ref(),
                                 &mut f.pool,
                                 &grids,
-                                self.raster_step_m().max(1.0),
+                                self.step_beneath().max(1.0),
                             );
                             f.batches.push(BatchAsked {
                                 batch: Some(batch),
@@ -11043,7 +11045,7 @@ mod app {
                                     w: rect.w + 1,
                                     h: rect.h + 1,
                                 }],
-                                self.raster_step_m().max(1.0),
+                                self.step_beneath().max(1.0),
                             );
                             f.asked_n += 1;
                             f.batches.push(BatchAsked {
@@ -11705,7 +11707,7 @@ mod app {
                     }
                 }
             }
-            let raster_step = self.raster_step_m().max(1.0);
+            let raster_step = self.step_beneath().max(1.0);
             let mut out = vec![step, high, tile_px as f64];
             out.resize(12, 0.0);
             let Some(&finest_zoom) = image.zooms.first() else {
@@ -13597,14 +13599,28 @@ mod app {
             (h, base)
         }
 
-        /// The pixel size of the shipped elevation raster on the ground, metres — the coarsest datum.
-        fn raster_step_m(&self) -> f64 {
+        /// The pixel size of the shipped elevation raster on the ground, metres — the coarsest
+        /// datum. `None` for a body with neither a raster nor a height field: nothing is
+        /// measured, so there is no size for relief to be finer than and none is generated
+        /// (docs/74 §12). It stated Earth's 90 m.
+        fn raster_step_m(&self) -> Option<f64> {
             match (self.elevation.as_ref(), self.heights.as_ref()) {
-                (Some(r), _) => 2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64,
+                (Some(r), _) => {
+                    Some(2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64)
+                }
                 // A body with no raster: its height field's whole level is the coarsest datum.
-                (None, Some(h)) => h.whole_grid().texel_m(h.whole_grid().h / 2)[1],
-                (None, None) => 90.0,
+                (None, Some(h)) => Some(h.whole_grid().texel_m(h.whole_grid().h / 2)[1]),
+                (None, None) => None,
             }
+        }
+
+        /// [`raster_step_m`](Self::raster_step_m) as the store's blend and the relief law take
+        /// what lies beneath the rings: [`NO_DATUM_M`](crate::terra::tiles::NO_DATUM_M) where
+        /// nothing is measured there. The blend then takes a ring's own pixel where a ring
+        /// answers, and the relief law generates nothing where no size is stated.
+        fn step_beneath(&self) -> f64 {
+            self.raster_step_m()
+                .unwrap_or(crate::terra::tiles::NO_DATUM_M)
         }
 
         /// ★★★ **HOW HIGH IS THE GROUND HERE — THE ONE ANSWER** (docs/46 row 53, docs/67).
@@ -13666,8 +13682,14 @@ mod app {
             slope_fine: f64,
             finest_m: f64,
         ) -> Option<(f64, f64, f64, f64, f64)> {
-            if material_idx == water_idx || finest_m <= 0.0 || base_feature_m <= 0.0 {
-                return None; // the sea is flat, and there is nothing finer than nothing
+            // The sea is flat; there is nothing finer than nothing; and where nothing is
+            // measured (`NO_DATUM_M`) there is no size to be finer than.
+            if material_idx == water_idx
+                || finest_m <= 0.0
+                || base_feature_m <= 0.0
+                || !base_feature_m.is_finite()
+            {
+                return None;
             }
             let m = &mats[material_idx];
             let mu = m.friction_coefficient as f64;
@@ -13919,7 +13941,8 @@ mod app {
             // A body with no raster has its coarse slope from its height field, which is
             // put beside these as it arrives (`ReliefOnDevice::sync_field`, docs/74 §11).
             let raster = self.elevation.as_ref();
-            let base_m = self.raster_step_m();
+            // Nothing measured: no ladder, on the device or off it.
+            let base_m = self.raster_step_m()?;
             let mut tables = vec![0.0_f32; self.mats.len() * RELIEF_TABLE_FLOATS];
             for (i, m) in self.mats.iter().enumerate() {
                 let mu = m.friction_coefficient as f64;
@@ -13981,7 +14004,9 @@ mod app {
             field: Option<&crate::terra::rings_gpu::FieldOnDevice>,
         ) -> crate::terra::rings_gpu::ReliefAsk {
             use crate::world::{lattice_coord, lattice_deepest};
-            let base_m = self.raster_step_m();
+            // Asked only where the ladder is on the device, which it is not with no datum
+            // (`relief_on_device`): rungs of no size measure nothing and are not asked.
+            let base_m = self.step_beneath();
             let raster = self.elevation.as_ref();
             let sampler = self.surface_sampler();
             let water_idx = materials::index_of(&self.mats, "water");
@@ -14235,7 +14260,7 @@ mod app {
                 lon,
                 footprint_m * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
             );
-            let (above_zero_m, trust, base_m) = stack.blend(0.0, self.raster_step_m().max(1.0));
+            let (above_zero_m, trust, base_m) = stack.blend(0.0, self.step_beneath().max(1.0));
             RingsOverFootprint {
                 above_zero_m,
                 trust,
@@ -14250,7 +14275,7 @@ mod app {
             let (datums, n) = stack.datums();
             let (trust, slope) =
                 self.tiles
-                    .stack_slope(&stack, lat, lon, self.raster_step_m().max(1.0));
+                    .stack_slope(&stack, lat, lon, self.step_beneath().max(1.0));
             RingsAtPoint {
                 datums,
                 n,
@@ -14323,7 +14348,7 @@ mod app {
             lon: f64,
         ) -> (f64, f64, f64) {
             let s_raster = self.coarse_slope_at(lat, lon);
-            let step = self.raster_step_m().max(1.0);
+            let step = self.step_beneath().max(1.0);
             // The measured stack's own surface (docs/46 row 97), differentiated over the feature
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
@@ -14543,7 +14568,7 @@ mod app {
                     o.trust,
                 ),
                 (None, Some(stack)) => {
-                    let (h, trust, base) = stack.blend(beneath_m, self.raster_step_m().max(1e-3));
+                    let (h, trust, base) = stack.blend(beneath_m, self.step_beneath().max(1e-3));
                     (h, base, trust)
                 }
                 (None, None) => unreachable!("a stack where the device gave none"),
@@ -14646,7 +14671,7 @@ mod app {
                 // The same law with the same numbers as `ground_relief_m` and
                 // `ground_relief_slope_var` ask it, each rung's amplitude read from this
                 // material's table and not worked out again (docs/46 row 115).
-                let base_feature_m = self.raster_step_m();
+                let base_feature_m = self.step_beneath();
                 let inputs = |to_m: f64| {
                     Self::ground_relief_inputs(
                         &self.mats,
@@ -14724,8 +14749,8 @@ mod app {
                 lit_offset_m: match field {
                     Some(a) if !is_water && self.tiles_url.is_none() => match &stack {
                         Some(stack) => {
-                            stack.blend(a.lit_m, self.raster_step_m().max(1e-3)).0
-                                - stack.blend(a.height_m, self.raster_step_m().max(1e-3)).0
+                            stack.blend(a.lit_m, self.step_beneath().max(1e-3)).0
+                                - stack.blend(a.height_m, self.step_beneath().max(1e-3)).0
                         }
                         // The fold is linear in what lies beneath the rings.
                         None => (a.lit_m - a.height_m) * (1.0 - stack_trust),
@@ -19449,6 +19474,69 @@ first undrawable member at {:?}",
             control_breaks > 0,
             "a look-alike ground would pass this gate"
         );
+    }
+
+    /// ★ **No measured ground, no generated relief** (docs/74 §12). A body with neither a
+    /// raster nor a height field states no coarsest datum, so there is nothing for relief to
+    /// be finer than: its ground is the datum sphere. (It stated Earth's 90 m, and stood on
+    /// relief generated beneath a measurement nobody had made.) The Moon is in this state
+    /// until its height field's manifest lands; with the field fed, its relief is there.
+    #[test]
+    #[ignore]
+    fn a_body_with_no_measured_ground_is_a_smooth_sphere() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon) = (-43.3, -11.4);
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+        let bare = terra.ground_heights_about(lat, lon, 2_000.0, 64);
+        let worst = bare.iter().fold(0.0f64, |m, h| m.max(h.abs()));
+        assert!(
+            bare.iter().all(|h| *h == 0.0),
+            "with nothing measured the ground is the datum sphere, yet it stands up to \
+             {worst} m off it"
+        );
+        // And it states no datum: not Earth's 90 m, not any size.
+        let (_, _, (_, _, base_m, relief_m), _) = terra.ground_relief_inputs_at_eye();
+        assert!(
+            !base_m.is_finite() && relief_m == 0.0,
+            "nothing is measured, yet the coarsest datum is stated as {base_m} m \
+             (relief {relief_m} m)"
+        );
+        // It draws, and its window is built, with nothing measured.
+        let mut frames = 0;
+        loop {
+            terra.render().expect("a frame");
+            frames += 1;
+            if (frames > 3 && !terra.appearance_pending()) || frames > 20_000 {
+                break;
+            }
+        }
+        assert!(!terra.appearance_pending(), "the window is built");
+        // The field fed: the measured ground, and relief beneath its finest texel.
+        feed_body_heights(&mut terra, &dir);
+        let fed = terra.ground_heights_about(lat, lon, 2_000.0, 64);
+        let (lo, hi) = fed
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), h| (lo.min(*h), hi.max(*h)));
+        assert!(fed.iter().all(|h| h.is_finite()));
+        let (_, _, (_, _, base_m, _), _) = terra.ground_relief_inputs_at_eye();
+        assert!(
+            base_m.is_finite() && base_m > 0.0,
+            "the field fed, its texel is the datum: {base_m}"
+        );
+        assert!(
+            hi - lo > 10.0,
+            "the Moon's ground over Tycho stands {lo} to {hi} m once its field is fed"
+        );
+        println!("bare: 0 m everywhere; fed: {lo:.1} to {hi:.1} m over 4 km of Tycho");
     }
 
     /// A probe (docs/74 §11): the Moon's window over Tycho built in slices with the ladder

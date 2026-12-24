@@ -691,10 +691,38 @@ mod tests {
             got.len()
         );
 
+        // ★ RESTATED 2026-12-24 (docs/74 §12). This read `trees > 20`: more than twenty oaks
+        // in a disc where the rule itself expects twenty, so it passed or failed on the draw
+        // (22 with 111,320 m a degree, 18 with the body's own). What it is FOR is stated
+        // instead: every oak standing in the disc is in the picture, none starved out by
+        // grass; and the number standing is the rule's own, within its own spread.
         let trees = got.iter().filter(|s| s.kind == 0).count();
+        let standing = scatter(
+            EARTH_M_PER_DEG,
+            45.3,
+            -69.0,
+            60.0,
+            &kinds[..1],
+            &mats,
+            mix,
+            1.7,
+            1_000_000,
+        )
+        .len();
+        assert_eq!(
+            trees, standing,
+            "every oak standing in the disc is in the picture, not starved out by grass"
+        );
+        // The rule: a cell of one crown holds an oak with the cover's probability, so a disc
+        // of area πr² expects πr²·cover/crown of them. A jittered lattice thinned by
+        // independent draws varies no more than a Poisson count of that mean (its cells are
+        // counted with less spread than scattered points, and thinning by `p` leaves
+        // `p(1−p)N + p²·Var N ≤ pN`), so three of ITS standard deviations bound the draw.
+        let expected = std::f64::consts::PI * 60.0 * 60.0 * 0.45 / kinds[0].crown_m2;
         assert!(
-            trees > 20,
-            "the oaks are in the picture, not starved out by grass: {trees} of 1200"
+            (standing as f64 - expected).abs() <= 3.0 * expected.sqrt(),
+            "{standing} oaks stand where the rule expects {expected:.1} ± {:.1}",
+            expected.sqrt()
         );
         // ★ AND THE STAND IS NOT A DISC. Under the old rule everything sat within ~3.5 m; the tallest
         // things now reach out to where they still subtend something.
