@@ -638,7 +638,7 @@ standard deviations of a Poisson count of the rule's own expectation.
   `matter.rs` 779 and `pile.rs` 1154 (9.81), `solar.rs` 92 (a day of insolation),
   `flight.rs` and `ballistics.rs` (288 K), `OrbitDemo`'s 86,164 s.
 
-## 13. The feed in the Mac's regime, natively (2026-12-25; a gate is not written yet)
+## 13. The feed in the Mac's regime, natively, and its gate (2026-12-25)
 
 The Mac's browser answers in two frames and builds 7–16 pieces a frame; natively an answer
 is back the next frame and the store's share was small for a reason the Mac does not have.
@@ -682,8 +682,33 @@ footprint starts from a different ring than when asked, because a ring began ans
 between; before keying by ground the same answers were let go a frame earlier under the
 window's name.
 
-**Not done:** the gate itself. Every count above is measured, and a bound for "none" that
-is derived rather than measured is not in hand: the two causes left are a price that is a
-mean and an order that follows the view. Put to the Claude on Robin's Mac. And the
-height field's ladders are still made invalid as a whole when any of its tiles lands.
+### The gate (`the_store_answers_only_what_its_events_allow`, native, ignored: needs the device)
 
+Decided by the Claude on Robin's Mac, 2026-12-25: classification and the bounds that can
+be derived; "none" printed and recorded, not bounded by an invented number. The same
+descent, answers held two frames, 24 ms slices. It holds:
+
+1. every piece the store answered has one reason;
+2. each reason that is an event excuses no more pieces than the events of its kind times
+   the most pieces the build took in the frames one event reaches (an answer's frames and
+   two). Derived and loose: what the events allow, not what they cost;
+3. no piece taken from the store with its ask in flight cost the build more time, over
+   the device's, than the frames of slice the wait rule set against it.
+
+One run: 5,746 device, 564 store (8.9 %); reasons [window 92, zooms 17, tile 79, share 32,
+forgotten 41, **none 303**]; events [16 windows, 22 zoom changes, 410 tiles, 64 share cuts,
+40 forgetting frames]; most taken in an event's reach 50; in flight 2.6 s over the
+device's against 11.2 s of slice. "None" over five runs since the look-ahead change:
+190–303. It goes in the ledger row for the build.
+
+Made to fail two ways: the wait rule switched off (a piece 70 ms over what the rule set
+against it), and one reason left unrecorded (454 reasons for 493 pieces). The third
+assertion was first written as a sum and PASSED with the rule switched off (a few long
+pieces under the slack of many short ones); it is held a piece at a time.
+
+### Known routes, not taken (both bodies are ahead of live on the Mac)
+
+- **Ask by ground in view, not by predicted order**, so a change of order cannot leave a
+  piece unasked. It is what most of "none" is.
+- **Narrow the height field's invalidation**: its ladders are made invalid as a whole when
+  any of its tiles lands; only pieces a landed tile reaches need be.

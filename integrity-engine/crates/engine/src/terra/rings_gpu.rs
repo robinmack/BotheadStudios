@@ -8,6 +8,7 @@
 //! ([`DeviceAxes`]). The shader is `shaders/rings.wgsl`.
 
 use super::tiles::{DeviceAxes, DevicePointAxes, DeviceRings, TileId, TileStore};
+use crate::clock::TimedWrites as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -520,7 +521,7 @@ impl RingsSync {
             if let (Some(&slot), Some((_, surface))) =
                 (self.slots.get(&id), store.device_surface(&id))
             {
-                queue.write_buffer(
+                queue.write_buffer_t(
                     &on.pixels,
                     u64::from(slot) * u64::from(self.slot_floats) * 4,
                     bytemuck::cast_slice(&surface),
@@ -703,7 +704,7 @@ impl ReliefOnDevice {
             None => {
                 let capacity = held.max(16).next_power_of_two().min(most);
                 self.tables = make(capacity);
-                queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(&self.fixed));
+                queue.write_buffer_t(&self.tables, 0, bytemuck::cast_slice(&self.fixed));
                 self.field = Some(FieldOnDevice {
                     off: off as u32,
                     levels: levels.len(),
@@ -747,7 +748,7 @@ impl ReliefOnDevice {
             let slot = field.free.pop().expect("room for every tile held");
             field.slots.insert(*k, slot);
             let floats: Vec<f32> = codes.iter().map(|&c| f32::from(c)).collect();
-            queue.write_buffer(
+            queue.write_buffer_t(
                 &self.tables,
                 (tiles_off + slot as usize * tile) as u64 * 4,
                 bytemuck::cast_slice(&floats),
@@ -786,7 +787,7 @@ impl ReliefOnDevice {
             }
             lookup += (r.2 * r.3) as usize;
         }
-        queue.write_buffer(&self.tables, off as u64 * 4, bytemuck::cast_slice(&h));
+        queue.write_buffer_t(&self.tables, off as u64 * 4, bytemuck::cast_slice(&h));
         field.generation = generation;
         true
     }
@@ -1023,10 +1024,10 @@ impl RingsPass {
             offsets.push(points);
             points += w as usize * h as usize;
         }
-        queue.write_buffer(&buffers.params, 0, &params);
-        queue.write_buffer(&buffers.cols, 0, &cols);
-        queue.write_buffer(&buffers.rows, 0, &rows);
-        queue.write_buffer(&buffers.words, 0, bytemuck::cast_slice(&words));
+        queue.write_buffer_t(&buffers.params, 0, &params);
+        queue.write_buffer_t(&buffers.cols, 0, &cols);
+        queue.write_buffer_t(&buffers.rows, 0, &rows);
+        queue.write_buffer_t(&buffers.words, 0, bytemuck::cast_slice(&words));
         let bound: [(u32, &wgpu::Buffer); 9] = [
             (1, &on.grids),
             (2, &on.cells),

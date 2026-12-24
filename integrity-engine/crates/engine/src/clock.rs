@@ -162,3 +162,50 @@ mod step_clock_tests {
         );
     }
 }
+
+thread_local! {
+    static DEVICE_WRITE_S: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// The seconds spent inside device writes since this was last asked, on this thread.
+pub fn take_device_write_s() -> f64 {
+    DEVICE_WRITE_S.with(|c| c.replace(0.0))
+}
+
+/// ★ **A device write, with the time spent inside it counted** (docs/74 §11). A write of
+/// bytes to the device is the browser's code and the driver's, not the engine's: on one
+/// workstation's display a single write of a few hundred kilobytes has taken 70–400 ms,
+/// and on another machine the same build's whole frame never passed 31 ms. So a frame's
+/// time is reported with this beside it, and a long frame can be said to be the engine's
+/// or not. The clock in a browser has millisecond steps: a frame's many short writes sum
+/// to within about a millisecond, which is enough to tell a 100 ms write from none.
+pub trait TimedWrites {
+    fn write_buffer_t(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]);
+    fn write_texture_t(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    );
+}
+
+impl TimedWrites for wgpu::Queue {
+    fn write_buffer_t(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        let t = now_seconds();
+        self.write_buffer(buffer, offset, data);
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - t));
+    }
+
+    fn write_texture_t(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        let t = now_seconds();
+        self.write_texture(texture, data, layout, size);
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - t));
+    }
+}

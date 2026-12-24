@@ -383,6 +383,7 @@ fn live_resolution_crossing(
 }
 
 mod app {
+    use crate::clock::TimedWrites as _;
     use crate::mesher::{self, Mesh, Vertex};
     use crate::{materials, matter, texture};
     use glam::{Mat4, Vec3};
@@ -1482,7 +1483,7 @@ mod app {
             let mat = mk("material", wgpu::TextureFormat::R8Uint);
             for (l, level) in p.levels.iter().enumerate().filter(|_| fill) {
                 let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
-                    queue.write_texture(
+                    queue.write_texture_t(
                         wgpu::TexelCopyTextureInfo {
                             texture: tex,
                             mip_level: l as u32,
@@ -1556,7 +1557,7 @@ mod app {
 
         /// Write the level-to-look-at map (`pyramid::Build::floor_for_device`).
         fn write_floor(&self, queue: &wgpu::Queue, bw: u32, bh: u32, levels: &[u8]) {
-            queue.write_texture(
+            queue.write_texture_t(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.floor_tex,
                     mip_level: 0,
@@ -1591,7 +1592,7 @@ mod app {
                 return;
             }
             let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
-                queue.write_texture(
+                queue.write_texture_t(
                     wgpu::TexelCopyTextureInfo {
                         texture: tex,
                         mip_level: level,
@@ -5194,7 +5195,7 @@ mod app {
                     ],
                 };
                 self.queue
-                    .write_buffer(&self.sph_cam.buf, 0, bytemuck::bytes_of(&cam));
+                    .write_buffer_t(&self.sph_cam.buf, 0, bytemuck::bytes_of(&cam));
             }
 
             // Light direction = TO the real Sun from each body (per-body; the Sun is the illuminant,
@@ -5320,7 +5321,7 @@ mod app {
                             mapped_at_creation: false,
                         }));
                     }
-                    queue.write_buffer(site_buf.as_ref().unwrap(), 0, &bytes);
+                    queue.write_buffer_t(site_buf.as_ref().unwrap(), 0, &bytes);
                     let origin = ((earth_center - focus) * display_scale()).as_vec3();
                     let cam = crate::gpu_sph::SphCam {
                         view_proj: view_proj.to_cols_array_2d(),
@@ -5329,7 +5330,7 @@ mod app {
                         // ejecta-radius param is pushed out so that ramp never fires for ground.
                         params: [display_scale() as f32, 0.006, 1.0e12, 0.0],
                     };
-                    queue.write_buffer(&site_cam.buf, 0, bytemuck::bytes_of(&cam));
+                    queue.write_buffer_t(&site_cam.buf, 0, bytemuck::bytes_of(&cam));
                     inst.len() as u32
                 } else {
                     0
@@ -5741,7 +5742,7 @@ mod app {
                             sample,
                         );
                     }
-                    self.queue.write_buffer(
+                    self.queue.write_buffer_t(
                         &self.cap_gpu.vertex_buf,
                         0,
                         bytemuck::cast_slice(&verts),
@@ -6227,7 +6228,7 @@ mod app {
             for (which, mips) in [(&albedo_tex, &t.mips), (&normal_tex, &t.normal_mips)] {
                 for (mip, data) in mips.iter().enumerate() {
                     let msize = (texture::TEX_SIZE >> mip) as u32;
-                    queue.write_texture(
+                    queue.write_texture_t(
                         wgpu::TexelCopyTextureInfo {
                             texture: which,
                             mip_level: mip as u32,
@@ -6924,7 +6925,7 @@ mod app {
                 &mesh.indices,
             );
             self.queue
-                .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&mesh.vertices));
+                .write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&mesh.vertices));
             self.cannon_gpu = Some(gpu);
         }
 
@@ -7095,7 +7096,7 @@ mod app {
                 0.0,
             ],
         };
-        queue.write_buffer(&slot.buf, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer_t(&slot.buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// Blackbody-ish incandescence for a material at temperature `temp` (K): a self-emissive glow colour
@@ -7543,6 +7544,19 @@ mod app {
         /// these. The last is the feed's own failure and what the gate bounds.
         classify: bool,
         excuse: [usize; 6],
+        /// What happened that could excuse a store piece, counted apart from the pieces:
+        /// windows opened, changes of the answering zooms, tiles landed, frames the asking
+        /// was stopped at its share, frames the store or the device had forgotten.
+        events: [usize; 5],
+        /// What the build took in each recent frame, and the most it took in any run of
+        /// frames as long as the classification looks back.
+        taken_log: std::collections::VecDeque<usize>,
+        most_in_reach: usize,
+        /// For the store's pieces whose ask was in flight: the build time the store cost
+        /// over the device's, by the costs measured when each was taken; the frames of
+        /// slice the wait rule set against it; how many were taken with a cost unmeasured;
+        /// and the most any one piece's extra time passed what the rule set against it.
+        in_flight: [f64; 4],
         /// A probe: the pieces let go lately, `(frame, level, rect, when: 0 as the change
         /// was seen, 1 as the answer came back)`, and of the store's pieces with none of
         /// the reasons above, how many had been let go each way within two answers' time,
@@ -7938,6 +7952,10 @@ mod app {
                 epochs: Default::default(),
                 classify: false,
                 excuse: [0; 6],
+                events: [0; 5],
+                taken_log: Default::default(),
+                most_in_reach: 0,
+                in_flight: [0.0; 4],
                 let_go_lately: Default::default(),
                 unexcused: [0; 3],
                 taken_total: 0,
@@ -8049,6 +8067,7 @@ mod app {
                 self.seen_window = Some(window);
                 self.seen_at = self.frame;
                 self.why[0] += 1;
+                self.events[0] += 1;
             }
             let (mut dropped, mut by_window, mut by) = (0, 0, [0usize; 4]);
             // ★ An answer is keyed by GROUND, not by window (docs/74 §10): a window that
@@ -8198,6 +8217,13 @@ mod app {
             } else {
                 pieces as f64
             };
+            // The classification looks back an answer's frames and one, this frame included.
+            let reach = self.latency_frames.ceil() as usize + 2;
+            self.taken_log.push_back(pieces);
+            while self.taken_log.len() > reach {
+                self.taken_log.pop_front();
+            }
+            self.most_in_reach = self.most_in_reach.max(self.taken_log.iter().sum());
             self.recent.push_back(pieces);
             let keep = 2 * self.span() + 2;
             while self.recent.len() > keep {
@@ -8699,6 +8725,8 @@ mod app {
         frame_started_s: f64,
         frame_after_ms: f64,
         frame_phases_ms: [f64; 6],
+        /// The time the last frame spent inside device writes, ms (`clock::TimedWrites`).
+        frame_writes_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
         frame_pre_ms: [f64; 4],
@@ -9276,7 +9304,7 @@ mod app {
                     crate::assembly::compiled::parse(crate::assembly::compiled::NAVAL_24PDR_GUN);
                 let m = a.mesh(&mats, 20);
                 let gpu = make_dynamic_mesh(&device, "terra-cannon", m.vertices.len(), &m.indices);
-                queue.write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&m.vertices));
+                queue.write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&m.vertices));
                 (
                     Some(gpu),
                     Some(make_space_uniform(
@@ -9352,6 +9380,7 @@ mod app {
                 frame_started_s: 0.0,
                 frame_after_ms: 0.0,
                 frame_phases_ms: [0.0; 6],
+                frame_writes_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
                 ground_pipeline,
@@ -10916,6 +10945,7 @@ mod app {
                     if f.sync.layout().zooms != f.zooms {
                         f.zooms = f.sync.layout().zooms.clone();
                         f.zooms_at = f.frame;
+                        f.events[1] += 1;
                     }
                     f.epochs.push_back((f.frame, store));
                     while f.epochs.len() > 64 {
@@ -10929,6 +10959,8 @@ mod app {
                     // pieces to the store (measured: 2,965 of 4,753 asks, docs/74 §10).
                     let changed = self.tiles.surface_changes_since(f.last_epoch);
                     f.last_epoch = store;
+                    f.events[2] += changed.as_ref().map_or(0, |c| c.len());
+                    f.events[4] += usize::from(changed.is_none() || f.device_epoch.is_none());
                     f.let_go(&self.tiles, window, changed.as_deref());
                     f.collect(&self.tiles);
                     if synced {
@@ -10993,6 +11025,7 @@ mod app {
                             if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
                                 f.probe[3] += 1;
                                 f.cut_at = Some(f.frame);
+                                f.events[3] += 1;
                                 break;
                             }
                             if !f.has(level, rect) {
@@ -11227,6 +11260,14 @@ mod app {
                                 return None;
                             }
                             f.late += 1;
+                            if device_s > 0.0 && store_s > 0.0 {
+                                f.in_flight[0] += points * (store_s - device_s);
+                                f.in_flight[1] += frames * slice_s;
+                                f.in_flight[3] = f.in_flight[3]
+                                    .max(points * (store_s - device_s) - frames * slice_s);
+                            } else {
+                                f.in_flight[2] += 1.0;
+                            }
                         }
                         if got.is_none() {
                             let meets = |l: u32, r: crate::terra::pyramid::Rect| {
@@ -11464,7 +11505,7 @@ mod app {
                                 f.dropped_by,
                                 f.latency_frames,
                                 f.pieces_a_frame,
-                                f.ahead(),
+                                f.asked_ahead.back().map_or(0, |a| a.2),
                                 f.behind,
                                 f.waited,
                                 f.why,
@@ -11638,7 +11679,7 @@ mod app {
             };
             self.appear_written.set([window, window2, scale]);
             self.queue
-                .write_buffer(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
+                .write_buffer_t(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
         }
 
         /// **Where the last frame's time went**, ms: `[before the surface, tile and height
@@ -11680,6 +11721,8 @@ mod app {
                 0.0
             });
             v.push(self.flora_stage_code);
+            // Last: the time the frame spent inside device writes (docs/74 §11).
+            v.push(self.frame_writes_ms);
             v
         }
 
@@ -13016,6 +13059,7 @@ mod app {
 
         pub fn render(&mut self) -> Result<(), JsValue> {
             self.frame_started_s = crate::clock::now_seconds();
+            let _ = crate::clock::take_device_write_s();
             let r_disp = self.planet_radius * display_scale(); // = 1.0 for Earth
                                                                // docs/43 Phase 4/5 — the fly camera builds the frame (absolute + camera-relative
                                                                // view·projection, the f64 eye, and the tangent frame). The terrain height under the camera
@@ -13663,6 +13707,7 @@ mod app {
                     (crate::clock::now_seconds() + self.frame_after_ms).max(0.0) * 1000.0;
                 self.frame_phases_ms[4] = self.frame_after_ms;
             }
+            self.frame_writes_ms = crate::clock::take_device_write_s() * 1e3;
             Ok(())
         }
 
@@ -14017,11 +14062,21 @@ mod app {
             }
         }
 
-        /// Why each piece the store answered was the store's (`RingsFeed::excuse`).
+        /// What the feed gate reads (docs/74 §13): the store's pieces; why each was the
+        /// store's (six, `RingsFeed::excuse`); the events that could excuse them (five);
+        /// the most pieces taken in the frames one event reaches; and for pieces whose ask
+        /// was in flight, the store's extra build seconds, the seconds the wait rule set
+        /// against them, how many were taken with a cost unmeasured, and the most one
+        /// piece's extra passed what was set against it.
         #[cfg(not(target_arch = "wasm32"))]
-        pub fn rings_feed_excuses(&self) -> Vec<f64> {
-            self.rings_feed.as_ref().map_or(vec![0.0; 6], |f| {
-                f.excuse.iter().map(|&n| n as f64).collect()
+        pub fn rings_feed_gate(&self) -> Vec<f64> {
+            self.rings_feed.as_ref().map_or(vec![0.0; 17], |f| {
+                let mut out = vec![f.pieces[1] as f64];
+                out.extend(f.excuse.iter().map(|&n| n as f64));
+                out.extend(f.events.iter().map(|&n| n as f64));
+                out.push(f.most_in_reach as f64);
+                out.extend(f.in_flight);
+                out
             })
         }
 
@@ -15492,13 +15547,13 @@ mod app {
                                 let end = index_bytes.len();
                                 let chunk = &index_bytes[index_done..end];
                                 self.queue
-                                    .write_buffer(&gpu.index_buf, index_done as u64, chunk);
+                                    .write_buffer_t(&gpu.index_buf, index_done as u64, chunk);
                                 indices.add(chunk);
                                 wrote = true;
                                 index_done = end;
                             } else {
                                 let end = bytes.len();
-                                self.queue.write_buffer(
+                                self.queue.write_buffer_t(
                                     &gpu.vertex_buf,
                                     vertex_done as u64,
                                     &bytes[vertex_done..end],
@@ -15570,7 +15625,7 @@ mod app {
                                     mapped_at_creation: false,
                                 })
                             });
-                            self.queue.write_buffer(&buf, 0, place_bytes);
+                            self.queue.write_buffer_t(&buf, 0, place_bytes);
                             self.flora_places = Some(buf);
                             self.flora_device_bytes += place_bytes.len() as u64;
                             // The question the device is asked afterwards is about these.
@@ -15941,7 +15996,7 @@ mod app {
                     self.seg_diag = f.diag;
                     if let Some(gpu) = self.segment_gpu.as_ref() {
                         self.queue
-                            .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
+                            .write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
                     }
                     self.segment_drawn = Some(built);
                     // Begun before the surface last changed: drawn, and owed again.
@@ -18505,6 +18560,235 @@ first undrawable member at {:?}",
             .unwrap_or(1200);
         let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), frames, 1);
         println!("a descent of {frames} frames: pieces {pieces:?}");
+    }
+
+    /// ★★★ **THE STORE ANSWERS ONLY WHAT SOMETHING THAT HAPPENED LET IT** (docs/74 §13).
+    ///
+    /// A descent over Kamchatka (2e7 m to 5 m in 1,980 frames, a tile landing each frame,
+    /// windows opening mid-build), fed as the Mac's browser feeds it: answers held two
+    /// frames, 24 ms slices. Three things are held:
+    ///
+    /// 1. every piece the store answered is given a reason, one each;
+    /// 2. each reason that is an event (a window opening, the answering zooms changing, a
+    ///    tile landing, the asking stopped at its share, the store or device forgetting)
+    ///    excuses no more pieces than the events of its kind times the most pieces the
+    ///    build took in the frames one event reaches. Derived, and loose: it is what the
+    ///    events allow, not what they cost;
+    /// 3. no piece whose ask was in flight cost the build more time from the store, over
+    ///    the device's, than the frames of slice the wait rule set against it. (Held a
+    ///    piece at a time: summed, a few long pieces hide under the slack of many short
+    ///    ones, and the gate passed with the rule switched off.)
+    ///
+    /// The pieces with NO reason are printed and not bounded: no derived bound is known
+    /// for them (a price that is a mean, an order that follows the view), and the figure
+    /// goes in the ledger row for the build so a regression is seen in review.
+    #[test]
+    #[ignore]
+    fn the_store_answers_only_what_its_events_allow() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.set_draw_flora(false);
+        terra.set_appearance_slice_ms(24.0);
+        terra.set_rings_answer_delay(2);
+        let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
+        let g = terra.rings_feed_gate();
+        let (store, excuse, events, most) = (g[0], &g[1..7], &g[7..12], g[12]);
+        let (extra_s, allowed_s, unmeasured, worst_s) = (g[13], g[14], g[15], g[16]);
+        println!(
+            "the feed gate: {} pieces the device's, {store} the store's ({:.1} %); reasons \
+             [window, zooms, tile, share, forgotten, NONE] {excuse:?}; events {events:?}; most \
+             taken in an event's reach {most}; in flight: {:.1} ms over the device's against \
+             {:.1} ms of slice, {unmeasured} with a cost unmeasured",
+            pieces[0],
+            100.0 * store / (pieces[0] + store),
+            extra_s * 1e3,
+            allowed_s * 1e3,
+        );
+        assert!(
+            pieces[0] > 1000.0 && store > 0.0,
+            "the descent was fed: {pieces:?}"
+        );
+        assert_eq!(
+            excuse.iter().sum::<f64>(),
+            store,
+            "every piece the store answered has one reason"
+        );
+        for (name, (pieces, events)) in
+            ["a window", "the zooms", "a tile", "the share", "forgetting"]
+                .iter()
+                .zip(excuse.iter().zip(events))
+        {
+            assert!(
+                *pieces <= events * most,
+                "{name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
+            );
+        }
+        assert!(
+            worst_s <= 0.0,
+            "a piece taken from the store with its ask in flight cost {worst_s} s more than \
+             the wait rule set against it"
+        );
+    }
+
+    /// ★ **A descent's frames by altitude band, natively** (docs/74 §11): `render()` as the
+    /// page's own descent flies it (2e7 m to 5 m in 3,960 frames, then 1,500 held), the
+    /// frame filled by the build to its own target, tiles or height tiles fed between
+    /// frames. `BODY=moon` flies the Moon over Tycho. For each band: frames, `render()`
+    /// p50, p99 and worst, and the same with the time inside device writes taken off.
+    /// A table, read against Robin's 33.3 ms; every frame over it is printed.
+    #[test]
+    #[ignore]
+    fn a_descent_by_altitude_band() {
+        let moon = std::env::var("BODY").is_ok_and(|b| b == "moon");
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 720)).expect("headless Terra");
+        let (lat, lon) = if moon {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+                .expect("the shipped Moon world");
+            terra
+                .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                .expect("a body with no rasters loads");
+            (-43.3, -11.4)
+        } else {
+            std::fs::create_dir_all(&cache).expect("a tile cache directory");
+            let (json, lm, ev, lc) = shipped_earth();
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            (54.34, 158.23)
+        };
+        terra.set_alt_bounds(0.05, 8.0e10);
+        // As the page runs: natively the mesh and the plants are built whole in a frame
+        // unless told.
+        terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
+        terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+        terra.set_epoch_sun_over_lon(lon + if moon { 60.0 } else { 0.0 });
+        let (top, bottom, down, held) = (2.0e7f64, 5.0f64, 3960u32, 1500u32);
+        let mut waiting: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+        let mut asked = std::collections::HashSet::new();
+        // [altitude, render ms, of it inside device writes]
+        let mut rows: Vec<[f64; 3]> = Vec::new();
+        for i in 0..down + held {
+            let t = (f64::from(i) / f64::from(down - 1)).min(1.0);
+            let alt = top * (bottom / top).powf(t);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            let at = std::time::Instant::now();
+            terra.render().expect("a frame");
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            let phases = terra.frame_phases();
+            let writes = *phases.last().expect("the phases");
+            if ms > 1000.0 / 30.0 && std::env::var_os("BAND_PHASES").is_some() {
+                println!("  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}");
+            }
+            rows.push([alt, ms, writes]);
+            // The host's part, between frames as a browser's fetches are.
+            if moon {
+                feed_body_heights_once(&mut terra, &dir);
+            } else {
+                for t in tiles_wanted_of(&terra) {
+                    if asked.insert(t) {
+                        waiting.push_back(t);
+                    }
+                }
+                for _ in 0..2 {
+                    let Some((z, x, y)) = waiting.pop_front() else {
+                        break;
+                    };
+                    match fetch_terrarium_tile(&cache, z, x, y) {
+                        Some((data, px)) => terra.add_tile(z, x, y, &data, px),
+                        None => terra.add_tile(z, x, y, &[0, 0, 0], 1),
+                    }
+                }
+            }
+        }
+        let q = |v: &mut Vec<f64>, p: f64| {
+            v.sort_by(f64::total_cmp);
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        };
+        println!(
+            "{} natively, {top} m to {bottom} m in {down} frames, {held} held",
+            if moon { "the Moon" } else { "Earth" }
+        );
+        println!(
+            "  band (m)             frames  render p50    p99  worst | less writes p99  worst"
+        );
+        let bands = [
+            (1e7, 3e7),
+            (1e6, 1e7),
+            (1e5, 1e6),
+            (3e4, 1e5),
+            (1e4, 3e4),
+            (3e3, 1e4),
+            (1e3, 3e3),
+            (300.0, 1e3),
+            (100.0, 300.0),
+            (30.0, 100.0),
+            (5.0001, 30.0),
+            (0.0, 5.0001),
+        ];
+        for (lo, hi) in bands {
+            let of: Vec<&[f64; 3]> = rows.iter().filter(|r| r[0] >= lo && r[0] < hi).collect();
+            if of.is_empty() {
+                continue;
+            }
+            let mut r: Vec<f64> = of.iter().map(|x| x[1]).collect();
+            let mut l: Vec<f64> = of.iter().map(|x| x[1] - x[2]).collect();
+            println!(
+                "  {lo:>9.0} – {hi:<9.0} {:>6}  {:>10.2} {:>6.1} {:>6.1} | {:>15.1} {:>6.1}",
+                of.len(),
+                q(&mut r, 0.5),
+                q(&mut r, 0.99),
+                q(&mut r, 1.0),
+                q(&mut l, 0.99),
+                q(&mut l, 1.0),
+            );
+        }
+        let over: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r[1] > 1000.0 / 30.0)
+            .map(|(i, r)| {
+                format!(
+                    "frame {i} at {:.0} m: {:.1} ms ({:.1} in writes)",
+                    r[0], r[1], r[2]
+                )
+            })
+            .collect();
+        println!("  frames over 33.3 ms: {} {:?}", over.len(), over);
     }
 
     fn land_the_tiles_unfinished(terra: &mut app::Terra, cache: &str) -> (usize, usize) {
