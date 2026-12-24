@@ -852,8 +852,12 @@ This workstation, browser, three descents a body, `render()` over the whole desc
 | Moon | 26.8, 26.9, 27.2 ms | 39, 30, 29 ms | 27.3–27.6 | 34–35 |
 
 The one frame over in each body's first descent (38 and 39 ms: 30–31 ms of window work on
-a 17 ms slice, at 9.8 Mm and 2.4 Mm) is in the page's first descent only and is not yet
-attributed. **The branch's window is whole later than live's on this workstation**: Earth
+a 17 ms slice, at 9.8 Mm and 2.4 Mm) is ours and not warm-up: a window opening on the
+level of the one before, over ground they share, copies the shared texels across in one
+piece (`Build::adopt` 15 ms and the floors 6 ms in a first descent; 7–10 and 3–4 ms in
+later ones, where the memory has been touched before). The opening rule sets the last
+opening's cost against the slice, and the last was under a millisecond. Open: adopt a
+row at a time inside the slice. **The branch's window is whole later than live's on this workstation**: Earth
 16.1–16.9 s against 9.8–10.2, the Moon 6.3–6.8 s against 3.0–3.2; a texel costs 5.8–6.3 µs
 against 3.7 (Earth) and 3.8–4.1 against 2.0 (Moon). The slope sum and the row-at-a-time
 storage together added about 0.7 µs a texel on Earth (5.2 → 5.9, 14.5 s → 16.5 s).

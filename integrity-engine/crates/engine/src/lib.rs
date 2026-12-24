@@ -12081,6 +12081,34 @@ mod app {
             out
         }
 
+        /// **The ground's parts on the same grid** as
+        /// [`ground_heights_about`](Self::ground_heights_about), five numbers a point: the
+        /// measured level as the rule with generated relief returns it, the measured level
+        /// asked for alone, the generated relief, the height stood on, and 1 where a liquid
+        /// lies. For the gate that holds the slope sum to the generated part.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn ground_parts_about(&self, lat: f64, lon: f64, half_m: f64, n: usize) -> Vec<f64> {
+            let dlat = (half_m / self.planet_radius).to_degrees();
+            let dlon = dlat / lat.to_radians().cos().max(1e-6);
+            let f = |k: usize| (k as f64 + 0.5) / n as f64 * 2.0 - 1.0;
+            let mut out = Vec::with_capacity(5 * n * n);
+            for j in 0..n {
+                for i in 0..n {
+                    let (la, lo) = (lat - f(j) * dlat, lon + f(i) * dlon);
+                    let with = self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M);
+                    let alone = self.surface_at(la, lo, None);
+                    out.extend([
+                        with.elev_m,
+                        alone.elev_m,
+                        with.relief_m,
+                        with.height_m,
+                        f64::from(u8::from(with.is_water)),
+                    ]);
+                }
+            }
+            out
+        }
+
         /// The adapter this scene draws on, as it names itself.
         pub fn adapter_name(&self) -> String {
             self.adapter_name.clone()
@@ -21996,6 +22024,93 @@ first undrawable member at {:?}",
         assert!(
             largest <= change / f64::from(app::FAR_FIELD_ARRIVES_FRAMES / 3),
             "one frame carried {largest:.0} of a change of {change:.0}"
+        );
+    }
+
+    /// ★★★ **THE SLOPE SUM CHANGES ONLY WHAT IS GENERATED** (docs/46 row 116, asked by the
+    /// Claude on Robin's Mac under her delegation, 2026-12-24): a measured level comes
+    /// through untouched however steep it is. At Tycho's central peak (measured slopes past
+    /// 35°, where the cap is hardest at work) and on steep ground at an Earth site, the
+    /// measured level the rule returns WITH generated relief is, bit for bit, the measured
+    /// level asked for alone; the height stood on is that level and the generated relief
+    /// and nothing else; and the relief is not nothing (the cap did not simply remove
+    /// it). `#[ignore]`: needs a GPU, the Moon's height tiles and Earth's.
+    #[test]
+    #[ignore]
+    fn the_slope_sum_changes_only_what_is_generated() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let held = |name: &str, parts: &[f64]| {
+            let (mut dry, mut steepest, mut largest) = (0usize, 0.0f64, 0.0f64);
+            for p in parts.chunks_exact(5) {
+                let (with, alone, relief, height, wet) = (p[0], p[1], p[2], p[3], p[4] > 0.0);
+                assert_eq!(
+                    with.to_bits(),
+                    alone.to_bits(),
+                    "{name}: a measured level of {alone} m came back as {with} m"
+                );
+                if !wet {
+                    dry += 1;
+                    assert_eq!(
+                        height.to_bits(),
+                        (with + relief).to_bits(),
+                        "{name}: the height stood on is the measured level and the relief"
+                    );
+                    largest = largest.max(relief.abs());
+                }
+                steepest = steepest.max(with.abs());
+            }
+            println!(
+                "{name}: {} points, {dry} dry; every measured level bit for bit; generated \
+                 relief up to {largest:.3} m",
+                parts.len() / 5
+            );
+            assert!(
+                dry > 0 && largest > 0.0,
+                "{name}: there is generated relief"
+            );
+            let _ = steepest;
+        };
+        // The Moon over Tycho's peak.
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(-43.3, -11.4, 600.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        held(
+            "Tycho",
+            &terra.ground_parts_about(-43.3, -11.4, 3000.0, 120),
+        );
+        // Earth, where the slope sum moved the ground most (Chile, 20 m within 6 km).
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(-51.0, -75.0, 3.0, 0.0, -0.1);
+        land_the_tiles(&mut terra, &cache);
+        held(
+            "Chile",
+            &terra.ground_parts_about(-51.0, -75.0, 6000.0, 120),
         );
     }
 
