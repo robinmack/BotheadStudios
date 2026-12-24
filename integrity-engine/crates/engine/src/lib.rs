@@ -10516,6 +10516,147 @@ mod app {
             out
         }
 
+        /// ★ **The rings AT each texel of the window in hand and the slope of their surface
+        /// there, on the device and on the CPU** (docs/74 §10; docs/46 row 115): every level
+        /// is asked of `rings.wgsl`'s `cs_point` in one dispatch, and of
+        /// [`tiles::TileStore::stack_at`](crate::terra::tiles::TileStore) and `stack_slope`
+        /// point by point. Rows of twelve. First `[tiles' steepest pixel step m, greatest
+        /// |height| m, pixels a side of a tile, 0…]`; then for each level `[level, texels,
+        /// CPU µs a texel, ms to place the grid (f64), device ms (median of `reps`), greatest
+        /// |Δ trust|, greatest |Δ weight|, greatest |Δ ln feature size|, texels where one has
+        /// a slope and the other none, greatest |Δ slope|, greatest |Δ slope| as a share of
+        /// `slope_bound` there, texels whose stack is deeper than the device carries or
+        /// whose ring count differs]`.
+        ///
+        /// The slope's bound is [`rings_gpu::point_slope_bound`](crate::terra::rings_gpu),
+        /// derived there.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn point_rings_on_device(&self, reps: usize) -> Vec<f64> {
+            use crate::terra::rings_gpu::{read_point, RingsPass, POINT_FLOATS, POINT_WEIGHTS};
+            use crate::terra::tiles::DEVICE_VOID;
+            let Some(window) = self.patch_window() else {
+                return Vec::new();
+            };
+            let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+            let pass = RingsPass::new(&self.device);
+            let image = self.tiles.device_rings();
+            let on = pass.upload(&self.device, &image);
+            let (mut step, mut high, mut tile_px) = (0.0f64, 0.0f64, 0usize);
+            for cell in image.cells.iter().filter(|c| c[1] >> 31 != 0) {
+                let px = (cell[1] & 0xFFFF) as usize;
+                tile_px = tile_px.max(px);
+                let at = |x: usize, y: usize| image.pixels[cell[0] as usize + y * px + x];
+                for y in 0..px {
+                    for x in 0..px {
+                        let h = at(x, y);
+                        if h == DEVICE_VOID {
+                            continue;
+                        }
+                        high = high.max(f64::from(h.abs()));
+                        for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                            if nx < px && ny < px && at(nx, ny) != DEVICE_VOID {
+                                step = step.max(f64::from((at(nx, ny) - h).abs()));
+                            }
+                        }
+                    }
+                }
+            }
+            let raster_step = self.raster_step_m().max(1.0);
+            let mut out = vec![step, high, tile_px as f64];
+            out.resize(12, 0.0);
+            let Some(&finest_zoom) = image.zooms.first() else {
+                return out;
+            };
+            for l in 0..window.levels() {
+                let lw = window.at_level(l);
+                let (w, h) = (lw.w as usize, lw.h as usize);
+                let lats: Vec<f64> = (0..lw.h).map(|y| lw.centre(0, y).0).collect();
+                let lons: Vec<f64> = (0..lw.w).map(|x| lw.centre(x, 0).1).collect();
+                let t = std::time::Instant::now();
+                let point = self.tiles.device_point_axes(&image, &lats, &lons);
+                let axes_ms = ms(t);
+                let run = pass.bind_point(&self.device, &on, &point, lw.w, lw.h, raster_step);
+                let mut times = Vec::with_capacity(reps);
+                for rep in 0..reps + 3 {
+                    let t = std::time::Instant::now();
+                    let mut enc = self
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    pass.record_point(&mut enc, &run);
+                    self.queue.submit(std::iter::once(enc.finish()));
+                    let _ = self.device.poll(wgpu::Maintain::Wait);
+                    if rep >= 3 {
+                        times.push(ms(t));
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                let got = read_point(&self.device, &self.queue, &run);
+                let (mut dt, mut dw, mut dbase, mut ds, mut share) =
+                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let (mut presence, mut other) = (0usize, 0usize);
+                let t = std::time::Instant::now();
+                let mut cpu_s = 0.0;
+                for (y, &la) in lats.iter().enumerate() {
+                    if point.beyond[y] {
+                        continue;
+                    }
+                    let finest_pixel =
+                        crate::terra::tiles::pixel_ground_m(finest_zoom, la, tile_px as u32);
+                    for (x, &lo) in lons.iter().enumerate() {
+                        let t1 = std::time::Instant::now();
+                        let stack = self.tiles.stack_at(la, lo);
+                        let (_, trust, base) = stack.blend(0.0, raster_step);
+                        let (_, slope) = self.tiles.stack_slope(&stack, la, lo, raster_step);
+                        cpu_s += t1.elapsed().as_secs_f64();
+                        let g = &got[(y * w + x) * POINT_FLOATS..][..POINT_FLOATS];
+                        let (datums, n) = stack.datums();
+                        if n > POINT_WEIGHTS || (g[3] as u32).count_ones() as usize != n {
+                            other += 1;
+                            continue;
+                        }
+                        for (k, d) in datums[..n].iter().enumerate() {
+                            dw = dw.max((f64::from(g[4 + k]) - d.1).abs());
+                        }
+                        dt = dt.max((f64::from(g[0]) - trust).abs());
+                        dbase = dbase.max((f64::from(g[1]) / base).ln().abs());
+                        match (g[2] >= 0.0, slope) {
+                            (true, Some(s)) => {
+                                let d = (f64::from(g[2]) - s).abs();
+                                ds = ds.max(d);
+                                let bound = crate::terra::rings_gpu::point_slope_bound(
+                                    base.max(1.0),
+                                    s,
+                                    finest_pixel,
+                                    step,
+                                    high,
+                                    tile_px as f64,
+                                );
+                                share = share.max(d / bound);
+                            }
+                            (false, None) => {}
+                            _ => presence += 1,
+                        }
+                    }
+                }
+                let _ = t;
+                out.extend_from_slice(&[
+                    f64::from(l),
+                    (w * h) as f64,
+                    cpu_s * 1e6 / (w * h) as f64,
+                    axes_ms,
+                    times[times.len() / 2],
+                    dt,
+                    dw,
+                    dbase,
+                    presence as f64,
+                    ds,
+                    share,
+                    other as f64,
+                ]);
+            }
+            out
+        }
+
         /// **What one sample of the surface rule costs, by part**, in microseconds — the price
         /// every window texel, mesh vertex and plant pays (docs/46 row 105). `n × n` points
         /// over `span_deg` about a place, each asked over `footprint_m`:
@@ -12400,7 +12541,8 @@ mod app {
             carried_m: f64,
             datums: &[(f64, f64)],
         ) -> f64 {
-            let var_to = |finest_m: f64| {
+            // One material, one pair of slopes: only the rung count differs between the two.
+            let inputs = |finest_m: f64| {
                 Self::ground_relief_inputs(
                     mats,
                     detail,
@@ -12413,19 +12555,21 @@ mod app {
                     slope_fine,
                     finest_m,
                 )
-                .map_or(0.0, |(mu, h_crit, octaves, fc, ff)| {
-                    crate::surface_detail::relief_slope_variance(
-                        base_feature_m,
-                        octaves,
-                        mu,
-                        h_crit,
-                        fc,
-                        ff,
-                        datums,
-                    )
-                })
             };
-            (var_to(GROUND_DETAIL_FLOOR_M) - var_to(carried_m)).max(0.0)
+            let Some((mu, h_crit, all, fc, ff)) = inputs(GROUND_DETAIL_FLOOR_M) else {
+                return 0.0;
+            };
+            let carried = inputs(carried_m).map_or(0.0, |i| i.2);
+            let [to_floor, to_carried] = crate::surface_detail::relief_slope_variances(
+                base_feature_m,
+                [all, carried],
+                mu,
+                h_crit,
+                fc,
+                ff,
+                datums,
+            );
+            (to_floor - to_carried).max(0.0)
         }
 
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
@@ -12529,19 +12673,9 @@ mod app {
             // The measured stack's own surface (docs/46 row 97), differentiated over the feature
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
-            let (_, trust, base) = stack.blend(0.0, step);
-            if trust > 0.0 {
-                let px = base.max(1.0);
-                let tile = |la: f64, lo_: f64| -> Option<f64> {
-                    let (h, t, _) = self.tiles.blend(la, lo_, 0.0, step);
-                    (t > 0.0).then_some(h.max(0.0))
-                };
-                match grad(&tile, px) {
-                    Some(s_tile) => (s_raster, s_tile, trust),
-                    None => (s_raster, s_raster, 0.0),
-                }
-            } else {
-                (s_raster, s_raster, 0.0)
+            match self.tiles.stack_slope(stack, lat, lon, step) {
+                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
+                _ => (s_raster, s_raster, 0.0),
             }
         }
 
@@ -18526,6 +18660,132 @@ first undrawable member at {:?}",
                 "  every level: CPU {cpu_ms:.0} ms · device {dev_ms:.1} ms and {axes_ms:.1} ms \
                  of placing on the CPU"
             );
+        }
+    }
+
+    /// ★ **THE RINGS AT A POINT AND THE SLOPE OF THEIR SURFACE, ON THE DEVICE, ARE THE CPU'S
+    /// TEXEL FOR TEXEL** (docs/74 §10; docs/46 row 115). The window over Kamchatka at three
+    /// altitudes, real tiles, every level: `rings.wgsl`'s `cs_point` against
+    /// `TileStore::stack_at` and `TileStore::stack_slope`, the text the ground things stand on
+    /// reads its slope from.
+    ///
+    /// Asserted, each bound from `f32` arithmetic on these inputs and none measured:
+    ///
+    /// * **which rings are in the stack** agrees at every texel the device carries (a stack
+    ///   deeper than four rings is the CPU's to ask, and is counted);
+    /// * **a weight** within `24 × 2⁻²⁴`, **trust** within seven of those (the bound of the
+    ///   gate above);
+    /// * **the feature size** within `7 × (weight bound) × ln(raster step / 1 m) + 2⁻¹⁶` in
+    ///   its logarithm: a product of powers of the weights, and a device's `pow` is
+    ///   `exp2(y · log2 x)` at 3 and `3 + 2|x|` units in the last place, under 2⁻¹⁶ over the
+    ///   fourteen octaves between a pixel and the raster;
+    /// * **a slope is present or absent** at the same texels: a neighbour's place is the
+    ///   point's, worked out in `f64`, and an offset;
+    /// * **the slope** within `2 × h / run + 2 × (2⁻¹⁶ + 2⁻²²) × G / p + 3 × 2⁻¹⁶ × H / (p × px)
+    ///   + 2⁻¹⁶ × slope`: `h` is the height bound of the gate above (a neighbour's height),
+    ///   two of them over twice the baseline `run` on each axis; the baseline's own `pow`
+    ///   and its offset's rounding move a neighbour by that share of its offset, which over
+    ///   the finest pixel `p` is at most that share of the steepest pixel slope `G / p`, and
+    ///   move its weights by that share of a tile, times 1.5 and the range `2H`; and the
+    ///   division by the baseline.
+    ///
+    /// `#[ignore]`: needs a GPU and the tiles.
+    #[test]
+    #[ignore]
+    fn the_rings_at_a_point_and_their_slope_on_the_device_are_the_cpus() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [60_000.0f64, 7_000.0, 600.0] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            land_the_tiles(&mut terra, &cache);
+            use crate::terra::rings_gpu::{POINT_POW_BOUND, POINT_WEIGHT_BOUND};
+            let weight_bound = POINT_WEIGHT_BOUND;
+            let trust_bound = 7.0 * weight_bound;
+            let pow_bound = POINT_POW_BOUND;
+            let report = terra.point_rings_on_device(5);
+            assert!(report.len() > 12, "no window in hand at {alt} m");
+            let base_bound = trust_bound * 19_500.0f64.ln() + pow_bound;
+            println!(
+                "{alt:.0} m over Kamchatka on {}: steepest pixel step {:.0} m, greatest height \
+                 {:.0} m, tiles {:.0} pixels a side",
+                terra.adapter_name(),
+                report[0],
+                report[1],
+                report[2],
+            );
+            for row in report[12..].chunks(12) {
+                println!(
+                    "  level {:.0}: {:>8.0} texels · CPU {:.2} µs a texel ({:.0} ms) · placed in \
+                     {:.2} ms · device {:.2} ms · |Δtrust| {:.2e} · |Δweight| {:.2e} · |Δln \
+                     feature| {:.2e} · slope-or-none differs at {:.0} · |Δslope| {:.2e}, {:.3} \
+                     of its bound · not carried {:.0}",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[2] * row[1] / 1e3,
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    row[10],
+                    row[11],
+                );
+                let level = row[0];
+                assert!(
+                    row[5] <= trust_bound,
+                    "level {level}: trust differs by {:e}",
+                    row[5]
+                );
+                assert!(
+                    row[6] <= weight_bound,
+                    "level {level}: a weight differs by {:e}",
+                    row[6]
+                );
+                assert!(
+                    row[7] <= base_bound,
+                    "level {level}: the feature size differs by {:e} in its logarithm, bound \
+                     {base_bound:e}",
+                    row[7]
+                );
+                assert_eq!(
+                    row[8], 0.0,
+                    "level {level}: a slope on one side and none on the other"
+                );
+                assert!(
+                    row[10] <= 1.0,
+                    "level {level}: a slope is {} of its bound",
+                    row[10]
+                );
+                assert!(
+                    row[11] <= 0.01 * row[1],
+                    "level {level}: {} texels the device does not carry",
+                    row[11]
+                );
+            }
         }
     }
 

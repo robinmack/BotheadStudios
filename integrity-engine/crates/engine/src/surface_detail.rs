@@ -241,12 +241,18 @@ pub fn micro_relief_stacked_m(
         let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
             + believed
                 * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
+        let weight = if i == whole { frac } else { 1.0 };
+        // A rung with no weight adds exactly nothing, so its lattice is not read (docs/46 row
+        // 115): where a ring is believed in full that is every rung it resolves, most of the
+        // ladder, and the sum is the same number to the last bit.
+        if unmeasured <= 0.0 || weight <= 0.0 || slope_fraction <= 0.0 {
+            continue;
+        }
         let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
         // Centred on zero: this is roughness, not a change of elevation. The measured raster stays the
         // truth about height.
         // In full precision: an `f32` of a position on a planet is metres wide (docs/46 row 103).
         let n = crate::world::value_noise_wide(x_m, z_m, 1.0 / wavelength) - 0.5;
-        let weight = if i == whole { frac } else { 1.0 };
         relief += n * 2.0 * amp * weight * unmeasured;
     }
     relief
@@ -380,6 +386,80 @@ pub fn relief_slope_variance(
     slope_fraction_fine: f64,
     datums: &[(f64, f64)],
 ) -> f64 {
+    relief_slope_variances(
+        base_feature_m,
+        [octaves, octaves],
+        mu,
+        h_crit_m,
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )[0]
+}
+
+/// [`relief_slope_variance`] for TWO rung counts of one ladder at once, each rung's amplitude
+/// worked out once: what a window texel asks, the whole ladder and the rungs it carries
+/// (docs/46 row 115). Each sum is accumulated in the same order as the single form, so each
+/// is the same number to the last bit (`both_variances_at_once_are_each_the_single_one`).
+#[allow(clippy::too_many_arguments)]
+pub fn relief_slope_variances(
+    base_feature_m: f64,
+    octaves: [f64; 2],
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> [f64; 2] {
+    if base_feature_m <= 0.0 {
+        return [0.0; 2];
+    }
+    if slope_fraction_coarse <= 0.0 && slope_fraction_fine <= 0.0 {
+        return [0.0; 2];
+    }
+    let (k, cross) = value_noise_slope_moments();
+    let whole = octaves.map(|o| if o > 0.0 { o.floor() as u32 } else { 0 });
+    let frac = [0, 1].map(|j| octaves[j] - whole[j] as f64);
+    let mut above = [0.0; 2];
+    let mut variance = [0.0; 2];
+    let last = whole[0].max(whole[1]).min(24);
+    for i in 0..=last {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
+            + believed
+                * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
+        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        for j in 0..2 {
+            if octaves[j] <= 0.0 || i > whole[j].min(24) {
+                continue;
+            }
+            let weight = if i == whole[j] { frac[j] } else { 1.0 };
+            let per_unit = 2.0 * amp * weight * unmeasured / wavelength;
+            variance[j] += per_unit * per_unit * k + 2.0 * above[j] * per_unit * cross;
+            above[j] = per_unit;
+        }
+    }
+    variance
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn relief_slope_variance_single(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
     if octaves <= 0.0 || base_feature_m <= 0.0 {
         return 0.0;
     }
@@ -415,6 +495,45 @@ pub fn relief_slope_variance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Asked two at a time, each variance is the one asked alone, to the last bit** (docs/46
+    /// row 115): the window asks the whole ladder and the rungs a texel carries in one pass,
+    /// and that is a way of computing, not a second answer.
+    #[test]
+    fn both_variances_at_once_are_each_the_single_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut nonzero = 0;
+        for _ in 0..20_000 {
+            let base = 500.0 + 30_000.0 * rnd();
+            let (a, b) = (26.0 * rnd() - 1.0, 26.0 * rnd() - 1.0);
+            let (mu, h_crit) = (0.2 + rnd(), 3.0 * rnd());
+            let (fc, ff) = (1.4 * rnd() - 0.2, 1.4 * rnd() - 0.2);
+            let datums = [
+                (5.0 + 30.0 * rnd(), rnd().round()),
+                (300.0 * rnd(), 1.3 * rnd()),
+            ];
+            let n = (3.0 * rnd()) as usize;
+            let both = relief_slope_variances(base, [a, b], mu, h_crit, fc, ff, &datums[..n]);
+            let one = |o| relief_slope_variance_single(base, o, mu, h_crit, fc, ff, &datums[..n]);
+            assert_eq!(both[0].to_bits(), one(a).to_bits(), "first of {a}, {b}");
+            assert_eq!(both[1].to_bits(), one(b).to_bits(), "second of {a}, {b}");
+            assert_eq!(
+                relief_slope_variance(base, a, mu, h_crit, fc, ff, &datums[..n]).to_bits(),
+                one(a).to_bits()
+            );
+            nonzero += usize::from(both[0] > 0.0 && both[1] > 0.0);
+        }
+        assert!(
+            nonzero > 5_000,
+            "most cases must generate something: {nonzero}"
+        );
+    }
 
     /// **A picture that carries fewer rungs stands within the missing rungs of the ground**
     /// (docs/46 row 115): over 20,000 points, two materials, measured datums present and
