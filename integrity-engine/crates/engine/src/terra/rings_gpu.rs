@@ -577,7 +577,7 @@ pub struct PointBatch {
 /// dynamic offset must have.
 const PARAMS_STRIDE: u64 = 256;
 /// `PointParams` in `rings.wgsl`.
-const PARAMS_BYTES: u64 = 128;
+const PARAMS_BYTES: u64 = 160;
 
 /// **What the relief ladder reads that is the same for every grid** (docs/74 §10): each
 /// material's amplitudes and friction, then the body's raster as metres, in one buffer.
@@ -591,6 +591,178 @@ pub struct ReliefOnDevice {
     /// What turns the stack's slope (rise over a run in the scheme's metres) into the
     /// ground's on this body.
     pub slope_on_body: f64,
+    /// What `tables` begins with and never changes: the materials' tables and the raster.
+    pub fixed: Vec<f32>,
+    /// The body's height field in `tables`, once it has been put there.
+    pub field: Option<FieldOnDevice>,
+}
+
+/// **A body's height field as the device holds it** (docs/74 §11): in
+/// [`ReliefOnDevice::tables`] after what is fixed, a header, a lookup of tiles for each
+/// level, then the tiles.
+pub struct FieldOnDevice {
+    /// Where the header begins, in `f32`s.
+    pub off: u32,
+    /// How many levels, finest first.
+    pub levels: usize,
+    /// The store's generation this is a copy of.
+    pub generation: Option<u64>,
+    /// How many `f32`s the header and the lookups take, and where each level's lookup is.
+    head: usize,
+    /// Which slot each tile held is in, the slots free, and how many there are.
+    slots: std::collections::HashMap<super::heights::TileKey, u32>,
+    free: Vec<u32>,
+    capacity: u32,
+}
+
+/// The most levels of a height field a device's copy has; a field with more is the CPU's.
+pub const FIELD_LEVELS: usize = 8;
+/// Floats a level's entry in the header is.
+const FIELD_LEVEL_FLOATS: usize = 12;
+
+impl ReliefOnDevice {
+    /// **Bring the device's copy of the body's height field up to `store`** (docs/74 §11).
+    /// `measured(texel_m)` is how many of the ladder's rungs a level of that texel
+    /// measures. Returns whether the copy is the store's; `false` where the field is too
+    /// large for the device or has more levels than [`FIELD_LEVELS`], and it is then not
+    /// asked there.
+    pub fn sync_field(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        store: &super::heights::Store,
+        measured: impl Fn(f64) -> u32,
+    ) -> bool {
+        use super::heights::{tiles_of, TILE_SPAN};
+        let generation = Some(store.generation());
+        if self
+            .field
+            .as_ref()
+            .is_some_and(|f| f.generation == generation)
+        {
+            return true;
+        }
+        let levels = &store.manifest.levels;
+        if levels.is_empty() || levels.len() > FIELD_LEVELS {
+            self.field = None;
+            return false;
+        }
+        let tile = (TILE_SPAN * TILE_SPAN) as usize;
+        // Each level's lookup covers the tiles it can have.
+        let rects: Vec<(u32, u32, u32, u32)> = levels
+            .iter()
+            .map(|l| match l.held {
+                Some((r0, r1, c0, c1)) => (r0, c0, r1 - r0 + 1, c1 - c0 + 1),
+                None => {
+                    let (across, down) = tiles_of(&l.grid);
+                    (0, 0, down, across)
+                }
+            })
+            .collect();
+        let lookups: usize = rects.iter().map(|r| (r.2 * r.3) as usize).sum();
+        let head = 4 + levels.len() * FIELD_LEVEL_FLOATS + lookups;
+        let off = self.fixed.len();
+        let held = store.len() as u32;
+        let limit = u64::from(device.limits().max_storage_buffer_binding_size)
+            .min(device.limits().max_buffer_size);
+        let bytes = |capacity: u32| (off + head + capacity as usize * tile) as u64 * 4;
+        // The copy is made again, larger, when the tiles held outgrow it or its layout
+        // changed; a tile then goes where one was let go.
+        let fresh = match self.field.as_ref() {
+            Some(f) => f.capacity < held || f.head != head || f.levels != levels.len(),
+            None => true,
+        };
+        if fresh {
+            let capacity = held.max(16).next_power_of_two();
+            let capacity = if bytes(capacity) <= limit {
+                capacity
+            } else {
+                held
+            };
+            // The header's offsets are read as `f32`: whole numbers under 2^24.
+            if bytes(capacity) > limit || off + head >= 1 << 24 {
+                self.field = None;
+                return false;
+            }
+            self.tables = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("relief-tables"),
+                size: bytes(capacity),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(&self.fixed));
+            self.field = Some(FieldOnDevice {
+                off: off as u32,
+                levels: levels.len(),
+                generation: None,
+                head,
+                slots: Default::default(),
+                free: (0..capacity).rev().collect(),
+                capacity,
+            });
+        }
+        let field = self.field.as_mut().expect("just made");
+        let tiles_off = off + head;
+        // Let go of the slots of tiles no longer held; give one to each that arrived.
+        let now: std::collections::HashMap<_, _> =
+            store.held().map(|(k, h, b)| (k, (h, b))).collect();
+        let gone: Vec<_> = field
+            .slots
+            .keys()
+            .filter(|k| !now.contains_key(k))
+            .copied()
+            .collect();
+        for k in gone {
+            let slot = field.slots.remove(&k).expect("just found");
+            field.free.push(slot);
+        }
+        for (k, (codes, _)) in &now {
+            if field.slots.contains_key(k) {
+                continue;
+            }
+            let slot = field.free.pop().expect("room for every tile held");
+            field.slots.insert(*k, slot);
+            let floats: Vec<f32> = codes.iter().map(|&c| f32::from(c)).collect();
+            queue.write_buffer(
+                &self.tables,
+                (tiles_off + slot as usize * tile) as u64 * 4,
+                bytemuck::cast_slice(&floats),
+            );
+        }
+        // The header and the lookups, whole: which tiles are beside which changes with
+        // every arrival.
+        let mut h = vec![0.0_f32; head];
+        h[0] = levels.len() as f32;
+        h[1] = store.manifest.enc.height_step_m as f32;
+        h[2] = tiles_off as f32;
+        let mut lookup = 4 + levels.len() * FIELD_LEVEL_FLOATS;
+        for (j, (l, r)) in levels.iter().zip(&rects).enumerate() {
+            let texel = l.grid.texel_m(l.grid.h / 2)[1];
+            let e = &mut h[4 + j * FIELD_LEVEL_FLOATS..][..FIELD_LEVEL_FLOATS];
+            e[0] = l.grid.w as f32;
+            e[1] = l.grid.h as f32;
+            // The baseline of a slope taken over this level: its texel, a metre at least.
+            e[2] = texel.max(1.0) as f32;
+            e[3] = measured(texel) as f32;
+            e[4] = r.0 as f32;
+            e[5] = r.1 as f32;
+            e[6] = r.2 as f32;
+            e[7] = r.3 as f32;
+            e[8] = (off + lookup) as f32;
+            for (k, (_, beside)) in now.iter().filter(|(k, _)| k.level == l.level) {
+                let (row, col) = (k.row.wrapping_sub(r.0), k.col.wrapping_sub(r.1));
+                if row >= r.2 || col >= r.3 {
+                    continue;
+                }
+                let flags: u32 = (0..4).map(|i| u32::from(beside[i]) << i).sum();
+                h[lookup + (row * r.3 + col) as usize] = (1 + 16 * field.slots[k] + flags) as f32;
+            }
+            lookup += (r.2 * r.3) as usize;
+        }
+        queue.write_buffer(&self.tables, off as u64 * 4, bytemuck::cast_slice(&h));
+        field.generation = generation;
+        true
+    }
 }
 
 /// How many `f32`s a material's entry in [`ReliefOnDevice::tables`] is: its amplitudes,
@@ -622,6 +794,14 @@ pub struct ReliefAsk {
     pub some: [bool; 2],
     /// The body has a height field, whose levels measure rungs too.
     pub heights_present: bool,
+    /// The grid's place in each level of the field on the device (docs/74 §11), finest
+    /// first: for each column the cell and the place in it; for each row the cell, the
+    /// place, and what turns a baseline in metres into texels east and north (each times
+    /// the level's width or height; the last negative where the row is the CPU's). And the
+    /// copy of the field these were placed in: `None`, the field is not asked.
+    pub field_cols: Vec<[f32; 2]>,
+    pub field_rows: Vec<[f32; 4]>,
+    pub field_generation: Option<u64>,
 }
 
 /// One grid of a [`RingsPass::request_points`].
@@ -653,15 +833,24 @@ impl RingsPass {
             g.relief.filter(|_| body)
         }
         let asked = |g: &PointGrid| ladder_of(g, relief.is_some()).is_some();
+        let body_has_raster = relief.is_some_and(|r| r.raster[0] != 0);
         let need = [
             grids.len() as u64,
             grids
                 .iter()
-                .map(|g| 2 * g.axes.cols.len() as u64 + u64::from(g.w))
+                .map(|g| {
+                    2 * g.axes.cols.len() as u64
+                        + u64::from(g.w)
+                        + g.relief.map_or(0, |r| r.field_cols.len() as u64)
+                })
                 .sum(),
             grids
                 .iter()
-                .map(|g| 2 * g.axes.rows.len() as u64 + 3 * u64::from(g.h))
+                .map(|g| {
+                    2 * g.axes.rows.len() as u64
+                        + 3 * u64::from(g.h)
+                        + g.relief.map_or(0, |r| r.field_rows.len() as u64)
+                })
                 .sum(),
             grids
                 .iter()
@@ -749,6 +938,8 @@ impl RingsPass {
                     && r.ring_rows.len() == (on.n_rings * h) as usize
                     && r.raster_cols.len() == w as usize
                     && r.raster_rows.len() == 2 * h as usize
+                    // A body with no raster has its slope from its field, or not here.
+                    && (body_has_raster || r.field_generation.is_some())
             });
             if let Some((r, body)) = ladder {
                 let pt_off = words.len() as u32;
@@ -786,6 +977,21 @@ impl RingsPass {
                     body.base_m as f32,
                     body.slope_on_body as f32,
                 ]));
+                // The height field's levels, where the body's field is on the device as
+                // this grid was placed in it.
+                let field = body.field.as_ref().filter(|f| {
+                    r.field_generation == f.generation
+                        && r.field_cols.len() == f.levels * w as usize
+                        && r.field_rows.len() == f.levels * h as usize
+                });
+                if let Some(f) = field {
+                    let fcol_off = (cols.len() / 8) as u32;
+                    cols.extend_from_slice(bytemuck::cast_slice(&r.field_cols));
+                    let frow_off = (rows.len() / 16) as u32;
+                    rows.extend_from_slice(bytemuck::cast_slice(&r.field_rows));
+                    p[124..140]
+                        .copy_from_slice(bytemuck::cast_slice(&[f.off, fcol_off, frow_off, 1u32]));
+                }
             }
             offsets.push(points);
             points += w as usize * h as usize;

@@ -562,6 +562,20 @@ impl Store {
         Store::new(manifest)
     }
 
+    /// Every tile held: its key, its heights in codes (`TILE_SPAN²`, row 0 the row north of
+    /// the tile's own) and whether the tiles north, east, south and west of it are held.
+    /// What a device's copy of the field is made from (docs/74 §11).
+    pub fn held(&self) -> impl Iterator<Item = (TileKey, &[i16], [bool; 4])> {
+        self.tiles
+            .iter()
+            .map(|(k, t)| (*k, t.height.as_slice(), t.beside))
+    }
+
+    /// The coarsest level is whole: there is an answer everywhere.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
     /// The grid of the level held whole.
     pub fn whole_grid(&self) -> Grid {
         self.coarsest().grid

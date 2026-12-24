@@ -295,7 +295,16 @@ struct PointParams {
     // The stack's slope is rise over a run in the scheme's metres; the ground's on this
     // body is that times this (`Terra::tile_slope_on_body`).
     slope_on_body: f32,
-    _pad1: u32,
+    // The body's height field on the device (docs/74 §11), where `has_field` is not zero:
+    // its header in `rtables`, and this grid's place in each of its levels, for each
+    // column (in `pcols`) and each row (in `prows`).
+    field_off: u32,
+    fcol_off: u32,
+    frow_off: u32,
+    has_field: u32,
+    _pad2: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 @group(0) @binding(7) var<uniform> pparams: PointParams;
@@ -472,6 +481,144 @@ fn raster_ground(col: vec2<f32>, dx: f32, cy: f32, ty: f32) -> f32 {
     return max(top * (1.0 - ty) + bot * ty, 0.0);
 }
 
+// ---- The body's height field (`terra::heights::Store`), docs/74 §11 ----
+//
+// In `rtables` from `field_off`: the number of levels, the metres one height code is, and
+// where the tiles begin; then twelve floats a level, finest first: the grid's width and
+// height in texels, its texel in metres, the rungs of the ladder that texel measures, the
+// rectangle of tiles its lookup covers (first row, first column, rows, columns) and where
+// the lookup begins. A lookup entry is 0 for a tile not held, else 1 + 16 × its slot + which
+// of the tiles north, east, south and west of it are held. A tile is 257 × 257 codes, row 0
+// the row north of its own.
+
+const FIELD_TILE: i32 = 256;
+const FIELD_SPAN: u32 = 257u;
+const FIELD_FADE: f32 = 64.0;
+
+fn field_head(i: u32) -> f32 {
+    return rtables[pparams.field_off + i];
+}
+
+fn field_level(j: u32, i: u32) -> f32 {
+    return rtables[pparams.field_off + 4u + j * 12u + i];
+}
+
+// `Store::level_at`: a level's height and its say at a cell and a place in it; the third is
+// zero where the tile is not held.
+fn field_level_at(j: u32, cx: i32, fx: f32, cy: i32, fy: f32) -> vec3<f32> {
+    let col = cx / FIELD_TILE;
+    let row = (cy + 1) / FIELD_TILE;
+    let r = cy + 1 - row * FIELD_TILE;
+    let c = cx - col * FIELD_TILE;
+    let lr = row - i32(field_level(j, 4u));
+    let lc = col - i32(field_level(j, 5u));
+    let rows = i32(field_level(j, 6u));
+    let cols = i32(field_level(j, 7u));
+    if lr < 0 || lc < 0 || lr >= rows || lc >= cols {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let e = u32(rtables[u32(field_level(j, 8u)) + u32(lr * cols + lc)]);
+    if e == 0u {
+        return vec3<f32>(0.0, 0.0, 0.0);
+    }
+    let slot = (e - 1u) >> 4u;
+    let beside = (e - 1u) & 15u;
+    let i = u32(field_head(2u)) + slot * FIELD_SPAN * FIELD_SPAN + u32(r) * FIELD_SPAN + u32(c);
+    let top = rtables[i] * (1.0 - fx) + rtables[i + 1u] * fx;
+    let bot = rtables[i + FIELD_SPAN] * (1.0 - fx) + rtables[i + FIELD_SPAN + 1u] * fx;
+    let h = (top * (1.0 - fy) + bot * fy) * field_head(1u);
+    let x = f32(c) + 0.5 + fx;
+    let y = f32(r) - 0.5 + fy;
+    let side = f32(FIELD_TILE);
+    let inset = vec4<f32>(y, side - x, side - y, x);
+    var say = 1.0;
+    for (var k = 0u; k < 4u; k++) {
+        if (beside & (1u << k)) == 0u {
+            let s = clamp((inset[k] - 0.5) / FIELD_FADE, 0.0, 1.0);
+            say = min(say, s * s * (3.0 - 2.0 * s));
+        }
+    }
+    return vec3<f32>(h, say, 1.0);
+}
+
+struct FieldAnswer {
+    h: f32,
+    ok: bool,
+    // The levels that answered, finest first, and each one's say; the last has a whole say.
+    n: u32,
+    level: array<u32, 4>,
+    say: array<f32, 4>,
+}
+
+// `Store::answer_at` with no footprint, at the grid's point `(x, y)` moved `east` and
+// `north` baselines of level `k`'s texel (each −1, 0 or 1): the finest level held there,
+// fading to the level above toward an edge with nothing held beyond it.
+fn field_at(x: u32, y: u32, east: f32, north: f32, k: u32) -> FieldAnswer {
+    var out: FieldAnswer;
+    out.ok = false;
+    out.n = 0u;
+    let levels = u32(field_head(0u));
+    let run = field_level(k, 2u);
+    var over: array<f32, 4>;
+    var floor_h = 0.0;
+    var found = false;
+    for (var j = 0u; j < levels; j++) {
+        let col = pcols[pparams.fcol_off + j * pparams.w + x];
+        let row = prows[pparams.frow_off + j * pparams.h + y];
+        let gw = i32(field_level(j, 0u));
+        let gh = i32(field_level(j, 1u));
+        // The column's place moved east, the nearer way round; the row's moved north,
+        // held to the grid as `Store::cell` holds it.
+        let sx = col.y + east * row.z * run * f32(gw);
+        let ox = floor(sx);
+        var cx = (i32(col.x) + i32(ox)) % gw;
+        if cx < 0 {
+            cx += gw;
+        }
+        var fx = sx - ox;
+        let sy = row.y - north * row.w * run * f32(gh);
+        let oy = floor(sy);
+        var cy = i32(row.x) + i32(oy);
+        var fy = sy - oy;
+        if cy < 0 {
+            cy = 0;
+            fy = 0.0;
+        }
+        if cy > gh - 2 {
+            cy = gh - 2;
+            fy = 1.0;
+        }
+        let a = field_level_at(j, cx, fx, cy, fy);
+        if a.z == 0.0 {
+            continue;
+        }
+        if a.y >= 1.0 || j == levels - 1u || out.n == 3u {
+            floor_h = a.x;
+            out.level[out.n] = j;
+            out.say[out.n] = 1.0;
+            found = true;
+            break;
+        }
+        if a.y > 0.0 {
+            out.level[out.n] = j;
+            out.say[out.n] = a.y;
+            over[out.n] = a.x;
+            out.n += 1u;
+        }
+    }
+    if !found {
+        return out;
+    }
+    var h = floor_h;
+    for (var i = out.n; i > 0u; i--) {
+        h += (over[i - 1u] - h) * out.say[i - 1u];
+    }
+    out.h = h;
+    out.n += 1u;
+    out.ok = true;
+    return out;
+}
+
 struct Relief {
     relief: f32,
     var_below: f32,
@@ -486,13 +633,14 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     }
     // The rings of the point's stack as datums: how many rungs each measures, and its
     // weight. A stack deeper than four is the CPU's, as its weights are.
-    var measured: array<u32, 4>;
-    var trust: array<f32, 4>;
+    var measured: array<u32, 8>;
+    var trust: array<f32, 8>;
     var n = 0u;
-    // The height field's levels are datums too, and are not here: the ladder is the
-    // device's only where they cannot matter, which is where a ring no coarser than the
-    // field's finest texel is wholly believed (every rung a level could measure, it has).
-    var covered = pparams.heights_present == 0u;
+    // The height field's levels are datums too. Where the field is not on the device the
+    // ladder is the device's only where they cannot matter, which is where a ring no
+    // coarser than the field's finest texel is wholly believed (every rung a level could
+    // measure, it has).
+    var covered = pparams.heights_present == 0u || pparams.has_field != 0u;
     for (var i = 0u; i < pparams.n_rings; i++) {
         if (here.mask & (1u << i)) == 0u {
             continue;
@@ -511,18 +659,53 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     if !covered {
         return out;
     }
-    // The raster's own slope over one of its steps (`Terra::coarse_slope_at`).
-    let col = pcols[pparams.rcol_off + x];
-    let r0 = prows[pparams.rrow_off + 2u * y];
-    let r1 = prows[pparams.rrow_off + 2u * y + 1u];
-    let run = max(pparams.raster_step, 1.0);
-    let north = raster_ground(col, 0.0, r0.x, r0.y);
-    let south = raster_ground(col, 0.0, r0.z, r0.w);
-    let east = raster_ground(col, r1.z, r1.x, r1.y);
-    let west = raster_ground(col, -r1.z, r1.x, r1.y);
-    let gn = (north - south) / (2.0 * run);
-    let ge = (east - west) / (2.0 * run);
-    out.s_coarse = sqrt(gn * gn + ge * ge);
+    var first_level = 0u;
+    if pparams.has_field != 0u {
+        // A row the CPU keeps (against a pole, where the baseline leaves the grid).
+        if prows[pparams.frow_off + y].w < 0.0 {
+            return out;
+        }
+        let f = field_at(x, y, 0.0, 0.0, 0u);
+        if !f.ok {
+            return out;
+        }
+        first_level = f.level[0];
+        for (var d = 0u; d < f.n; d++) {
+            measured[n] = u32(field_level(f.level[d], 3u));
+            trust[n] = clamp(f.say[d], 0.0, 1.0);
+            n += 1u;
+        }
+    }
+    if pparams.raster_w != 0u {
+        // The raster's own slope over one of its steps (`Terra::coarse_slope_at`).
+        let col = pcols[pparams.rcol_off + x];
+        let r0 = prows[pparams.rrow_off + 2u * y];
+        let r1 = prows[pparams.rrow_off + 2u * y + 1u];
+        let run = max(pparams.raster_step, 1.0);
+        let north = raster_ground(col, 0.0, r0.x, r0.y);
+        let south = raster_ground(col, 0.0, r0.z, r0.w);
+        let east = raster_ground(col, r1.z, r1.x, r1.y);
+        let west = raster_ground(col, -r1.z, r1.x, r1.y);
+        let gn = (north - south) / (2.0 * run);
+        let ge = (east - west) / (2.0 * run);
+        out.s_coarse = sqrt(gn * gn + ge * ge);
+    } else {
+        // A body with no raster: its height field's slope over the texel that answers.
+        if pparams.has_field == 0u {
+            return out;
+        }
+        let run = max(field_level(first_level, 2u), 1.0);
+        let north = field_at(x, y, 0.0, 1.0, first_level);
+        let south = field_at(x, y, 0.0, -1.0, first_level);
+        let east = field_at(x, y, 1.0, 0.0, first_level);
+        let west = field_at(x, y, -1.0, 0.0, first_level);
+        if !(north.ok && south.ok && east.ok && west.ok) {
+            return out;
+        }
+        let gn = (north.h - south.h) / (2.0 * run);
+        let ge = (east.h - west.h) / (2.0 * run);
+        out.s_coarse = sqrt(gn * gn + ge * ge);
+    }
     out.ok = 1.0;
     let p = pparams.pt_off + (y * pparams.w + x) * 4u;
     let word = rpoints[p + 2u];

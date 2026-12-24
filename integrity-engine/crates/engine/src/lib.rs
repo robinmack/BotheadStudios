@@ -7736,7 +7736,7 @@ mod app {
         beyond: Vec<bool>,
         ground: PieceGround,
         /// The relief ladder was asked with it, and whether the body had a height field.
-        ladder: Option<bool>,
+        ladder: Option<(bool, Option<u64>)>,
         /// Its answer is no longer wanted: the window moved on, or the store changed
         /// where the piece lies.
         dead: bool,
@@ -7833,7 +7833,7 @@ mod app {
         /// The relief ladder was asked with it, and whether the body then had a height
         /// field: its levels measure rungs, so an answer from before one arrived is not
         /// the ladder's any more.
-        ladder: Option<bool>,
+        ladder: Option<(bool, Option<u64>)>,
         /// The farthest from itself any of its points was asked: the longest baseline of
         /// a slope among them, and the footprint.
         reach_m: f64,
@@ -10779,6 +10779,21 @@ mod app {
                         .rings_feed
                         .take()
                         .unwrap_or_else(|| RingsFeed::new(&self.device));
+                    // The ladder's tables are the body's as it is now: its base feature
+                    // changes when a body with no raster learns its height field's grid.
+                    if f.relief.as_ref().map(|r| r.base_m) != Some(self.raster_step_m()) {
+                        f.relief = self.relief_on_device();
+                    }
+                    // The body's height field, brought to the device as it arrives
+                    // (docs/74 §11).
+                    if let (Some(r), Some(h)) = (f.relief.as_mut(), self.heights.as_ref()) {
+                        let base_m = r.base_m;
+                        r.sync_field(&self.device, &self.queue, h, |texel| {
+                            (0..crate::surface_detail::MAX_RUNGS as u32)
+                                .filter(|i| base_m / (1u64 << (i + 1)) as f64 >= 2.0 * texel)
+                                .count() as u32
+                        });
+                    }
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
@@ -10840,7 +10855,10 @@ mod app {
                                     rect,
                                     beyond: ask.axes.beyond.clone(),
                                     ground: ask.ground,
-                                    ladder: ask.relief.as_ref().map(|r| r.heights_present),
+                                    ladder: ask
+                                        .relief
+                                        .as_ref()
+                                        .map(|r| (r.heights_present, r.field_generation)),
                                     dead: false,
                                     carried: false,
                                 });
@@ -10996,7 +11014,10 @@ mod app {
                                     rect,
                                     beyond: a.beyond,
                                     ground,
-                                    ladder: ask.relief.as_ref().map(|r| r.heights_present),
+                                    ladder: ask
+                                        .relief
+                                        .as_ref()
+                                        .map(|r| (r.heights_present, r.field_generation)),
                                     dead: false,
                                     carried: false,
                                 }],
@@ -13829,10 +13850,15 @@ mod app {
                 foot: self
                     .tiles
                     .device_axes(feed.sync.layout(), &lats, &lons, foot),
-                relief: feed
-                    .relief
-                    .as_ref()
-                    .map(|_| self.relief_ask(&feed.sync.layout().zooms, &lats, &lons, &ground)),
+                relief: feed.relief.as_ref().map(|r| {
+                    self.relief_ask(
+                        &feed.sync.layout().zooms,
+                        &lats,
+                        &lons,
+                        &ground,
+                        r.field.as_ref(),
+                    )
+                }),
                 ground,
             }
         }
@@ -13843,7 +13869,9 @@ mod app {
         fn relief_on_device(&self) -> Option<crate::terra::rings_gpu::ReliefOnDevice> {
             use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
             use wgpu::util::DeviceExt;
-            let raster = self.elevation.as_ref()?;
+            // A body with no raster has its coarse slope from its height field, which is
+            // put beside these as it arrives (`ReliefOnDevice::sync_field`, docs/74 §11).
+            let raster = self.elevation.as_ref();
             let base_m = self.raster_step_m();
             let mut tables = vec![0.0_f32; self.mats.len() * RELIEF_TABLE_FLOATS];
             for (i, m) in self.mats.iter().enumerate() {
@@ -13863,7 +13891,9 @@ mod app {
                 t[RELIEF_TABLE_FLOATS - 1] = mu as f32;
             }
             let raster_off = tables.len() as u32;
-            tables.extend(raster.elevations_m(self.elev_range[0], self.elev_range[1]));
+            if let Some(raster) = raster {
+                tables.extend(raster.elevations_m(self.elev_range[0], self.elev_range[1]));
+            }
             let bytes = tables.len() as u64 * 4;
             let limits = self.device.limits();
             if bytes > u64::from(limits.max_storage_buffer_binding_size) {
@@ -13874,13 +13904,23 @@ mod app {
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("relief-tables"),
-                        contents: bytemuck::cast_slice(&tables),
+                        contents: bytemuck::cast_slice(if tables.is_empty() {
+                            &[0.0_f32][..]
+                        } else {
+                            &tables[..]
+                        }),
                         usage: wgpu::BufferUsages::STORAGE,
                     }),
-                raster: [raster.w as u32, raster.h as u32, raster_off],
+                raster: [
+                    raster.map_or(0, |r| r.w as u32),
+                    raster.map_or(0, |r| r.h as u32),
+                    raster_off,
+                ],
                 base_m,
                 moments: crate::surface_detail::value_noise_slope_moments(),
                 slope_on_body: self.tile_slope_on_body(1.0),
+                fixed: tables,
+                field: None,
             })
         }
 
@@ -13892,13 +13932,11 @@ mod app {
             lats: &[f64],
             lons: &[f64],
             ground: &PieceGround,
+            field: Option<&crate::terra::rings_gpu::FieldOnDevice>,
         ) -> crate::terra::rings_gpu::ReliefAsk {
             use crate::world::{lattice_coord, lattice_deepest};
             let base_m = self.raster_step_m();
-            let raster = self
-                .elevation
-                .as_ref()
-                .expect("a ladder's tables need a raster");
+            let raster = self.elevation.as_ref();
             let sampler = self.surface_sampler();
             let water_idx = materials::index_of(&self.mats, "water");
             let split = |u: Option<i64>| {
@@ -13918,16 +13956,21 @@ mod app {
                 let [lo, hi] = split(uz);
                 ask.rows.extend([lo, hi, lattice_deepest(uz), 0]);
                 let cos_lat = lat.to_radians().cos().abs().max(1e-6);
-                let [nc, nf] = place(raster.coords(lat + dlat, 0.0).1);
-                let [sc, sf] = place(raster.coords(lat - dlat, 0.0).1);
-                let [mc, mf] = place(raster.coords(lat, 0.0).1);
-                ask.raster_rows.push([nc, nf, sc, sf]);
-                ask.raster_rows.push([
-                    mc,
-                    mf,
-                    (dlat / cos_lat / 360.0 * raster.w as f64) as f32,
-                    0.0,
-                ]);
+                match raster {
+                    Some(raster) => {
+                        let [nc, nf] = place(raster.coords(lat + dlat, 0.0).1);
+                        let [sc, sf] = place(raster.coords(lat - dlat, 0.0).1);
+                        let [mc, mf] = place(raster.coords(lat, 0.0).1);
+                        ask.raster_rows.push([nc, nf, sc, sf]);
+                        ask.raster_rows.push([
+                            mc,
+                            mf,
+                            (dlat / cos_lat / 360.0 * raster.w as f64) as f32,
+                            0.0,
+                        ]);
+                    }
+                    None => ask.raster_rows.extend([[0.0; 4]; 2]),
+                }
                 let cos = lat.to_radians().cos();
                 for &lon in lons {
                     let ux = lattice_coord(lon.to_radians() * self.planet_radius * cos, base_m);
@@ -13944,7 +13987,52 @@ mod app {
                 }
             }
             for &lon in lons {
-                ask.raster_cols.push(place(raster.coords(0.0, lon).0));
+                ask.raster_cols
+                    .push(raster.map_or([0.0; 2], |r| place(r.coords(0.0, lon).0)));
+            }
+            // ★ The grid's place in each level of the body's height field (docs/74 §11),
+            // where the device holds the field as it is now and the field answers
+            // everywhere: which cell and where in it, decided here as `Store::cell` decides.
+            let held = self
+                .heights
+                .as_ref()
+                .filter(|h| h.is_whole())
+                .zip(field)
+                .filter(|(h, f)| f.generation == Some(h.generation()));
+            if let Some((h, f)) = held {
+                use crate::terra::heights::{Store, TILE};
+                let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
+                let levels = &h.manifest.levels;
+                // The longest baseline a slope is taken over: the coarsest level's texel.
+                let reach_deg = levels
+                    .iter()
+                    .map(|l| l.grid.texel_m(l.grid.h / 2)[1])
+                    .fold(1.0, f64::max)
+                    / m_per_deg;
+                for l in levels {
+                    for &lon in lons {
+                        let (_, col, _, c, fx, _) = Store::cell(&l.grid, 0.0, lon);
+                        ask.field_cols
+                            .push([(col * TILE) as f32 + c as f32, fx as f32]);
+                    }
+                    for &lat in lats {
+                        let (row, _, r, _, _, fy) = Store::cell(&l.grid, lat, 0.0);
+                        let cos_lat = lat.to_radians().cos().abs().max(1e-6);
+                        // A row whose baseline would leave the grid at a pole is the CPU's.
+                        let inside = lat.abs() + reach_deg + 180.0 / f64::from(l.grid.h) < 90.0;
+                        ask.field_rows.push([
+                            (row * TILE) as f32 + r as f32 - 1.0,
+                            fy as f32,
+                            (1.0 / (m_per_deg * cos_lat * 360.0)) as f32,
+                            if inside {
+                                (1.0 / (m_per_deg * 180.0)) as f32
+                            } else {
+                                -1.0
+                            },
+                        ]);
+                    }
+                }
+                ask.field_generation = f.generation;
             }
             let finest_field_m = self
                 .heights
@@ -13979,8 +14067,14 @@ mod app {
         /// may measure a rung there).
         fn relief_from_device(&self, piece: &PieceRings, index: usize) -> Option<ReliefAtPoint> {
             use crate::terra::rings_gpu::POINT_FLOATS;
-            if piece.ladder != Some(self.heights.is_some()) {
-                return None;
+            // The ladder was asked of the body as it is now: with or without a height
+            // field, and where the field's levels were read on the device, of this copy
+            // of it.
+            let now = self.heights.as_ref().map(|h| h.generation());
+            match piece.ladder {
+                Some((had, field)) if had == now.is_some() && (field.is_none() || field == now) => {
+                }
+                _ => return None,
             }
             let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
             (g[15] != 0.0).then(|| ReliefAtPoint {
@@ -19313,6 +19407,50 @@ first undrawable member at {:?}",
             control_breaks > 0,
             "a look-alike ground would pass this gate"
         );
+    }
+
+    /// A probe (docs/74 §11): the Moon's window over Tycho built in slices with the ladder
+    /// from the device and then from the store alone, and what a texel cost each way. With
+    /// `RELIEF_DEVICE_CHECK` and `RINGS_FEED_TRACE` it prints how far the device's ladder
+    /// is from the CPU's at every sample.
+    #[test]
+    #[ignore]
+    fn the_moons_window_with_the_ladder_from_the_device() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon) = (-43.3, -11.4);
+        for alt in [60_000.0, 7_000.0, 600.0] {
+            for device in [true, false] {
+                let mut terra =
+                    pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+                terra
+                    .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                    .expect("a body with no rasters loads");
+                terra.set_alt_bounds(0.05, 8.0e10);
+                terra.set_rings_from_device(device);
+                terra.set_appearance_slice_ms(3.0);
+                terra.place_camera(lat, lon, alt, 0.0, -1.5);
+                feed_body_heights(&mut terra, &dir);
+                let mut frames = 0;
+                while terra.appearance_pending() {
+                    terra.render().expect("a frame");
+                    frames += 1;
+                    assert!(frames < 200_000, "the window never finishes");
+                }
+                let cost = terra.appearance_cost();
+                let pieces = terra.rings_feed_pieces();
+                println!(
+                    "the Moon at {alt} m, ladder from the {}: {} texels, {:.2} µs a texel; \
+                     pieces the device's and the store's {pieces:?}",
+                    if device { "device" } else { "store" },
+                    cost[1],
+                    cost[0] * 1000.0 / cost[1].max(1.0)
+                );
+            }
+        }
     }
 
     /// A probe (docs/74 §11): what a window sample costs on a body whose ground is a height

@@ -489,3 +489,58 @@ the footprint stack (0.59 µs of the 0.96), so that a texel is the device's whol
   pyramid's levels.
 * The far field carrying the same variance, and the two gates restated to the variance law,
   follow once the cost is right.
+
+## 11. The body's height field on the device (2026-12-24)
+
+Measured first (`what_a_sample_costs_on_the_moon`, Tycho, native, the store's path): the
+field's own answer is 0.13 µs of a sample; the surface rule without relief 0.6–0.7; with
+relief 2.2–2.7, of which the coarse slope, five answers of the field on a body with no
+raster, is 0.7. So what the Moon paid for relief was the ladder on the CPU and that slope,
+and both need the field where the ladder runs.
+
+**What the device holds.** In the ladder's own table buffer (the point pass is at the
+eight storage buffers WebGPU promises, so nothing is bound for it): after the materials'
+tables and the raster, a header, a lookup of tiles for each level, and the tiles, each
+257 × 257 height codes as `f32` (`ReliefOnDevice::sync_field`). A tile that arrives is
+written into a free slot; the header and lookups, which say which tiles are beside which,
+are written whole at each change (a few thousand floats). The buffer is made again,
+larger, when the tiles held outgrow it. A field of more than eight levels, or too large
+for one binding, is not put there, and the ladder is then the CPU's as before.
+
+**What the CPU decides and hands over, per piece** (`Terra::relief_ask`): for each level,
+each column and each row of the piece's points, the cell of four texel centres and the
+place in it, as `Store::cell` decides them in `f64`; for each row, what turns a baseline
+in metres into texels east and north on this body (`world::metres_per_degree`); and which
+rows lie so near a pole that a baseline would leave the grid (those are the CPU's).
+With the header: how many of the ladder's rungs each level's texel measures.
+
+**What the device computes** (`shaders/rings.wgsl`, `field_at`): `Store::answer_at` with no
+footprint, level by level, finest first: four codes read linearly, the level's say from
+the tile's edges with nothing held beyond, the fold onto the level above. From it the
+levels' datums for the ladder, and on a body with no raster the coarse slope: the same
+answer a texel north, south, east and west of the point, over the texel that answered.
+The neighbours' cells are found on the device, by adding the step in texels to the place
+in the cell; a place a rounding away from a cell's edge reads the same height to within
+that rounding, the reading being continuous there.
+
+A ladder asked of one copy of the field is used only while the store is still at that
+generation; after a tile arrives the pieces already asked fall to the CPU's ladder (not
+dropped). That is coarser than it need be and is the next thing to narrow.
+
+**Against the CPU's ladder** at every sample of three Moon windows over Tycho (60 km,
+7 km, 600 m; 1.28–1.42 million points each, `RELIEF_DEVICE_CHECK=1`,
+`the_moons_window_with_the_ladder_from_the_device`): relief within 1.7e-4 m, the variance
+beneath within 1.2e-6, the coarse slope within 7.3e-7. Measured; the derived `f32` bound
+is owed with the others. Earth's windows are unchanged (relief within 7.0e-5 m).
+
+**Cost**, native, RTX 5060 Ti, sliced at 3 ms, one run each:
+
+| Moon window | ladder from the device | from the store |
+|---|---|---|
+| 60 km | 0.81 µs a texel | 3.15 |
+| 7 km | 0.83 | 3.29 |
+| 600 m | 0.83 | 3.85 |
+
+(125–234 of some 700–875 pieces in those windows were still the store's: asked for
+before the field was whole on the device, while its tiles were landing.)
+
