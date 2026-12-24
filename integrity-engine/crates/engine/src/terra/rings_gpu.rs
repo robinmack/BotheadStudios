@@ -797,7 +797,7 @@ impl ReliefOnDevice {
 
 /// How many `f32`s a material's entry in [`ReliefOnDevice::tables`] is: its amplitudes,
 /// then its friction.
-pub const RELIEF_TABLE_FLOATS: usize = crate::surface_detail::MAX_RUNGS + 1;
+pub const RELIEF_TABLE_FLOATS: usize = crate::surface_detail::MAX_RUNGS + 2;
 
 /// **What the relief ladder reads of one grid** (docs/74 §10), every decision in it made
 /// in `f64` on the CPU.

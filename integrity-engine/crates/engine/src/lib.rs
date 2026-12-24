@@ -8339,7 +8339,7 @@ mod app {
         pub footprint_m: Option<f64>,
         /// `surface_detail::relief_ladder_reach` of the rungs carried and of the whole
         /// ladder's slopes, where a gate is checking the device (else zero).
-        pub relief_reach: (f64, f64),
+        pub relief_reach: [f64; 5],
     }
 
     /// A far field part-way through being made (`Terra::build_appearance_globe`): sampled a
@@ -9841,13 +9841,18 @@ mod app {
             // A body that declares no cover map is covered by its own outermost layer
             // (docs/73 §8.3): class 1, the class a point has where no cover is loaded.
             if self.landcover.is_none() && self.biome_mix.get(1).is_none_or(|m| m.is_empty()) {
-                if let Some(layer) = w
-                    .body
-                    .as_deref()
-                    .map(crate::planet::body)
-                    .and_then(|b| b.layers.last().cloned())
-                {
-                    let i = materials::index_of(&self.mats, &layer.material);
+                // The surface's own word for its ground, or the outermost layer's material.
+                let ground = body_surface
+                    .as_ref()
+                    .and_then(|s| s.ground_material.clone())
+                    .or_else(|| {
+                        w.body
+                            .as_deref()
+                            .map(crate::planet::body)
+                            .and_then(|b| b.layers.last().map(|l| l.material.clone()))
+                    });
+                if let Some(material) = ground {
+                    let i = materials::index_of(&self.mats, &material);
                     self.biome_mix.resize(2, Vec::new());
                     self.biome_mix[1] = vec![(i, 1.0)];
                 }
@@ -11400,8 +11405,24 @@ mod app {
                                         d / bound
                                     }
                                 };
-                                c[4] = c[4].max(of(dr, cpu.relief_reach.0 * slack[1]));
-                                c[5] = c[5].max(of(dv, cpu.relief_reach.1 * slack[2]));
+                                // The rungs friction holds take a fraction capped at
+                                // `(1 − s/μ)·μ/G`: a slope off by `D` moves it `D/G`, and
+                                // `G` (≤ 25 terms of 3·A·U/λ, f32) and the cap's own
+                                // arithmetic are within 40 ε of it (docs/74 §10).
+                                let [reach, slopes, reach_held, slopes_held, g] = cpu.relief_reach;
+                                let eps = 2f64.powi(-24);
+                                let held = if g > 0.0 {
+                                    slack[0] / g + 40.0 * eps
+                                } else {
+                                    0.0
+                                };
+                                let (k, cross) = crate::surface_detail::value_noise_slope_moments();
+                                c[4] = c[4].max(of(dr, reach * slack[1] + reach_held * held));
+                                c[5] = c[5].max(of(
+                                    dv,
+                                    slopes * slack[2]
+                                        + slopes_held * 4.0 * held * (k + 2.0 * cross.abs()),
+                                ));
                             }
                             if let (Some(a), Some(b)) = (s.slopes, cpu.slopes) {
                                 c[2] = c[2].max((a.0 - b.0).abs());
@@ -14483,7 +14504,7 @@ mod app {
             }
             use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
             let eps = 2f64.powi(-24);
-            let rungs = RELIEF_TABLE_FLOATS - 1;
+            let rungs = crate::surface_detail::MAX_RUNGS;
             let mu_least = r.fixed[..self.mats.len() * RELIEF_TABLE_FLOATS]
                 .chunks(RELIEF_TABLE_FLOATS)
                 .map(|t| f64::from(t[rungs]))
@@ -14702,10 +14723,14 @@ mod app {
                     self.surface_gravity as f32,
                 ) as f64;
                 let t = &mut tables[i * RELIEF_TABLE_FLOATS..][..RELIEF_TABLE_FLOATS];
-                for (o, a) in t.iter_mut().zip(self.relief_table(i, base_m, mu, h_crit)) {
+                let amps = self.relief_table(i, base_m, mu, h_crit);
+                for (o, a) in t.iter_mut().zip(amps) {
                     *o = a as f32;
                 }
-                t[RELIEF_TABLE_FLOATS - 1] = mu as f32;
+                t[crate::surface_detail::MAX_RUNGS] = mu as f32;
+                // How many rungs friction holds (`surface_detail::SlopeSum`, docs/46 row 116).
+                t[crate::surface_detail::MAX_RUNGS + 1] =
+                    crate::surface_detail::SlopeSum::of_amplitudes(&amps, mu, h_crit).held as f32;
             }
             let raster_off = tables.len() as u32;
             if let Some(raster) = raster {
@@ -15344,7 +15369,7 @@ mod app {
             let land_material = sampler.land_material_at(lat, lon) as usize;
             let mut relief_m = 0.0;
             let mut relief_var_below = 0.0;
-            let mut relief_reach = (0.0, 0.0);
+            let mut relief_reach = [0.0; 5];
             let mut slopes = None;
             let (height_m, is_water) = crate::terra::hydro::surface(elev_m, level_m, || {
                 let Some(finest_m) = finest_m else {
@@ -15439,9 +15464,15 @@ mod app {
                     carried
                         .or_else(|| inputs(GROUND_DETAIL_FLOOR_M))
                         .map(|(mu, h_crit, ..)| {
-                            self.relief_table(land_material, base_feature_m, mu, h_crit)
+                            let t = self.relief_table(land_material, base_feature_m, mu, h_crit);
+                            let sum =
+                                crate::surface_detail::SlopeSum::of_amplitudes(&t, mu, h_crit);
+                            (t, sum)
                         });
-                let read = |i: usize, _: f64| table.map_or(0.0, |t| t[i]);
+                let read = |i: usize, _: f64| table.map_or(0.0, |t| t.0[i]);
+                let sum = table.map_or(crate::surface_detail::SlopeSum { held: 0, mu: 1.0 }, |t| {
+                    t.1
+                });
                 if let Some((_, _, octaves, fc, ff)) = carried {
                     let px = lon.to_radians() * self.planet_radius * lat.to_radians().cos();
                     let pz = lat.to_radians() * self.planet_radius;
@@ -15451,6 +15482,7 @@ mod app {
                         base_feature_m,
                         octaves,
                         &read,
+                        sum,
                         fc,
                         ff,
                         datums,
@@ -15463,6 +15495,7 @@ mod app {
                                 base_feature_m,
                                 [all, carried.map_or(0.0, |c| c.2)],
                                 &read,
+                                sum,
                                 fc,
                                 ff,
                                 datums,
@@ -15474,10 +15507,19 @@ mod app {
                                     base_feature_m,
                                     o,
                                     &read,
+                                    sum,
                                     datums,
                                 )
                             };
-                            relief_reach = (reach(carried.map_or(0.0, |c| c.2)).0, reach(all).1);
+                            let (to_carried, to_floor) =
+                                (reach(carried.map_or(0.0, |c| c.2)), reach(all));
+                            relief_reach = [
+                                to_carried.0,
+                                to_floor.1,
+                                to_carried.2,
+                                to_floor.3,
+                                sum.steepest(base_feature_m, &read, datums),
+                            ];
                         }
                     }
                 }

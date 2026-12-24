@@ -35,6 +35,8 @@
   "surface": {
     "$comment": "What the Moon supplies (docs/73 section 8.3): a height pyramid and nothing else. No finer tile set, no cover map (the ground is the outermost layer's material), no liquid.",
     "heights_url": "/bodies/moon/height",
-    "dry": true
+    "dry": true,
+    "$comment_ground": "The ground is regolith, a soil, lying on the crust (docs/46 row 116): its slope law is a soil's, not intact basalt's. data/materials.json 'lunar_regolith', every figure from the Lunar Sourcebook (1991) ch. 9. It is the surface's cover, not a layer: the layers are the body's mass.",
+    "ground_material": "lunar_regolith"
   }
 }

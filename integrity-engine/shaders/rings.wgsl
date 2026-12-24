@@ -712,7 +712,7 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     if (word & 0x1000000u) != 0u {
         return out;
     }
-    let table = pparams.amp_off + (word & 0xFFFFu) * 26u;
+    let table = pparams.amp_off + (word & 0xFFFFu) * 27u;
     let mu = rtables[table + 25u];
     var s_fine = out.s_coarse;
     if slope >= 0.0 {
@@ -733,6 +733,28 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     let some_f = (pparams.some & 2u) != 0u;
     let last_c = min(pparams.whole_c, 24u);
     let last_f = min(pparams.whole_f, 24u);
+    // The slope sum (surface_detail::SlopeSum, docs/46 row 116): the rungs friction holds
+    // take at most the fraction that leaves the measured slope and their own steepest
+    // (3·A·U/λ each) within mu. The whole ladder is summed whatever is drawn.
+    let held = u32(rtables[table + 26u]);
+    var steepest = 0.0;
+    for (var i = 0u; i < held; i++) {
+        var unmeasured = 1.0;
+        for (var d = 0u; d < n; d++) {
+            if i < measured[d] {
+                unmeasured *= 1.0 - trust[d];
+            }
+        }
+        if unmeasured > 0.0 {
+            steepest += 3.0 * rtables[table + i] * unmeasured / (pparams.base_m / f32(1u << (i + 1u)));
+        }
+    }
+    var fc_held = fc;
+    var ff_held = ff;
+    if steepest > 0.0 {
+        fc_held = min(fc, clamp((1.0 - fc) * mu / steepest, 0.0, 1.0));
+        ff_held = min(ff, clamp((1.0 - ff) * mu / steepest, 0.0, 1.0));
+    }
     var relief = 0.0;
     var var_c = 0.0;
     var var_f = 0.0;
@@ -752,7 +774,10 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
             }
         }
         let believed = 1.0 - unmeasured;
-        let fraction = ff + believed * (fc - ff);
+        var fraction = ff + believed * (fc - ff);
+        if i < held {
+            fraction = ff_held + believed * (fc_held - ff_held);
+        }
         let amp = rtables[table + i] * fraction;
         var weight_c = 1.0;
         if i == pparams.whole_c {
