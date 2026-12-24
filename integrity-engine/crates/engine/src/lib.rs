@@ -8780,6 +8780,7 @@ mod app {
         /// The time the last frame spent inside device writes, ms (`clock::TimedWrites`).
         frame_writes_ms: f64,
         frame_record_ms: f64,
+        frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
         frame_pre_ms: [f64; 4],
@@ -9544,6 +9545,7 @@ mod app {
                 relief_slack_for: Default::default(),
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
+                frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
                 ground_pipeline,
@@ -11982,8 +11984,8 @@ mod app {
         /// **Where the last frame's time went**, ms: `[before the surface, tile and height
         /// housekeeping, the mesh, the window build, after it, the slice the build was given,
         /// the patch level shown, and of the time before the surface: the camera against the
-        /// ground, the plants, the sun and sky, asking for the tile patch]`, then recording
-        /// the frame's draws, then the time inside device calls — for rigs (docs/46 row 104).
+        /// ground, the plants, the sun and sky, asking for the tile patch]`, then from the
+        /// window build to the frame's surface, then recording the frame's draws, then the time inside device calls — for rigs (docs/46 row 104).
         pub fn frame_phases(&self) -> Vec<f64> {
             let mut v = self.frame_phases_ms.to_vec();
             // The level looked at under the eye (docs/46 row 107).
@@ -12020,6 +12022,7 @@ mod app {
             v.push(self.flora_stage_code);
             // Last: the time the frame spent inside the device: its writes, submits, asks
             // and read-backs (docs/74 §11).
+            v.push(self.frame_between_ms);
             v.push(self.frame_record_ms);
             v.push(self.frame_writes_ms);
             v
@@ -13802,13 +13805,20 @@ mod app {
             }
             // The frame's picture is asked of the device here, and where a display holds
             // its frames back this is one of the calls that waits (docs/74 §11).
-            let output = {
+            // From the window build to here: the matter in flight and the air, ours.
+            if self.frame_after_ms < 0.0 {
+                self.frame_between_ms =
+                    (crate::clock::now_seconds() + self.frame_after_ms).max(0.0) * 1000.0;
+            }
+            let (output, view) = {
                 let _in_device = crate::clock::DeviceCall::begin();
-                self.surface
+                let output = self
+                    .surface
                     .acquire()
-                    .map_err(|e| JsValue::from_str(&format!("acquire frame failed: {e}")))?
+                    .map_err(|e| JsValue::from_str(&format!("acquire frame failed: {e}")))?;
+                let view = output.view();
+                (output, view)
             };
-            let view = output.view();
             let t_record = crate::clock::now_seconds();
             let mut encoder = self
                 .device
