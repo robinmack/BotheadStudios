@@ -8030,10 +8030,17 @@ mod app {
 
         /// Take what has come back: its pieces wait in `ready`, its buffers go to the pool,
         /// and the latency it took is counted.
-        fn collect(&mut self, tiles: &crate::terra::tiles::TileStore) {
+        fn collect(&mut self, tiles: &crate::terra::tiles::TileStore, until: f64) {
             use crate::terra::rings_gpu::POINT_FLOATS;
             let mut i = 0;
+            let mut taken = 0;
             while i < self.batches.len() {
+                // Reading an answer back is a copy of all of it: several that came back
+                // together were 10 to 15 ms of one frame in the browser (docs/46 row 115).
+                // One is always taken; the rest wait a frame once the time is spent.
+                if taken > 0 && crate::clock::now_seconds() >= until {
+                    break;
+                }
                 if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back())
                     || self.frame - self.batches[i].frame < self.answer_delay
                 {
@@ -8041,6 +8048,7 @@ mod app {
                     continue;
                 }
                 let mut asked = self.batches.swap_remove(i);
+                taken += 1;
                 let batch = asked.batch.take().expect("seen back");
                 let offsets = batch.offsets.clone();
                 let Ok((floats, buffers)) = batch.take() else {
@@ -11303,7 +11311,15 @@ mod app {
                     f.events[2] += changed.as_ref().map_or(0, |c| c.len());
                     f.events[4] += usize::from(changed.is_none() || f.device_epoch.is_none());
                     f.let_go(&self.tiles, window, changed.as_deref());
-                    f.collect(&self.tiles);
+                    // Within the third of the slice the asks are held to; unbounded for a rig.
+                    f.collect(
+                        &self.tiles,
+                        if slice_ms > 0.0 {
+                            t0 + slice_ms / 3000.0
+                        } else {
+                            f64::INFINITY
+                        },
+                    );
                     laps[4] += {
                         let n = crate::clock::now_seconds();
                         let d = (n - lap_t) * 1e3;
@@ -11625,7 +11641,7 @@ mod app {
                             });
                             while !f.batches.is_empty() {
                                 let _ = self.device.poll(wgpu::Maintain::Wait);
-                                f.collect(&self.tiles);
+                                f.collect(&self.tiles, f64::INFINITY);
                             }
                         }
                         let _ = synced;
