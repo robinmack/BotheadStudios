@@ -1061,6 +1061,9 @@ pub struct Build {
     sampled: Vec<(u32, Rect)>,
     /// Regions changed since the last [`take_touched`](Self::take_touched), one per level.
     touched: Vec<(u32, Rect)>,
+    /// The level-0 ground taken over from the window before while this one was made ready
+    /// ([`Filling::adopt_rows`]).
+    adopted: Option<Rect>,
 }
 
 /// Each block's level as the coarsest of its own and the eight round it: the map a shader may
@@ -1118,6 +1121,41 @@ pub struct Filling {
     l: usize,
     y: u32,
     whole: bool,
+    /// Taking over the texels shared with the window before
+    /// ([`adopt_rows`](Self::adopt_rows)): the level in hand and its next row, whether it
+    /// is done, and the level-0 ground taken over.
+    adopt_l: usize,
+    adopt_y: u32,
+    adopted: bool,
+    shared: Option<Rect>,
+}
+
+/// Where level `l` of window `old` lies over the same level of window `new` on its grid: the
+/// old window's offset `(dx, dy)` from the new and the new window's texels both hold,
+/// `x0..x1` by `y0..y1`. `None` when they share none.
+fn overlap(new: Window, old: Window, l: u32) -> Option<(i64, i64, [i64; 4])> {
+    let (a, b) = (new.at_level(l), old.at_level(l));
+    // The old window's offset from the new, the nearest turn of longitude taken out.
+    let turn = (a.base.w as i64) * (a.sub as i64);
+    let mut dx = b.x0 - a.x0;
+    dx -= (dx as f64 / turn as f64).round() as i64 * turn;
+    let dy = b.y0 - a.y0;
+    let x0 = dx.max(0);
+    let x1 = (dx + b.w as i64).min(a.w as i64);
+    let y0 = dy.max(0);
+    let y1 = (dy + b.h as i64).min(a.h as i64);
+    (x1 > x0 && y1 > y0).then_some((dx, dy, [x0, x1, y0, y1]))
+}
+
+/// Texels `x0..x1` of row `y` of `new` take what `from`, offset `(dx, dy)`, holds there.
+fn copy_row(new: &mut Level, from: &Level, y: i64, (x0, x1): (i64, i64), (dx, dy): (i64, i64)) {
+    let i = new.idx(x0 as u32, y as u32);
+    let j = from.idx((x0 - dx) as u32, (y - dy) as u32);
+    let n = (x1 - x0) as usize;
+    new.albedo[i..i + n].copy_from_slice(&from.albedo[j..j + n]);
+    new.mean_slope[i..i + n].copy_from_slice(&from.mean_slope[j..j + n]);
+    new.slope_var[i..i + n].copy_from_slice(&from.slope_var[j..j + n]);
+    new.material[i..i + n].copy_from_slice(&from.material[j..j + n]);
 }
 
 impl Filling {
@@ -1137,6 +1175,98 @@ impl Filling {
             l: n - 1,
             y: 0,
             whole: false,
+            adopt_l: 0,
+            adopt_y: 0,
+            adopted: false,
+            shared: None,
+        }
+    }
+
+    /// **Take over the texels this window shares with an older pyramid on the same grid, a
+    /// row at a time** (docs/46 row 115): [`Build::adopt`]'s work, done while the window is
+    /// made ready, until `spent()` says stop (asked after each row, so one call takes at
+    /// least a row). Whether it is done; a window on another grid, or sharing no texel, is
+    /// done at once. Call when [`advance`](Self::advance) has said the window is whole.
+    /// What `old` builds while this is under way is given again by
+    /// [`readopt`](Self::readopt).
+    pub fn adopt_rows(&mut self, old: &Pyramid, mut spent: impl FnMut() -> bool) -> bool {
+        debug_assert!(self.whole, "a window adopts when it is filled");
+        let (wn, wo) = (self.window, old.window);
+        if wn.base != wo.base || wn.sub != wo.sub {
+            self.adopted = true;
+        }
+        while !self.adopted {
+            let l = self.adopt_l;
+            let Some((dx, dy, [x0, x1, y0, y1])) = (l < self.levels.len())
+                .then(|| overlap(wn, wo, l as u32))
+                .flatten()
+            else {
+                self.adopted = true;
+                break;
+            };
+            let mut y = i64::from(self.adopt_y).max(y0);
+            while y < y1 {
+                copy_row(&mut self.levels[l], &old.levels[l], y, (x0, x1), (dx, dy));
+                y += 1;
+                self.adopt_y = y as u32;
+                if y < y1 && spent() {
+                    return false;
+                }
+            }
+            if l == 0 {
+                self.shared = Some(Rect {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    w: (x1 - x0) as u32,
+                    h: (y1 - y0) as u32,
+                });
+            }
+            self.adopt_l += 1;
+            self.adopt_y = 0;
+            if spent() && self.adopt_l < self.levels.len() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// **What the older pyramid has built since its rows were taken over**: the texels of
+    /// `rect` of level `l` of `old` are copied again where
+    /// [`adopt_rows`](Self::adopt_rows) has already passed. (Where it has not, it will copy
+    /// them as they then stand.)
+    pub fn readopt(&mut self, old: &Pyramid, l: u32, rect: Rect) {
+        let (wn, wo) = (self.window, old.window);
+        if !self.whole || wn.base != wo.base || wn.sub != wo.sub {
+            return;
+        }
+        let li = l as usize;
+        if li > self.adopt_l && !self.adopted {
+            return;
+        }
+        let Some((dx, dy, [x0, x1, y0, y1])) = overlap(wn, wo, l) else {
+            return;
+        };
+        // The rows this level has been taken over to.
+        let passed = if self.adopted || li < self.adopt_l {
+            y1
+        } else {
+            i64::from(self.adopt_y).min(y1)
+        };
+        let (rx0, rx1) = (
+            (i64::from(rect.x) + dx).max(x0),
+            (i64::from(rect.x + rect.w) + dx).min(x1),
+        );
+        if rx1 <= rx0 || li >= self.levels.len() {
+            return;
+        }
+        for y in (i64::from(rect.y) + dy).max(y0)..(i64::from(rect.y + rect.h) + dy).min(passed) {
+            copy_row(
+                &mut self.levels[li],
+                &old.levels[li],
+                y,
+                (rx0, rx1),
+                (dx, dy),
+            );
         }
     }
 
@@ -1348,6 +1478,7 @@ impl Filling {
             dirty_level: 0,
             sampled: Vec::new(),
             touched: Vec::new(),
+            adopted: self.shared,
         }
     }
 }
@@ -1467,32 +1598,15 @@ impl Build {
         }
         let mut shared = None;
         for l in 0..wn.levels() {
-            let (a, b) = (wn.at_level(l), wo.at_level(l));
-            // The old window's offset from the new, the nearest turn of longitude taken out.
-            let turn = (a.base.w as i64) * (a.sub as i64);
-            let mut dx = b.x0 - a.x0;
-            dx -= (dx as f64 / turn as f64).round() as i64 * turn;
-            let dy = b.y0 - a.y0;
-            let x0 = dx.max(0);
-            let x1 = (dx + b.w as i64).min(a.w as i64);
-            let y0 = dy.max(0);
-            let y1 = (dy + b.h as i64).min(a.h as i64);
-            if x1 <= x0 || y1 <= y0 {
+            let Some((dx, dy, [x0, x1, y0, y1])) = overlap(wn, wo, l) else {
                 return shared;
-            }
+            };
             let (new, from) = (
                 &mut self.pyramid.levels[l as usize],
                 &old.levels[l as usize],
             );
             for y in y0..y1 {
-                for x in x0..x1 {
-                    let i = new.idx(x as u32, y as u32);
-                    let j = from.idx((x - dx) as u32, (y - dy) as u32);
-                    new.albedo[i] = from.albedo[j];
-                    new.mean_slope[i] = from.mean_slope[j];
-                    new.slope_var[i] = from.slope_var[j];
-                    new.material[i] = from.material[j];
-                }
+                copy_row(new, from, y, (x0, x1), (dx, dy));
             }
             let r = Rect {
                 x: x0 as u32,
@@ -1506,6 +1620,12 @@ impl Build {
             }
         }
         shared
+    }
+
+    /// The level-0 ground taken over from the window before while this one was made ready
+    /// ([`Filling::adopt_rows`]); `None` when none was.
+    pub fn adopted(&self) -> Option<Rect> {
+        self.adopted
     }
 
     /// Ask for a rect of level-0 texels to be built (again, if it was). Clipped to the window.
@@ -4031,6 +4151,89 @@ mod tests {
         let far = data_step_window(-105.50, -105.37);
         let mut none = Build::new(far, R, point_of(&kinds, &mats));
         assert!(none.adopt(&old.pyramid).is_none());
+    }
+
+    /// ★ **Taken over a row at a time, a window holds what it would have taken over in one
+    /// piece** (docs/46 row 115): the same two windows as above, the new one made ready and
+    /// then adopting one row a call, while the old one goes on building between calls (its
+    /// north half is built after its first rows were taken) and gives what it changed
+    /// again. Every level equals `Build::adopt`'s from the old window as it ends, and the
+    /// shared ground is the same rect.
+    #[test]
+    fn a_window_adopting_a_row_at_a_time_holds_the_same_texels() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let base_deg = 360.0 / 8192.0;
+        let a = data_step_window(-106.09, -105.96);
+        let b = data_step_window(-106.09 + base_deg, -105.96 + base_deg);
+        let mut old = Build::new(a, R, point_of(&kinds, &mats));
+        // The south half first; the north half, whose first rows the new window has by
+        // then taken, is built while it adopts.
+        old.enqueue(Rect {
+            x: 0,
+            y: a.h / 2,
+            w: a.w,
+            h: a.h - a.h / 2,
+        });
+        old.advance(at3(sample_of(&kinds, &mats)), || false);
+        old.take_touched();
+        let point = point_of(&kinds, &mats);
+        let unbuilt = |lat: f64, lon: f64, _: f64| {
+            let (albedo, material) = point(lat, lon);
+            Unbuilt {
+                albedo,
+                material,
+                mean_slope: [0.0; 2],
+                slope_var: 0.0,
+            }
+        };
+        let mut filling = Filling::new(b, R);
+        assert!(filling.advance(unbuilt, || false));
+        let mut calls = 0;
+        let mut later = false;
+        loop {
+            let done = filling.adopt_rows(&old.pyramid, || true);
+            calls += 1;
+            if calls == 3 {
+                old.enqueue(Rect {
+                    x: 0,
+                    y: 0,
+                    w: a.w,
+                    h: a.h / 2,
+                });
+                old.advance(at3(sample_of(&kinds, &mats)), || false);
+                later = true;
+                for (l, r) in old.take_touched() {
+                    filling.readopt(&old.pyramid, l, r);
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(
+            later,
+            "the old window built on while its rows were being taken"
+        );
+        assert!(calls > b.h as usize, "a row a call: {calls} calls");
+        let sliced = filling.finish();
+        let mut whole = Build::new(b, R, point_of(&kinds, &mats));
+        let shared = whole.adopt(&old.pyramid);
+        assert!(shared.is_some());
+        assert_eq!(sliced.adopted(), shared, "the same shared ground");
+        for l in 0..b.levels() as usize {
+            let (s, w) = (&sliced.pyramid.levels[l], &whole.pyramid.levels[l]);
+            assert_eq!(s.albedo, w.albedo, "level {l}");
+            assert_eq!(s.mean_slope, w.mean_slope, "level {l}");
+            assert_eq!(s.slope_var, w.slope_var, "level {l}");
+            assert_eq!(s.material, w.material, "level {l}");
+        }
+        // Another grid, or no overlap: done at once, nothing taken.
+        let far = data_step_window(-105.50, -105.37);
+        let mut none = Filling::new(far, R);
+        assert!(none.advance(unbuilt, || false));
+        assert!(none.adopt_rows(&old.pyramid, || true));
+        assert!(none.finish().adopted().is_none());
     }
 
     /// **A box of ground names the texels under it**: the rect covering a latitude/longitude box at

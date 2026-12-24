@@ -110,6 +110,7 @@ if (process.env.STEPPED) {
     for (let i = 0; i < n + hold; i++) {
       const s = Math.min(1, i / (n - 1));
       t.place_camera(LAT, LON, TOP * Math.pow(BOTTOM / TOP, s), 0.0, -1.5);
+      t.advance(1 / 30); // the picture's time: each frame is shown a thirtieth of a second
       orig(); k++;
       await window.__frame(c.toDataURL('image/jpeg', 0.92).slice(23));
       await new Promise((r) => setTimeout(r, 0)); // let what the frame asked for arrive

@@ -837,7 +837,7 @@ Each was found by timing the steps of one frame in the browser, since none shows
 | step | was | now |
 |---|---|---|
 | a new window's storage, made whole and zeroed | 2–20 ms natively before the slice's clock began | the clock starts first; a row is made as it is reached |
-| opening a window made ready | 3–12 ms natively, 21 in the browser, after the slice was spent | in the same frame only if what is left covers the last opening's cost; else put off one frame, once, and the far field takes the floor in that frame |
+| opening a window made ready | 3–12 ms natively, 21 in the browser, after the slice was spent | the texels shared with the window drawn are taken over a row at a time inside the slice while the window is made ready; what is left opens in the same frame only if the slice covers what THIS opening will take (its blocks of the map of levels, at a block's measured cost); else put off one frame, once, and the far field takes the floor in that frame |
 | the far field's storage | 34–39 ms of its first frame in the browser | a row as it is reached |
 | the finished far field's finest level, copied for the engine, and two sums over it for a diagnostic | about 50 ms of one frame in the browser | handed over, not copied; the sums are made when asked |
 | a sample's measured cost, carried to a window on another grid | a chunk planned from the old cost | measured again on each new grid |
@@ -852,12 +852,37 @@ This workstation, browser, three descents a body, `render()` over the whole desc
 | Moon | 26.8, 26.9, 27.2 ms | 39, 30, 29 ms | 27.3–27.6 | 34–35 |
 
 The one frame over in each body's first descent (38 and 39 ms: 30–31 ms of window work on
-a 17 ms slice, at 9.8 Mm and 2.4 Mm) is ours and not warm-up: a window opening on the
-level of the one before, over ground they share, copies the shared texels across in one
-piece (`Build::adopt` 15 ms and the floors 6 ms in a first descent; 7–10 and 3–4 ms in
-later ones, where the memory has been touched before). The opening rule sets the last
-opening's cost against the slice, and the last was under a millisecond. Open: adopt a
-row at a time inside the slice. **The branch's window is whole later than live's on this workstation**: Earth
+a 17 ms slice, at 9.8 Mm and 2.4 Mm) was ours and not warm-up: a window opening on the
+level of the one before, over ground they share, copied the shared texels across in one
+piece (`Build::adopt` 15 ms and the map of levels 6 ms in a first descent; 7–10 and 3–4 ms
+in later ones, where the memory has been touched before), and the opening rule set the
+LAST opening's cost against the slice, which was under a millisecond. Now the shared
+texels are taken over a row at a time inside the slice while the window is made ready
+(`Filling::adopt_rows`), what the drawn window builds meanwhile is taken again
+(`Filling::readopt`), and an opening is priced by what it is about to do: its blocks of
+the map of levels at what a block was measured to cost. The native test
+`a_window_adopting_a_row_at_a_time_holds_the_same_texels` holds the result to the
+one-piece copy, with the old window building on between rows.
+
+On that code, by the same page, three descents a body:
+
+| | p99 | worst frame with device-call time off | every band's p99, device-call time off |
+|---|---|---|---|
+| Earth | 27.3, 27.0, 27.3 ms | 39, 31, 31 ms | under 33.3 (at most 30.9) |
+| Moon | 27.0, 27.0, 27.0 ms | 28, 28, 28 ms | under 33.3 (at most 28.0) |
+
+With device calls counted, the Moon's bands below 3 km have a p99 of 36–108 ms on this
+display (the frames of the next section) and Earth's are at most 33.3.
+
+Earth's 39 ms frame is over live's worst (36). It is not the old one: at 3.15 Mm, 26 ms
+of window work on a 12 ms slice. Over ten fresh first descents on this code there were
+two frames over live's worst (the other 37 ms at 4.9 Mm: 17 ms in the mesh's slice and
+11 ms after the window's work) and none at 9.8 Mm. A traced frame of the first kind
+(30 ms of window work on a 16 ms slice, itself under the bound) had the overrun in the
+drawn window's sampling: a chunk that ran 14 ms past its share. In six traced descents
+the make-ready stage never ran 5 ms past its own share and no opening took over 7 ms.
+So: ours, a sampling chunk planned from a measured cost a sample that ran past the
+slice; open in row 115. **The branch's window is whole later than live's on this workstation**: Earth
 16.1–16.9 s against 9.8–10.2, the Moon 6.3–6.8 s against 3.0–3.2; a texel costs 5.8–6.3 µs
 against 3.7 (Earth) and 3.8–4.1 against 2.0 (Moon). The slope sum and the row-at-a-time
 storage together added about 0.7 µs a texel on Earth (5.2 → 5.9, 14.5 s → 16.5 s).
@@ -874,16 +899,35 @@ while loading. So the stall is this display's answer to large texture writes and
 made while it is presenting, and the change of ours that brings it is the port itself: the
 device is asked and written to in mid-descent.
 
-### The far field arrives over frames
+### The far field arrives over one second
 
 A far field built in slices (§11) was bound whole in the frame it finished: the body's
 picture changed in one frame. It now stays bound beside the one before it (three more
 bindings in the ground's appearance group, same grid) and the picture is a straight mix
-of the two over `FAR_FIELD_ARRIVES_FRAMES` = 30 frames, one second at 30 Hz: a renderer's
-number (docs/68), declared; a material, being a kind, changes at half way. One built whole
-in a frame, or on another grid, is shown at once. Gate
-`a_far_field_built_over_frames_arrives_over_frames`: 30 steps, the largest 3.7 % of the
-whole change; swapped in one frame it fails.
+of the two over `renderer::SETTINGS.far_field_arrives_s` = 1 s. **That second is chosen,
+not derived**: a presentation setting of the renderer (docs/68), named once in
+`renderer::Settings`, decided by the Claude on Robin's Mac under her delegation
+(2026-12-24). Nothing in the model reads it. It is counted on the picture's own clock:
+the wall clock between frames, or the host's word for how long a frame is shown
+(`Terra::advance(real_dt)`), which the frame-stepped rig gives as 1/30 s a frame so its
+clips are the same on any machine. (It was a count of thirty frames, which is a second
+only at 30 Hz.) A material, being a kind, changes at half way. One built whole in a
+frame, or on another grid, is shown at once. The engine had no rule in time for a level
+arriving to reuse: a window's levels are blended in space, through the map of levels.
+Gate `a_far_field_built_over_frames_arrives_over_frames`: at 1/30 s a frame 30 steps, the
+largest 3.7 % of the whole change; at 1/144 s a frame 144 steps, the largest 0.9 %; one
+second both; swapped in one frame it fails.
+
+### What this workstation's stills can and cannot show
+
+The branch's detail arrives when the device's answers are read back, and this display
+returns them tens of frames late, frame-stepped or not. A frame-stepped still made here
+therefore shows what is drawn once a window is whole, and cannot be used to judge WHEN
+detail arrives: the Moon's soft rim at 22 s in the stills of f426526 was a window twice
+as fine caught in its first frames, and on Robin's Mac mini the same build at the same
+second is crisp. Arrival is timed on the Mac (f426526, three runs: Earth's last window
+whole after 2.5, 2.5, 2.4 s against live's 2.7–2.9; the Moon's 0.6, 0.7, 0.7 against
+0.9; no `render()` over 30 ms).
 
 ### The feed gate at both ends
 

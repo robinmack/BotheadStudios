@@ -3,6 +3,39 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-24 (late) — measured ground comes through bit for bit; the shared texels are taken over in the slice; the far field arrives in a second (rows 115, 116)
+
+**What.** Four things asked on the second stills. (1) A gate that the slope sum changes
+only what is generated (`the_slope_sum_changes_only_what_is_generated`). (2) The first
+descent's 38–39 ms frame attributed (a same-level window copied the texels it shares
+with the one before in one piece at its opening) and removed: `Filling::adopt_rows`
+takes them over a row at a time inside the slice, `readopt` takes again what the drawn
+window builds meanwhile, and an opening is priced by its own blocks. (3) The far field's
+arrival is one second on the picture's clock (`renderer::SETTINGS.far_field_arrives_s`,
+chosen, not derived; `Terra::advance` for a host that steps frames) in place of thirty
+frames. (4) The window's zoom-15 floor goes to the next body branch.
+
+**Why.** Mac-Claude, under Robin's delegation: "a measured level must come through
+untouched however steep it is"; "slice the shared-texel copy a row at a time inside the
+slice, before merge. Make the opening rule price an opening by what it is about to do";
+"a duration in seconds on the wall clock... The value is a presentation choice, not
+physics". And one consequence she named: this workstation's frame-stepped stills cannot
+judge when detail arrives on this branch, because the port depends on read-back and this
+display delays it; arrival is timed on the Mac.
+
+**Verified.** Measured level bit for bit at 14,400 points over Tycho's peak and 14,400
+at Chile; fails at one part in 10¹². The soft Moon rim at 22 s was a window just opened:
+finished native pictures at that pose are crisp with regolith or basalt, slope sum on or
+off, and the Mac's page at that second is crisp. Row-at-a-time adoption equals the
+one-piece copy natively and fails without `readopt`. Far field: 30 steps at 1/30 s a
+frame, 144 at 1/144, one second both; one-frame swap fails. Browser here, three descents
+a body: Moon worst 28/28/28 ms with device-call time off (live 34–35); Earth 39/31/31
+(live 30–36), every band's p99 under 33.3 on both by that method. Earth's 39 ms frame is
+over live's worst and is not the old one: window work 14 ms past its slice at 3.15 Mm;
+a traced twin had it in the drawn window's sampling. Two such frames in ten fresh
+descents; open in row 115. Open too: late asks, Earth's one slow run in three on the
+Mac, the instrument's share of the Moon's measured slope, the regolith's two stand-ins.
+
 ## 2026-12-24 — the Moon's ground is regolith held to its slope law; the slice holds; the far field arrives (rows 115, 116)
 
 **What.** The descent stills showed the Moon's generated relief with pure-black faces.

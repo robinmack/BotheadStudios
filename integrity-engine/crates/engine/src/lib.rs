@@ -8479,11 +8479,6 @@ mod app {
     const HEIGHTS_WHOLE_TILES: u32 = 32;
     const HEIGHTS_SETTLE_FRAMES: u32 = 6;
     const HEIGHTS_WAIT_FRAMES: u32 = 30;
-    /// ★ **The frames over which a far field built in slices replaces the one before it**:
-    /// one second at the 30 Hz the engine is held to. The RENDERER's number (docs/68: how a
-    /// picture goes from one true state to the next, which nothing in the model reads); both
-    /// far fields are the model's, and the picture between them is a straight mix.
-    pub(crate) const FAR_FIELD_ARRIVES_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
     /// **What a frame aims to take in all, ms, when the window build fills it** (docs/46 row
     /// 104). The bound is 33.3 ms (30 Hz on this workstation); the build takes what the frame
@@ -8778,13 +8773,20 @@ mod app {
         frame_writes_ms: f64,
         frame_record_ms: f64,
         /// What the last window took to open, ms (`fill_appearance_patch`).
+        /// What a block of the map of levels cost at the last opening, ms.
         appearance_open_ms: f64,
         /// A window made ready whose opening was put off to this frame: it opens now.
         appearance_open_put_off: bool,
         /// Frames since a far field built over several frames was bound, while the picture
-        /// goes over to it from the one before (`FAR_FIELD_ARRIVES_FRAMES`); `None` when
+        /// goes over to it from the one before (`renderer::SETTINGS.far_field_arrives_s`); `None` when
         /// it has.
-        far_field_arriving: Option<u32>,
+        far_field_arriving: Option<f64>,
+        /// **The picture's own time**, for what the renderer spreads over time (the far
+        /// field's arrival): the seconds the frame in hand shows after the one before. The
+        /// wall clock's, unless the host says how long each frame is shown
+        /// ([`advance`](Self::advance)), as a rig that writes one picture a frame must.
+        shown_last_s: f64,
+        shown_by_host: Option<f64>,
         frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
@@ -9553,6 +9555,8 @@ mod app {
                 appearance_open_ms: 0.0,
                 appearance_open_put_off: false,
                 far_field_arriving: None,
+                shown_last_s: crate::clock::now_seconds(),
+                shown_by_host: None,
                 frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -10697,12 +10701,29 @@ mod app {
                 },
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
-            // Opening is work of its own (3–12 ms natively, 21 in the browser): it is done in
-            // this frame only if what is left of the slice covers what the last opening
-            // took; otherwise the window, whole, opens first thing in the next, once. An
-            // opening not yet measured (the first) is taken not to fit.
+            // ★ The texels shared with the window drawn are taken over here, a row at a time
+            // inside the slice (docs/46 row 115): in one piece at the opening it was 7 to
+            // 15 ms of a frame in the browser, and the 38–39 ms frame of a first descent.
+            let whole = whole
+                && match (self.appearance_build.as_ref(), same_day) {
+                    (Some(b), true) if slice_ms > 0.0 => {
+                        filling.adopt_rows(&b.pyramid, || crate::clock::now_seconds() >= until)
+                    }
+                    (Some(b), true) => filling.adopt_rows(&b.pyramid, || false),
+                    _ => true,
+                };
+            // What is left of an opening is work of its own, the map of levels to look at
+            // above all (a block's five points asked of the window drawn): it is done in this
+            // frame only if what is left of the slice covers what THIS opening will take, its
+            // blocks at what a block was measured to cost at the last; otherwise the window,
+            // whole, opens first thing in the next, once. Before any opening is measured
+            // (the first) it is taken not to fit.
+            let blocks = f64::from(
+                window.w.div_ceil(crate::terra::pyramid::FLOOR_BLOCK)
+                    * window.h.div_ceil(crate::terra::pyramid::FLOOR_BLOCK),
+            );
             let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
-            let fits = self.appearance_open_ms > 0.0 && left_ms >= self.appearance_open_ms;
+            let fits = self.appearance_open_ms > 0.0 && left_ms >= self.appearance_open_ms * blocks;
             if whole && slice_ms > 0.0 && !fits && !self.appearance_open_put_off {
                 self.appearance_open_put_off = true;
                 self.appearance_filling = Some((filling, day));
@@ -10723,7 +10744,9 @@ mod app {
                 );
                 let t_open = crate::clock::now_seconds();
                 self.open_appearance_patch(filling.finish(), same_day);
-                self.appearance_open_ms = (crate::clock::now_seconds() - t_open) * 1000.0;
+                self.appearance_open_ms = ((crate::clock::now_seconds() - t_open) * 1000.0
+                    / blocks)
+                    .max(f64::MIN_POSITIVE);
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
@@ -10734,11 +10757,13 @@ mod app {
         /// **What the window drawn has just built, given to the window being made ready**
         /// (docs/46 row 104): the pieces of ground in `built` (level, rect of that level of the
         /// drawn window) are asked again of the drawn window as it stands now. A window on the
-        /// drawn one's own grid needs none of it: it adopts those texels when it opens.
+        /// drawn one's own grid takes over the texels themselves (`touched`, every level
+        /// changed), where it has already taken their rows.
         fn pass_built_to_filling(
             &mut self,
             drawn: &crate::terra::pyramid::Pyramid,
             built: &[(u32, crate::terra::pyramid::Rect)],
+            touched: &[(u32, crate::terra::pyramid::Rect)],
         ) {
             use crate::terra::pyramid::Unbuilt;
             let Some((mut filling, day)) = self.appearance_filling.take() else {
@@ -10747,6 +10772,13 @@ mod app {
             let window = filling.window();
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
             let other_grid = drawn.window.base != window.base || drawn.window.sub != window.sub;
+            if same_day && !other_grid {
+                // On the drawn window's grid: what it changed where its rows have already
+                // been taken over is taken over again (docs/46 row 115).
+                for (l, r) in touched {
+                    filling.readopt(drawn, *l, *r);
+                }
+            }
             if let (true, true, Some(far)) =
                 (same_day, other_grid, self.appearance_globe_look.as_ref())
             {
@@ -10826,8 +10858,10 @@ mod app {
                 _ => build.set_shown(from_far),
             }
             let old = self.appearance_build.take().map(|b| b.pyramid);
+            // Taken over while the window was made ready (`Filling::adopt_rows`); a window
+            // opened without being made ready over frames takes them over here.
             let shared = match (&old, same_day) {
-                (Some(p), true) => build.adopt(p),
+                (Some(p), true) => build.adopted().or_else(|| build.adopt(p)),
                 _ => None,
             };
             // A tile's ground is kept as built only when the window before had finished every
@@ -11637,7 +11671,7 @@ mod app {
                 Vec::new()
             };
             let sampled = build.take_sampled();
-            self.pass_built_to_filling(&build.pyramid, &sampled);
+            self.pass_built_to_filling(&build.pyramid, &sampled, &touched);
             let t_passed = crate::clock::now_seconds();
             if !self
                 .appearance_opening
@@ -11914,7 +11948,7 @@ mod app {
                 before.window.is_some() && before.window == self.appearance.globe.window;
             if b.frames > 1 && same_grid {
                 self.appearance.globe_before = before;
-                self.far_field_arriving = Some(0);
+                self.far_field_arriving = Some(0.0);
             } else {
                 self.far_field_arriving = None;
             }
@@ -11970,9 +12004,9 @@ mod app {
             // not the window's.
             let told = [window, window2, scale];
             // How far the picture has gone over to a far field just built: 1 when it has.
-            scale[2] = self
-                .far_field_arriving
-                .map_or(1.0, |n| n as f32 / FAR_FIELD_ARRIVES_FRAMES as f32);
+            scale[2] = self.far_field_arriving.map_or(1.0, |s| {
+                (s / crate::renderer::SETTINGS.far_field_arrives_s).min(1.0) as f32
+            });
             let u = AppearUniforms {
                 eye: [
                     eye.x as f32,
@@ -13699,15 +13733,24 @@ mod app {
                 // 104): written with the mesh, before it, the frame a window was bound drew
                 // its textures at the window before's place — a black frame on the Moon.
                 self.write_appear_uniform(view.eye);
+                // The seconds this picture is shown after the last: the host's word if it
+                // gives one, the wall clock's otherwise.
+                let now = crate::clock::now_seconds();
+                let shown_s = match self.shown_by_host.as_mut() {
+                    Some(s) => std::mem::take(s),
+                    None => (now - self.shown_last_s).max(0.0),
+                };
+                self.shown_last_s = now;
                 if let Some(n) = self.far_field_arriving {
-                    self.far_field_arriving = if n >= FAR_FIELD_ARRIVES_FRAMES {
+                    self.far_field_arriving = if n >= crate::renderer::SETTINGS.far_field_arrives_s
+                    {
                         // Gone over: the far field before is let go.
                         self.appearance.globe_before =
                             PyramidGpu::placeholder(&self.device, &self.queue);
                         self.appearance.rebind(&self.device);
                         None
                     } else {
-                        Some(n + 1)
+                        Some(n + shown_s)
                     };
                 }
                 let t3 = crate::clock::now_seconds();
@@ -14569,6 +14612,15 @@ mod app {
             ];
             self.relief_slack_for.set(Some((generation, slack)));
             slack
+        }
+
+        /// **The picture's time moves on by `real_dt` seconds**: the host's word for how
+        /// long the next frame is shown after the last, for what the renderer spreads over
+        /// time. A host that never says is given the wall clock's; one that says once is
+        /// taken at its word from then on (a rig stepping frames at a declared rate). No
+        /// matter reads it.
+        pub fn advance(&mut self, real_dt: f64) {
+            *self.shown_by_host.get_or_insert(0.0) += real_dt.max(0.0);
         }
 
         /// A gate's instrument (docs/74 §13): take the device's answers no sooner than
@@ -21933,11 +21985,14 @@ first undrawable member at {:?}",
     /// ★ **A far field built over frames ARRIVES over frames** (docs/46 row 115): the Earth
     /// from orbit in January, then the date set to July with the build in slices. The far
     /// field for the new season is built while the old one is drawn, and when it is whole
-    /// the picture goes over to it through `FAR_FIELD_ARRIVES_FRAMES` pictures, none of
-    /// them a larger step than the whole change shared among a third as many (a straight
-    /// mix is an equal share each; the light is not linear in it). It was one frame, as
-    /// the same change built whole still is (in the frame the date is set, with the Sun's
-    /// own move, which is not counted). `#[ignore]`: needs a GPU.
+    /// the picture goes over to it through `renderer::SETTINGS.far_field_arrives_s` of the
+    /// picture's own time: the same seconds whether a frame is shown for a thirtieth of
+    /// one or a hundred-and-forty-fourth, and no picture a larger step than the whole
+    /// change shared among a third as many (a straight mix is an equal share each; the
+    /// light is not linear in it). It was one frame, as the same change built whole still
+    /// is (in the frame the date is set, with the Sun's own move, which is not counted).
+    /// (It was `FAR_FIELD_ARRIVES_FRAMES = 30`, a count of frames, until 2026-12-24.)
+    /// `#[ignore]`: needs a GPU.
     #[test]
     #[ignore]
     fn a_far_field_built_over_frames_arrives_over_frames() {
@@ -21969,7 +22024,7 @@ first undrawable member at {:?}",
         };
         // The steps of the picture from one season to the other: the change of each frame
         // from the one before, while the picture is on its way.
-        let mut steps_of = |slice_ms: f64| -> (Vec<f64>, f64) {
+        let mut steps_of = |slice_ms: f64, hz: f64| -> (Vec<f64>, f64) {
             terra.set_appearance_slice_ms(0.0);
             terra.set_epoch(january);
             terra.place_camera(50.0, 20.0, 1.2e7, 0.0, -1.5);
@@ -21989,6 +22044,7 @@ first undrawable member at {:?}",
             let before = terra.frame_pixels().expect("a picture");
             let mut last = before.clone();
             for _ in 0..6000 {
+                terra.advance(1.0 / hz);
                 terra.render().expect("a frame");
                 let now = terra.frame_pixels().expect("a picture");
                 let d = differ(&now, &last);
@@ -22005,26 +22061,36 @@ first undrawable member at {:?}",
             }
             (steps, differ(&last, &before))
         };
-        let (whole, whole_change) = steps_of(0.0);
-        let (sliced, change) = steps_of(4.0);
-        let largest = sliced.iter().cloned().fold(0.0, f64::max);
+        let arrives_s = crate::renderer::SETTINGS.far_field_arrives_s;
+        let (whole, whole_change) = steps_of(0.0, 30.0);
         println!(
-            "built whole: {} steps of {whole_change:.0} in all; built in slices: {} steps, the \
-             largest {largest:.0} of {change:.0} in all ({:.1} %)",
-            whole.len(),
-            sliced.len(),
-            100.0 * largest / change
+            "built whole: {} steps of {whole_change:.0} in all",
+            whole.len()
         );
-        assert!(change > 0.0, "the season changes the picture");
-        assert!(
-            sliced.len() as u32 >= app::FAR_FIELD_ARRIVES_FRAMES,
-            "the picture went over in {} steps",
-            sliced.len()
-        );
-        assert!(
-            largest <= change / f64::from(app::FAR_FIELD_ARRIVES_FRAMES / 3),
-            "one frame carried {largest:.0} of a change of {change:.0}"
-        );
+        for hz in [30.0f64, 144.0] {
+            let (sliced, change) = steps_of(4.0, hz);
+            let largest = sliced.iter().cloned().fold(0.0, f64::max);
+            let frames = (arrives_s * hz).round();
+            println!(
+                "built in slices, a frame shown 1/{hz} s: {} steps ({:.2} s), the largest \
+                 {largest:.0} of {change:.0} in all ({:.1} %)",
+                sliced.len(),
+                sliced.len() as f64 / hz,
+                100.0 * largest / change
+            );
+            assert!(change > 0.0, "the season changes the picture");
+            // Every frame of the arrival but the first (mix 0) is a step; one more may be
+            // the far field's own last piece.
+            assert!(
+                (sliced.len() as f64 - frames).abs() <= 2.0,
+                "at {hz} Hz the picture went over in {} steps, not {arrives_s} s of them",
+                sliced.len()
+            );
+            assert!(
+                largest <= change / (frames / 3.0),
+                "one frame carried {largest:.0} of a change of {change:.0}"
+            );
+        }
     }
 
     /// ★★★ **THE SLOPE SUM CHANGES ONLY WHAT IS GENERATED** (docs/46 row 116, asked by the
