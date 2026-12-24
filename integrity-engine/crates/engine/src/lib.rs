@@ -8761,6 +8761,9 @@ mod app {
         /// The rings at a point, from the device, for the window's pieces (docs/74 §10):
         /// the store kept there tile by tile, and the answers asked for ahead of the build.
         rings_feed: Option<RingsFeed>,
+        /// The ladder's tables made ahead of the frame that will want them (with the world,
+        /// or as a height field's manifest arrives).
+        relief_made: Option<crate::terra::rings_gpu::ReliefOnDevice>,
         /// Whether the window asks the device at all. The CPU's answer is the reference and
         /// is what any piece gets whose answer has not come back.
         rings_from_device: bool,
@@ -9498,6 +9501,7 @@ mod app {
                 // Made with the scene, as its other pipelines are: compiling it inside a
                 // window's first slice was 3–5 ms of that frame.
                 rings_feed: Some(RingsFeed::new(&device)),
+                relief_made: None,
                 rings_from_device: true,
                 appearance_build: None,
                 appearance_build_key: None,
@@ -9767,8 +9771,10 @@ mod app {
             // The relief ladder's tables for the device, made here with the world and not
             // in a frame: 13 ms of one, measured (docs/74 §10).
             let relief = self.relief_on_device();
-            if let Some(f) = self.rings_feed.as_mut() {
-                f.relief = relief;
+            match self.rings_feed.as_mut() {
+                Some(f) => f.relief = relief,
+                // No feed yet: kept for the frame that makes one.
+                None => self.relief_made = relief,
             }
             // Where the body's own data is served, from the BODY's definition (docs/73 §8.3).
             self.heights_url = body_surface.as_ref().and_then(|s| s.heights_url.clone());
@@ -11020,7 +11026,10 @@ mod app {
                     // changes when a body with no raster learns its height field's grid.
                     if f.relief.as_ref().map(|r| r.base_m) != self.raster_step_m() {
                         let t = crate::clock::now_seconds();
-                        f.relief = self.relief_on_device();
+                        f.relief = match self.relief_made.take() {
+                            Some(r) if Some(r.base_m) == self.raster_step_m() => Some(r),
+                            _ => self.relief_on_device(),
+                        };
                         f.field_cost[2] =
                             f.field_cost[2].max((crate::clock::now_seconds() - t) * 1e3);
                     }
@@ -12518,6 +12527,10 @@ mod app {
                         HEIGHTS_WHOLE_TILES,
                     ));
                     self.heights_in_far_field = false;
+                    // A body with no raster has just learned its base feature: its ladder's
+                    // tables are made here, as data arrives, and not in the frame that first
+                    // finds them wanting (33 ms of one, on Robin's Mac mini: docs/74 §11).
+                    self.relief_made = self.relief_on_device();
                     true
                 }
                 Err(e) => {
@@ -20874,6 +20887,11 @@ first undrawable member at {:?}",
         let mut l2_mixed = 0usize;
         let (mut l2_fade_checked, mut l2_fade_over) = (0usize, 0usize);
         let mut l2_trusted_checked = 0usize;
+        // Level-2 texels whose centre is under the liquid with no ring there: how many the
+        // grid meets, how many of them have a roughness to compare, how many of those are
+        // out by a factor of two.
+        let (mut l2_sunk, mut l2_sunk_checked, mut l2_sunk_over) = (0usize, 0usize, 0usize);
+        let mut l2_unringed = 0usize;
         // A grid of points across the shore: 1.5 km each way in 100 m steps. Each point names the
         // texel under it, and the integral is asked over THAT texel's footprint at its own centre.
         let m_per_deg_lat = std::f64::consts::PI * crate::planet::earth().radius() / 180.0;
@@ -20935,6 +20953,17 @@ first undrawable member at {:?}",
                 {
                     let (da2, ds2, _) = terra.appearance_integral_at(c2la, c2lo, size2, 16);
                     l2_checked += 1;
+                    // ★ THE CLASS, BY RULE (decided 2026-12-24, docs/46 row 115 (b)): a texel
+                    // whose CENTRE is under the liquid and has no ring. The texel is stated
+                    // as its centre's material (the open item: material over a footprint as
+                    // a fraction), so its roughness is the liquid's, none, while the
+                    // integral over its footprint meets the land beside it, and with no ring
+                    // there the two read different data. Counted and printed, as a ring's
+                    // fade is; every other texel holds the bound.
+                    let ring2 = terra.ground_parts_at(c2la, c2lo).1;
+                    let sunk = ring2.is_none() && terra.relief_var_law_at(c2la, c2lo, size2[1]).2;
+                    l2_unringed += usize::from(ring2.is_none());
+                    l2_sunk += usize::from(sunk);
                     if s2 > 0.0 {
                         l2_rough += 1;
                     }
@@ -20962,11 +20991,18 @@ first undrawable member at {:?}",
                         // and the two lattices, half a texel apart, weigh it differently:
                         // those texels are counted, and printed.
                         let log = (s2 as f64 / ds2 as f64).ln().abs();
-                        let fading = terra
-                            .ground_parts_at(c2la, c2lo)
-                            .1
-                            .is_some_and(|(_, w)| w < 1.0);
-                        if fading {
+                        let fading = ring2.is_some_and(|(_, w)| w < 1.0);
+                        if sunk {
+                            l2_sunk_checked += 1;
+                            if log >= std::f64::consts::LN_2 {
+                                l2_sunk_over += 1;
+                                println!(
+                                    "  under the liquid with no ring, level-2 texel at \
+                                     ({c2la:.5}, {c2lo:.5}): roughness {s2:.4} against the \
+                                     integral's {ds2:.4}"
+                                );
+                            }
+                        } else if fading {
                             l2_fade_checked += 1;
                             if log >= std::f64::consts::LN_2 {
                                 l2_fade_over += 1;
@@ -21057,6 +21093,22 @@ first undrawable member at {:?}",
             "{l2_fade_over} of {l2_fade_checked} level-2 texels in a ring's fade are rougher \
              or smoother than the integral by more than a factor of two"
         );
+        println!(
+            "level 2 under the liquid with no ring: {l2_sunk} texels of {l2_checked} \
+             ({l2_unringed} with no ring at all); {l2_sunk_checked} with a roughness to \
+             compare, {l2_sunk_over} of them out by a factor of two"
+        );
+        // What the scene holds of that class, stated: the grid meets 84 level-2 texels with
+        // no ring at their centre (where it leaves the tiles held about the site) and 43 of
+        // them are under the liquid. A different count is a different scene, different
+        // tiles or a different rule, and none of those passes unseen. The class excuses
+        // those 43 and no texel else.
+        assert_eq!(
+            (l2_unringed, l2_sunk),
+            (84, 43),
+            "level-2 texels with no ring at their centre, and those of them under the liquid"
+        );
+        assert!(l2_sunk_over <= l2_sunk_checked && l2_sunk_checked <= l2_sunk);
         assert!(
             l2_worst_log_sigma < std::f64::consts::LN_2,
             "a level-2 texel's roughness differs from the integral's by a factor e^{l2_worst_log_sigma:.3}"

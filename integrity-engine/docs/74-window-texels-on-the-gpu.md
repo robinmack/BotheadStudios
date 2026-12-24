@@ -639,6 +639,17 @@ the device's time set aside; a handful of frames a descent pass it by 1–5 ms (
 browser: up to 11) and are the window build overrunning its slice; and what is far over
 (70–680 ms) is inside device calls on this display, which the Mac does not show.
 
+### The ladder's tables, made as the manifest arrives (2026-12-24)
+
+On Robin's Mac mini the feed line of frozen build 5991aa7 read "the ladder's tables 33.0 ms"
+for the Moon (0.0 for Earth). A body with no raster has no base feature until its height
+field's manifest arrives, so its tables could not be made with the world; the first window
+build after the manifest found them wanting and made them inside that frame. They are now
+made in `set_heights_manifest`, as the data arrives, and the frame takes them
+(`Terra::relief_made`). It is still that much work once, at load, outside any frame's
+`render()`. The Mac's `render()` worst was 31 ms in the same runs, so the 33 ms frame fell
+before the page began counting; that is an inference from the two figures, not a measurement.
+
 ## 12. The Earth figures in code that is meant for any body (2026-12-24)
 
 One rule: the body's own quantity. What was changed, and what each change moved.
