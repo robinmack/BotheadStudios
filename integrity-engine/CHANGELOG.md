@@ -15,6 +15,14 @@ because **we are our own first customers** and pin exact engine versions in our 
   the relief ladder and a body's height field are evaluated on the GPU; physics still reads
   the CPU's ground only. Both bodies' detail arrives sooner than before on the Mac it was
   timed on.
+- **The Moon's ground is lunar regolith, and generated slopes keep the slope law**
+  (`docs/46` row 116): a body may declare its ground (`surface.ground_material`); the sum
+  of generated and measured slope is held to the material's friction on every body, which
+  removes the unlit faces from the Moon's generated relief and moves Earth's generated
+  ground near steep measured slopes (not at the scene sites). The Moon draws brighter and
+  neutral grey (albedo 0.12, the midpoint of the published range).
+- **A far field rebuilt during a descent fades in** over thirty frames instead of
+  replacing the body's picture in one (`docs/74` §14).
 - **Shared code takes a body's own radius and day** (`docs/74` §12): plants stand in a
   different arrangement at every Earth site (same rule, same density). A body with no
   measured ground is a smooth sphere with no generated relief.

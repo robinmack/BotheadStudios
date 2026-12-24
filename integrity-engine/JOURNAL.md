@@ -3,6 +3,34 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-24 — the Moon's ground is regolith held to its slope law; the slice holds; the far field arrives (rows 115, 116)
+
+**What.** The descent stills showed the Moon's generated relief with pure-black faces.
+Attributed (row 116): the ladder's roughness was right and too many of its slopes were
+past repose, on a crust declared basalt. Three changes, one rule for every body:
+`lunar_regolith` sourced from the Lunar Sourcebook and declared the Moon's ground
+(`surface.ground_material`); the sum of generated and measured slope held to the
+material's slope law (`surface_detail::SlopeSum`, CPU and device from one table); a gate
+that holds the model's ground to published lunar slopes. Six steps that ran past the
+frame's slice in the browser are inside it. A far field built over frames arrives over
+thirty. The feed gate runs at both ends of the slice. The feed's probes and timers are out.
+
+**Why.** Mac-Claude, under Robin's delegation: "yes to all three, together, as one rule
+for every body"; the window build past its slice "is ours and comes first"; a far field
+that takes seconds is acceptable "only if the picture cross-fades as it arrives".
+
+**Verified.** Moon at Tycho: generated RMS slope at 59 m 0.288 → 0.037; unlit facets
+5.8 % → 1.1 %. Far-side highland: median slope 9.12° at 15 m (Henriksen et al. 2017:
+9.1°, s.d. 7.0°), steepest 32.95° at 25 m (Kreslavsky & Head 2016: none over about 35°);
+with the slope sum off the gate fails (202 facets over 35°). Earth's standing ground:
+0 cm at the five sites; within 6 km up to 14.1 m (Ireland), 20.2 m (Chile), 9.4 m
+(Kamchatka). Browser here, three descents a body: p99 26.8–27.4 ms; worst with
+device-call time off 38/32/31 ms (Earth), 39/30/29 ms (Moon); live 30–36 and 34–35.
+Far field's arrival: 30 steps, largest 3.7 % of the change; fails when swapped in one
+frame. Open and recorded: the first descent's one frame over; the window whole later
+than live on this workstation (Earth 16.5 s against 10); the instrument's share of the
+measured slope; the window's finest texel is Earth's zoom 15.
+
 ## 2026-12-25 — the picture has the ground physics stands on; the work is the device's (row 115)
 
 **What.** Below a body's finest measurement the picture had no relief while the ground

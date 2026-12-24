@@ -812,3 +812,82 @@ pieces under the slack of many short ones); it is held a piece at a time.
   piece unasked. It is what most of "none" is.
 - **Narrow the height field's invalidation**: its ladders are made invalid as a whole when
   any of its tiles lands; only pieces a landed tile reaches need be.
+
+## 14. The slope law, the frame's slice, and the far field's arrival (2026-12-24)
+
+Decided by the Claude on Robin's Mac under her delegation, after the descent stills showed
+the Moon's generated relief with unlit faces (docs/46 row 116).
+
+### The slope sum on the device
+
+`surface_detail::SlopeSum` is made once on the CPU from the ground's material (which rungs
+are friction-held, and μ) and handed to `rings.wgsl` as two more floats of the relief table
+(27 a table: 25 amplitudes, μ, the count of held rungs). The device does what the CPU does:
+one loop for the steepest the held rungs can be together, the cap (μ − s)/S on their slope
+fractions, then the ladder. The derived bound carries the cap's own rounding as a third
+term (`SurfaceHere::relief_reach` of five: reach and slope sum of all rungs and of the held
+ones, and S): the held rungs' relief may differ by reach × (slack of s over the cap's
+divisor + 40 ε). Device against CPU at Earth's window: relief within 7.3e-5 m (0.8 % of
+the bound); at the Moon's: 1.05e-4 m (0.02 % of it).
+
+### What ran past the slice, and what was done
+
+Each was found by timing the steps of one frame in the browser, since none shows natively.
+
+| step | was | now |
+|---|---|---|
+| a new window's storage, made whole and zeroed | 2–20 ms natively before the slice's clock began | the clock starts first; a row is made as it is reached |
+| opening a window made ready | 3–12 ms natively, 21 in the browser, after the slice was spent | in the same frame only if what is left covers the last opening's cost; else put off one frame, once, and the far field takes the floor in that frame |
+| the far field's storage | 34–39 ms of its first frame in the browser | a row as it is reached |
+| the finished far field's finest level, copied for the engine, and two sums over it for a diagnostic | about 50 ms of one frame in the browser | handed over, not copied; the sums are made when asked |
+| a sample's measured cost, carried to a window on another grid | a chunk planned from the old cost | measured again on each new grid |
+| several device answers back in one frame | 10–15 ms of copying in the browser | one always; the rest wait once a third of the slice is spent |
+
+This workstation, browser, three descents a body, `render()` over the whole descent
+(f426526; live = ddeac92 by the same page):
+
+| | p99 | worst frame with device-call time off | live p99 | live worst |
+|---|---|---|---|---|
+| Earth | 27.1, 27.2, 27.4 ms | 38, 32, 31 ms | 27.0–27.2 | 30–36 |
+| Moon | 26.8, 26.9, 27.2 ms | 39, 30, 29 ms | 27.3–27.6 | 34–35 |
+
+The one frame over in each body's first descent (38 and 39 ms: 30–31 ms of window work on
+a 17 ms slice, at 9.8 Mm and 2.4 Mm) is in the page's first descent only and is not yet
+attributed. **The branch's window is whole later than live's on this workstation**: Earth
+16.1–16.9 s against 9.8–10.2, the Moon 6.3–6.8 s against 3.0–3.2; a texel costs 5.8–6.3 µs
+against 3.7 (Earth) and 3.8–4.1 against 2.0 (Moon). The slope sum and the row-at-a-time
+storage together added about 0.7 µs a texel on Earth (5.2 → 5.9, 14.5 s → 16.5 s).
+
+### The frames inside device calls on this workstation
+
+Frames of 100–500 ms inside device calls are in every branch descent here and in none of
+live's; on the Mac no `render()` is over 31 ms. Timed by step, they sit in three calls that
+live never makes during a descent: the writes of a far field rebuilt after load (139–366 ms
+in the write step, three to five a descent on Earth), the copy of the body's height field
+to the device (80–289 ms), and the submission of the asks to the device with the read-back
+they start (62–331 ms). Live builds its window on the CPU and writes its far field once,
+while loading. So the stall is this display's answer to large texture writes and read-backs
+made while it is presenting, and the change of ours that brings it is the port itself: the
+device is asked and written to in mid-descent.
+
+### The far field arrives over frames
+
+A far field built in slices (§11) was bound whole in the frame it finished: the body's
+picture changed in one frame. It now stays bound beside the one before it (three more
+bindings in the ground's appearance group, same grid) and the picture is a straight mix
+of the two over `FAR_FIELD_ARRIVES_FRAMES` = 30 frames, one second at 30 Hz: a renderer's
+number (docs/68), declared; a material, being a kind, changes at half way. One built whole
+in a frame, or on another grid, is shown at once. Gate
+`a_far_field_built_over_frames_arrives_over_frames`: 30 steps, the largest 3.7 % of the
+whole change; swapped in one frame it fails.
+
+### The feed gate at both ends
+
+`the_store_answers_only_what_its_events_allow` runs at the slice's floor (1 ms) and at the
+frame target (25 ms), the two constants the engine has, in place of one slice chosen to
+resemble a machine. At 1 ms: 396–470 pieces the device's, 7–13 % the store's; at 25 ms:
+5,600–5,950, 8–11 %. Every excused class is within events × reach at both. Margin on
+record: at a build rate like the Mac's (11.5 pieces a frame natively), 523 of 530 store
+pieces with their ask in flight had been asked less than one answer-time before; the
+look-ahead is short at high build rates.
+
