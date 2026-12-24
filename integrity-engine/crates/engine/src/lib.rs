@@ -7448,6 +7448,61 @@ mod app {
         })
     }
 
+    /// How many pieces ahead of the build the rings are asked of the device, and how many
+    /// are asked in one frame. An answer is back in a few frames where the browser presents
+    /// at the display's rate; on the recording machine a read-back from a page presenting a
+    /// canvas takes 0.7–1.0 s whatever is asked (`web/rig/readback_latency_control.mjs`,
+    /// no engine), so the build is asked about a second of its work ahead.
+    const RINGS_PIECES_AHEAD: usize = 160;
+    const RINGS_ASKED_A_FRAME: usize = 24;
+
+    /// [`Terra::rings_feed`].
+    struct RingsFeed {
+        pass: crate::terra::rings_gpu::RingsPass,
+        sync: crate::terra::rings_gpu::RingsSync,
+        asked: Vec<PieceAsked>,
+        /// The answer for the piece the build has in hand.
+        current: Option<PieceRings>,
+        /// Pieces sampled with the device's answer, and with the store's own.
+        pieces: [usize; 2],
+        /// Asked of the device; answers dropped because the store had moved on; frames on
+        /// which the device did not yet hold the store.
+        asked_n: usize,
+        /// Frames counted; frames on which the store had moved on; answers seen back, and
+        /// the frames they took in all.
+        frame: usize,
+        moved: usize,
+        last_epoch: u64,
+        back: usize,
+        back_frames: usize,
+        late: usize,
+        dropped: usize,
+        behind: usize,
+    }
+
+    /// One piece's grid of points asked of the device, at one state of the store.
+    struct PieceAsked {
+        window: crate::terra::pyramid::Window,
+        level: u32,
+        rect: crate::terra::pyramid::Rect,
+        epoch: u64,
+        zooms: Vec<u32>,
+        beyond: Vec<bool>,
+        request: crate::terra::rings_gpu::PointRequest,
+        /// The feed's frame it was asked on; whether it has been seen back.
+        frame: usize,
+        seen: bool,
+    }
+
+    /// A piece's answer: `POINT_FLOATS` a point over its `(w + 1) × (h + 1)` grid.
+    struct PieceRings {
+        level: u32,
+        rect: crate::terra::pyramid::Rect,
+        zooms: Vec<u32>,
+        beyond: Vec<bool>,
+        floats: Vec<f32>,
+    }
+
     /// One material's relief ladder on this body under one base feature
     /// (`Terra::relief_tables`): what it was made with, and each rung's amplitude.
     #[derive(Clone, Copy)]
@@ -7950,6 +8005,12 @@ mod app {
         /// were made with (`surface_detail::relief_amplitudes`): the same numbers the law
         /// returns, asked once instead of per texel (docs/46 row 115).
         relief_tables: std::cell::RefCell<Vec<Option<ReliefTable>>>,
+        /// The rings at a point, from the device, for the window's pieces (docs/74 §10):
+        /// the store kept there tile by tile, and the answers asked for ahead of the build.
+        rings_feed: Option<RingsFeed>,
+        /// Whether the window asks the device at all. The CPU's answer is the reference and
+        /// is what any piece gets whose answer has not come back.
+        rings_from_device: bool,
         appearance_build: Option<crate::terra::pyramid::Build>,
         /// What the patch is built OVER — its window and the day (season): the key whose change
         /// opens a new build (the lesson of `flora::Built`, docs/46 row 52). The tiles are not in
@@ -8575,6 +8636,8 @@ mod app {
                 ground_pipeline,
                 kinds: Vec::new(),
                 relief_tables: std::cell::RefCell::new(Vec::new()),
+                rings_feed: None,
+                rings_from_device: true,
                 appearance_build: None,
                 appearance_build_key: None,
                 appearance_filling: None,
@@ -10037,8 +10100,6 @@ mod app {
                 } else {
                     f64::INFINITY
                 };
-                let epoch = self.celestial_epoch_s();
-                let by_row = self.appearance_by_row(epoch);
                 // ★ The ground in view first (docs/46 row 107): the disc under the eye that
                 // the frame's farthest ray reaches, as texels of this window.
                 build.set_view(self.appearance_view_reach_m.and_then(|reach_m| {
@@ -10053,13 +10114,99 @@ mod app {
                 }));
                 // A level samples the ground at its own texel: the height field answers over
                 // that footprint, and what lies beneath it comes back as roughness.
-                build.advance(
-                    |la, lo, footprint| {
+                // ★ The rings at each point of a piece, from the device (docs/74 §10): the
+                // store is brought there a few tiles a frame, the pieces the build will take
+                // next are asked for ahead of it, and a piece whose answer is not back is
+                // sampled from the store itself. A frame never waits; an unbounded native
+                // build does, so a gate's window is the device's throughout.
+                let window = build.pyramid.window;
+                let mut feed = None;
+                if self.rings_from_device {
+                    let mut f = self.rings_feed.take().unwrap_or_else(|| RingsFeed {
+                        pass: crate::terra::rings_gpu::RingsPass::new(&self.device),
+                        sync: Default::default(),
+                        asked: Vec::new(),
+                        current: None,
+                        pieces: [0, 0],
+                        asked_n: 0,
+                        frame: 0,
+                        moved: 0,
+                        last_epoch: 0,
+                        back: 0,
+                        back_frames: 0,
+                        late: 0,
+                        dropped: 0,
+                        behind: 0,
+                    });
+                    let budget = if slice_ms > 0.0 { 2 } else { usize::MAX };
+                    let synced = f
+                        .sync
+                        .sync(&self.device, &self.queue, &mut self.tiles, budget);
+                    let store = self.tiles.surface_epoch();
+                    f.frame += 1;
+                    f.moved += usize::from(store != f.last_epoch);
+                    f.last_epoch = store;
+                    let now = f.frame;
+                    let (mut back, mut frames) = (0, 0);
+                    for a in f.asked.iter_mut().filter(|a| !a.seen) {
+                        if a.request.is_back() {
+                            a.seen = true;
+                            back += 1;
+                            frames += now - a.frame;
+                        }
+                    }
+                    f.back += back;
+                    f.back_frames += frames;
+                    let before = f.asked.len();
+                    f.asked.retain(|a| a.epoch == store && a.window == window);
+                    f.dropped += before - f.asked.len();
+                    f.behind += usize::from(!synced);
+                    if synced && !f.sync.layout().zooms.is_empty() {
+                        let mut asked_now = 0;
+                        for (level, rect) in build.upcoming(RINGS_PIECES_AHEAD) {
+                            if asked_now >= RINGS_ASKED_A_FRAME && slice_ms > 0.0 {
+                                break;
+                            }
+                            let have = f.asked.iter().any(|a| a.level == level && a.rect == rect)
+                                || f.current
+                                    .as_ref()
+                                    .is_some_and(|c| c.level == level && c.rect == rect);
+                            if !have {
+                                if let Some(a) = self.ask_piece_rings(&f, window, level, rect) {
+                                    f.asked.push(a);
+                                    f.asked_n += 1;
+                                    asked_now += 1;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = self.device.poll(wgpu::Maintain::Poll);
+                    feed = Some(std::cell::RefCell::new((f, synced)));
+                }
+                let epoch = self.celestial_epoch_s();
+                let by_row = self.appearance_by_row(epoch);
+                let done = build.advance_pieces(
+                    |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
                         // generated relief, from the same function and lattice, down to the
                         // texel's own size; the rungs below it come back as roughness
                         // (docs/46 row 115).
-                        let s = self.surface_over(la, lo, Some(footprint), Some(footprint));
+                        let rings = feed.as_ref().and_then(|f| {
+                            let f = f.borrow();
+                            let c = f.0.current.as_ref()?;
+                            (c.level == p.level && c.rect == p.piece)
+                                .then(|| self.rings_at_point_from_device(c, p.index, p.lat))
+                                .flatten()
+                        });
+                        let (la, lo, footprint) = (p.lat, p.lon, p.footprint_m);
+                        let s = self.surface_over_with(
+                            la,
+                            lo,
+                            Some(footprint),
+                            Some(footprint),
+                            rings.as_ref(),
+                        );
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
@@ -10067,6 +10214,51 @@ mod app {
                             material,
                             slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
                         }
+                    },
+                    |level, rect| {
+                        let Some(f) = feed.as_ref() else {
+                            return true;
+                        };
+                        let mut f = f.borrow_mut();
+                        let synced = f.1;
+                        let f = &mut f.0;
+                        f.current = None;
+                        let mut at = f
+                            .asked
+                            .iter()
+                            .position(|a| a.level == level && a.rect == rect);
+                        // An unbounded native build waits for the device.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
+                            if at.is_none() {
+                                if let Some(a) = self.ask_piece_rings(f, window, level, rect) {
+                                    f.asked.push(a);
+                                    at = Some(f.asked.len() - 1);
+                                }
+                            }
+                            let _ = self.device.poll(wgpu::Maintain::Wait);
+                        }
+                        let _ = synced;
+                        let got = at.and_then(|i| {
+                            let floats = f.asked[i].request.take()?;
+                            let a = f.asked.swap_remove(i);
+                            Some(PieceRings {
+                                level,
+                                rect,
+                                zooms: a.zooms,
+                                beyond: a.beyond,
+                                floats,
+                            })
+                        });
+                        if let (None, Some(i)) = (&got, at) {
+                            // Its piece is being sampled from the store: the answer is not
+                            // wanted any more.
+                            f.asked.swap_remove(i);
+                            f.late += 1;
+                        }
+                        f.pieces[usize::from(got.is_none())] += 1;
+                        f.current = got;
+                        true
                     },
                     || {
                         let now = crate::clock::now_seconds();
@@ -10077,7 +10269,10 @@ mod app {
                             false
                         }
                     },
-                )
+                );
+                drop(by_row);
+                self.rings_feed = feed.map(|f| f.into_inner().0);
+                done
             } else {
                 0
             };
@@ -10171,7 +10366,7 @@ mod app {
                     self.appearance_cost = (st.ms, st.texels, self.appearance_cost.2);
                     log::info!(
                         "appearance: patch pyramid {}x{} ({} levels, sub {}) built in {:.0} ms over {} \
-                         frames · {} texels · {:.2} µs/texel · {:.1} s after it opened",
+                         frames · {} texels · {:.2} µs/texel · {:.1} s after it opened · rings so far: {}",
                         w.w,
                         w.h,
                         w.levels(),
@@ -10180,7 +10375,26 @@ mod app {
                         st.frames,
                         st.texels,
                         st.ms * 1000.0 / st.texels.max(1) as f64,
-                        crate::clock::now_seconds() - st.opened_s
+                        crate::clock::now_seconds() - st.opened_s,
+                        self.rings_feed.as_ref().map_or("the store's".to_string(), |f| {
+                            let line = format!(
+                                "{} pieces the device's, {} the store's ({} asked but not back); {} asked, {} seen \
+                                 back after {:.1} frames, the store moved on {} of {} frames, {} dropped, \
+                                 {} frames behind{}",
+                                f.pieces[0],
+                                f.pieces[1],
+                                f.late,
+                                f.asked_n,
+                                f.back,
+                                f.back_frames as f64 / f.back.max(1) as f64,
+                                f.moved,
+                                f.frame,
+                                f.dropped,
+                                f.behind,
+                                if f.sync.too_large { "; store too large for the device" } else { "" }
+                            );
+                            line
+                        })
                     );
                 }
             }
@@ -12607,6 +12821,128 @@ mod app {
                 datums,
             );
             (to_floor - to_carried).max(0.0)
+        }
+
+        /// Draw the window's relief from the rings as the device answers them (the default),
+        /// or from the store alone, which is the reference a gate holds the device to.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_rings_from_device(&mut self, on: bool) {
+            self.rings_from_device = on;
+            self.rings_feed = None;
+        }
+
+        /// One level of the window in hand, four numbers a texel: the mean slope east and
+        /// north, the slope variance, the material.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_window_level(&self, level: u32) -> Vec<f32> {
+            let Some(l) = self
+                .appearance_build
+                .as_ref()
+                .and_then(|b| b.pyramid.levels.get(level as usize))
+            else {
+                return Vec::new();
+            };
+            (0..l.slope_var.len())
+                .flat_map(|i| {
+                    [
+                        l.mean_slope[i][0],
+                        l.mean_slope[i][1],
+                        l.slope_var[i],
+                        f32::from(l.material[i]),
+                    ]
+                })
+                .collect()
+        }
+
+        /// Pieces of the window sampled with the device's answer, and with the store's own.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn rings_feed_pieces(&self) -> Vec<f64> {
+            self.rings_feed.as_ref().map_or(vec![0.0; 2], |f| {
+                if std::env::var_os("RINGS_FEED_TRACE").is_some() {
+                    println!(
+                        "rings feed: {:?} pieces, {} late, {} asked, {} dropped, {} behind",
+                        f.pieces, f.late, f.asked_n, f.dropped, f.behind
+                    );
+                }
+                f.pieces.iter().map(|&n| n as f64).collect()
+            })
+        }
+
+        /// Ask the device for one piece's grid of points: the row north of the piece and its
+        /// rows, each one column past its east edge, as the build samples them.
+        fn ask_piece_rings(
+            &self,
+            feed: &RingsFeed,
+            window: crate::terra::pyramid::Window,
+            level: u32,
+            rect: crate::terra::pyramid::Rect,
+        ) -> Option<PieceAsked> {
+            let on = feed.sync.on()?;
+            let lw = window.at_level(level);
+            let lats: Vec<f64> = (0..=rect.h as i64)
+                .map(|j| lw.centre_i(rect.x as i64, rect.y as i64 - 1 + j).0)
+                .collect();
+            let lons: Vec<f64> = (0..=rect.w as i64)
+                .map(|i| lw.centre_i(rect.x as i64 + i, rect.y as i64).1)
+                .collect();
+            let point = self
+                .tiles
+                .device_point_axes(feed.sync.layout(), &lats, &lons);
+            let request = feed.pass.request_point(
+                &self.device,
+                &self.queue,
+                on,
+                &point,
+                rect.w + 1,
+                rect.h + 1,
+                self.raster_step_m().max(1.0),
+            );
+            Some(PieceAsked {
+                window,
+                level,
+                rect,
+                epoch: self.tiles.surface_epoch(),
+                zooms: feed.sync.layout().zooms.clone(),
+                beyond: point.beyond,
+                request,
+                frame: feed.frame,
+                seen: false,
+            })
+        }
+
+        /// What the device said of one of a piece's points, as the relief law reads it;
+        /// `None` where the point is the store's to answer (a row near the Mercator edge, a
+        /// stack deeper than the device carries).
+        fn rings_at_point_from_device(
+            &self,
+            piece: &PieceRings,
+            index: usize,
+            lat: f64,
+        ) -> Option<RingsAtPoint> {
+            use crate::terra::rings_gpu::{POINT_FLOATS, POINT_WEIGHTS};
+            let row = index / (piece.rect.w as usize + 1);
+            if piece.beyond[row] {
+                return None;
+            }
+            let g = &piece.floats[index * POINT_FLOATS..][..POINT_FLOATS];
+            let mask = g[3] as u32;
+            if mask.count_ones() as usize > POINT_WEIGHTS {
+                return None;
+            }
+            let mut datums = [(0.0, 0.0); crate::terra::tiles::MAX_RINGS];
+            let mut n = 0;
+            for (i, &z) in piece.zooms.iter().enumerate() {
+                if mask >> i & 1 != 0 {
+                    datums[n] = (self.tiles.ring_pixel_m(z, lat), f64::from(g[4 + n]));
+                    n += 1;
+                }
+            }
+            Some(RingsAtPoint {
+                datums,
+                n,
+                trust: f64::from(g[0]),
+                slope: (g[2] >= 0.0).then(|| f64::from(g[2])),
+            })
         }
 
         /// This material's relief ladder (`ReliefTable`), made when first asked for and again
@@ -18816,6 +19152,81 @@ first undrawable member at {:?}",
         }
     }
 
+    /// **A window built from the device's rings is the window built from the store's**
+    /// (docs/74 §10, docs/46 row 115): the same descent stop over Kamchatka built twice,
+    /// every piece of one from the device's answer and every piece of the other from the
+    /// store, compared texel for texel at every level. Needs a GPU and the network or a tile
+    /// cache. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_window_built_from_the_devices_rings_is_the_stores() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [60_000.0f64, 7_000.0, 600.0] {
+            let built = |device: bool| {
+                let (json, lm, ev, lc) = shipped_earth();
+                let mut terra =
+                    pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+                terra
+                    .load_world(
+                        &json,
+                        &lm.data,
+                        lm.w as u32,
+                        lm.h as u32,
+                        &ev.data,
+                        ev.w as u32,
+                        ev.h as u32,
+                        &lc.data,
+                        lc.w as u32,
+                        lc.h as u32,
+                    )
+                    .expect("the shipped Earth loads");
+                terra.set_alt_bounds(0.05, 8.0e10);
+                terra.set_epoch_sun_over_lon(lon);
+                terra.set_draw_flora(false);
+                terra.set_rings_from_device(device);
+                terra.place_camera(lat, lon, alt, 0.0, -1.5);
+                land_the_tiles(&mut terra, &cache);
+                let t = std::time::Instant::now();
+                terra.finish_appearance();
+                let s = t.elapsed().as_secs_f64();
+                let (_, _, levels, _) = terra.appearance_patch_shape().expect("a window");
+                let all: Vec<Vec<f32>> = (0..levels)
+                    .map(|l| terra.appearance_window_level(l))
+                    .collect();
+                (all, terra.rings_feed_pieces(), s)
+            };
+            let (dev, pieces, s_dev) = built(true);
+            let (cpu, none, s_cpu) = built(false);
+            assert_eq!(none, vec![0.0, 0.0]);
+            println!(
+                "{alt:.0} m over Kamchatka: {} pieces from the device, {} from the store; \
+                 finishing took {s_dev:.2} s with the device, {s_cpu:.2} s without",
+                pieces[0], pieces[1]
+            );
+            assert!(pieces[0] > 0.0, "no piece was the device's");
+            assert_eq!(dev.len(), cpu.len());
+            for (l, (d, c)) in dev.iter().zip(&cpu).enumerate() {
+                assert_eq!(d.len(), c.len());
+                let (mut ds, mut dv, mut dm, mut rel) = (0f32, 0f32, 0usize, 0f32);
+                for (a, b) in d.chunks_exact(4).zip(c.chunks_exact(4)) {
+                    ds = ds.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
+                    dv = dv.max((a[2] - b[2]).abs());
+                    if b[2] > 0.0 {
+                        rel = rel.max((a[2] - b[2]).abs() / b[2]);
+                    }
+                    dm += usize::from(a[3] != b[3]);
+                }
+                println!(
+                    "  level {l}: {} texels · mean slope differs by at most {ds:.3e} · slope \
+                     variance by {dv:.3e} ({rel:.3e} of itself) · material at {dm} texels",
+                    d.len() / 4
+                );
+            }
+        }
+    }
+
     /// ★ **THE RINGS AT A POINT AND THE SLOPE OF THEIR SURFACE, ON THE DEVICE, ARE THE CPU'S
     /// TEXEL FOR TEXEL** (docs/74 §10; docs/46 row 115). The window over Kamchatka at three
     /// altitudes, real tiles, every level: `rings.wgsl`'s `cs_point` against
@@ -19010,6 +19421,9 @@ first undrawable member at {:?}",
         let mut slices: Vec<(f64, usize)> = Vec::new();
         while sliced.appearance_pending() {
             sliced.render().expect("a frame");
+            if frames % 100 == 0 {
+                sliced.rings_feed_pieces();
+            }
             let (ms, n) = sliced.appearance_last_slice();
             frames += 1;
             max_slice = max_slice.max(ms);

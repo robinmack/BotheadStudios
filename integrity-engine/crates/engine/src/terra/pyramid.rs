@@ -792,6 +792,20 @@ pub const PIECE_TEXELS: u64 = 4096;
 /// entries a side and costs nothing to keep or send.
 pub const FLOOR_BLOCK: u32 = 16;
 
+/// One sample [`Build::advance_pieces`] asks for: the point, the footprint it is asked over,
+/// and where it lies in the piece being sampled — `index` counts the piece's grid of
+/// `(w + 1) × (h + 1)` points row by row from the row north of the piece, each row running
+/// one column past the piece's east edge.
+#[derive(Clone, Copy, Debug)]
+pub struct Probe {
+    pub lat: f64,
+    pub lon: f64,
+    pub footprint_m: f64,
+    pub level: u32,
+    pub piece: Rect,
+    pub index: usize,
+}
+
 pub struct Build {
     pub pyramid: Pyramid,
     radius_m: f64,
@@ -1474,27 +1488,22 @@ impl Build {
     /// **The next rect to sample, and its level**: the coarsest level with ground waiting IN
     /// VIEW, and that part of the rect (the rest of it waits where it was); with nothing in
     /// view waiting, the coarsest level with any.
-    fn next_rect(&mut self) -> Option<(usize, Rect)> {
-        if let Some(v) = self.view {
-            for q in (0..self.queues.len()).rev() {
-                let Some(i) = self.queues[q]
-                    .iter()
-                    .position(|r| !r.intersect(v).is_empty())
-                else {
+    fn next_rect_of(queues: &mut [VecDeque<Rect>], view: Option<Rect>) -> Option<(usize, Rect)> {
+        if let Some(v) = view {
+            for q in (0..queues.len()).rev() {
+                let Some(i) = queues[q].iter().position(|r| !r.intersect(v).is_empty()) else {
                     continue;
                 };
-                let r = self.queues[q].remove(i).expect("the rect found");
+                let r = queues[q].remove(i).expect("the rect found");
                 let inside = r.intersect(v);
                 for piece in r.minus(v) {
-                    self.queues[q].push_back(piece);
+                    queues[q].push_back(piece);
                 }
                 return Some((q, inside));
             }
         }
-        let q = (0..self.queues.len())
-            .rev()
-            .find(|&l| !self.queues[l].is_empty())?;
-        self.queues[q].pop_front().map(|r| (q, r))
+        let q = (0..queues.len()).rev().find(|&l| !queues[l].is_empty())?;
+        queues[q].pop_front().map(|r| (q, r))
     }
 
     /// Samples still to take, over every rect waiting and every level it has yet to pass.
@@ -1524,6 +1533,103 @@ impl Build {
     pub fn advance(
         &mut self,
         sample: impl Fn(f64, f64, f64) -> Sample,
+        stop: impl FnMut() -> bool,
+    ) -> usize {
+        self.advance_pieces(|p| sample(p.lat, p.lon, p.footprint_m), |_, _| true, stop)
+    }
+
+    /// **The pieces the build will sample next, in order**, `n` at most: the level and the
+    /// piece's texels at that level, the one in hand first. For a caller that prepares
+    /// something a piece at a time ahead of the sampling (the rings' answer from the device,
+    /// docs/74 §10). It is the order [`advance_pieces`](Self::advance_pieces) takes while
+    /// nothing more is enqueued and the view stands.
+    pub fn upcoming(&self, n: usize) -> Vec<(u32, Rect)> {
+        let mut out = Vec::with_capacity(n);
+        if let Some((q, _, rect)) = self.front {
+            out.push((q, rect));
+        }
+        let mut queues = self.queues.clone();
+        // A piece in hand waits one level finer when it is done, as every piece does.
+        if let Some((q, r0, _)) = self.front {
+            if q > 0 {
+                queues[q as usize - 1].push_back(r0);
+            }
+        }
+        while out.len() < n {
+            let Some((q, r0, rect)) = Self::take_piece(&mut queues, self.view, self.pyramid.window)
+            else {
+                break;
+            };
+            out.push((q, rect));
+            if q > 0 {
+                queues[q as usize - 1].push_back(r0);
+            }
+        }
+        out
+    }
+
+    /// The next piece of work off `queues`: the level, the rect as queued and its texels at
+    /// that level. The ground in view first, the coarsest level with ground waiting first,
+    /// and a rect of more than [`PIECE_TEXELS`] halved until it is not.
+    fn take_piece(
+        queues: &mut [VecDeque<Rect>],
+        view: Option<Rect>,
+        window: Window,
+    ) -> Option<(u32, Rect, Rect)> {
+        loop {
+            let (q, r0) = Self::next_rect_of(queues, view)?;
+            let lw = window.at_level(q as u32);
+            let rect = r0.at_level(q as u32).clip(lw.w, lw.h);
+            // ★ A piece is bounded (docs/46 row 104): it arrives whole, so its upload and
+            // re-coarsening land in one frame. A whole window's level in one piece was
+            // 30–44 ms of upload in a single frame of the browser descent. Halved along
+            // its longer side, on a boundary every coarser level shares, until it fits.
+            if u64::from(rect.w) * u64::from(rect.h) > PIECE_TEXELS {
+                let step = 2u32 << q;
+                let (a, b) = if r0.w >= r0.h {
+                    let cut = ((r0.x + r0.w / 2) / step * step).max(r0.x + 1);
+                    (
+                        Rect {
+                            w: cut - r0.x,
+                            ..r0
+                        },
+                        Rect {
+                            x: cut,
+                            w: r0.x + r0.w - cut,
+                            ..r0
+                        },
+                    )
+                } else {
+                    let cut = ((r0.y + r0.h / 2) / step * step).max(r0.y + 1);
+                    (
+                        Rect {
+                            h: cut - r0.y,
+                            ..r0
+                        },
+                        Rect {
+                            y: cut,
+                            h: r0.y + r0.h - cut,
+                            ..r0
+                        },
+                    )
+                };
+                if !a.is_empty() && !b.is_empty() {
+                    queues[q].push_front(b);
+                    queues[q].push_front(a);
+                    continue;
+                }
+            }
+            return Some((q as u32, r0, rect));
+        }
+    }
+
+    /// [`advance`](Self::advance) a piece at a time: `sample` is told which piece a sample
+    /// belongs to and where in it, and `ready(level, piece)` is asked before a piece's first
+    /// sample; a piece that is not ready stays in hand and the build stops there.
+    pub fn advance_pieces(
+        &mut self,
+        sample: impl Fn(Probe) -> Sample,
+        mut ready: impl FnMut(u32, Rect) -> bool,
         mut stop: impl FnMut() -> bool,
     ) -> usize {
         let window = self.pyramid.window;
@@ -1531,53 +1637,15 @@ impl Build {
         let mut samples = 0usize;
         'rects: loop {
             if self.front.is_none() {
-                let Some((q, r0)) = self.next_rect() else {
+                let Some(piece) = Self::take_piece(&mut self.queues, self.view, window) else {
                     break;
                 };
-                let lw = window.at_level(q as u32);
-                let rect = r0.at_level(q as u32).clip(lw.w, lw.h);
-                // ★ A piece is bounded (docs/46 row 104): it arrives whole, so its upload and
-                // re-coarsening land in one frame. A whole window's level in one piece was
-                // 30–44 ms of upload in a single frame of the browser descent. Halved along
-                // its longer side, on a boundary every coarser level shares, until it fits.
-                if u64::from(rect.w) * u64::from(rect.h) > PIECE_TEXELS {
-                    let step = 2u32 << q;
-                    let (a, b) = if r0.w >= r0.h {
-                        let cut = ((r0.x + r0.w / 2) / step * step).max(r0.x + 1);
-                        (
-                            Rect {
-                                w: cut - r0.x,
-                                ..r0
-                            },
-                            Rect {
-                                x: cut,
-                                w: r0.x + r0.w - cut,
-                                ..r0
-                            },
-                        )
-                    } else {
-                        let cut = ((r0.y + r0.h / 2) / step * step).max(r0.y + 1);
-                        (
-                            Rect {
-                                h: cut - r0.y,
-                                ..r0
-                            },
-                            Rect {
-                                y: cut,
-                                h: r0.y + r0.h - cut,
-                                ..r0
-                            },
-                        )
-                    };
-                    if !a.is_empty() && !b.is_empty() {
-                        self.queues[q].push_front(b);
-                        self.queues[q].push_front(a);
-                        continue;
-                    }
-                }
-                self.front = Some((q as u32, r0, rect));
+                self.front = Some(piece);
             }
             let (q, r0, rect) = self.front.expect("a rect in hand");
+            if self.row == 0 && self.col == 0 && self.north_filled == 0 && !ready(q, rect) {
+                break;
+            }
             let lw = window.at_level(q);
             let foot = lw.texel_m(self.radius_m, 0)[1];
             // The clock is looked at by COST, not by count: a coarse level's sample is a mean
@@ -1605,7 +1673,15 @@ impl Build {
                     }
                     let k = self.north_filled;
                     let (la, lo) = lw.centre_i(rect.x as i64 + k as i64, y);
-                    self.north[k] = sample(la, lo, foot).height_m;
+                    self.north[k] = sample(Probe {
+                        lat: la,
+                        lon: lo,
+                        footprint_m: foot,
+                        level: q,
+                        piece: rect,
+                        index: k,
+                    })
+                    .height_m;
                     samples += 1;
                     self.north_filled += 1;
                 }
@@ -1625,7 +1701,15 @@ impl Build {
                     let x = rect.x + self.col;
                     let c = self.col as usize;
                     let (la, lo) = lw.centre(x, y);
-                    let s = sample(la, lo, foot);
+                    let at = (self.row as usize + 1) * (width + 1) + c;
+                    let s = sample(Probe {
+                        lat: la,
+                        lon: lo,
+                        footprint_m: foot,
+                        level: q,
+                        piece: rect,
+                        index: at,
+                    });
                     samples += 1;
                     self.cur[c] = s.height_m;
                     let lev = &mut self.pyramid.levels[q as usize];
@@ -1650,7 +1734,15 @@ impl Build {
                     if self.col == rect.w {
                         // One more height to the east, beyond the rect, for the last texel.
                         let (la, lo) = lw.centre_i(x as i64 + 1, y as i64);
-                        let east = sample(la, lo, foot).height_m;
+                        let east = sample(Probe {
+                            lat: la,
+                            lon: lo,
+                            footprint_m: foot,
+                            level: q,
+                            piece: rect,
+                            index: at + 1,
+                        })
+                        .height_m;
                         samples += 1;
                         self.cur[c + 1] = east;
                         Self::finish(lev, &self.cur, &self.north, x, y, c, size);
@@ -2767,6 +2859,83 @@ mod tests {
                 "level {l} is not the level built at once"
             );
         }
+    }
+
+    /// **The build says which pieces it will take next, and takes those** (docs/74 §10):
+    /// with a view set and work queued at several levels, `upcoming` names the next pieces in
+    /// order, and `advance_pieces` asks `ready` of exactly those, in that order; a piece that
+    /// is not ready stays in hand, nothing of it is sampled, and it is the first named again.
+    /// Every sample names its piece and an index inside the piece's grid.
+    #[test]
+    fn the_build_names_the_pieces_it_will_take_and_takes_them() {
+        let mats = mats();
+        let kinds = kinds(&mats);
+        let w = Window::covering(
+            BaseGrid { w: 8192, h: 4096 },
+            39.98,
+            40.02,
+            -106.02,
+            -105.98,
+            20.0,
+            R,
+            1 << 22,
+        );
+        let inner = sample_of(&kinds, &mats);
+        let mut build = Build::new(w, R, |_, _| ([0.0; 3], 0));
+        build.enqueue(Rect {
+            x: 0,
+            y: 0,
+            w: w.w,
+            h: w.h,
+        });
+        build.set_view(Some(Rect {
+            x: w.w / 3 + 3,
+            y: w.h / 3 + 5,
+            w: w.w / 3,
+            h: w.h / 3,
+        }));
+        let mut rounds = 0;
+        while build.pending() {
+            let named = build.upcoming(6);
+            assert!(!named.is_empty());
+            let taken = std::cell::RefCell::new(Vec::new());
+            let sampled = std::cell::Cell::new(0usize);
+            // The fourth piece is not ready: the build stops before it.
+            build.advance_pieces(
+                |p| {
+                    let grid = (p.piece.w as usize + 1) * (p.piece.h as usize + 1);
+                    assert!(p.index < grid, "index {} of {grid}", p.index);
+                    assert_eq!(taken.borrow().last(), Some(&(p.level, p.piece)));
+                    sampled.set(sampled.get() + 1);
+                    inner(p.lat, p.lon)
+                },
+                |l, r| {
+                    let n = taken.borrow().len();
+                    if n == 3 {
+                        return false;
+                    }
+                    taken.borrow_mut().push((l, r));
+                    true
+                },
+                || false,
+            );
+            let taken = taken.into_inner();
+            assert_eq!(taken[..], named[..taken.len()], "round {rounds}");
+            assert!(sampled.get() > 0);
+            if build.pending() {
+                assert_eq!(taken.len(), 3);
+                assert_eq!(
+                    build.upcoming(1),
+                    named[3..4],
+                    "the piece held back is next"
+                );
+            }
+            rounds += 1;
+        }
+        assert!(
+            rounds > 10,
+            "the window must take many pieces: {rounds} rounds"
+        );
     }
 
     /// ★★ **THE GROUND IN VIEW IS BUILT FIRST, AND WHAT IS LOOKED AT IS COMPLETE WHERE IT IS

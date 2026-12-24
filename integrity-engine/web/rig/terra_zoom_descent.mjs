@@ -63,7 +63,7 @@ const gapsMeasurable = controlGap <= GAP_MS;
 const p = await b.newPage({ viewport: { width: 1280, height: 800 } });
 const t0 = Date.now();
 const log = [];
-p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 150)]); });
+p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 360)]); });
 p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`));
 // Errors and warnings the page prints are part of the run: a WebGPU validation error drops the
 // whole frame (the canvas shows black for it) and says so only here.

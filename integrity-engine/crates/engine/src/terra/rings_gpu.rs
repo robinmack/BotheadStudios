@@ -7,7 +7,9 @@
 //! ([`DeviceRings`]) and the points' places in each ring worked out in `f64`
 //! ([`DeviceAxes`]). The shader is `shaders/rings.wgsl`.
 
-use super::tiles::{DeviceAxes, DevicePointAxes, DeviceRings};
+use super::tiles::{DeviceAxes, DevicePointAxes, DeviceRings, TileId, TileStore};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 /// The pipeline; made once.
@@ -366,4 +368,226 @@ pub fn point_slope_bound(
         + 2.0 * (POINT_POW_BOUND + 2.0f64.powi(-22)) * step_m / pixel_m
         + 3.0 * POINT_POW_BOUND * high_m / (pixel_m * tile_px)
         + POINT_POW_BOUND * slope
+}
+
+/// **The store kept on a device, tile by tile** (docs/74 §10). Laying the whole store out and
+/// sending it again is 70–100 ms each time a tile lands; here a tile has a slot in one
+/// buffer, a landing or a band smoothed again writes that tile alone, and the small tables
+/// that say which tile lies where are sent whole when the set of tiles changes.
+#[derive(Default)]
+pub struct RingsSync {
+    on: Option<RingsOnDevice>,
+    /// The `f32`s a slot holds: the pixels of the largest tile seen.
+    slot_floats: u32,
+    capacity: u32,
+    slots: std::collections::HashMap<TileId, u32>,
+    free: Vec<u32>,
+    /// Tiles whose surface on the device is not the store's yet.
+    pending: Vec<TileId>,
+    layout: DeviceRings,
+    /// The store's [`TileStore::surface_epoch`] the layout was made at.
+    epoch: Option<u64>,
+    /// The store needs more than this device gives one buffer: the CPU answers.
+    pub too_large: bool,
+}
+
+impl RingsSync {
+    /// **Bring the device toward the store**, writing `budget` tiles at most. True when the
+    /// device holds the store as it stands; until then nothing asked of it is the store's
+    /// answer. The layout ([`Self::layout`]) is the store's as of this call either way.
+    pub fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        store: &mut TileStore,
+        budget: usize,
+    ) -> bool {
+        if self.too_large {
+            return false;
+        }
+        for id in store.take_device_dirty() {
+            if !self.pending.contains(&id) {
+                self.pending.push(id);
+            }
+        }
+        let epoch = store.surface_epoch();
+        if self.epoch != Some(epoch) || self.on.is_none() {
+            let tiles = store.measuring_tiles();
+            let held: std::collections::HashSet<TileId> = tiles.iter().map(|t| t.0).collect();
+            let gone: Vec<TileId> = self
+                .slots
+                .keys()
+                .filter(|id| !held.contains(id))
+                .copied()
+                .collect();
+            for id in gone {
+                if let Some(slot) = self.slots.remove(&id) {
+                    self.free.push(slot);
+                }
+            }
+            self.pending.retain(|id| held.contains(id));
+            let need_floats = tiles.iter().map(|t| t.1 * t.1).max().unwrap_or(0);
+            let fresh = tiles
+                .iter()
+                .filter(|t| !self.slots.contains_key(&t.0))
+                .count();
+            let need_slots = (self.slots.len() + fresh) as u32;
+            let grown = need_floats > self.slot_floats || need_slots > self.capacity;
+            let mut pixels = self.on.as_ref().map(|on| on.pixels.clone());
+            if grown || pixels.is_none() {
+                self.slot_floats = self.slot_floats.max(need_floats).max(1);
+                self.capacity = need_slots.next_power_of_two().max(32).max(self.capacity);
+                let bytes = u64::from(self.capacity) * u64::from(self.slot_floats) * 4;
+                let limits = device.limits();
+                if bytes > u64::from(limits.max_storage_buffer_binding_size)
+                    || bytes > limits.max_buffer_size
+                    || u64::from(self.capacity) * u64::from(self.slot_floats) > u64::from(u32::MAX)
+                {
+                    self.too_large = true;
+                    self.on = None;
+                    return false;
+                }
+                pixels = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rings-pixels-slots"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.slots.clear();
+                self.free = (0..self.capacity).rev().collect();
+                self.pending.clear();
+            }
+            for (id, _) in &tiles {
+                if !self.slots.contains_key(id) {
+                    let slot = self.free.pop().expect("a slot for every tile counted");
+                    self.slots.insert(*id, slot);
+                    if !self.pending.contains(id) {
+                        self.pending.push(*id);
+                    }
+                }
+            }
+            let (slots, slot_floats) = (&self.slots, self.slot_floats);
+            self.layout = store.device_layout(&mut |id, _| slots.get(&id).map(|s| s * slot_floats));
+            let grids: Vec<[u32; 4]> = self
+                .layout
+                .grids
+                .iter()
+                .zip(&self.layout.zooms)
+                .map(|(&[_, _, gw, gh, off], &z)| [gw, gh, off, z])
+                .collect();
+            self.on = Some(RingsOnDevice {
+                grids: storage(device, "rings-grids", bytemuck::cast_slice(&grids)),
+                cells: storage(
+                    device,
+                    "rings-cells",
+                    bytemuck::cast_slice(&self.layout.cells),
+                ),
+                pixels: pixels.expect("made above"),
+                n_rings: self.layout.zooms.len() as u32,
+            });
+            self.epoch = Some(epoch);
+        }
+        let Some(on) = self.on.as_ref() else {
+            return false;
+        };
+        let n = budget.min(self.pending.len());
+        for id in self.pending.drain(..n) {
+            if let (Some(&slot), Some((_, surface))) =
+                (self.slots.get(&id), store.device_surface(&id))
+            {
+                queue.write_buffer(
+                    &on.pixels,
+                    u64::from(slot) * u64::from(self.slot_floats) * 4,
+                    bytemuck::cast_slice(&surface),
+                );
+            }
+        }
+        self.pending.is_empty()
+    }
+
+    /// The store's layout as of the last [`Self::sync`]: which zooms answer and where their
+    /// grids lie, what [`TileStore::device_point_axes`] places a grid of points in.
+    pub fn layout(&self) -> &DeviceRings {
+        &self.layout
+    }
+
+    /// The buffers a dispatch binds, once there are any.
+    pub fn on(&self) -> Option<&RingsOnDevice> {
+        self.on.as_ref()
+    }
+
+    /// The store's epoch the device was last laid out at.
+    pub fn epoch(&self) -> Option<u64> {
+        self.epoch
+    }
+}
+
+/// A [`PointRun`] dispatched with its answer on the way back: asked for in one frame, taken
+/// in a later one. A frame never waits on the device.
+pub struct PointRequest {
+    staging: wgpu::Buffer,
+    done: Arc<AtomicBool>,
+    bytes: u64,
+}
+
+impl RingsPass {
+    /// Dispatch one grid of points and ask for its answer back ([`PointRequest::take`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_point(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        on: &RingsOnDevice,
+        point: &DevicePointAxes,
+        w: u32,
+        h: u32,
+        raster_step_m: f64,
+    ) -> PointRequest {
+        let run = self.bind_point(device, on, point, w, h, raster_step_m);
+        let bytes = (u64::from(w) * u64::from(h) * (POINT_FLOATS as u64 * 4)).max(32);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rings-point-readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.record_point(&mut enc, &run);
+        enc.copy_buffer_to_buffer(&run.answer, 0, &staging, 0, bytes);
+        queue.submit(std::iter::once(enc.finish()));
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                flag.store(true, Ordering::Release);
+            }
+        });
+        PointRequest {
+            staging,
+            done,
+            bytes,
+        }
+    }
+}
+
+impl PointRequest {
+    /// Whether the answer has come back and not been taken.
+    pub fn is_back(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// The answer, [`POINT_FLOATS`] a point row-major, once it has come back; `None` until
+    /// then. Taken once.
+    pub fn take(&mut self) -> Option<Vec<f32>> {
+        if !self.done.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let out = bytemuck::cast_slice::<u8, f32>(
+            &self.staging.slice(..).get_mapped_range()[..self.bytes as usize],
+        )
+        .to_vec();
+        self.staging.unmap();
+        Some(out)
+    }
 }

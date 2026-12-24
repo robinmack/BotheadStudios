@@ -858,6 +858,13 @@ pub struct TileStore {
     /// Bands of held tiles waiting to be smoothed again with a newly landed neighbour as context:
     /// `(tile, x, y, w, h)` in the tile's pixels. One a frame ([`advance_smoothing`](Self::advance_smoothing)).
     pending_smoothing: Vec<(TileId, usize, usize, usize, usize)>,
+    /// **Counts every change to a surface held or to which tiles are held** — a landing, an
+    /// eviction, a band smoothed again: what a copy of the store on a device compares
+    /// against ([`surface_epoch`](Self::surface_epoch), docs/74 §10).
+    surface_epoch: u64,
+    /// The measuring tiles whose surface is new or has moved since
+    /// [`take_device_dirty`](Self::take_device_dirty).
+    device_dirty: Vec<TileId>,
 }
 
 impl TileStore {
@@ -950,6 +957,7 @@ impl TileStore {
         self.tiles.retain(|id, _| keep.contains(id));
         if self.tiles.len() != before {
             self.generation += 1;
+            self.surface_epoch += 1;
             self.note_neighbours();
         }
     }
@@ -1093,6 +1101,10 @@ impl TileStore {
         self.tiles.insert(id, tile);
         self.note_neighbours();
         self.generation += 1;
+        self.surface_epoch += 1;
+        if measured {
+            self.device_dirty.push(id);
+        }
         if self.leaving.is_some() {
             self.keep_what_is_wanted();
         }
@@ -1157,6 +1169,10 @@ impl TileStore {
         while let Some((id, x, y, w, h)) = self.pending_smoothing.pop() {
             if self.smooth_terraces_rect(id, x, y, w, h) {
                 self.resmoothed.push((id, x, y, w, h));
+                self.surface_epoch += 1;
+                if !self.device_dirty.contains(&id) {
+                    self.device_dirty.push(id);
+                }
                 did = true;
             }
             if crate::clock::now_seconds() - t0 >= budget_s {
@@ -1773,6 +1789,20 @@ impl TileStore {
     /// which of its neighbours are held. Nothing is decided here that
     /// [`stack_over`](Self::stack_over) does not decide; it is the same store, laid out flat.
     pub fn device_rings(&self) -> DeviceRings {
+        let mut pixels = Vec::new();
+        let mut out = self.device_layout(&mut |id, _| {
+            let at = pixels.len() as u32;
+            pixels.extend(self.device_surface(&id)?.1);
+            Some(at)
+        });
+        out.pixels = pixels;
+        out
+    }
+
+    /// [`device_rings`](Self::device_rings) without the surfaces: the zooms, their grids and
+    /// cells, with each measuring tile's pixels beginning where `place(tile, pixels a side)`
+    /// says they are kept. A tile it has no place for is laid out as not held.
+    pub fn device_layout(&self, place: &mut dyn FnMut(TileId, u32) -> Option<u32>) -> DeviceRings {
         let zooms: Vec<u32> = self.answering().to_vec();
         let mut out = DeviceRings {
             zooms: zooms.clone(),
@@ -1817,14 +1847,9 @@ impl TileStore {
                     (i64::from(t.id.x) - x0).rem_euclid(n),
                     i64::from(t.id.y) - y0,
                 );
-                let at = out.pixels.len() as u32;
-                let px = t.px as usize;
-                for iy in 0..px {
-                    for ix in 0..px {
-                        out.pixels
-                            .push(t.surface_px(ix, iy).map_or(DEVICE_VOID, |h| h as f32));
-                    }
-                }
+                let Some(at) = place(t.id, t.px) else {
+                    continue;
+                };
                 out.cells[(cell_off as i64 + cy * gw + cx) as usize] =
                     [at, DEVICE_HELD | (u32::from(t.around) << 16) | t.px];
             }
@@ -1832,6 +1857,46 @@ impl TileStore {
                 .push([x0 as u32, y0 as u32, gw as u32, gh as u32, cell_off]);
         }
         out
+    }
+
+    /// A measuring tile's surface as a device holds it: its pixels a side, and row-major
+    /// every pixel's height, [`DEVICE_VOID`] where it has none. `None` for a tile not held
+    /// or void.
+    pub fn device_surface(&self, id: &TileId) -> Option<(u32, Vec<f32>)> {
+        let t = self.tiles.get(id).filter(|t| !t.void)?;
+        let px = t.px as usize;
+        let mut out = Vec::with_capacity(px * px);
+        for iy in 0..px {
+            for ix in 0..px {
+                out.push(t.surface_px(ix, iy).map_or(DEVICE_VOID, |h| h as f32));
+            }
+        }
+        Some((t.px, out))
+    }
+
+    /// The measuring tiles held, and the pixels a side of each.
+    pub fn measuring_tiles(&self) -> Vec<(TileId, u32)> {
+        self.tiles
+            .values()
+            .filter(|t| !t.void)
+            .map(|t| (t.id, t.px))
+            .collect()
+    }
+
+    /// See the field: what a device's copy of the store compares against.
+    pub fn surface_epoch(&self) -> u64 {
+        self.surface_epoch
+    }
+
+    /// The measuring tiles whose surface is new or has moved since the last call.
+    pub fn take_device_dirty(&mut self) -> Vec<TileId> {
+        std::mem::take(&mut self.device_dirty)
+    }
+
+    /// The ground size of a pixel of the ring at `z` at this latitude, as the stack states
+    /// it ([`Stack::datums`]).
+    pub fn ring_pixel_m(&self, z: u32, lat: f64) -> f64 {
+        self.pixel_at_zoom(z, lat)
     }
 
     /// ★ **Where each column and each row of a grid of points falls in each ring** (docs/74),

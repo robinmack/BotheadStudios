@@ -153,3 +153,115 @@ remainder.
 with its footprint levels, the liquid's level, the cover fractions and the mixture, the slope
 statistics; a tile uploading itself when it lands; the write into the window's textures; the
 run-time switch.
+
+## 10. Generated relief in the window: where its cost is, and what goes to the device (docs/46 row 115, 2026-12-23)
+
+**What was measured.** With the window asking the surface rule for generated relief
+band-limited to its texel (the same function and lattice as the ground things stand on) and
+for the slope variance of the rungs below it, a sample of the surface rule goes from 0.95 to
+5.05 µs natively (Kamchatka, 7 km, a sample over 9.5 m). The extra 4.1 µs is:
+
+| part | µs | what it is |
+|---|---|---|
+| the two slopes the relief law scales by | 2.5 | the raster's gradient over its own step (four raster reads) and the ring stack's gradient over the trusted ring's pixel (four full stack blends at ±1 pixel) |
+| the rings at the point | 0.5 | the stack asked at the point, not over the footprint, so the datums are the standing ground's |
+| the relief ladder and its variance | 1.0 | one lattice read a rung, and the amplitude law twice more for the variance |
+
+In the browser the whole window texel went from 3.75 to 12.8 µs on Earth and the last window
+was whole 31.6 s after it opened, against 10.0 s. Frame times held. This is the algorithm,
+not the browser.
+
+**The question asked before porting: can the exact slope be computed once per ring sample
+when a ring is built, stored with it, and read by a window texel?**
+
+Partly, and not enough.
+
+* *Where it is exact.* Inside ONE ring believed in full, above the liquid's floor, the
+  blended height is that ring's bilinear surface, and the baseline is that ring's pixel. The
+  central difference `H(p + px) − H(p − px)` is then linear in the bilinear weights, so its
+  north and east COMPONENTS, stored at each ring sample and interpolated bilinearly, are the
+  same numbers; the magnitude is taken after interpolating. That is the same quantity stored.
+* *Where it is not.* (a) In a fade band the height is a blend of two rings by a weight that
+  varies in space, and the baseline is the blended feature size: the difference of blends is
+  not the blend of stored differences (docs/46 row 89 is the history of exactly this). (b)
+  Heights are floored at the liquid's level AFTER blending; the floor of an interpolation is
+  not the interpolation of floors. (c) At a tile's edge the four samples must all be
+  measured or the slope falls back to the raster's. Stored slopes there would be a second
+  ground unless physics read them too, and then the standing ground itself would move in
+  every fade band at every scene site. That is a change of the ground, not a way of
+  computing it, and it is not proposed.
+* *And it would not reach 10 s.* With the slopes free, the relief ladder and its variance
+  alone are 1.0 µs on top of a 0.95 µs sample: a window texel at about twice today's cost,
+  about 20 s. The store-with-the-ring route cannot get Earth back to live on the CPU.
+
+**So: the device.** Chosen because the measured remainder (the ladder) is itself over the
+budget, and because every text written for it is a text the full port needs anyway.
+
+**What has moved so far (branch `the-picture-has-the-ground-physics-stands-on`, not merged):
+the rings at the point and their slope.** The largest part of the extra cost is not the
+ladder but the asks behind it: one ask of the rings at a point is about 0.55 µs, and the
+stack's slope is four more at ±1 baseline. Fades are the common case in a 3×3 ring (only a
+tile with all eight neighbours held has weight 1), so the neighbours' offsets are not
+separable; the CPU places each row and column in `f64` (`device_point_axes`: signed cells,
+the easting per metre and the Mercator northing series per metre) and the device adds the
+baseline's offsets to those. A texel gets back eight `f32`: trust, feature size, slope or
+none, which rings answered, and the first four weights. Stacks deeper than four rings and
+rows within 0.5° of the Mercator edge stay the CPU's.
+
+* *Held to the store* by `the_rings_at_a_point_and_their_slope_on_the_device_are_the_cpus`
+  (Kamchatka at 60 km, 7 km, 600 m; every level): slope-or-none differs at 0 texels,
+  |Δweight| ≤ 2.3e-7, |Δslope| ≤ 9.1e-6 against `point_slope_bound`; and by
+  `a_window_built_from_the_devices_rings_is_the_stores`: the same window built twice,
+  materials equal at every texel, mean slope within 1.8e-5, slope variance within 1.1e-5.
+  Those two differences are measured, not yet bounded by derivation: that bound is owed
+  before this merges.
+* *The store on the device, tile by tile* (`rings_gpu::RingsSync`): a tile has a slot; a
+  landing or a band smoothed again writes that tile alone; the small tables go whole when the
+  set of tiles changes. Laying the whole store out again was 70–100 ms a landing.
+* *A frame never waits.* The build names the pieces it will take next
+  (`pyramid::Build::upcoming`), each is asked of the device ahead of time, and a piece whose
+  answer is not back is sampled from the store, which is the reference. An unbounded native
+  build waits, so a gate's window is the device's throughout.
+
+**Measured (RTX 5060 Ti).** Native, sliced, Kamchatka at 7 km: 3.72 µs a texel with 811 of
+857 pieces from the device, against 7.2–7.4 from the store alone. Browser, Earth descent, last
+window, one run each:
+
+| build | µs/texel | whole after |
+|---|---|---|
+| live (no relief in the window) | 3.75 | 10.0 s |
+| relief, the store alone | 12.8 | 31.6 s |
+| relief, rings from the device | 6.59 | 17.6 s |
+
+One band's p99 was 34.4 ms in that run (bound 33.3): asking and feeding are not yet counted
+inside the build's slice. **Not shippable: Earth is still 1.8 times later than live.**
+
+**The recording machine cannot time a read-back.** A page with no engine, presenting a canvas
+every frame and reading one 64 KiB buffer back a frame
+(`web/rig/readback_latency_control.mjs`): median 999 ms, with or without the vsync flag,
+776 ms headless; with no canvas 1.5–4 ms. It is the same once-a-second presentation this
+machine has always shown (docs/46 row 104). In the engine the answers came back after 28–31
+frames. So here the build asks a second of its work ahead (160 pieces), most of which is
+thrown away each time the store moves on; where a browser presents at the display's rate the
+answer should be a few frames, and that is not measured yet.
+
+**What is left on the CPU per sample, with the rings in hand** (native, a 9.5 m sample):
+2.05 µs against 0.96 with no relief. Of the 1.1 µs: the raster's own slope 0.31, and the
+ladder with its variance the rest. Reading each rung's amplitude from a table per material
+(`relief_amplitudes`, bit-equal) bought nothing measurable; the cost is the lattice reads.
+
+**What must move next for Earth to be no later than live:** the ladder itself, and with it
+the footprint stack (0.59 µs of the 0.96), so that a texel is the device's whole.
+
+* The lattice hash is integer arithmetic and is exact on the device. The lattice COORDINATE
+  is not: `x = λ_lon · R · cos φ` is a product of the texel's row and column, so it is not
+  separable, and `x / λ` reaches 1.3e9 at the 1 cm rung. `f32` cannot hold it. Either the
+  device carries it as a pair of floats (cell and fraction worked from an `f64` row term and
+  column term with a derived bound on the product's rounding), or the rungs fine enough to
+  need that are the ones a window texel never carries: a texel of 19 m carries rungs down to
+  its own size, where `x / λ` is 3e5 and a float pair is comfortable. The bound decides which.
+* The Moon has no rings; its extra cost (5.5 against 1.93 µs a texel) is the height field's
+  asks at the point, which this pass does not touch. The same port is needed for the
+  pyramid's levels.
+* The far field carrying the same variance, and the two gates restated to the variance law,
+  follow once the cost is right.
