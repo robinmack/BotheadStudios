@@ -7475,6 +7475,16 @@ mod app {
         /// while its buffer of tiles is being written anew. An answer asked now is of the
         /// store as it stood then, except within reach of a tile changed since.
         device_epoch: Option<u64>,
+        /// The relief ladder's tables on the device, made with the world; `None` where
+        /// the body has none to make (no raster: its coarse slope is its height field's).
+        relief: Option<crate::terra::rings_gpu::ReliefOnDevice>,
+        /// Native check (`RELIEF_DEVICE_CHECK=1`): the largest difference seen between
+        /// the device's ladder and the CPU's at a point, in relief (m), in the variance
+        /// beneath, in the coarse slope; and how many points were compared.
+        relief_check: [f64; 4],
+        /// Seconds spent placing pieces for the device, the points placed, and the
+        /// longest one piece took.
+        ask_cost: [f64; 3],
         /// The zooms that answer now: which ring a footprint starts from is read off the
         /// whole list, so an answer asked under another list is kept only where that is
         /// the same ring (`PieceGround::starts_alike`).
@@ -7586,6 +7596,8 @@ mod app {
         rect: crate::terra::pyramid::Rect,
         beyond: Vec<bool>,
         ground: PieceGround,
+        /// The relief ladder was asked with it, and whether the body had a height field.
+        ladder: Option<bool>,
         /// Its answer is no longer wanted: the window moved on, or the store changed
         /// where the piece lies.
         dead: bool,
@@ -7676,9 +7688,29 @@ mod app {
         epoch: u64,
         window: crate::terra::pyramid::Window,
         ground: PieceGround,
+        /// The relief ladder was asked with it, and whether the body then had a height
+        /// field: its levels measure rungs, so an answer from before one arrived is not
+        /// the ladder's any more.
+        ladder: Option<bool>,
         /// The farthest from itself any of its points was asked: the longest baseline of
         /// a slope among them, and the footprint.
         reach_m: f64,
+    }
+
+    /// What the device said of the relief ladder at a point (docs/74 §10).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct ReliefAtPoint {
+        pub relief_m: f64,
+        pub var_below: f64,
+        pub slope_coarse: f64,
+    }
+
+    /// A piece of the window as the device is asked about it.
+    struct PieceAsk {
+        axes: crate::terra::tiles::DevicePointAxes,
+        foot: crate::terra::tiles::DeviceAxes,
+        ground: PieceGround,
+        relief: Option<crate::terra::rings_gpu::ReliefAsk>,
     }
 
     impl RingsFeed {
@@ -7696,6 +7728,9 @@ mod app {
                 frame: 0,
                 last_epoch: 0,
                 device_epoch: None,
+                relief: None,
+                relief_check: [0.0; 4],
+                ask_cost: [0.0; 3],
                 zooms: Vec::new(),
                 pieces: [0, 0],
                 late: 0,
@@ -7772,6 +7807,7 @@ mod app {
                         epoch: asked.epoch,
                         window: asked.window,
                         ground: piece.ground,
+                        ladder: piece.ladder,
                         reach_m,
                     });
                 }
@@ -9302,6 +9338,12 @@ mod app {
                 self.biome_mix = s.biome_mixtures(&self.mats);
                 self.sea_level_m = s.sea_level_m;
             }
+            // The relief ladder's tables for the device, made here with the world and not
+            // in a frame: 13 ms of one, measured (docs/74 §10).
+            let relief = self.relief_on_device();
+            if let Some(f) = self.rings_feed.as_mut() {
+                f.relief = relief;
+            }
             // Where the body's own data is served, from the BODY's definition (docs/73 §8.3).
             self.heights_url = body_surface.as_ref().and_then(|s| s.heights_url.clone());
             self.tiles_url = body_surface.as_ref().and_then(|s| s.tiles_url.clone());
@@ -10585,32 +10627,44 @@ mod app {
                                 break;
                             }
                             if !f.has(level, rect) {
-                                let (a, foot, ground) =
-                                    self.piece_point_axes(&f, window, level, rect);
-                                if behind.iter().any(|&t| ground.reached_by(t, 0.0)) {
+                                let t_ask = crate::clock::now_seconds();
+                                let ask = self.piece_point_axes(&f, window, level, rect);
+                                let dt = crate::clock::now_seconds() - t_ask;
+                                f.ask_cost[0] += dt;
+                                f.ask_cost[1] += f64::from((rect.w + 1) * (rect.h + 1));
+                                f.ask_cost[2] = f.ask_cost[2].max(dt);
+                                if behind.iter().any(|&t| ask.ground.reached_by(t, 0.0)) {
                                     continue;
                                 }
                                 pieces.push(PieceAsked {
                                     level,
                                     rect,
-                                    beyond: a.beyond.clone(),
-                                    ground,
+                                    beyond: ask.axes.beyond.clone(),
+                                    ground: ask.ground,
+                                    ladder: ask.relief.as_ref().map(|r| r.heights_present),
                                     dead: false,
                                 });
-                                axes.push((a, foot, rect.w + 1, rect.h + 1));
+                                axes.push((ask, rect.w + 1, rect.h + 1));
                             }
                         }
                         if !pieces.is_empty() {
                             f.asked_n += pieces.len();
                             let grids: Vec<_> = axes
                                 .iter()
-                                .map(|(a, f, w, h)| (a, Some(f), *w, *h))
+                                .map(|(a, w, h)| crate::terra::rings_gpu::PointGrid {
+                                    axes: &a.axes,
+                                    foot: Some(&a.foot),
+                                    relief: a.relief.as_ref(),
+                                    w: *w,
+                                    h: *h,
+                                })
                                 .collect();
                             let on = f.sync.on().expect("seen above");
                             let batch = f.pass.request_points(
                                 &self.device,
                                 &self.queue,
                                 on,
+                                f.relief.as_ref(),
                                 &mut f.pool,
                                 &grids,
                                 self.raster_step_m().max(1.0),
@@ -10628,27 +10682,38 @@ mod app {
                     feed = Some(std::cell::RefCell::new((f, synced)));
                 }
                 let taken = std::cell::Cell::new(0usize);
+                #[cfg(not(target_arch = "wasm32"))]
+                let relief_check = {
+                    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *CHECK.get_or_init(|| std::env::var_os("RELIEF_DEVICE_CHECK").is_some())
+                };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
-                let done = build.advance_pieces(
+                let done = build.advance_pieces_costed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
                         // generated relief, from the same function and lattice, down to the
                         // texel's own size; the rungs below it come back as roughness
                         // (docs/46 row 115).
-                        let (rings, foot) = feed
+                        let (rings, foot, relief) = feed
                             .as_ref()
                             .and_then(|f| {
                                 let f = f.borrow();
                                 let c = f.0.current.as_ref()?;
                                 (c.level == p.level && c.rect == p.piece).then(|| {
+                                    let rings = self.rings_at_point_from_device(c, p.index, p.lat);
                                     (
-                                        self.rings_at_point_from_device(c, p.index, p.lat),
+                                        rings,
                                         self.rings_over_footprint_from_device(c, p.index),
+                                        // The ladder was asked down to the piece's own
+                                        // footprint: it is this sample's only at that one.
+                                        rings
+                                            .filter(|_| c.ground.footprint_m == p.footprint_m)
+                                            .and_then(|_| self.relief_from_device(c, p.index)),
                                     )
                                 })
                             })
-                            .unwrap_or((None, None));
+                            .unwrap_or((None, None, None));
                         let (la, lo, footprint) = (p.lat, p.lon, p.footprint_m);
                         let s = self.surface_over_with(
                             la,
@@ -10657,7 +10722,28 @@ mod app {
                             Some(footprint),
                             rings.as_ref(),
                             foot.as_ref(),
+                            relief.as_ref(),
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let (true, Some(f), Some(_)) = (relief_check, feed.as_ref(), relief) {
+                            let cpu = self.surface_over_with(
+                                la,
+                                lo,
+                                Some(footprint),
+                                Some(footprint),
+                                rings.as_ref(),
+                                foot.as_ref(),
+                                None,
+                            );
+                            let c = &mut f.borrow_mut().0.relief_check;
+                            c[0] = c[0].max((s.relief_m - cpu.relief_m).abs());
+                            c[1] = c[1]
+                                .max((s.relief_slope_var_below - cpu.relief_slope_var_below).abs());
+                            if let (Some(a), Some(b)) = (s.slopes, cpu.slopes) {
+                                c[2] = c[2].max((a.0 - b.0).abs());
+                            }
+                            c[3] += 1.0;
+                        }
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
@@ -10668,8 +10754,9 @@ mod app {
                     },
                     |level, rect| {
                         taken.set(taken.get() + 1);
+                        // A build from the store alone is the reference: its clock as ever.
                         let Some(f) = feed.as_ref() else {
-                            return true;
+                            return Some(false);
                         };
                         let mut f = f.borrow_mut();
                         let synced = f.1;
@@ -10678,14 +10765,22 @@ mod app {
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
-                            let (a, foot, ground) = self.piece_point_axes(f, window, level, rect);
+                            let ask = self.piece_point_axes(f, window, level, rect);
+                            let (a, ground) = (ask.axes, ask.ground);
                             let on = f.sync.on().expect("synced");
                             let batch = f.pass.request_points(
                                 &self.device,
                                 &self.queue,
                                 on,
+                                f.relief.as_ref(),
                                 &mut f.pool,
-                                &[(&a, Some(&foot), rect.w + 1, rect.h + 1)],
+                                &[crate::terra::rings_gpu::PointGrid {
+                                    axes: &a,
+                                    foot: Some(&ask.foot),
+                                    relief: ask.relief.as_ref(),
+                                    w: rect.w + 1,
+                                    h: rect.h + 1,
+                                }],
                                 self.raster_step_m().max(1.0),
                             );
                             f.asked_n += 1;
@@ -10700,6 +10795,7 @@ mod app {
                                     rect,
                                     beyond: a.beyond,
                                     ground,
+                                    ladder: ask.relief.as_ref().map(|r| r.heights_present),
                                     dead: false,
                                 }],
                             });
@@ -10724,8 +10820,11 @@ mod app {
                             f.late += 1;
                         }
                         f.pieces[usize::from(got.is_none())] += 1;
+                        // A piece the device did not answer is sampled from the store, at
+                        // several times the cost.
+                        let costly = got.is_none();
                         f.current = got;
-                        true
+                        Some(costly)
                     },
                     || {
                         let now = crate::clock::now_seconds();
@@ -11451,6 +11550,7 @@ mod app {
                         Some(footprint_m),
                         Some(&r),
                         None,
+                        None,
                     )
                     .height_m
                 }),
@@ -11468,6 +11568,7 @@ mod app {
                         Some(footprint_m),
                         Some(&r),
                         Some(&o),
+                        None,
                     )
                     .height_m
                 }),
@@ -11480,7 +11581,7 @@ mod app {
                 // The same with no relief asked: what is left of the rule without it.
                 per(&|la, lo| {
                     let o = self.rings_over_footprint_from_store(la, lo, footprint_m);
-                    self.surface_over_with(la, lo, None, Some(footprint_m), None, Some(&o))
+                    self.surface_over_with(la, lo, None, Some(footprint_m), None, Some(&o), None)
                         .height_m
                 }),
                 per(&|la, lo| {
@@ -13209,6 +13310,23 @@ mod app {
         /// variance of the rungs a texel does not carry ([`Self::ground_relief_slope_var`]) are
         /// two readings of the same ground and must be asked with the same numbers.
         #[allow(clippy::too_many_arguments)]
+        /// Octaves of the ladder down to `finest_m`, bounded by what the caller can carry
+        /// and by the budget; `None` where there are none. The same for every material.
+        fn relief_octaves(
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            base_feature_m: f64,
+            finest_m: f64,
+        ) -> Option<f64> {
+            if finest_m <= 0.0 || base_feature_m <= 0.0 {
+                return None;
+            }
+            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
+                .min((base_feature_m / finest_m).max(1.0).log2())
+                .min(octave_budget);
+            (octaves > 0.0).then_some(octaves)
+        }
+
         fn ground_relief_inputs(
             mats: &[materials::Material],
             detail: &crate::resolution::ResolutionController,
@@ -13235,13 +13353,7 @@ mod app {
                 m.density,
                 gravity as f32,
             ) as f64;
-            // Octaves down to `finest_m`, bounded by what the caller can carry and by the budget.
-            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
-                .min((base_feature_m / finest_m).max(1.0).log2())
-                .min(octave_budget);
-            if octaves <= 0.0 {
-                return None;
-            }
+            let octaves = Self::relief_octaves(detail, octave_budget, base_feature_m, finest_m)?;
             Some((
                 mu,
                 h_crit,
@@ -13362,7 +13474,9 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_rings_from_device(&mut self, on: bool) {
             self.rings_from_device = on;
-            self.rings_feed = Some(RingsFeed::new(&self.device));
+            let mut feed = RingsFeed::new(&self.device);
+            feed.relief = self.relief_on_device();
+            self.rings_feed = Some(feed);
         }
 
         /// One level of the window in hand, four numbers a texel: the mean slope east and
@@ -13395,7 +13509,8 @@ mod app {
                 if std::env::var_os("RINGS_FEED_TRACE").is_some() {
                     println!(
                         "rings feed: {:?} pieces, {} late, {} asked, {} dropped, {} behind; \
-                         latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled",
+                         latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled; \
+                         ladder check {:?}; placing {:.3} µs a point, longest piece {:.2} ms",
                         f.pieces,
                         f.late,
                         f.asked_n,
@@ -13403,7 +13518,10 @@ mod app {
                         f.behind,
                         f.latency_frames,
                         f.pieces_a_frame,
-                        f.pool.len()
+                        f.pool.len(),
+                        f.relief_check,
+                        f.ask_cost[0] * 1e6 / f.ask_cost[1].max(1.0),
+                        f.ask_cost[2] * 1e3
                     );
                 }
                 f.pieces.iter().map(|&n| n as f64).collect()
@@ -13419,11 +13537,7 @@ mod app {
             window: crate::terra::pyramid::Window,
             level: u32,
             rect: crate::terra::pyramid::Rect,
-        ) -> (
-            crate::terra::tiles::DevicePointAxes,
-            crate::terra::tiles::DeviceAxes,
-            PieceGround,
-        ) {
+        ) -> PieceAsk {
             let lw = window.at_level(level);
             let lats: Vec<f64> = (0..=rect.h as i64)
                 .map(|j| lw.centre_i(rect.x as i64, rect.y as i64 - 1 + j).0)
@@ -13444,13 +13558,171 @@ mod app {
                 footprint_m: lw.texel_m(self.planet_radius, 0)[1],
                 footprint_scheme_m: foot,
             };
-            (
-                self.tiles
+            PieceAsk {
+                axes: self
+                    .tiles
                     .device_point_axes(feed.sync.layout(), &lats, &lons),
-                self.tiles
+                foot: self
+                    .tiles
                     .device_axes(feed.sync.layout(), &lats, &lons, foot),
+                relief: feed
+                    .relief
+                    .as_ref()
+                    .map(|_| self.relief_ask(&feed.sync.layout().zooms, &lats, &lons, &ground)),
                 ground,
-            )
+            }
+        }
+
+        /// **The relief ladder's tables for a device** (docs/74 §10): each material's
+        /// amplitudes and friction, and the raster as metres. `None` for a body with no
+        /// raster: its coarse slope is its height field's, which the device does not hold.
+        fn relief_on_device(&self) -> Option<crate::terra::rings_gpu::ReliefOnDevice> {
+            use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
+            use wgpu::util::DeviceExt;
+            let raster = self.elevation.as_ref()?;
+            let base_m = self.raster_step_m();
+            let mut tables = vec![0.0_f32; self.mats.len() * RELIEF_TABLE_FLOATS];
+            for (i, m) in self.mats.iter().enumerate() {
+                let mu = m.friction_coefficient as f64;
+                if mu <= 0.0 {
+                    continue;
+                }
+                let h_crit = crate::granular::critical_bank_height(
+                    m.fracture_strength,
+                    m.density,
+                    self.surface_gravity as f32,
+                ) as f64;
+                let t = &mut tables[i * RELIEF_TABLE_FLOATS..][..RELIEF_TABLE_FLOATS];
+                for (o, a) in t.iter_mut().zip(self.relief_table(i, base_m, mu, h_crit)) {
+                    *o = a as f32;
+                }
+                t[RELIEF_TABLE_FLOATS - 1] = mu as f32;
+            }
+            let raster_off = tables.len() as u32;
+            tables.extend(raster.elevations_m(self.elev_range[0], self.elev_range[1]));
+            let bytes = tables.len() as u64 * 4;
+            let limits = self.device.limits();
+            if bytes > u64::from(limits.max_storage_buffer_binding_size) {
+                return None;
+            }
+            Some(crate::terra::rings_gpu::ReliefOnDevice {
+                tables: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("relief-tables"),
+                        contents: bytemuck::cast_slice(&tables),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+                raster: [raster.w as u32, raster.h as u32, raster_off],
+                base_m,
+                moments: crate::surface_detail::value_noise_slope_moments(),
+            })
+        }
+
+        /// **What the relief ladder reads of one piece** (docs/74 §10): every decision the
+        /// CPU's ladder makes, made here in `f64` and handed over as integers.
+        fn relief_ask(
+            &self,
+            zooms: &[u32],
+            lats: &[f64],
+            lons: &[f64],
+            ground: &PieceGround,
+        ) -> crate::terra::rings_gpu::ReliefAsk {
+            use crate::world::{lattice_coord, lattice_deepest};
+            let base_m = self.raster_step_m();
+            let raster = self
+                .elevation
+                .as_ref()
+                .expect("a ladder's tables need a raster");
+            let sampler = self.surface_sampler();
+            let water_idx = materials::index_of(&self.mats, "water");
+            let split = |u: Option<i64>| {
+                let u = u.unwrap_or(0) as u64;
+                [u as u32, (u >> 32) as u32]
+            };
+            let place = |f: f64| [f.floor() as f32, (f - f.floor()) as f32];
+            let mut ask = crate::terra::rings_gpu::ReliefAsk {
+                heights_present: self.heights.is_some(),
+                ..Default::default()
+            };
+            // The same baseline `coarse_slope_at` takes: one step of the raster.
+            let run = base_m.max(1.0);
+            let dlat = run / 111_320.0;
+            for &lat in lats {
+                let uz = lattice_coord(lat.to_radians() * self.planet_radius, base_m);
+                let [lo, hi] = split(uz);
+                ask.rows.extend([lo, hi, lattice_deepest(uz), 0]);
+                let cos_lat = lat.to_radians().cos().abs().max(1e-6);
+                let [nc, nf] = place(raster.coords(lat + dlat, 0.0).1);
+                let [sc, sf] = place(raster.coords(lat - dlat, 0.0).1);
+                let [mc, mf] = place(raster.coords(lat, 0.0).1);
+                ask.raster_rows.push([nc, nf, sc, sf]);
+                ask.raster_rows.push([
+                    mc,
+                    mf,
+                    (dlat / cos_lat / 360.0 * raster.w as f64) as f32,
+                    0.0,
+                ]);
+                let cos = lat.to_radians().cos();
+                for &lon in lons {
+                    let ux = lattice_coord(lon.to_radians() * self.planet_radius * cos, base_m);
+                    let [lo, hi] = split(ux);
+                    let material = sampler.land_material_at(lat, lon) as usize;
+                    let none =
+                        material == water_idx || self.mats[material].friction_coefficient <= 0.0;
+                    ask.points.extend([
+                        lo,
+                        hi,
+                        material as u32 | lattice_deepest(ux) << 16 | u32::from(none) << 24,
+                        0,
+                    ]);
+                }
+            }
+            for &lon in lons {
+                ask.raster_cols.push(place(raster.coords(0.0, lon).0));
+            }
+            let finest_field_m = self
+                .heights
+                .as_ref()
+                .map_or(f64::INFINITY, |h| h.finest_texel_m());
+            for &z in zooms {
+                for &lat in lats {
+                    let pixel = self.tiles.ring_pixel_m(z, lat);
+                    // The rungs this ring measures: the ladder's own test, rung by rung.
+                    let measured = (0..crate::surface_detail::MAX_RUNGS as u32)
+                        .filter(|i| pixel > 0.0 && base_m / (1u64 << (i + 1)) as f64 >= 2.0 * pixel)
+                        .count() as u32;
+                    ask.ring_rows
+                        .push(measured | u32::from(pixel <= finest_field_m) << 8);
+                }
+            }
+            let octaves = [ground.footprint_m, GROUND_DETAIL_FLOOR_M].map(|to_m| {
+                Self::relief_octaves(&self.detail, self.cap_octave_budget, base_m, to_m)
+            });
+            for (j, o) in octaves.into_iter().enumerate() {
+                if let Some(o) = o {
+                    ask.whole[j] = o.floor() as u32;
+                    ask.frac[j] = (o - o.floor()) as f32;
+                    ask.some[j] = true;
+                }
+            }
+            ask
+        }
+
+        /// What the device said of the relief ladder at one of a piece's points; `None`
+        /// where the ladder is the CPU's (it was not asked, or the height field's levels
+        /// may measure a rung there).
+        fn relief_from_device(&self, piece: &PieceRings, index: usize) -> Option<ReliefAtPoint> {
+            use crate::terra::rings_gpu::POINT_FLOATS;
+            if piece.ladder != Some(self.heights.is_some()) {
+                return None;
+            }
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
+            (g[15] != 0.0).then(|| ReliefAtPoint {
+                relief_m: f64::from(g[12]),
+                var_below: f64::from(g[13]),
+                slope_coarse: f64::from(g[14]),
+            })
         }
 
         /// What the device said of the rings OVER the footprint of one of a piece's points;
@@ -13774,7 +14046,7 @@ mod app {
             finest_m: Option<f64>,
             footprint_m: Option<f64>,
         ) -> SurfaceHere {
-            self.surface_over_with(lat, lon, finest_m, footprint_m, None, None)
+            self.surface_over_with(lat, lon, finest_m, footprint_m, None, None, None)
         }
 
         /// [`surface_over`](Self::surface_over) with what the rings say AT the point already
@@ -13788,6 +14060,7 @@ mod app {
             footprint_m: Option<f64>,
             rings_at_point: Option<&RingsAtPoint>,
             rings_over_footprint: Option<&RingsOverFootprint>,
+            relief_at_point: Option<&ReliefAtPoint>,
         ) -> SurfaceHere {
             let sampler = self.surface_sampler();
             // The body's own height field where it answers; the shipped raster, bounded by its
@@ -13872,6 +14145,19 @@ mod app {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
+                // The whole ladder from the device (docs/74 §10): the same rungs from the
+                // same lattice, the raster's own slope, and the variance of what the texel
+                // does not carry.
+                if let (Some(d), Some(r), Some(_)) = (relief_at_point, rings_at_point, footprint_m)
+                {
+                    slopes = Some(match r.slope {
+                        Some(s) => (d.slope_coarse, s, r.trust),
+                        None => (d.slope_coarse, d.slope_coarse, 0.0),
+                    });
+                    relief_var_below = d.var_below;
+                    relief_m = d.relief_m;
+                    return relief_m;
+                }
                 // ★ **THE RELIEF IS ASKED WITH WHAT IS KNOWN AT THE POINT, WHATEVER THE
                 // FOOTPRINT** (docs/46 row 115). Over a footprint the measured height is the
                 // mean under the texel and the datums above are only the levels coarse enough

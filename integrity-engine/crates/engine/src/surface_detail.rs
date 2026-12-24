@@ -323,7 +323,7 @@ pub fn value_noise_slope_cross_power() -> f64 {
     value_noise_slope_moments().1
 }
 
-fn value_noise_slope_moments() -> (f64, f64) {
+pub(crate) fn value_noise_slope_moments() -> (f64, f64) {
     static K: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
         const CELLS: usize = 128;

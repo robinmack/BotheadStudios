@@ -765,6 +765,12 @@ pub struct Sample {
 /// well under a millisecond and keeps the overrun past a deadline bounded by that.
 pub const BUILD_CHUNK: usize = 256;
 
+/// How many usual samples one costly sample is taken as, when the clock is looked at
+/// ([`Build::advance_pieces_costed`]). A window sample whose rings and relief the device
+/// answered is about 1.2 µs natively and one the store answers 7.3 (docs/74 §10): between
+/// four and eight, and four is the one that divides the chunk without passing its floor.
+pub const COSTLY_SAMPLE: usize = 4;
+
 /// ★ **The patch pyramid, built a slice at a time from the data's own lattice** (docs/46 row 95).
 ///
 /// The finest level's texel is at the data's step, so it is one point — nothing finer exists to
@@ -820,6 +826,9 @@ pub struct Build {
     /// The rect in hand: the level it is being sampled at, the rect as queued, and its texels
     /// at that level.
     front: Option<(u32, Rect, Rect)>,
+    /// The piece in hand is one whose samples cost several times the usual (said by the
+    /// caller when it is taken): the clock is looked at that much more often.
+    front_costly: bool,
     /// ★ **THE FINEST LEVEL THAT MAY BE LOOKED AT, BLOCK BY BLOCK** (docs/46 row 107): for
     /// each block of [`FLOOR_BLOCK`] level-0 texels, the finest level with no ground of the
     /// block still waiting to be sampled at it. One number for the whole window meant the
@@ -1100,6 +1109,7 @@ impl Filling {
             radius_m: self.radius_m,
             queues: (0..self.window.levels()).map(|_| VecDeque::new()).collect(),
             front: None,
+            front_costly: false,
             floor: vec![
                 (self.window.levels() - 1) as u8;
                 (self.window.w.div_ceil(FLOOR_BLOCK) * self.window.h.div_ceil(FLOOR_BLOCK))
@@ -1630,6 +1640,19 @@ impl Build {
         &mut self,
         sample: impl Fn(Probe) -> Sample,
         mut ready: impl FnMut(u32, Rect) -> bool,
+        stop: impl FnMut() -> bool,
+    ) -> usize {
+        self.advance_pieces_costed(sample, |l, r| ready(l, r).then_some(false), stop)
+    }
+
+    /// [`advance_pieces`](Self::advance_pieces) where a piece that is ready also says
+    /// whether its samples are the costly kind (`Some(true)`): the clock is looked at by
+    /// COST, so for such a piece it is looked at [`COSTLY_SAMPLE`] times as often. `None`
+    /// is "not ready".
+    pub fn advance_pieces_costed(
+        &mut self,
+        sample: impl Fn(Probe) -> Sample,
+        mut ready: impl FnMut(u32, Rect) -> Option<bool>,
         mut stop: impl FnMut() -> bool,
     ) -> usize {
         let window = self.pyramid.window;
@@ -1643,8 +1666,11 @@ impl Build {
                 self.front = Some(piece);
             }
             let (q, r0, rect) = self.front.expect("a rect in hand");
-            if self.row == 0 && self.col == 0 && self.north_filled == 0 && !ready(q, rect) {
-                break;
+            if self.row == 0 && self.col == 0 && self.north_filled == 0 {
+                match ready(q, rect) {
+                    Some(costly) => self.front_costly = costly,
+                    None => break,
+                }
             }
             let lw = window.at_level(q);
             let foot = lw.texel_m(self.radius_m, 0)[1];
@@ -1653,6 +1679,11 @@ impl Build {
             // field), tens of times a fine one. A chunk of 256 of them ran 3 ms past a 3 ms
             // slice (the slice gate, 2026-12-22).
             let chunk = (BUILD_CHUNK >> (2 * q.min(2))).max(16);
+            let chunk = if self.front_costly {
+                (chunk / COSTLY_SAMPLE).max(16)
+            } else {
+                chunk
+            };
             let width = rect.w as usize;
             if self.row == 0 && self.col == 0 && self.north_filled < width + 1 {
                 // ★ Against the deadline, like every other sample. This row was sampled whole, with

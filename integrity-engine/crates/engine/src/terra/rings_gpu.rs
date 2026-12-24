@@ -32,7 +32,7 @@ pub struct PointRun {
 }
 
 /// The `f32`s a texel of a [`PointRun`]'s answer holds.
-pub const POINT_FLOATS: usize = 12;
+pub const POINT_FLOATS: usize = 16;
 /// The weights a [`PointRun`]'s answer carries; a stack of more rings is the CPU's to ask.
 pub const POINT_WEIGHTS: usize = 4;
 
@@ -111,22 +111,22 @@ impl RingsPass {
                 entry(1, read),
                 entry(2, read),
                 entry(3, read),
-                entry(4, read),
-                entry(5, read),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(48),
+                        min_binding_size: wgpu::BufferSize::new(PARAMS_BYTES),
                     },
                     count: None,
                 },
                 entry(8, read),
                 entry(9, read),
-                entry(10, read),
                 entry(11, wgpu::BufferBindingType::Storage { read_only: false }),
+                // Eight storage buffers in all: what WebGPU promises every device.
+                entry(12, read),
+                entry(13, read),
             ],
         });
         let point_pipeline_layout =
@@ -162,9 +162,11 @@ impl RingsPass {
         h: u32,
         raster_step_m: f64,
     ) -> PointRun {
-        let mut params = [0u8; 48];
+        let mut params = [0u8; PARAMS_BYTES as usize];
         params[..12].copy_from_slice(bytemuck::cast_slice(&[w, h, on.n_rings]));
         params[16..20].copy_from_slice(bytemuck::bytes_of(&(raster_step_m as f32)));
+        // The baseline's series lies after the rows in the one table.
+        params[24..28].copy_from_slice(bytemuck::bytes_of(&(point.rows.len() as u32)));
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rings-point-params"),
             contents: &params,
@@ -175,12 +177,9 @@ impl RingsPass {
             "rings-point-cols",
             bytemuck::cast_slice(&point.cols),
         );
-        let rows = storage(
-            device,
-            "rings-point-rows",
-            bytemuck::cast_slice(&point.rows),
-        );
-        let lat = storage(device, "rings-point-lat", bytemuck::cast_slice(&point.lat));
+        let mut rows: Vec<u8> = bytemuck::cast_slice(&point.rows).to_vec();
+        rows.extend_from_slice(bytemuck::cast_slice(&point.lat));
+        let rows = storage(device, "rings-point-rows", &rows);
         let size = u64::from(w) * u64::from(h) * (POINT_FLOATS as u64 * 4);
         let answer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rings-point-answer"),
@@ -188,19 +187,18 @@ impl RingsPass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        // No footprint is asked on this path: its tables are one zero entry nothing reads.
-        let none = storage(device, "rings-point-no-footprint", &[]);
-        let buffers: [(u32, &wgpu::Buffer); 10] = [
+        // Neither a footprint nor the ladder is asked on this path.
+        let none = storage(device, "rings-point-no-ladder", &[]);
+        let buffers: [(u32, &wgpu::Buffer); 9] = [
             (1, &on.grids),
             (2, &on.cells),
             (3, &on.pixels),
-            (4, &none),
-            (5, &none),
             (7, &params),
             (8, &cols),
             (9, &rows),
-            (10, &lat),
             (11, &answer),
+            (12, &none),
+            (13, &none),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
@@ -210,7 +208,7 @@ impl RingsPass {
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: b,
                         offset: 0,
-                        size: wgpu::BufferSize::new(48),
+                        size: wgpu::BufferSize::new(PARAMS_BYTES),
                     })
                 } else {
                     b.as_entire_binding()
@@ -555,13 +553,13 @@ pub struct BatchBuffers {
     params: wgpu::Buffer,
     cols: wgpu::Buffer,
     rows: wgpu::Buffer,
-    lat: wgpu::Buffer,
-    foot_cols: wgpu::Buffer,
-    foot_rows: wgpu::Buffer,
+    /// The relief ladder's integers ([`ReliefAsk`]).
+    words: wgpu::Buffer,
+    /// Bound where the body has no [`ReliefOnDevice`]: nothing reads it.
+    none: wgpu::Buffer,
     answer: wgpu::Buffer,
     staging: wgpu::Buffer,
-    /// What they hold: grids, `pcols` entries, `prows` entries, `plat` entries, points.
-    /// The footprint's columns and rows are as many as the point's.
+    /// What they hold: grids, `pcols` entries, `prows` entries, the ladder's words, points.
     room: [u64; 5],
 }
 
@@ -578,6 +576,59 @@ pub struct PointBatch {
 /// The stride of one grid's parameters in a batch's uniform buffer: the alignment a
 /// dynamic offset must have.
 const PARAMS_STRIDE: u64 = 256;
+/// `PointParams` in `rings.wgsl`.
+const PARAMS_BYTES: u64 = 128;
+
+/// **What the relief ladder reads that is the same for every grid** (docs/74 §10): each
+/// material's amplitudes and friction, then the body's raster as metres, in one buffer.
+pub struct ReliefOnDevice {
+    pub tables: wgpu::Buffer,
+    /// The raster's size, and where it begins in `tables`, in `f32`s.
+    pub raster: [u32; 3],
+    /// The ladder's base feature, metres, and the value noise's two slope moments.
+    pub base_m: f64,
+    pub moments: (f64, f64),
+}
+
+/// How many `f32`s a material's entry in [`ReliefOnDevice::tables`] is: its amplitudes,
+/// then its friction.
+pub const RELIEF_TABLE_FLOATS: usize = crate::surface_detail::MAX_RUNGS + 1;
+
+/// **What the relief ladder reads of one grid** (docs/74 §10), every decision in it made
+/// in `f64` on the CPU.
+#[derive(Clone, Debug, Default)]
+pub struct ReliefAsk {
+    /// Four words a point, row-major: the lattice coordinate along x (low, high), then
+    /// the material (bits 0–15), the deepest halving whose cell is in range (16–23) and
+    /// "no relief here" (bit 24); a spare.
+    pub points: Vec<u32>,
+    /// Four words a row: the lattice coordinate along z, its deepest halving, a spare.
+    pub rows: Vec<u32>,
+    /// For each ring, each row: the rungs the ring's pixel measures (bits 0–7), and
+    /// whether that pixel is no coarser than the height field's finest texel (bit 8).
+    pub ring_rows: Vec<u32>,
+    /// The raster's cell and place in it, for each column.
+    pub raster_cols: Vec<[f32; 2]>,
+    /// For each row two entries: the raster's row a step north and a step south (cell,
+    /// place, cell, place); then the row itself (cell, place) and the step east in texels.
+    pub raster_rows: Vec<[f32; 4]>,
+    /// The octaves carried to the grid's texel and those to the model's floor: the whole
+    /// ones, the fraction of the last, and whether there are any.
+    pub whole: [u32; 2],
+    pub frac: [f32; 2],
+    pub some: [bool; 2],
+    /// The body has a height field, whose levels measure rungs too.
+    pub heights_present: bool,
+}
+
+/// One grid of a [`RingsPass::request_points`].
+pub struct PointGrid<'a> {
+    pub axes: &'a DevicePointAxes,
+    pub foot: Option<&'a DeviceAxes>,
+    pub relief: Option<&'a ReliefAsk>,
+    pub w: u32,
+    pub h: u32,
+}
 
 impl RingsPass {
     /// Dispatch every grid of `grids` (its axes, its width and height in points) in one
@@ -588,16 +639,36 @@ impl RingsPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         on: &RingsOnDevice,
+        relief: Option<&ReliefOnDevice>,
         pool: &mut Vec<BatchBuffers>,
-        grids: &[(&DevicePointAxes, Option<&DeviceAxes>, u32, u32)],
+        grids: &[PointGrid],
         raster_step_m: f64,
     ) -> PointBatch {
+        // A footprint's tables are as many entries as the point's; the baseline's series
+        // is an entry a row; the raster's place an entry a column and two a row.
+        fn ladder_of<'a>(g: &PointGrid<'a>, body: bool) -> Option<&'a ReliefAsk> {
+            g.relief.filter(|_| body)
+        }
+        let asked = |g: &PointGrid| ladder_of(g, relief.is_some()).is_some();
         let need = [
             grids.len() as u64,
-            grids.iter().map(|g| g.0.cols.len() as u64).sum(),
-            grids.iter().map(|g| g.0.rows.len() as u64).sum(),
-            grids.iter().map(|g| g.0.lat.len() as u64).sum(),
-            grids.iter().map(|g| u64::from(g.2) * u64::from(g.3)).sum(),
+            grids
+                .iter()
+                .map(|g| 2 * g.axes.cols.len() as u64 + u64::from(g.w))
+                .sum(),
+            grids
+                .iter()
+                .map(|g| 2 * g.axes.rows.len() as u64 + 3 * u64::from(g.h))
+                .sum(),
+            grids
+                .iter()
+                .map(|g| {
+                    ladder_of(g, relief.is_some()).map_or(0, |r| {
+                        (r.points.len() + r.rows.len() + r.ring_rows.len()) as u64
+                    })
+                })
+                .sum(),
+            grids.iter().map(|g| u64::from(g.w) * u64::from(g.h)).sum(),
         ];
         let fits = |b: &BatchBuffers| b.room.iter().zip(&need).all(|(r, n)| r >= n);
         let buffers = match pool.iter().position(fits) {
@@ -622,9 +693,8 @@ impl RingsPass {
                     ),
                     cols: make("rings-batch-cols", (room[1] * 8).max(16), table),
                     rows: make("rings-batch-rows", (room[2] * 16).max(16), table),
-                    lat: make("rings-batch-lat", (room[3] * 16).max(16), table),
-                    foot_cols: make("rings-batch-foot-cols", (room[1] * 8).max(16), table),
-                    foot_rows: make("rings-batch-foot-rows", (room[2] * 16).max(16), table),
+                    words: make("rings-batch-words", (room[3] * 4).max(16), table),
+                    none: make("rings-batch-no-ladder", 16, table),
                     answer: make(
                         "rings-batch-answer",
                         floats.max(32),
@@ -640,65 +710,96 @@ impl RingsPass {
             }
         };
         let mut params = vec![0u8; grids.len() * PARAMS_STRIDE as usize];
-        let (mut cols, mut rows, mut lat) = (Vec::<u8>::new(), Vec::<u8>::new(), Vec::<u8>::new());
-        // The footprint's tables lie at the point's own offsets: as many entries, or none.
-        let (mut foot_cols, mut foot_rows) = (Vec::<u8>::new(), Vec::<u8>::new());
+        let (mut cols, mut rows) = (Vec::<u8>::new(), Vec::<u8>::new());
+        let mut words = Vec::<u32>::new();
         let mut offsets = Vec::with_capacity(grids.len());
         let mut points = 0usize;
-        for (k, (axes, foot, w, h)) in grids.iter().enumerate() {
-            let p = &mut params[k * PARAMS_STRIDE as usize..][..48];
-            p[..16].copy_from_slice(bytemuck::cast_slice(&[
-                *w,
-                *h,
-                on.n_rings,
-                (cols.len() / 8) as u32,
-            ]));
-            p[16..20].copy_from_slice(bytemuck::bytes_of(&(raster_step_m as f32)));
-            p[20..32].copy_from_slice(bytemuck::cast_slice(&[
-                (rows.len() / 16) as u32,
-                (lat.len() / 16) as u32,
-                points as u32,
-            ]));
-            let foot =
-                foot.filter(|f| f.cols.len() == axes.cols.len() && f.rows.len() == axes.rows.len());
-            p[32..44].copy_from_slice(bytemuck::cast_slice(&[
-                (cols.len() / 8) as u32,
-                (rows.len() / 16) as u32,
-                u32::from(foot.is_some()),
-            ]));
-            match foot {
-                Some(f) => {
-                    foot_cols.extend_from_slice(bytemuck::cast_slice(&f.cols));
-                    foot_rows.extend_from_slice(bytemuck::cast_slice(&f.rows));
-                }
-                None => {
-                    foot_cols.resize(foot_cols.len() + axes.cols.len() * 8, 0);
-                    foot_rows.resize(foot_rows.len() + axes.rows.len() * 16, 0);
-                }
-            }
+        for (k, g) in grids.iter().enumerate() {
+            let (axes, w, h) = (g.axes, g.w, g.h);
+            let p = &mut params[k * PARAMS_STRIDE as usize..][..PARAMS_BYTES as usize];
+            let (col_off, row_off) = ((cols.len() / 8) as u32, (rows.len() / 16) as u32);
             cols.extend_from_slice(bytemuck::cast_slice(&axes.cols));
             rows.extend_from_slice(bytemuck::cast_slice(&axes.rows));
-            lat.extend_from_slice(bytemuck::cast_slice(&axes.lat));
+            let lat_off = (rows.len() / 16) as u32;
+            rows.extend_from_slice(bytemuck::cast_slice(&axes.lat));
+            let foot = g
+                .foot
+                .filter(|f| f.cols.len() == axes.cols.len() && f.rows.len() == axes.rows.len());
+            let (foot_col_off, foot_row_off) = ((cols.len() / 8) as u32, (rows.len() / 16) as u32);
+            if let Some(f) = foot {
+                cols.extend_from_slice(bytemuck::cast_slice(&f.cols));
+                rows.extend_from_slice(bytemuck::cast_slice(&f.rows));
+            }
+            p[..16].copy_from_slice(bytemuck::cast_slice(&[w, h, on.n_rings, col_off]));
+            p[16..20].copy_from_slice(bytemuck::bytes_of(&(raster_step_m as f32)));
+            p[20..44].copy_from_slice(bytemuck::cast_slice(&[
+                row_off,
+                lat_off,
+                points as u32,
+                foot_col_off,
+                foot_row_off,
+                u32::from(foot.is_some()),
+            ]));
+            let ladder = ladder_of(g, asked(g)).zip(relief).filter(|(r, _)| {
+                r.points.len() == 4 * (w * h) as usize
+                    && r.rows.len() == 4 * h as usize
+                    && r.ring_rows.len() == (on.n_rings * h) as usize
+                    && r.raster_cols.len() == w as usize
+                    && r.raster_rows.len() == 2 * h as usize
+            });
+            if let Some((r, body)) = ladder {
+                let pt_off = words.len() as u32;
+                words.extend_from_slice(&r.points);
+                let urow_off = words.len() as u32;
+                words.extend_from_slice(&r.rows);
+                let ringrow_off = words.len() as u32;
+                words.extend_from_slice(&r.ring_rows);
+                let rcol_off = (cols.len() / 8) as u32;
+                cols.extend_from_slice(bytemuck::cast_slice(&r.raster_cols));
+                let rrow_off = (rows.len() / 16) as u32;
+                rows.extend_from_slice(bytemuck::cast_slice(&r.raster_rows));
+                p[44..96].copy_from_slice(bytemuck::cast_slice(&[
+                    1u32,
+                    pt_off,
+                    urow_off,
+                    ringrow_off,
+                    rcol_off,
+                    rrow_off,
+                    body.raster[0],
+                    body.raster[1],
+                    body.raster[2],
+                    0,
+                    u32::from(r.heights_present),
+                    r.whole[0],
+                    r.whole[1],
+                ]));
+                p[96..104].copy_from_slice(bytemuck::cast_slice(&r.frac));
+                p[104..108].copy_from_slice(bytemuck::bytes_of(
+                    &(u32::from(r.some[0]) | u32::from(r.some[1]) << 1),
+                ));
+                p[108..120].copy_from_slice(bytemuck::cast_slice(&[
+                    body.moments.0 as f32,
+                    body.moments.1 as f32,
+                    body.base_m as f32,
+                ]));
+            }
             offsets.push(points);
-            points += *w as usize * *h as usize;
+            points += w as usize * h as usize;
         }
         queue.write_buffer(&buffers.params, 0, &params);
         queue.write_buffer(&buffers.cols, 0, &cols);
         queue.write_buffer(&buffers.rows, 0, &rows);
-        queue.write_buffer(&buffers.lat, 0, &lat);
-        queue.write_buffer(&buffers.foot_cols, 0, &foot_cols);
-        queue.write_buffer(&buffers.foot_rows, 0, &foot_rows);
-        let bound: [(u32, &wgpu::Buffer); 10] = [
+        queue.write_buffer(&buffers.words, 0, bytemuck::cast_slice(&words));
+        let bound: [(u32, &wgpu::Buffer); 9] = [
             (1, &on.grids),
             (2, &on.cells),
             (3, &on.pixels),
-            (4, &buffers.foot_cols),
-            (5, &buffers.foot_rows),
             (7, &buffers.params),
             (8, &buffers.cols),
             (9, &buffers.rows),
-            (10, &buffers.lat),
             (11, &buffers.answer),
+            (12, relief.map_or(&buffers.none, |r| &r.tables)),
+            (13, &buffers.words),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = bound
             .iter()
@@ -708,7 +809,7 @@ impl RingsPass {
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: b,
                         offset: 0,
-                        size: wgpu::BufferSize::new(48),
+                        size: wgpu::BufferSize::new(PARAMS_BYTES),
                     })
                 } else {
                     b.as_entire_binding()
@@ -729,9 +830,9 @@ impl RingsPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.point_pipeline);
-            for (k, (_, _, w, h)) in grids.iter().enumerate() {
+            for (k, g) in grids.iter().enumerate() {
                 pass.set_bind_group(0, &bind, &[(k as u64 * PARAMS_STRIDE) as u32]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                pass.dispatch_workgroups(g.w.div_ceil(8), g.h.div_ceil(8), 1);
             }
         }
         enc.copy_buffer_to_buffer(&buffers.answer, 0, &buffers.staging, 0, bytes);

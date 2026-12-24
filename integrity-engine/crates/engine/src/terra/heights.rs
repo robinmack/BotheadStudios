@@ -850,6 +850,16 @@ impl Store {
     /// footprint instead: no level with a texel smaller than it answers, so what comes back is
     /// band-limited at the footprint and its `slope_var` is everything below. `None` until the
     /// coarsest level is whole.
+    /// The finest texel any level has, metres: no datum [`answer_at`](Self::answer_at)
+    /// gives is finer.
+    pub fn finest_texel_m(&self) -> f64 {
+        self.manifest
+            .levels
+            .iter()
+            .map(|info| info.grid.texel_m(info.grid.h / 2)[1])
+            .fold(f64::INFINITY, f64::min)
+    }
+
     pub fn answer_at(&self, lat: f64, lon: f64, footprint_m: Option<f64>) -> Option<Answer> {
         if !self.whole {
             return None;

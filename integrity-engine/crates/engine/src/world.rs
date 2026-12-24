@@ -1189,6 +1189,20 @@ pub(crate) fn lattice_cell(u: i64, halvings: u32) -> Option<(i32, u32)> {
 /// noise of the rung `halvings` below the base the coordinates were made over. The cell and
 /// its four hashed corners are integer arithmetic; only the blend between them is floating
 /// point. Beyond the lattice it is the mean, ½, as [`value_noise_wide`] says.
+/// The deepest halving (`1..=25`, the ladder's rungs) at which a lattice coordinate's cell
+/// is still in range ([`lattice_cell`]); 0 where none is, or there is no coordinate. Past
+/// it [`value_noise_lattice`] answers the mean. The cell grows with every halving, so this
+/// is one number.
+pub(crate) fn lattice_deepest(u: Option<i64>) -> u32 {
+    let Some(u) = u else {
+        return 0;
+    };
+    (1..=25)
+        .rev()
+        .find(|&h| lattice_cell(u, h).is_some())
+        .unwrap_or(0)
+}
+
 pub(crate) fn value_noise_lattice(ux: i64, uz: i64, halvings: u32) -> f64 {
     let (Some((x0, fx)), Some((z0, fz))) = (lattice_cell(ux, halvings), lattice_cell(uz, halvings))
     else {
@@ -2618,6 +2632,35 @@ mod one_ground_height_tests {
         }
         assert!(n > 150_000, "{n} cases inside the lattice");
         assert!(worst > 0.01, "the bound is not idle: nearest {worst}");
+    }
+
+    /// **The deepest halving in range is one number** (docs/74 §10): every halving up to
+    /// it has a cell, none past it has, so a device told it reads the mean exactly where
+    /// `value_noise_lattice` does.
+    #[test]
+    fn the_deepest_halving_in_range_is_where_the_cells_stop() {
+        use super::{lattice_cell, lattice_coord, lattice_deepest};
+        assert_eq!(lattice_deepest(None), 0);
+        let base = 19_567.9;
+        for x_m in [0.0, 1.0, -3.5, 1.2e5, -4.0e6, 2.0e7, -2.0e7, 6.0e9, 1.0e13] {
+            let u = lattice_coord(x_m, base);
+            let deepest = lattice_deepest(u);
+            let Some(u) = u else {
+                assert_eq!(deepest, 0);
+                continue;
+            };
+            for h in 1..=25 {
+                assert_eq!(
+                    lattice_cell(u, h).is_some(),
+                    h <= deepest,
+                    "{x_m} m at halving {h}, deepest {deepest}"
+                );
+            }
+        }
+        // On Earth's raster the far side of the globe runs out of cells before the ladder
+        // runs out of rungs: that is why the number is handed over and not assumed.
+        assert!(lattice_deepest(lattice_coord(2.0e7, base)) < 25);
+        assert_eq!(lattice_deepest(lattice_coord(100.0, base)), 25);
     }
 
     /// On a cell's corner the lattice noise IS the hash, and a rung's cell is the floor of

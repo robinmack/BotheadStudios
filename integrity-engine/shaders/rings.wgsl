@@ -264,20 +264,52 @@ struct PointParams {
     foot_col_off: u32,
     foot_row_off: u32,
     has_foot: u32,
-    _pad: u32,
+    // The relief ladder at each point as well (docs/74 §10), where not zero.
+    has_relief: u32,
+    // In `rpoints`: four words a point, four a row, one a ring and row.
+    pt_off: u32,
+    urow_off: u32,
+    ringrow_off: u32,
+    // The raster's place of each column (in `pcols`) and of each row (two entries a row in
+    // `prows`), and the raster itself in `rtables`.
+    rcol_off: u32,
+    rrow_off: u32,
+    raster_w: u32,
+    raster_h: u32,
+    raster_off: u32,
+    // Each material's 25 amplitudes and its friction, in `rtables`.
+    amp_off: u32,
+    // The body has a height field whose levels are datums too.
+    heights_present: u32,
+    // The octaves carried to this grid's texel and those down to the model's floor: the
+    // whole ones, the fraction of the last, and whether there are any (bit 0, bit 1).
+    whole_c: u32,
+    whole_f: u32,
+    frac_c: f32,
+    frac_f: f32,
+    some: u32,
+    // The value noise's slope moments, and the ladder's base feature, metres.
+    k: f32,
+    cross: f32,
+    base_m: f32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(7) var<uniform> pparams: PointParams;
 // For each ring, each column: grid cell (signed, may lie outside the grid), where in it.
 @group(0) @binding(8) var<storage, read> pcols: array<vec2<f32>>;
 // For each ring, each row: grid cell (signed), where in it, the ring's pixel in metres.
+// From `lat_off`, for each row: the easting of a metre of baseline, and the northing's
+// series, unit square. From `foot_row_off` the footprint's rows as `cs_rings` reads them
+// (and its columns in `pcols` from `foot_col_off`).
 @group(0) @binding(9) var<storage, read> prows: array<vec4<f32>>;
-// For each row: the easting of a metre of baseline, and the northing's series, unit square.
-@group(0) @binding(10) var<storage, read> plat: array<vec4<f32>>;
-// Twelve a texel: trust, feature size m, slope (-1 where there is none), which rings are in
-// the stack (a bit a ring), the first four of their weights, finest first; then the stack
+// Sixteen a texel: trust, feature size m, slope (-1 where there is none), which rings are
+// in the stack (a bit a ring), the first four of their weights, finest first; then the stack
 // OVER the footprint: its height above a beneath of zero, its trust, its feature size, and
-// one where it was asked.
+// one where it was asked; then the relief ladder: the relief carried to the texel, m, the
+// slope variance of the rungs beneath it, the raster's own slope, and one where the ladder
+// is the device's to answer.
 @group(0) @binding(11) var<storage, read_write> panswer: array<f32>;
 
 struct StackAnswer {
@@ -350,6 +382,225 @@ fn stack_beside(x: u32, y: u32, de: f32, dy: f32) -> StackAnswer {
     return out;
 }
 
+// ---- The relief ladder (docs/74 §10) ----------------------------------------------------
+// `surface_detail::micro_relief_stacked_from` and `relief_slope_variances_from`, rung for
+// rung. Every DECISION is the CPU's, made in f64 and handed over as an integer: the lattice
+// coordinate, how many rungs each ring measures, which rung is the last and how much of it,
+// how deep the lattice's cells stay in range. The device hashes the same integer cells and
+// does the sums in f32.
+
+// The raster as metres (after `rtables`' material tables), and the ladder's small tables.
+@group(0) @binding(12) var<storage, read> rtables: array<f32>;
+// Per point: the lattice coordinate along x (low word, high word), then the material's
+// index (bits 0-15), the deepest halving whose cell along x is in range (16-23) and "no
+// relief here" (bit 24). Per row: the coordinate along z, and its deepest halving. Per ring
+// and row: how many rungs the ring's pixel measures (bits 0-7), and whether the pixel is no
+// coarser than the height field's finest texel (bit 8).
+@group(0) @binding(13) var<storage, read> rpoints: array<u32>;
+
+const LATTICE_BITS: u32 = 44u;
+
+// `world::lattice_cell`: the cell of a 64-bit lattice coordinate at a shift of 19..43.
+fn lattice_cell(lo: u32, hi: u32, s: u32) -> i32 {
+    if s > 32u {
+        return bitcast<i32>(hi) >> (s - 32u);
+    }
+    if s == 32u {
+        return bitcast<i32>(hi);
+    }
+    return bitcast<i32>((lo >> s) | (hi << (32u - s)));
+}
+
+// The place inside the cell, in 24 bits.
+fn lattice_frac(lo: u32, hi: u32, s: u32) -> u32 {
+    if s >= 24u {
+        let t = s - 24u;
+        if t == 0u {
+            return lo & 0xFFFFFFu;
+        }
+        return ((lo >> t) | (hi << (32u - t))) & 0xFFFFFFu;
+    }
+    return (lo & ((1u << s) - 1u)) << (24u - s);
+}
+
+// `world::hash2`.
+fn hash2(x: i32, z: i32) -> f32 {
+    var h = bitcast<u32>(x) * 374761393u + bitcast<u32>(z) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return f32((h ^ (h >> 16u)) & 0xffffu) / 65535.0;
+}
+
+// `world::value_noise_lattice` at `halvings` of the base.
+fn lattice_noise(xlo: u32, xhi: u32, zlo: u32, zhi: u32, halvings: u32) -> f32 {
+    let s = LATTICE_BITS - halvings;
+    let x0 = lattice_cell(xlo, xhi, s);
+    let z0 = lattice_cell(zlo, zhi, s);
+    let fx = f32(lattice_frac(xlo, xhi, s)) / 16777216.0;
+    let fz = f32(lattice_frac(zlo, zhi, s)) / 16777216.0;
+    let tx = fx * fx * (3.0 - 2.0 * fx);
+    let tz = fz * fz * (3.0 - 2.0 * fz);
+    let x1 = bitcast<i32>(bitcast<u32>(x0) + 1u);
+    let z1 = bitcast<i32>(bitcast<u32>(z0) + 1u);
+    let a = hash2(x0, z0);
+    let b = hash2(x1, z0);
+    let c = hash2(x0, z1);
+    let d = hash2(x1, z1);
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    return top + (bot - top) * tz;
+}
+
+fn raster_texel(x: i32, y: i32) -> f32 {
+    let w = i32(pparams.raster_w);
+    let xx = ((x % w) + w) % w;
+    let yy = clamp(y, 0, i32(pparams.raster_h) - 1);
+    return rtables[pparams.raster_off + u32(yy) * pparams.raster_w + u32(xx)];
+}
+
+// `Raster::elevation_m_at`, floored at zero as `coarse_slope_at` reads it: the column's
+// place moved `dx` texels, the row's given.
+fn raster_ground(col: vec2<f32>, dx: f32, cy: f32, ty: f32) -> f32 {
+    let sx = col.y + dx;
+    let ox = floor(sx);
+    let tx = sx - ox;
+    let x0 = i32(col.x) + i32(ox);
+    let y0 = i32(cy);
+    let top = raster_texel(x0, y0) * (1.0 - tx) + raster_texel(x0 + 1, y0) * tx;
+    let bot = raster_texel(x0, y0 + 1) * (1.0 - tx) + raster_texel(x0 + 1, y0 + 1) * tx;
+    return max(top * (1.0 - ty) + bot * ty, 0.0);
+}
+
+struct Relief {
+    relief: f32,
+    var_below: f32,
+    s_coarse: f32,
+    ok: f32,
+}
+
+fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
+    var out = Relief(0.0, 0.0, 0.0, 0.0);
+    if pparams.has_relief == 0u {
+        return out;
+    }
+    // The rings of the point's stack as datums: how many rungs each measures, and its
+    // weight. A stack deeper than four is the CPU's, as its weights are.
+    var measured: array<u32, 4>;
+    var trust: array<f32, 4>;
+    var n = 0u;
+    // The height field's levels are datums too, and are not here: the ladder is the
+    // device's only where they cannot matter, which is where a ring no coarser than the
+    // field's finest texel is wholly believed (every rung a level could measure, it has).
+    var covered = pparams.heights_present == 0u;
+    for (var i = 0u; i < pparams.n_rings; i++) {
+        if (here.mask & (1u << i)) == 0u {
+            continue;
+        }
+        if n == 4u {
+            return out;
+        }
+        let rr = rpoints[pparams.ringrow_off + i * pparams.h + y];
+        measured[n] = rr & 0xFFu;
+        trust[n] = clamp(here.ws[n], 0.0, 1.0);
+        if here.ws[n] >= 1.0 && (rr & 0x100u) != 0u {
+            covered = true;
+        }
+        n += 1u;
+    }
+    if !covered {
+        return out;
+    }
+    // The raster's own slope over one of its steps (`Terra::coarse_slope_at`).
+    let col = pcols[pparams.rcol_off + x];
+    let r0 = prows[pparams.rrow_off + 2u * y];
+    let r1 = prows[pparams.rrow_off + 2u * y + 1u];
+    let run = max(pparams.raster_step, 1.0);
+    let north = raster_ground(col, 0.0, r0.x, r0.y);
+    let south = raster_ground(col, 0.0, r0.z, r0.w);
+    let east = raster_ground(col, r1.z, r1.x, r1.y);
+    let west = raster_ground(col, -r1.z, r1.x, r1.y);
+    let gn = (north - south) / (2.0 * run);
+    let ge = (east - west) / (2.0 * run);
+    out.s_coarse = sqrt(gn * gn + ge * ge);
+    out.ok = 1.0;
+    let p = pparams.pt_off + (y * pparams.w + x) * 4u;
+    let word = rpoints[p + 2u];
+    if (word & 0x1000000u) != 0u {
+        return out;
+    }
+    let table = pparams.amp_off + (word & 0xFFFFu) * 26u;
+    let mu = rtables[table + 25u];
+    var s_fine = out.s_coarse;
+    if slope >= 0.0 {
+        s_fine = slope;
+    }
+    let fc = clamp(out.s_coarse / mu, 0.0, 1.0);
+    let ff = clamp(s_fine / mu, 0.0, 1.0);
+    if fc <= 0.0 && ff <= 0.0 {
+        return out;
+    }
+    let xlo = rpoints[p];
+    let xhi = rpoints[p + 1u];
+    let r = pparams.urow_off + y * 4u;
+    let zlo = rpoints[r];
+    let zhi = rpoints[r + 1u];
+    let deepest = min((word >> 16u) & 0xFFu, rpoints[r + 2u]);
+    let some_c = (pparams.some & 1u) != 0u;
+    let some_f = (pparams.some & 2u) != 0u;
+    let last_c = min(pparams.whole_c, 24u);
+    let last_f = min(pparams.whole_f, 24u);
+    var relief = 0.0;
+    var var_c = 0.0;
+    var var_f = 0.0;
+    var above_c = 0.0;
+    var above_f = 0.0;
+    for (var i = 0u; i <= 24u; i++) {
+        let in_c = some_c && i <= last_c;
+        let in_f = some_f && i <= last_f;
+        if !in_c && !in_f {
+            break;
+        }
+        let wavelength = pparams.base_m / f32(1u << (i + 1u));
+        var unmeasured = 1.0;
+        for (var d = 0u; d < n; d++) {
+            if i < measured[d] {
+                unmeasured *= 1.0 - trust[d];
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        let fraction = ff + believed * (fc - ff);
+        let amp = rtables[table + i] * fraction;
+        var weight_c = 1.0;
+        if i == pparams.whole_c {
+            weight_c = pparams.frac_c;
+        }
+        if in_c {
+            if unmeasured > 0.0 && weight_c > 0.0 && fraction > 0.0 && i + 1u <= deepest {
+                let noise = lattice_noise(xlo, xhi, zlo, zhi, i + 1u) - 0.5;
+                relief += noise * 2.0 * amp * weight_c * unmeasured;
+            }
+            if some_f {
+                let per_unit = 2.0 * amp * weight_c * unmeasured / wavelength;
+                var_c += per_unit * per_unit * pparams.k + 2.0 * above_c * per_unit * pparams.cross;
+                above_c = per_unit;
+            }
+        }
+        if in_f {
+            var weight_f = 1.0;
+            if i == pparams.whole_f {
+                weight_f = pparams.frac_f;
+            }
+            let per_unit = 2.0 * amp * weight_f * unmeasured / wavelength;
+            var_f += per_unit * per_unit * pparams.k + 2.0 * above_f * per_unit * pparams.cross;
+            above_f = per_unit;
+        }
+    }
+    out.relief = relief;
+    if some_f {
+        out.var_below = max(var_f - var_c, 0.0);
+    }
+    return out;
+}
+
 @compute @workgroup_size(8, 8)
 fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= pparams.w || gid.y >= pparams.h {
@@ -359,7 +610,7 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     var slope = -1.0;
     if here.trust > 0.0 {
         let run = max(here.base, 1.0);
-        let k = plat[pparams.lat_off + gid.y];
+        let k = prows[pparams.lat_off + gid.y];
         // North and south: the series about the row, in metres signed.
         let dn = k.y * run + 0.5 * k.z * run * run + k.w * run * run * run / 6.0;
         let ds = -k.y * run + 0.5 * k.z * run * run - k.w * run * run * run / 6.0;
@@ -384,8 +635,8 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             if n == MAX_RINGS {
                 break;
             }
-            let col = cols[pparams.foot_col_off + i * pparams.w + gid.x];
-            let row = rows[pparams.foot_row_off + i * pparams.h + gid.y];
+            let col = pcols[pparams.foot_col_off + i * pparams.w + gid.x];
+            let row = prows[pparams.foot_row_off + i * pparams.h + gid.y];
             if col.x < 0.0 || row.x < 0.0 {
                 continue;
             }
@@ -416,7 +667,12 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         foot.w = 1.0;
     }
-    let o = (pparams.out_off + gid.y * pparams.w + gid.x) * 12u;
+    let relief = relief_at(gid.x, gid.y, here, slope);
+    let o = (pparams.out_off + gid.y * pparams.w + gid.x) * 16u;
+    panswer[o + 12u] = relief.relief;
+    panswer[o + 13u] = relief.var_below;
+    panswer[o + 14u] = relief.s_coarse;
+    panswer[o + 15u] = relief.ok;
     panswer[o + 8u] = foot.x;
     panswer[o + 9u] = foot.y;
     panswer[o + 10u] = foot.z;

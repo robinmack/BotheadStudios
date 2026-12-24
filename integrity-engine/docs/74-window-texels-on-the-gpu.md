@@ -311,6 +311,53 @@ tiles under the eye land all through a descent, and a tile that lands within rea
 piece does change its answer. The share that survives depends on how long an answer is
 out, which is why it is to be read on the Mac. Natively (one frame): 0 dropped.
 
+**The relief ladder on the device** (2026-12-24). The same point pass now runs
+`micro_relief_stacked_from` and `relief_slope_variances_from` rung for rung, and the
+raster's own slope (`coarse_slope_at`). Every DECISION stays the CPU's, made in `f64` when
+the piece is asked and handed over as an integer:
+
+- the lattice coordinate (`world::lattice_coord`, 64 bits as two words; along z a row,
+  along x a point, since `x = lon · R · cos(lat)` is not separable), and the deepest
+  halving at which its cell is still in range (`world::lattice_deepest`): past it the
+  noise is the mean, on both sides;
+- for each ring and row, how many rungs the ring's pixel measures (the ladder's own
+  `wavelength >= 2 pixel`, rung by rung);
+- the octaves carried to the piece's texel and those to the model's floor: the whole
+  ones, and the fraction of the last (`Terra::relief_octaves`, the one text
+  `ground_relief_inputs` uses);
+- the land material at the point, and "no relief here" (a liquid, or no friction);
+- the raster's cell and place for each column and for each row a step north and south,
+  and the step east in texels.
+
+The device hashes the same integer cells (`world::hash2`), so which hills there are is
+exact; it blends, sums and takes the raster's bilinear reading in `f32`. Uploaded once
+with the world: each material's 25 amplitudes and its friction, and the raster as metres.
+A body with no raster (the Moon: its coarse slope is its height field's) is not asked.
+
+*The height field's levels are datums too, and the device does not hold them.* A level's
+datum can only measure a rung its texel reaches; a ring wholly believed at the point whose
+pixel is no coarser than the field's finest texel already measures every such rung. So the
+device answers the ladder exactly where such a ring is in the point's stack, says so in
+the answer, and everywhere else the CPU runs the ladder as before. An answer asked before
+a height field arrived is not used after.
+
+Checked natively against the CPU's ladder at every sample of three windows (60 km, 7 km,
+600 m over Kamchatka, 2.07–2.20 million points each, `RELIEF_DEVICE_CHECK=1`): relief
+within 6.8e-5 m, the variance beneath within 3.2e-7, the raster's slope within 1.1e-8.
+Those are measured; the derived `f32` bound is owed with the others before merge.
+
+Native sliced build, same window, three runs: **1.60, 1.71, 1.79** µs a texel (live 2.27;
+2.78 before the ladder). The point pass binds eight storage buffers, what WebGPU promises
+every device: the footprint's tables and the baseline's series moved into the two tables
+the point's own rows and columns use.
+
+*The clock is looked at by cost.* With most samples now a quarter the cost of one the
+store answers, a chunk of 256 store samples ran 2 ms past the deadline while the gate's
+bound, derived from the mean, shrank. A piece the device did not answer says so when it is
+taken and the build looks at the clock four times as often for it (`COSTLY_SAMPLE`,
+`Build::advance_pieces_costed`); a build from the store alone is unchanged. Largest frame
+share on a 3 ms slice: 3.7–3.9 ms (5.2–5.4 before).
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that
