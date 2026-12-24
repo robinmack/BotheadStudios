@@ -625,12 +625,13 @@ impl ReliefOnDevice {
     /// `measured(texel_m)` is how many of the ladder's rungs a level of that texel
     /// measures. Returns whether the copy is the store's; `false` where the field is too
     /// large for the device or has more levels than [`FIELD_LEVELS`], and it is then not
-    /// asked there.
+    /// asked there, or while tiles are still on their way to it.
     pub fn sync_field(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         store: &super::heights::Store,
+        budget: usize,
         measured: impl Fn(f64) -> u32,
     ) -> bool {
         use super::heights::{tiles_of, TILE_SPAN};
@@ -666,44 +667,63 @@ impl ReliefOnDevice {
         let limit = u64::from(device.limits().max_storage_buffer_binding_size)
             .min(device.limits().max_buffer_size);
         let bytes = |capacity: u32| (off + head + capacity as usize * tile) as u64 * 4;
-        // The copy is made again, larger, when the tiles held outgrow it or its layout
-        // changed; a tile then goes where one was let go.
-        let fresh = match self.field.as_ref() {
-            Some(f) => f.capacity < held || f.head != head || f.levels != levels.len(),
-            None => true,
-        };
-        if fresh {
-            let capacity = held.max(16).next_power_of_two();
-            let capacity = if bytes(capacity) <= limit {
-                capacity
-            } else {
-                held
-            };
-            // The header's offsets are read as `f32`: whole numbers under 2^24.
-            if bytes(capacity) > limit || off + head >= 1 << 24 {
-                self.field = None;
-                return false;
-            }
-            self.tables = device.create_buffer(&wgpu::BufferDescriptor {
+        // The most tiles one binding has room for; a field holding more is the CPU's.
+        let most = ((limit / 4).saturating_sub((off + head) as u64) / tile as u64)
+            .min(u64::from(u32::MAX)) as u32;
+        // The header's offsets are read as `f32`: whole numbers under 2^24.
+        if held > most || off + head >= 1 << 24 {
+            self.field = None;
+            return false;
+        }
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let make = |capacity: u32| {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("relief-tables"),
                 size: bytes(capacity),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage,
                 mapped_at_creation: false,
-            });
-            queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(&self.fixed));
-            self.field = Some(FieldOnDevice {
-                off: off as u32,
-                levels: levels.len(),
-                generation: None,
-                head,
-                slots: Default::default(),
-                free: (0..capacity).rev().collect(),
-                capacity,
-            });
+            })
+        };
+        let same_layout = |f: &FieldOnDevice| f.head == head && f.levels == levels.len();
+        match self.field.as_mut().filter(|f| same_layout(f)) {
+            // ★ Outgrown: a larger buffer, and what the old one holds copied to it ON THE
+            // DEVICE. Sent again from here, a hundred tiles were one frame of a second
+            // (measured in the browser, 2026-12-24).
+            Some(f) if f.capacity < held => {
+                let capacity = held.next_power_of_two().min(most);
+                let larger = make(capacity);
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&self.tables, 0, &larger, 0, bytes(f.capacity));
+                queue.submit([enc.finish()]);
+                self.tables = larger;
+                f.free.extend((f.capacity..capacity).rev());
+                f.capacity = capacity;
+                f.generation = None;
+            }
+            Some(_) => {}
+            None => {
+                let capacity = held.max(16).next_power_of_two().min(most);
+                self.tables = make(capacity);
+                queue.write_buffer(&self.tables, 0, bytemuck::cast_slice(&self.fixed));
+                self.field = Some(FieldOnDevice {
+                    off: off as u32,
+                    levels: levels.len(),
+                    generation: None,
+                    head,
+                    slots: Default::default(),
+                    free: (0..capacity).rev().collect(),
+                    capacity,
+                });
+            }
         }
         let field = self.field.as_mut().expect("just made");
+        field.generation = None;
         let tiles_off = off + head;
-        // Let go of the slots of tiles no longer held; give one to each that arrived.
+        // Let go of the slots of tiles no longer held; give one to each that arrived, as
+        // many a call as `budget` (a frame's share): until all are there the copy is not
+        // the store's and is not asked.
         let now: std::collections::HashMap<_, _> =
             store.held().map(|(k, h, b)| (k, (h, b))).collect();
         let gone: Vec<_> = field
@@ -716,10 +736,17 @@ impl ReliefOnDevice {
             let slot = field.slots.remove(&k).expect("just found");
             field.free.push(slot);
         }
+        let mut sent = 0;
+        let mut waiting = false;
         for (k, (codes, _)) in &now {
             if field.slots.contains_key(k) {
                 continue;
             }
+            if sent == budget {
+                waiting = true;
+                break;
+            }
+            sent += 1;
             let slot = field.free.pop().expect("room for every tile held");
             field.slots.insert(*k, slot);
             let floats: Vec<f32> = codes.iter().map(|&c| f32::from(c)).collect();
@@ -728,6 +755,9 @@ impl ReliefOnDevice {
                 (tiles_off + slot as usize * tile) as u64 * 4,
                 bytemuck::cast_slice(&floats),
             );
+        }
+        if waiting {
+            return false;
         }
         // The header and the lookups, whole: which tiles are beside which changes with
         // every arrival.
@@ -751,7 +781,7 @@ impl ReliefOnDevice {
             e[8] = (off + lookup) as f32;
             for (k, (_, beside)) in now.iter().filter(|(k, _)| k.level == l.level) {
                 let (row, col) = (k.row.wrapping_sub(r.0), k.col.wrapping_sub(r.1));
-                if row >= r.2 || col >= r.3 {
+                if row >= r.2 || col >= r.3 || !field.slots.contains_key(k) {
                     continue;
                 }
                 let flags: u32 = (0..4).map(|i| u32::from(beside[i]) << i).sum();

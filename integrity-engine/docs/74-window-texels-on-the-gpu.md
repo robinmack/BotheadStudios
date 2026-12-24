@@ -537,10 +537,29 @@ is owed with the others. Earth's windows are unchanged (relief within 7.0e-5 m).
 
 | Moon window | ladder from the device | from the store |
 |---|---|---|
-| 60 km | 0.81 µs a texel | 3.15 |
-| 7 km | 0.83 | 3.29 |
-| 600 m | 0.83 | 3.85 |
+| 60 km | 0.95 µs a texel | 3.15 |
+| 7 km | 1.06 | 3.32 |
+| 600 m | 0.94 | 3.87 |
 
-(125–234 of some 700–875 pieces in those windows were still the store's: asked for
-before the field was whole on the device, while its tiles were landing.)
+(117–226 of some 700–875 pieces in those windows were still the store's: asked for
+while the field's tiles were on their way to the device.)
+
+**A tile a frame, and the copy grows on the device.** The first build sent every tile the
+store held in the frame the copy was made or outgrown: in the browser one frame of 2.0 s
+on the Moon (177 tiles) and 1.1 s on Earth. Now a sliced frame sends one tile, as the
+rings' tiles go, and an outgrown buffer is copied to the larger one by the device. Until
+every tile held is there the copy is not asked.
+
+**Still open, browser only, this workstation:** over ten Earth descents one or two frames
+a descent of 70–270 ms remain (before the field: none over 39 ms). Each was timed to ONE
+call: a single write of 260–350 kB to the device (a field tile, or a batch's lattice
+words, which were written before the field too). By switch: with the buffer made and no
+tile sent, three descents, worst 33–36 ms; with tiles sent and the shader not reading
+them, worst 99, 41, 92 ms. So it follows the bytes written, not the shader. A native
+write is a copy and the native gates show nothing. This display's page stops for
+250–450 ms about once a second with the engine idle (the frame-gap column at the bottom
+of every descent, live included), and a write that has to wait for the browser's GPU
+process would inherit that; that is a guess until the Mac's worst frame on this build is
+read. If the Mac shows it too, the tile goes over in fewer bytes (two codes a word) or in
+parts.
 

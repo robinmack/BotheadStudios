@@ -7507,6 +7507,10 @@ mod app {
         seen_window: Option<crate::terra::pyramid::Window>,
         seen_at: usize,
         why: [usize; 7],
+        /// A probe (docs/74 §11): the longest the field's copy took to bring up to date
+        /// in one frame, ms, the tiles the store held then, and the longest the ladder's
+        /// tables took to make again.
+        field_cost: [f64; 3],
         asked_n: usize,
         dropped: usize,
         /// Of `dropped`, those dropped because the window moved on (the rest: the store).
@@ -7882,6 +7886,7 @@ mod app {
                 seen_window: None,
                 seen_at: 0,
                 why: [0; 7],
+                field_cost: [0.0; 3],
                 asked_n: 0,
                 dropped: 0,
                 dropped_window: 0,
@@ -8672,6 +8677,7 @@ mod app {
         /// which pace its looks at the clock and say when waiting for the device is
         /// sooner than asking the store.
         appearance_sample_costs: std::cell::Cell<crate::terra::pyramid::SampleCosts>,
+
         /// **How far from the point under the eye the frame's farthest ray meets the ground**,
         /// metres along it; `None` when a ray of the frame does not come down within reach
         /// (a view toward the horizon). The window samples the ground inside it first
@@ -9292,6 +9298,7 @@ mod app {
                 appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
                 appearance_sample_costs: Default::default(),
+
                 appearance_view_reach_m: None,
                 adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
@@ -10782,17 +10789,27 @@ mod app {
                     // The ladder's tables are the body's as it is now: its base feature
                     // changes when a body with no raster learns its height field's grid.
                     if f.relief.as_ref().map(|r| r.base_m) != Some(self.raster_step_m()) {
+                        let t = crate::clock::now_seconds();
                         f.relief = self.relief_on_device();
+                        f.field_cost[2] =
+                            f.field_cost[2].max((crate::clock::now_seconds() - t) * 1e3);
                     }
                     // The body's height field, brought to the device as it arrives
                     // (docs/74 §11).
                     if let (Some(r), Some(h)) = (f.relief.as_mut(), self.heights.as_ref()) {
                         let base_m = r.base_m;
-                        r.sync_field(&self.device, &self.queue, h, |texel| {
+                        // A tile a frame where frames are sliced, as the rings' tiles go.
+                        let share = if slice_ms > 0.0 { 1 } else { usize::MAX };
+                        let t = crate::clock::now_seconds();
+                        r.sync_field(&self.device, &self.queue, h, share, |texel| {
                             (0..crate::surface_detail::MAX_RUNGS as u32)
                                 .filter(|i| base_m / (1u64 << (i + 1)) as f64 >= 2.0 * texel)
                                 .count() as u32
                         });
+                        let ms = (crate::clock::now_seconds() - t) * 1e3;
+                        if ms > f.field_cost[0] {
+                            f.field_cost = [ms, h.len() as f64, f.field_cost[2]];
+                        }
                     }
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
@@ -11229,7 +11246,8 @@ mod app {
                                  behind; waited {} frames; windows, asks and answers a new \
                                  window let go, store pieces with the ask in flight, another \
                                  cut asked, nothing asked, and in a window's first frames: \
-                                 {:?}{}",
+                                 {:?}; the field's copy took at most {:.1} ms of a frame \
+                                 ({} tiles held), the ladder's tables {:.1} ms{}",
                                 f.pieces[0],
                                 f.pieces[1],
                                 f.late,
@@ -11243,6 +11261,9 @@ mod app {
                                 f.behind,
                                 f.waited,
                                 f.why,
+                                f.field_cost[0],
+                                f.field_cost[1],
+                                f.field_cost[2],
                                 if f.sync.too_large {
                                     "; store too large for the device"
                                 } else {
