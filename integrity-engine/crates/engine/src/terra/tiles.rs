@@ -850,6 +850,8 @@ impl TileId {
 #[derive(Default)]
 pub struct TileStore {
     tiles: TileMap,
+    /// The radius of the body the tiles lie on, m; `None`: the scheme's own sphere.
+    body_radius_m: Option<f64>,
     /// The pixels a side of a measuring tile of each zoom held, 0 where none is — kept with
     /// the neighbour masks, whenever the set of tiles changes. Every ring's pixel size is asked
     /// of every surface sample, and finding it by looking through the tiles held was a walk
@@ -908,6 +910,25 @@ pub struct SurfaceChange {
 const SURFACE_CHANGES_KEPT: usize = 4096;
 
 impl TileStore {
+    /// ★ **The body the tiles lie on** (docs/74 §12). The scheme states its ground on its own
+    /// sphere ([`SCHEME_RADIUS_M`]); every size and slope that LEAVES the store is on this
+    /// body: a ring's pixel in a [`Stack`], [`ring_pixel_m`](Self::ring_pixel_m), the
+    /// device's rows, [`stack_slope`](Self::stack_slope). What is compared inside the store
+    /// (a footprint against a ring) stays in the scheme's metres, as its callers hand it.
+    pub fn set_body_radius(&mut self, radius_m: f64) {
+        self.body_radius_m = (radius_m.is_finite() && radius_m > 0.0).then_some(radius_m);
+    }
+
+    /// A length on the body over the same length as the scheme states it.
+    fn on_body(&self) -> f64 {
+        self.body_radius_m.map_or(1.0, |r| r / SCHEME_RADIUS_M)
+    }
+
+    /// The ground size of a pixel of the ring at `z` at this latitude, on the body.
+    fn ring_ground_m(&self, z: u32, lat: f64) -> f64 {
+        self.pixel_at_zoom(z, lat) * self.on_body()
+    }
+
     fn note_surface_change(&mut self, change: SurfaceChange) {
         if self.surface_changes.len() == SURFACE_CHANGES_KEPT {
             self.surface_changes.pop_front();
@@ -1540,7 +1561,7 @@ impl TileStore {
             }
             if let Some((e, w)) = self.elevation_at_zoom(z, lat, lon) {
                 if w > 0.0 {
-                    out.rings[out.n] = (e, w, self.pixel_at_zoom(z, lat));
+                    out.rings[out.n] = (e, w, self.ring_ground_m(z, lat));
                     out.n += 1;
                     if w >= 1.0 {
                         break;
@@ -1569,13 +1590,11 @@ impl TileStore {
         if trust <= 0.0 {
             return (trust, None);
         }
-        // ★ `run` is in the SCHEME's metres, as every size the store states is, and the
-        // slope returned is rise over that run: on a body of radius `r` the ground's own
-        // slope is this times `SCHEME_RADIUS_M / r`, which the caller who knows the body
-        // applies (`Terra::tile_slope_on_body`, docs/46 row 115).
+        // ★ `run` is metres on the body, as every size the store states is
+        // (`set_body_radius`), so the slope is the ground's own (docs/46 row 115).
         let run = base.max(1.0);
         let cos_lat = lat.to_radians().cos().abs().max(1e-6);
-        let dlat = run / SCHEME_M_PER_DEG;
+        let dlat = run / (SCHEME_M_PER_DEG * self.on_body());
         let dlon = dlat / cos_lat;
         let at = |la: f64, lo: f64| -> Option<f64> {
             let (h, t, _) = self.blend(la, lo, 0.0, raster_step_m);
@@ -1999,7 +2018,7 @@ impl TileStore {
     /// The ground size of a pixel of the ring at `z` at this latitude, as the stack states
     /// it ([`Stack::datums`]).
     pub fn ring_pixel_m(&self, z: u32, lat: f64) -> f64 {
-        self.pixel_at_zoom(z, lat)
+        self.ring_ground_m(z, lat)
     }
 
     /// **Which of the answering `zooms` (finest first) a footprint at `lat` starts from**:
@@ -2100,7 +2119,8 @@ impl TileStore {
             lat: Vec::with_capacity(lats.len()),
             beyond: lats.iter().map(|&lat| edge(lat)).collect(),
         };
-        const M_PER_DEG: f64 = SCHEME_M_PER_DEG;
+        // A metre of baseline is a metre on the body.
+        let m_per_deg = SCHEME_M_PER_DEG * self.on_body();
         for (i, &z) in zooms.iter().enumerate() {
             let n = 1i64 << z;
             let [x0, y0, _, _, _] = rings.grids[i];
@@ -2118,7 +2138,7 @@ impl TileStore {
                 out.rows.push([
                     (fy.floor() as i64 - i64::from(y0)) as f32,
                     fy.fract() as f32,
-                    self.pixel_at_zoom(z, lat) as f32,
+                    self.ring_ground_m(z, lat) as f32,
                     0.0,
                 ]);
             }
@@ -2128,10 +2148,10 @@ impl TileStore {
             let (sec, tan) = (1.0 / phi.cos(), phi.tan());
             let cos_lat = phi.cos().abs().max(1e-6);
             // y = (1 − ln(tan φ + sec φ)/π)/2, differentiated in φ, then per metre north.
-            let per_m = 1.0f64.to_radians() / M_PER_DEG;
+            let per_m = 1.0f64.to_radians() / m_per_deg;
             let tau = std::f64::consts::TAU;
             out.lat.push([
-                (1.0 / (M_PER_DEG * cos_lat * 360.0)) as f32,
+                (1.0 / (m_per_deg * cos_lat * 360.0)) as f32,
                 (-sec / tau * per_m) as f32,
                 (-sec * tan / tau * per_m * per_m) as f32,
                 (-(sec * tan * tan + sec * sec * sec) / tau * per_m * per_m * per_m) as f32,
@@ -3716,6 +3736,64 @@ mod tests {
             "the grids must cross whole tiles, fades and unmeasured ground: {sloped} sloped, \
              {faded} faded, {unsloped} without"
         );
+    }
+
+    /// ★ **A size or a slope that leaves the store is on the BODY the tiles lie on** (docs/74
+    /// §12). The tile scheme states its ground on its own sphere; laid on a body of another
+    /// radius a pixel is that many times smaller and the same rise is that many times
+    /// steeper. Checked against a statement of the body that owes nothing to the store: tiles
+    /// holding `h = A·sin(latitude)`, whose slope on a sphere of radius `R` is
+    /// `A·cos(latitude)/R`, on three radii.
+    ///
+    /// The bound, derived: the centred difference's own third-order term, under `step²` of
+    /// the slope (`step` the baseline as an angle); two readings between pixel centres, each
+    /// within `h″·pixel²/8` of the surface with `h″ ≤ A/R²`, over the baseline; and two
+    /// readings a code of the encoding apart over the baseline.
+    #[test]
+    fn a_slope_from_the_tiles_is_the_surfaces_on_a_body_of_any_radius() {
+        const A_M: f64 = 5_000.0;
+        let (z, px) = (8u32, 64u32);
+        let lon = 10.0;
+        for radius_m in [2.5e5, 1.7374e6, 6.371e6] {
+            for lat in [8.0f64, 31.0, 47.5, 66.0] {
+                let mut store = TileStore::default();
+                store.set_body_radius(radius_m);
+                store.want_patch(lat, lon, z, 2);
+                for id in tiles_around(lat, lon, z, 2) {
+                    let h: Vec<Option<f64>> = (0..px * px)
+                        .map(|i| {
+                            let (x, y) = ((i % px) as usize, (i / px) as usize);
+                            let (s, n, _, _) = id.bounds_deg_of_px(x, y, 1, 1, px);
+                            Some(A_M * (0.5 * (s + n)).to_radians().sin())
+                        })
+                        .collect();
+                    store.insert(tile_from_heights(id, px as usize, &h));
+                }
+                let stack = store.stack_at(lat, lon);
+                let (_, trust, base_m) = stack.blend(0.0, 19_500.0);
+                assert!((trust - 1.0).abs() < 1e-9, "measured in full: {trust}");
+                // The pixel the store states is the pixel on this body.
+                let pixel_m = std::f64::consts::TAU * radius_m * lat.to_radians().cos()
+                    / ((1u64 << z) as f64 * f64::from(px));
+                assert!(
+                    (base_m / pixel_m - 1.0).abs() < 1e-9,
+                    "R {radius_m}, {lat}°: the store states a pixel of {base_m} m, on this body \
+                     it is {pixel_m} m"
+                );
+                let (_, slope) = store.stack_slope(&stack, lat, lon, 19_500.0);
+                let slope = slope.expect("measured all round");
+                let want = A_M * lat.to_radians().cos() / radius_m;
+                let step = base_m / radius_m;
+                let bound = want * step * step
+                    + (A_M / (radius_m * radius_m)) * pixel_m * pixel_m / (8.0 * base_m)
+                    + (1.0 / 256.0) / base_m;
+                assert!(
+                    (slope - want).abs() <= bound,
+                    "R {radius_m}, {lat}°: the store's slope {slope} against the surface's \
+                     {want} (bound {bound})"
+                );
+            }
+        }
     }
 
     /// ★ **A void fine tile lets the ring beneath answer.** No rule names the case: the void tile

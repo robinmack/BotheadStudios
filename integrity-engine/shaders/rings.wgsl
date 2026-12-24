@@ -292,9 +292,9 @@ struct PointParams {
     k: f32,
     cross: f32,
     base_m: f32,
-    // The stack's slope is rise over a run in the scheme's metres; the ground's on this
-    // body is that times this (`Terra::tile_slope_on_body`).
-    slope_on_body: f32,
+    // Spare: the rows state a ring's pixel, and the axes a metre of baseline, on the body
+    // (`TileStore::set_body_radius`), so the stack's slope is already the ground's.
+    _spare_slope: f32,
     // The body's height field on the device (docs/74 §11), where `has_field` is not zero:
     // its header in `rtables`, and this grid's place in each of its levels, for each
     // column (in `pcols`) and each row (in `prows`).
@@ -716,7 +716,7 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     let mu = rtables[table + 25u];
     var s_fine = out.s_coarse;
     if slope >= 0.0 {
-        s_fine = slope * pparams.slope_on_body;
+        s_fine = slope;
     }
     let fc = clamp(out.s_coarse / mu, 0.0, 1.0);
     let ff = clamp(s_fine / mu, 0.0, 1.0);

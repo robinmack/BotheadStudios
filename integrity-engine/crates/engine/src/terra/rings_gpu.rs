@@ -588,9 +588,6 @@ pub struct ReliefOnDevice {
     /// The ladder's base feature, metres, and the value noise's two slope moments.
     pub base_m: f64,
     pub moments: (f64, f64),
-    /// What turns the stack's slope (rise over a run in the scheme's metres) into the
-    /// ground's on this body.
-    pub slope_on_body: f64,
     /// What `tables` begins with and never changes: the materials' tables and the raster.
     pub fixed: Vec<f32>,
     /// The body's height field in `tables`, once it has been put there.
@@ -1005,7 +1002,7 @@ impl RingsPass {
                     body.moments.0 as f32,
                     body.moments.1 as f32,
                     body.base_m as f32,
-                    body.slope_on_body as f32,
+                    0.0,
                 ]));
                 // The height field's levels, where the body's field is on the device as
                 // this grid was placed in it.

@@ -563,3 +563,55 @@ process would inherit that; that is a guess until the Mac's worst frame on this 
 read. If the Mac shows it too, the tile goes over in fewer bytes (two codes a word) or in
 parts.
 
+## 12. The Earth figures in code that is meant for any body (2026-12-24)
+
+One rule: the body's own quantity. What was changed, and what each change moved.
+
+| Where | Was | Now | Moved on Earth |
+|---|---|---|---|
+| `flora.rs`: the plant lattice and the staleness test | 111,320 m a degree | `world::metres_per_degree` of the body's radius, handed in | every stand is a different draw of the same rule (below) |
+| `globe.wgsl`: the 8 m texture tile | a copy of Earth's radius | the scene's metres per display unit (`u.air2.w`), stated by every draw | nothing: the figure was the display unit (one Earth radius on every body), so the tile was 8 m on the Moon already |
+| the season key (`Terra::epoch_day`) | 86,400 s | the body's `rotation_period_s` from its world; a world that states none is counted in the unit day | nothing: Earth's world states 86,400 |
+| the tile store: ring pixels in a `Stack`, `ring_pixel_m`, the device's rows, `stack_slope` | the scheme's metres (a sphere of 6,378,137 m), the slope converted by the scene | on the body (`TileStore::set_body_radius`); the scene's and the shader's own conversions are gone | standing ground byte for byte the same at the five scene sites (57,600 heights each, to 0.1 mm) |
+
+**The plants.** The lattice is anchored at latitude 0, longitude 0, so a cell is 0.1124 % of
+its distance from the equator and from the prime meridian away from where it was: Ireland
+6.7 km north-south and 0.7 km east-west, Chile 6.4 and 5.9, Mumbai 2.4 and 8.6, Sydney 4.2
+and 15.7, Kamchatka 6.8 and 11.5. No plant "shifts": each site has another draw of the
+same stand, with the same spacing in metres and the same cover rule. Counted 3 m above
+each site, before and after: Ireland 1200 and 1200, Chile 1180 and 1200, Mumbai 0 and 0,
+Sydney 909 and 897, Kamchatka 1169 and 1172.
+
+One test went red and is left red for a decision:
+`the_budget_buys_what_can_be_seen_not_what_is_underfoot` asserts more than 20 oaks in a
+60 m disc where the rule expects 20.0 ± 3.3 (44 cells at 0.45 cover). The old draw held 22
+and the new one 18; in both every oak standing is in the picture, which is what the test
+is for.
+
+**The tile slope's own gate**, `a_slope_from_the_tiles_is_the_surfaces_on_a_body_of_any_radius`:
+tiles holding `A·sin(latitude)` on radii of 250 km, 1,737.4 km and 6,371 km; the store's
+pixel is the body's, and its slope is `A·cos(latitude)/R` within a derived bound (the
+difference's third-order term, two interpolated readings, two codes of the encoding).
+Made to fail both ways: with the store's sizes left in the scheme's metres, and with only
+the slope's baseline left there.
+
+**Found and NOT changed** (each is a decision, not a figure):
+
+- **Pressure.** 101,325 Pa as a divisor is the unit. But `rayleigh_tau(P/P₀)` is a fit for
+  Earth's air under Earth's gravity: optical depth goes with the column's molecules,
+  `M/(4πR²)`, not with its weight, so on a body of other gravity the same air is given the
+  wrong depth (Mars-like: 2.6 times too little). And a world that declares no atmosphere
+  mass is given Earth's pressure (`Terra::load_world`). Shipped worlds all declare a mass.
+- **A body with neither raster nor height field** still states 90 m (`raster_step_m`). The
+  Moon is in that state until its manifest lands. Absence has to be carried through the
+  stack's blend (`base·(px/base)^w`) and sixteen readers; what the readers do then is the
+  question (no generated relief at all is the candidate).
+- **The season and the Sun are Earth's on every body**: `solar::senescence_fraction` and
+  `orbit::solar_direction_earth_fixed` read Earth's orbit, tilt and rotation; `sky::gmst_rad`
+  turns the stars by Earth's day.
+- **The air's temperature** is 288 K for every body (`AIR_TEMP_K`, `AirColumn::of_body`), and
+  a body the engine has no definition for is given Earth's matter for its gravity.
+- Other scene and shared physics, unexamined here: `gravity: 9.81` (`lib.rs` 617),
+  `matter.rs` 779 and `pile.rs` 1154 (9.81), `solar.rs` 92 (a day of insolation),
+  `flight.rs` and `ballistics.rs` (288 K), `OrbitDemo`'s 86,164 s.
+

@@ -8986,9 +8986,7 @@ mod app {
                     let (rings, n) = self.tiles.stack_at(lat, lon).datums();
                     let coarse = self.surface_at(lat, lon, None).base_feature_m;
                     match rings[..n].first() {
-                        Some(&(pixel_m, _)) => coarse.min(
-                            pixel_m * self.planet_radius / crate::terra::tiles::SCHEME_RADIUS_M,
-                        ),
+                        Some(&(pixel_m, _)) => coarse.min(pixel_m),
                         None => coarse,
                     }
                 },
@@ -9396,7 +9394,11 @@ mod app {
                 },
                 surface_loaded: false,
                 segment_verts: Vec::new(),
-                tiles: Default::default(),
+                tiles: {
+                    let mut tiles = crate::terra::tiles::TileStore::default();
+                    tiles.set_body_radius(earth_radius_m());
+                    tiles
+                },
                 heights: None,
                 heights_landed: Vec::new(),
                 heights_url: None,
@@ -9466,6 +9468,7 @@ mod app {
             self.planet_radius = crate::declared_planet_radius(&w).ok_or_else(|| {
                 JsValue::from_str("Terra world names no body and declares no radius")
             })?;
+            self.tiles.set_body_radius(self.planet_radius);
             self.body_day_s = w
                 .planet
                 .as_ref()
@@ -13962,7 +13965,6 @@ mod app {
                 ],
                 base_m,
                 moments: crate::surface_detail::value_noise_slope_moments(),
-                slope_on_body: self.tile_slope_on_body(1.0),
                 fixed: tables,
                 field: None,
             })
@@ -14179,7 +14181,7 @@ mod app {
                 datums,
                 n,
                 trust: f64::from(g[0]),
-                slope: (g[2] >= 0.0).then(|| self.tile_slope_on_body(f64::from(g[2]))),
+                slope: (g[2] >= 0.0).then(|| f64::from(g[2])),
             })
         }
 
@@ -14253,15 +14255,8 @@ mod app {
                 datums,
                 n,
                 trust,
-                slope: slope.map(|s| self.tile_slope_on_body(s)),
+                slope,
             }
-        }
-
-        /// **A slope the tile store or the device states, as the ground's on this body**
-        /// (docs/46 row 115): theirs is rise over a run in the scheme's metres; the run on
-        /// the ground is that times `radius / SCHEME_RADIUS_M`.
-        fn tile_slope_on_body(&self, slope: f64) -> f64 {
-            slope * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius
         }
 
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
@@ -14333,7 +14328,7 @@ mod app {
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
             match self.tiles.stack_slope(stack, lat, lon, step) {
-                (trust, Some(s_tile)) => (s_raster, self.tile_slope_on_body(s_tile), trust),
+                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
                 _ => (s_raster, s_raster, 0.0),
             }
         }
