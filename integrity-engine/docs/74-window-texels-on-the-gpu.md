@@ -379,7 +379,8 @@ centre is the same to the last bit in every window holding it, and
 twice as fine, where level `l` is level `l + 1`). At a new window an ask or answer is kept
 under the new names; let go where the new window does not hold that ground, and after one
 window it was carried into and not taken by (so what is held is bounded by two windows'
-asks).
+asks). That "once" is a bound on memory, chosen; it is not a derived quantity, and an
+answer let go by it is only asked again.
 
 Measured natively on the rig's own descent (20,000 km to 5 m over Kamchatka, 1,980
 frames, one tile landing a frame, `a_descent_feeds_the_window_from_the_device`, a probe,
