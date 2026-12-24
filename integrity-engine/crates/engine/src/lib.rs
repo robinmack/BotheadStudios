@@ -10793,6 +10793,18 @@ mod app {
             same_day: bool,
         ) {
             let window = build.pyramid.window;
+            // ★ What a sample costs is measured again on a window on another grid (docs/46 row
+            // 115): a level's sample is a mean over ITS footprint, and a chunk planned from the
+            // last window's cost ran 20 to 30 ms past the slice where the new window's samples
+            // cost more (in the browser, at the same altitudes every descent). Unmeasured,
+            // a kind is timed over its first sixteen samples (`pyramid::FIRST_TIMED`).
+            if self
+                .appearance_build
+                .as_ref()
+                .is_none_or(|b| b.pyramid.window.sub != window.sub)
+            {
+                self.appearance_sample_costs.set(Default::default());
+            }
             // ★ What the window shows when it opens (docs/46 row 104): the level its first
             // picture is complete at. From the window before, that is the level IT showed,
             // moved by the two windows' texels (a window twice as fine holds the same picture
