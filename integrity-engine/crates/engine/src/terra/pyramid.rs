@@ -226,11 +226,37 @@ impl Window {
     /// The centre of texel `(x, y)` of this window, `(lat, lon)` degrees, longitude wrapped to
     /// `[-180, 180)`.
     pub fn centre(&self, x: u32, y: u32) -> (f64, f64) {
-        let dpt = self.deg_per_texel();
-        let mut lon = self.west_deg() + (x as f64 + 0.5) * dpt[0];
-        lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
-        let lat = self.north_deg() - (y as f64 + 0.5) * dpt[1];
+        let (lat, lon) = self.centre_i(i64::from(x), i64::from(y));
         (lat, lon)
+    }
+
+    /// **The same texels of the same level's grid, as another window names them**
+    /// (docs/74 §10): `rect` of this window's level `level` as `(level, rect)` of `other`,
+    /// or `None` where `other` has no level on that grid or does not hold all of it. The
+    /// grid is the world's, so the texels' centres are the same numbers in both
+    /// ([`centre_i`](Self::centre_i)), and what was asked of that ground for one window is
+    /// the answer for the other.
+    pub fn same_ground(&self, level: u32, rect: Rect, other: &Window) -> Option<(u32, Rect)> {
+        if self.base != other.base || level >= self.levels() {
+            return None;
+        }
+        let mine = self.at_level(level);
+        let l = (0..other.levels()).find(|&l| other.sub >> l == mine.sub)?;
+        let theirs = other.at_level(l);
+        let around = self.base.w as i64 * i64::from(mine.sub);
+        let x = (mine.x0 + i64::from(rect.x) - theirs.x0).rem_euclid(around);
+        let y = mine.y0 + i64::from(rect.y) - theirs.y0;
+        let inside = y >= 0
+            && x + i64::from(rect.w) <= i64::from(theirs.w)
+            && y + i64::from(rect.h) <= i64::from(theirs.h);
+        inside.then_some((
+            l,
+            Rect {
+                x: x as u32,
+                y: y as u32,
+                ..rect
+            },
+        ))
     }
 
     /// One texel of row `y` on the ground, `[east, north]` metres, at the row's centre latitude.
@@ -243,11 +269,15 @@ impl Window {
     /// The centre of texel `(x, y)` of this window's grid, the indices unbounded — a texel beside
     /// the window (a neighbour the gradient needs) is on the same grid. Latitude is clamped to the
     /// poles; longitude wraps.
+    ///
+    /// ★ From the texel's index on the WORLD's grid, not from the window's edge: a texel two
+    /// windows both hold has one centre, to the last bit, so what is asked of it for one
+    /// window is what the other would ask ([`same_ground`](Self::same_ground)).
     pub fn centre_i(&self, x: i64, y: i64) -> (f64, f64) {
         let dpt = self.deg_per_texel();
-        let mut lon = self.west_deg() + (x as f64 + 0.5) * dpt[0];
+        let mut lon = ((self.x0 + x) as f64 + 0.5) * dpt[0] - 180.0;
         lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
-        let lat = (self.north_deg() - (y as f64 + 0.5) * dpt[1]).clamp(-90.0, 90.0);
+        let lat = (90.0 - ((self.y0 + y) as f64 + 0.5) * dpt[1]).clamp(-90.0, 90.0);
         (lat, lon)
     }
 
@@ -765,11 +795,67 @@ pub struct Sample {
 /// well under a millisecond and keeps the overrun past a deadline bounded by that.
 pub const BUILD_CHUNK: usize = 256;
 
-/// How many usual samples one costly sample is taken as, when the clock is looked at
-/// ([`Build::advance_pieces_costed`]). A window sample whose rings and relief the device
-/// answered is about 1.2 µs natively and one the store answers 7.3 (docs/74 §10): between
-/// four and eight, and four is the one that divides the chunk without passing its floor.
-pub const COSTLY_SAMPLE: usize = 4;
+/// The kinds of sample a build is told apart by when it measures what a sample costs
+/// ([`Build::advance_pieces_timed`]): one whose rings and relief a device answered, and one
+/// the store answers.
+pub const SAMPLE_KINDS: usize = 2;
+
+/// The classes of level a sample's cost is measured in: the finest, the next, and every
+/// coarser one (a coarse level's sample is a mean over its footprint).
+pub const COST_CLASSES: usize = 3;
+
+/// What a sample costs, seconds, by kind and class of level: running means a build is
+/// handed and keeps. Zero where none of that kind has been timed yet.
+pub type SampleCosts = [[f64; COST_CLASSES]; SAMPLE_KINDS];
+
+/// The samples a build takes to time a kind it has not timed yet: the floor the fixed
+/// chunk already had.
+pub const FIRST_TIMED: usize = 16;
+
+/// What a build tells its pacer when it looks at the clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    /// The first look of this call.
+    pub first: bool,
+    /// The kind of the piece in hand, and its level's class.
+    pub kind: usize,
+    pub class: usize,
+    /// The samples taken since the last look, all of that kind and class.
+    pub since: usize,
+}
+
+/// **How many samples to take before the next look at the clock, from what they have been
+/// measured to cost** (docs/74 §10). `spent_s` is the time since the last look and `left_s`
+/// the time left in the slice (infinite: no slice). The `look.since` samples just taken
+/// are folded into their kind's running mean (half the old, half the new), and the answer
+/// is as many samples of that kind as fit in what is left, so a slice ends within one
+/// sample's cost of its deadline on any machine; never more than [`BUILD_CHUNK`], so the
+/// clock is still looked at; [`FIRST_TIMED`] for a kind not yet timed. Zero stops the
+/// build, except at a call's first look, where one sample is always taken.
+pub fn pace_by_cost(costs: &mut SampleCosts, look: Look, spent_s: f64, left_s: f64) -> usize {
+    let cost = &mut costs[look.kind.min(SAMPLE_KINDS - 1)][look.class.min(COST_CLASSES - 1)];
+    if look.since > 0 && spent_s.is_finite() && spent_s > 0.0 {
+        let per = spent_s / look.since as f64;
+        *cost = if *cost > 0.0 {
+            0.5 * *cost + 0.5 * per
+        } else {
+            per
+        };
+    }
+    let least = usize::from(look.first);
+    if left_s <= 0.0 {
+        return least;
+    }
+    if *cost <= 0.0 {
+        return FIRST_TIMED;
+    }
+    let fit = (left_s / *cost).floor();
+    if fit >= BUILD_CHUNK as f64 {
+        BUILD_CHUNK
+    } else {
+        (fit as usize).max(least)
+    }
+}
 
 /// ★ **The patch pyramid, built a slice at a time from the data's own lattice** (docs/46 row 95).
 ///
@@ -826,9 +912,8 @@ pub struct Build {
     /// The rect in hand: the level it is being sampled at, the rect as queued, and its texels
     /// at that level.
     front: Option<(u32, Rect, Rect)>,
-    /// The piece in hand is one whose samples cost several times the usual (said by the
-    /// caller when it is taken): the clock is looked at that much more often.
-    front_costly: bool,
+    /// The kind of the piece in hand's samples, said by the caller when it is taken.
+    front_kind: usize,
     /// ★ **THE FINEST LEVEL THAT MAY BE LOOKED AT, BLOCK BY BLOCK** (docs/46 row 107): for
     /// each block of [`FLOOR_BLOCK`] level-0 texels, the finest level with no ground of the
     /// block still waiting to be sampled at it. One number for the whole window meant the
@@ -1109,7 +1194,7 @@ impl Filling {
             radius_m: self.radius_m,
             queues: (0..self.window.levels()).map(|_| VecDeque::new()).collect(),
             front: None,
-            front_costly: false,
+            front_kind: 0,
             floor: vec![
                 (self.window.levels() - 1) as u8;
                 (self.window.w.div_ceil(FLOOR_BLOCK) * self.window.h.div_ceil(FLOOR_BLOCK))
@@ -1640,24 +1725,61 @@ impl Build {
         &mut self,
         sample: impl Fn(Probe) -> Sample,
         mut ready: impl FnMut(u32, Rect) -> bool,
-        stop: impl FnMut() -> bool,
+        mut stop: impl FnMut() -> bool,
     ) -> usize {
-        self.advance_pieces_costed(sample, |l, r| ready(l, r).then_some(false), stop)
+        self.advance_core(
+            sample,
+            |l, r| ready(l, r).then_some(0),
+            false,
+            |look| {
+                if stop() {
+                    0
+                } else {
+                    Self::fixed_chunk(look.class)
+                }
+            },
+        )
     }
 
-    /// [`advance_pieces`](Self::advance_pieces) where a piece that is ready also says
-    /// whether its samples are the costly kind (`Some(true)`): the clock is looked at by
-    /// COST, so for such a piece it is looked at [`COSTLY_SAMPLE`] times as often. `None`
-    /// is "not ready".
-    pub fn advance_pieces_costed(
+    /// The samples between two looks at the clock where they are counted, not timed: a
+    /// coarse level's sample is a mean over its footprint (sixteen taps of a ring, a wider
+    /// answer of the height field), tens of times a fine one. A chunk of 256 of them ran
+    /// 3 ms past a 3 ms slice (the slice gate, 2026-12-22).
+    fn fixed_chunk(class: usize) -> usize {
+        (BUILD_CHUNK >> (2 * class.min(2))).max(FIRST_TIMED)
+    }
+
+    /// [`advance_pieces`](Self::advance_pieces) with the clock looked at by MEASURED
+    /// cost (docs/74 §10). `ready` says which kind of sample a piece's are (`None`: not
+    /// ready); `pace` is asked at each look how many samples to take before the next, and
+    /// is told how many were taken since the last and of what kind, so it can time them:
+    /// zero stops the build. It is asked before a piece's first sample and after its last,
+    /// so no span it times mixes two kinds. ([`pace_by_cost`] is the rule.)
+    pub fn advance_pieces_timed(
         &mut self,
         sample: impl Fn(Probe) -> Sample,
-        mut ready: impl FnMut(u32, Rect) -> Option<bool>,
-        mut stop: impl FnMut() -> bool,
+        ready: impl FnMut(u32, Rect) -> Option<usize>,
+        pace: impl FnMut(Look) -> usize,
+    ) -> usize {
+        self.advance_core(sample, ready, true, pace)
+    }
+
+    fn advance_core(
+        &mut self,
+        sample: impl Fn(Probe) -> Sample,
+        mut ready: impl FnMut(u32, Rect) -> Option<usize>,
+        timed: bool,
+        mut pace: impl FnMut(Look) -> usize,
     ) -> usize {
         let window = self.pyramid.window;
         let mut done = 0usize;
+        // The samples since the last look at the clock, and how many may be taken before
+        // the next.
         let mut samples = 0usize;
+        let mut chunk = 0usize;
+        let mut first = true;
+        // The class of the samples counted in `samples`.
+        let mut counted_class = 0usize;
         'rects: loop {
             if self.front.is_none() {
                 let Some(piece) = Self::take_piece(&mut self.queues, self.view, window) else {
@@ -1666,24 +1788,45 @@ impl Build {
                 self.front = Some(piece);
             }
             let (q, r0, rect) = self.front.expect("a rect in hand");
-            if self.row == 0 && self.col == 0 && self.north_filled == 0 {
+            let class = (q as usize).min(COST_CLASSES - 1);
+            let starting = self.row == 0 && self.col == 0 && self.north_filled == 0;
+            if starting {
+                // The last piece's samples are timed as its own kind before this one's.
+                if timed && samples > 0 {
+                    let look = Look {
+                        first: false,
+                        kind: self.front_kind,
+                        class: counted_class,
+                        since: samples,
+                    };
+                    samples = 0;
+                    if pace(look) == 0 {
+                        break;
+                    }
+                }
                 match ready(q, rect) {
-                    Some(costly) => self.front_costly = costly,
+                    Some(kind) => self.front_kind = kind,
                     None => break,
                 }
             }
+            if !timed {
+                chunk = Self::fixed_chunk(class);
+            } else if starting || first {
+                chunk = pace(Look {
+                    first,
+                    kind: self.front_kind,
+                    class,
+                    since: 0,
+                });
+                samples = 0;
+                if chunk == 0 {
+                    break;
+                }
+            }
+            first = false;
+            counted_class = class;
             let lw = window.at_level(q);
             let foot = lw.texel_m(self.radius_m, 0)[1];
-            // The clock is looked at by COST, not by count: a coarse level's sample is a mean
-            // over its footprint (sixteen taps of a ring, a wider answer of the height
-            // field), tens of times a fine one. A chunk of 256 of them ran 3 ms past a 3 ms
-            // slice (the slice gate, 2026-12-22).
-            let chunk = (BUILD_CHUNK >> (2 * q.min(2))).max(16);
-            let chunk = if self.front_costly {
-                (chunk / COSTLY_SAMPLE).max(16)
-            } else {
-                chunk
-            };
             let width = rect.w as usize;
             if self.row == 0 && self.col == 0 && self.north_filled < width + 1 {
                 // ★ Against the deadline, like every other sample. This row was sampled whole, with
@@ -1697,8 +1840,14 @@ impl Build {
                 let y = rect.y as i64 - 1;
                 while self.north_filled < width + 1 {
                     if samples >= chunk {
+                        chunk = pace(Look {
+                            first: false,
+                            kind: self.front_kind,
+                            class,
+                            since: samples,
+                        });
                         samples = 0;
-                        if stop() {
+                        if chunk == 0 {
                             break 'rects;
                         }
                     }
@@ -1724,8 +1873,14 @@ impl Build {
                 let size = lw.texel_m(self.radius_m, y);
                 while self.col < rect.w {
                     if samples >= chunk {
+                        chunk = pace(Look {
+                            first: false,
+                            kind: self.front_kind,
+                            class,
+                            since: samples,
+                        });
                         samples = 0;
-                        if stop() {
+                        if chunk == 0 {
                             break 'rects;
                         }
                     }
@@ -2718,6 +2873,160 @@ mod tests {
     /// ★ **The patch is the same patch however many slices built it.** Rects in any order, a
     /// deadline every few texels, the ancestors re-coarsened after every slice: the levels that
     /// result are bit-identical to one unbounded build, so a slow machine sees the same picture
+    /// **The clock is looked at by what samples have been measured to cost** (docs/74 §10):
+    /// whatever a machine's samples cost, the samples taken before the next look fit in the
+    /// time left, so a slice ends within one sample of its deadline; a kind never timed is
+    /// timed over a few; a call always takes one sample; the mean follows the machine.
+    #[test]
+    fn the_clock_is_paced_by_measured_cost() {
+        let look = |first, kind, since| Look {
+            first,
+            kind,
+            class: 0,
+            since,
+        };
+        for per_s in [2.0e-7, 1.2e-6, 7.3e-6, 4.0e-5, 1.0e-3] {
+            let mut costs = SampleCosts::default();
+            // Not timed yet: a few samples, whatever is left.
+            assert_eq!(
+                pace_by_cost(&mut costs, look(true, 1, 0), f64::NAN, 3.0e-3),
+                FIRST_TIMED
+            );
+            let mut left = 3.0e-3 - FIRST_TIMED as f64 * per_s;
+            let mut n = pace_by_cost(
+                &mut costs,
+                look(false, 1, FIRST_TIMED),
+                FIRST_TIMED as f64 * per_s,
+                left,
+            );
+            assert!((costs[1][0] - per_s).abs() <= 1e-12 * per_s);
+            assert_eq!(costs[0][0], 0.0, "the other kind is not timed by these");
+            let mut guard = 0;
+            while n > 0 {
+                assert!(n <= BUILD_CHUNK);
+                assert!(
+                    n as f64 * per_s <= left * (1.0 + 1e-9),
+                    "{n} samples of {per_s} s in {left} s"
+                );
+                left -= n as f64 * per_s;
+                n = pace_by_cost(&mut costs, look(false, 1, n), n as f64 * per_s, left);
+                guard += 1;
+                assert!(guard < 100_000);
+            }
+            // It stopped with less than one sample's time left.
+            assert!(
+                left < per_s * (1.0 + 1e-9),
+                "{left} s left of samples costing {per_s}"
+            );
+        }
+        // Past the deadline a call's first look still takes one sample, and no other does.
+        let mut costs: SampleCosts = [[1.0e-6; COST_CLASSES]; SAMPLE_KINDS];
+        assert_eq!(
+            pace_by_cost(&mut costs, look(true, 0, 0), f64::NAN, -1.0),
+            1
+        );
+        assert_eq!(pace_by_cost(&mut costs, look(false, 0, 4), 4.0e-6, -1.0), 0);
+        // No slice: the chunk, so the clock is still looked at.
+        assert_eq!(
+            pace_by_cost(&mut costs, look(false, 0, 0), 0.0, f64::INFINITY),
+            BUILD_CHUNK
+        );
+        // The mean follows a machine that slows: half the old, half the new.
+        pace_by_cost(&mut costs, look(false, 0, 10), 3.0e-5, 1.0);
+        assert!((costs[0][0] - 2.0e-6).abs() < 1e-15);
+    }
+
+    /// **A texel two windows hold has one centre and one name in each** (docs/74 §10): the
+    /// same ground of a window that slid, and of one twice as fine, to the last bit; and
+    /// none where the other window does not hold it.
+    #[test]
+    fn the_same_ground_has_the_same_centres_in_another_window() {
+        let base = BaseGrid { w: 2048, h: 1024 };
+        let a = Window {
+            base,
+            sub: 64,
+            x0: 64 * 1900,
+            y0: 64 * 200,
+            w: 1024,
+            h: 768,
+            levels: 7,
+        };
+        let slid = Window {
+            x0: a.x0 + 128,
+            y0: a.y0 - 64,
+            ..a
+        };
+        let finer = Window {
+            sub: 128,
+            x0: 2 * a.x0 + 256,
+            y0: 2 * a.y0 + 128,
+            ..a
+        };
+        let over = Window { x0: 64 * 2040, ..a };
+        let rect = Rect {
+            x: 300,
+            y: 200,
+            w: 40,
+            h: 24,
+        };
+        let mut found = 0;
+        for other in [slid, finer, over] {
+            for level in 0..a.levels() {
+                let r = Rect {
+                    x: rect.x >> level,
+                    y: rect.y >> level,
+                    w: (rect.w >> level).max(1),
+                    h: (rect.h >> level).max(1),
+                };
+                let Some((l, s)) = a.same_ground(level, r, &other) else {
+                    continue;
+                };
+                found += 1;
+                assert_eq!((s.w, s.h), (r.w, r.h));
+                let (mine, theirs) = (a.at_level(level), other.at_level(l));
+                assert_eq!(mine.sub, theirs.sub);
+                for (i, j) in [(-1i64, -1i64), (0, 0), (r.w as i64, r.h as i64)] {
+                    let p = mine.centre_i(r.x as i64 + i, r.y as i64 + j);
+                    let q = theirs.centre_i(s.x as i64 + i, s.y as i64 + j);
+                    assert_eq!(
+                        (p.0.to_bits(), p.1.to_bits()),
+                        (q.0.to_bits(), q.1.to_bits())
+                    );
+                }
+            }
+        }
+        assert!(found >= 10, "{found}");
+        // Level 0 of the coarser window is level 1 of the one twice as fine.
+        assert_eq!(a.same_ground(0, rect, &finer).map(|(l, _)| l), Some(1));
+        // Ground the other window does not hold, and a grid it has no level on.
+        let far = Window {
+            x0: a.x0 + 64 * 400,
+            ..a
+        };
+        assert_eq!(a.same_ground(0, rect, &far), None);
+        let coarser = Window {
+            sub: 32,
+            x0: a.x0 / 2,
+            y0: a.y0 / 2,
+            ..a
+        };
+        assert_eq!(a.same_ground(0, rect, &coarser), None);
+        assert_eq!(
+            a.same_ground(
+                1,
+                Rect {
+                    x: 150,
+                    y: 100,
+                    w: 20,
+                    h: 12
+                },
+                &coarser
+            )
+            .map(|(l, _)| l),
+            Some(0)
+        );
+    }
+
     /// ★ **A PIECE OF GROUND ARRIVES WHOLE AT EACH LEVEL** (docs/46 row 104). A rect built
     /// part-way was re-coarsened and handed out for upload at the end of every slice, so its
     /// finished rows showed in the level being drawn as stripes across the piece (seen in the

@@ -7495,6 +7495,18 @@ mod app {
         /// frames on which the device did not yet hold the store.
         pieces: [usize; 2],
         late: usize,
+        /// Frames the build stood still for an answer on its way, that being sooner
+        /// than the store by the build's own measured costs.
+        waited: usize,
+        /// The window last seen, and a count by cause (a probe, docs/74 §10): windows
+        /// seen; asks a new window found in flight, and answers it found not taken;
+        /// pieces left to the store with their ask in flight, with only another cut of
+        /// the same ground asked, and with nothing asked there.
+        /// Last: pieces left to the store in a window's first frames, before anything
+        /// asked for it could be back.
+        seen_window: Option<crate::terra::pyramid::Window>,
+        seen_at: usize,
+        why: [usize; 7],
         asked_n: usize,
         dropped: usize,
         /// Of `dropped`, those dropped because the window moved on (the rest: the store).
@@ -7601,6 +7613,8 @@ mod app {
         /// Its answer is no longer wanted: the window moved on, or the store changed
         /// where the piece lies.
         dead: bool,
+        /// Asked for the window before this one and kept for the same ground in it.
+        carried: bool,
     }
 
     /// Where a piece's points lie, and the footprint they are asked over.
@@ -7695,6 +7709,8 @@ mod app {
         /// The farthest from itself any of its points was asked: the longest baseline of
         /// a slope among them, and the footprint.
         reach_m: f64,
+        /// Asked for the window before this one and kept for the same ground in it.
+        carried: bool,
     }
 
     /// What the device said of the relief ladder at a point (docs/74 §10).
@@ -7734,6 +7750,10 @@ mod app {
                 zooms: Vec::new(),
                 pieces: [0, 0],
                 late: 0,
+                waited: 0,
+                seen_window: None,
+                seen_at: 0,
+                why: [0; 7],
                 asked_n: 0,
                 dropped: 0,
                 dropped_window: 0,
@@ -7809,6 +7829,7 @@ mod app {
                         ground: piece.ground,
                         ladder: piece.ladder,
                         reach_m,
+                        carried: piece.carried,
                     });
                 }
             }
@@ -7825,7 +7846,51 @@ mod app {
             changed: Option<&[crate::terra::tiles::SurfaceChange]>,
         ) {
             let now = self.zooms.clone();
+            if self.seen_window != Some(window) {
+                self.seen_window = Some(window);
+                self.seen_at = self.frame;
+                self.why[0] += 1;
+            }
             let (mut dropped, mut by_window, mut by) = (0, 0, [0usize; 4]);
+            // ★ An answer is keyed by GROUND, not by window (docs/74 §10): a window that
+            // opens over the same texels of the world's grid is asked the same points, so
+            // what was asked for the window before is kept under the new window's names
+            // for them. Once: an answer the next window did not take either is let go, so
+            // what is held stays bounded by two windows' asks.
+            for b in self.batches.iter_mut().filter(|b| b.window != window) {
+                for p in b.pieces.iter_mut().filter(|p| !p.dead) {
+                    match b.window.same_ground(p.level, p.rect, &window) {
+                        Some((level, rect)) if !p.carried => {
+                            (p.level, p.rect, p.carried) = (level, rect, true);
+                        }
+                        _ => {
+                            p.dead = true;
+                            dropped += 1;
+                            by_window += 1;
+                            self.why[1] += 1;
+                        }
+                    }
+                }
+                b.window = window;
+            }
+            let why = &mut self.why;
+            self.ready.retain_mut(|r| {
+                if r.window == window {
+                    return true;
+                }
+                match r.window.same_ground(r.level, r.rect, &window) {
+                    Some((level, rect)) if !r.carried => {
+                        (r.level, r.rect, r.carried, r.window) = (level, rect, true, window);
+                        true
+                    }
+                    _ => {
+                        dropped += 1;
+                        by_window += 1;
+                        why[2] += 1;
+                        false
+                    }
+                }
+            });
             // Why a piece asked at `epoch` of `asked` window lying on `ground`, its points
             // asking `reach_m` from themselves, is let go: `Some(4)` the window, else the
             // index into `dropped_by`.
@@ -8474,6 +8539,11 @@ mod app {
         appear_written: std::cell::Cell<[[f32; 4]; 3]>,
         /// What a build slice spends after its sampling stops, as a share of the sampling.
         appearance_tail_ratio: f64,
+        /// What a window sample has been measured to cost, by kind (the device's, the
+        /// store's) and class of level: the build's own running means (docs/74 §10),
+        /// which pace its looks at the clock and say when waiting for the device is
+        /// sooner than asking the store.
+        appearance_sample_costs: std::cell::Cell<crate::terra::pyramid::SampleCosts>,
         /// **How far from the point under the eye the frame's farthest ray meets the ground**,
         /// metres along it; `None` when a ray of the frame does not come down within reach
         /// (a view toward the horizon). The window samples the ground inside it first
@@ -9093,6 +9163,7 @@ mod app {
                 appearance_trace: [0.0; 4],
                 appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
+                appearance_sample_costs: Default::default(),
                 appearance_view_reach_m: None,
                 adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
@@ -10643,6 +10714,7 @@ mod app {
                                     ground: ask.ground,
                                     ladder: ask.relief.as_ref().map(|r| r.heights_present),
                                     dead: false,
+                                    carried: false,
                                 });
                                 axes.push((ask, rect.w + 1, rect.h + 1));
                             }
@@ -10689,7 +10761,9 @@ mod app {
                 };
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
-                let done = build.advance_pieces_costed(
+                let costs = &self.appearance_sample_costs;
+                let looked_at = std::cell::Cell::new(f64::NAN);
+                let done = build.advance_pieces_timed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
                         // generated relief, from the same function and lattice, down to the
@@ -10754,9 +10828,8 @@ mod app {
                     },
                     |level, rect| {
                         taken.set(taken.get() + 1);
-                        // A build from the store alone is the reference: its clock as ever.
                         let Some(f) = feed.as_ref() else {
-                            return Some(false);
+                            return Some(1);
                         };
                         let mut f = f.borrow_mut();
                         let synced = f.1;
@@ -10797,6 +10870,7 @@ mod app {
                                     ground,
                                     ladder: ask.relief.as_ref().map(|r| r.heights_present),
                                     dead: false,
+                                    carried: false,
                                 }],
                             });
                             while !f.batches.is_empty() {
@@ -10810,30 +10884,82 @@ mod app {
                             .iter()
                             .position(|r| r.level == level && r.rect == rect);
                         let got = at.map(|i| f.ready.swap_remove(i));
-                        if got.is_none()
-                            && f.batches.iter().any(|b| {
+                        // Its answer is on its way: how many frames ago was it asked?
+                        let asked = f
+                            .batches
+                            .iter()
+                            .find(|b| {
                                 b.pieces
                                     .iter()
                                     .any(|p| !p.dead && p.level == level && p.rect == rect)
                             })
-                        {
+                            .map(|b| (f.frame - b.frame) as f64);
+                        if let (None, Some(age), true) = (&got, asked, slice_ms > 0.0) {
+                            // ★ Wait for it, or ask the store? Whichever has the piece
+                            // built sooner, by the build's own measured costs: from the
+                            // store it is `points × store cost` of slices away; from the
+                            // device, the frames until the answer and then `points ×
+                            // device cost`. The answer is expected when answers have been
+                            // taking; one already later than that, as much later again.
+                            let class =
+                                (level as usize).min(crate::terra::pyramid::COST_CLASSES - 1);
+                            let c = costs.get();
+                            let (device_s, store_s) = (c[0][class], c[1][class]);
+                            let frames = (f.latency_frames - age).max(age - f.latency_frames + 1.0);
+                            let points = f64::from((rect.w + 1) * (rect.h + 1));
+                            let slice_s = slice_ms / 1000.0;
+                            if device_s > 0.0
+                                && store_s > 0.0
+                                && points * store_s > frames * slice_s + points * device_s
+                            {
+                                f.waited += 1;
+                                taken.set(taken.get() - 1);
+                                return None;
+                            }
                             f.late += 1;
                         }
+                        if got.is_none() {
+                            let meets = |l: u32, r: crate::terra::pyramid::Rect| {
+                                l == level && !r.intersect(rect).is_empty()
+                            };
+                            let near = f.ready.iter().any(|r| meets(r.level, r.rect))
+                                || f.batches.iter().any(|b| {
+                                    b.pieces.iter().any(|p| !p.dead && meets(p.level, p.rect))
+                                });
+                            let i = if asked.is_some() {
+                                3
+                            } else if near {
+                                4
+                            } else {
+                                5
+                            };
+                            f.why[i] += 1;
+                            if (f.frame - f.seen_at) as f64 <= f.latency_frames + 1.0 {
+                                f.why[6] += 1;
+                            }
+                        }
                         f.pieces[usize::from(got.is_none())] += 1;
-                        // A piece the device did not answer is sampled from the store, at
-                        // several times the cost.
-                        let costly = got.is_none();
+                        // A piece the device did not answer is sampled from the store.
+                        let kind = usize::from(got.is_none());
                         f.current = got;
-                        Some(costly)
+                        Some(kind)
                     },
-                    || {
+                    |look| {
+                        // The clock, looked at by what samples have been measured to cost.
                         let now = crate::clock::now_seconds();
+                        let mut c = costs.get();
+                        let chunk = crate::terra::pyramid::pace_by_cost(
+                            &mut c,
+                            look,
+                            now - looked_at.get(),
+                            deadline - now,
+                        );
+                        costs.set(c);
+                        looked_at.set(now);
                         if now >= deadline {
                             stopped_at = now;
-                            true
-                        } else {
-                            false
                         }
+                        chunk
                     },
                 );
                 drop(by_row);
@@ -10951,7 +11077,10 @@ mod app {
                                 "{} pieces the device's, {} the store's ({} asked but not back); \
                                  {} asked, {} dropped ({} of them by a new window, {:?} by zooms, the forgotten, a tile, a band); an answer takes {:.1} frames, the build \
                                  takes {:.1} pieces a frame, so it asks {} ahead; {} frames \
-                                 behind{}",
+                                 behind; waited {} frames; windows, asks and answers a new \
+                                 window let go, store pieces with the ask in flight, another \
+                                 cut asked, nothing asked, and in a window's first frames: \
+                                 {:?}{}",
                                 f.pieces[0],
                                 f.pieces[1],
                                 f.late,
@@ -10963,6 +11092,8 @@ mod app {
                                 f.pieces_a_frame,
                                 f.ahead(),
                                 f.behind,
+                                f.waited,
+                                f.why,
                                 if f.sync.too_large {
                                     "; store too large for the device"
                                 } else {
@@ -13508,13 +13639,18 @@ mod app {
             self.rings_feed.as_ref().map_or(vec![0.0; 2], |f| {
                 if std::env::var_os("RINGS_FEED_TRACE").is_some() {
                     println!(
-                        "rings feed: {:?} pieces, {} late, {} asked, {} dropped, {} behind; \
+                        "rings feed: {:?} pieces, {} late, {} waited, {} asked, {} dropped ({} by a new \
+                         window, {:?}), why {:?}, {} behind; \
                          latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled; \
                          ladder check {:?}; placing {:.3} µs a point, longest piece {:.2} ms",
                         f.pieces,
                         f.late,
+                        f.waited,
                         f.asked_n,
                         f.dropped,
+                        f.dropped_window,
+                        f.dropped_by,
+                        f.why,
                         f.behind,
                         f.latency_frames,
                         f.pieces_a_frame,
@@ -17761,6 +17897,83 @@ first undrawable member at {:?}",
             texel_m <= px_m * 1.0001,
             "the finest texel ({texel_m:.1} m) is coarser than the data ({px_m:.1} m)"
         );
+    }
+
+    /// A descent flown natively with the tiles landing as they are asked for, a frame at a
+    /// time: `per_frame` tiles a frame at most. Returns the feed's pieces
+    /// `[the device's, the store's]` at the end.
+    fn fly_a_descent(
+        terra: &mut app::Terra,
+        cache: &str,
+        (lat, lon): (f64, f64),
+        (from_m, to_m): (f64, f64),
+        frames: u32,
+        per_frame: usize,
+    ) -> Vec<f64> {
+        let mut waiting: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+        let mut asked = std::collections::HashSet::new();
+        for i in 0..frames {
+            // The rig's own descent: the altitude falls by a fixed ratio a frame.
+            let t = f64::from(i) / f64::from(frames - 1);
+            let alt = from_m * (to_m / from_m).powf(t);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            terra.render().expect("a frame");
+            for t in tiles_wanted_of(terra) {
+                if asked.insert(t) {
+                    waiting.push_back(t);
+                }
+            }
+            for _ in 0..per_frame {
+                let Some((z, x, y)) = waiting.pop_front() else {
+                    break;
+                };
+                match fetch_terrarium_tile(cache, z, x, y) {
+                    Some((data, px)) => terra.add_tile(z, x, y, &data, px),
+                    None => terra.add_tile(z, x, y, &[0, 0, 0], 1),
+                }
+            }
+        }
+        terra.rings_feed_pieces()
+    }
+
+    /// A probe, not a gate yet (docs/74 §10): a descent over Kamchatka with tiles landing
+    /// mid-build and windows opening mid-build, and what the feed did with its asks.
+    #[test]
+    #[ignore]
+    fn a_descent_feeds_the_window_from_the_device() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.set_draw_flora(false);
+        let slice = std::env::var("DESCENT_SLICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3.0);
+        terra.set_appearance_slice_ms(slice);
+        let frames = std::env::var("DESCENT_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1200);
+        let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), frames, 1);
+        println!("a descent of {frames} frames: pieces {pieces:?}");
     }
 
     fn land_the_tiles_unfinished(terra: &mut app::Terra, cache: &str) -> (usize, usize) {

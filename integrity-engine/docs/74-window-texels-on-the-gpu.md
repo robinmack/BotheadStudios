@@ -351,12 +351,51 @@ Native sliced build, same window, three runs: **1.60, 1.71, 1.79** µs a texel (
 every device: the footprint's tables and the baseline's series moved into the two tables
 the point's own rows and columns use.
 
-*The clock is looked at by cost.* With most samples now a quarter the cost of one the
-store answers, a chunk of 256 store samples ran 2 ms past the deadline while the gate's
-bound, derived from the mean, shrank. A piece the device did not answer says so when it is
-taken and the build looks at the clock four times as often for it (`COSTLY_SAMPLE`,
-`Build::advance_pieces_costed`); a build from the store alone is unchanged. Largest frame
-share on a 3 ms slice: 3.7–3.9 ms (5.2–5.4 before).
+*The clock is looked at by measured cost.* With most samples now a quarter the cost of
+one the store answers, a chunk of 256 store samples ran 2 ms past the deadline while the
+gate's bound, derived from the mean, shrank. The first answer (a store piece looks four
+times as often) was a constant fitted to this machine and is withdrawn. The build now
+times its own samples: a running mean of seconds a sample, by kind (the device's, the
+store's) and class of level, taken between two looks at the clock (`pyramid::pace_by_cost`,
+`Build::advance_pieces_timed`; a look falls between pieces, so no span mixes kinds). At
+each look it takes as many samples as fit in the time left, never more than `BUILD_CHUNK`,
+and sixteen of a kind it has not timed yet. So a slice's sampling ends within one sample's
+cost of its deadline on any machine (`the_clock_is_paced_by_measured_cost`). The gate's
+bound is unchanged. Native sliced, three runs: 1.54, 1.55, 1.58 µs a texel; largest frame
+share 3.7–4.4 ms on a 3 ms slice (what is past the deadline now is a piece's upload and
+its asks, not sampling).
+
+*Wait for an answer on its way, or ask the store?* (Added with the clock, to be confirmed.)
+With both costs measured, a piece whose answer is in flight is built sooner by waiting
+when `points × store cost > frames until the answer × slice + points × device cost`; the
+build then stands for that frame. An answer later than answers have been taking is
+expected as much later again, so a lost one cannot hold the build.
+
+**An answer is keyed by ground, not by window** (2026-12-24). A window that opens over
+the same texels of the world's grid asks the same points: `Window::centre_i` now takes a
+texel's centre from its index on the world's grid and not from the window's edge, so the
+centre is the same to the last bit in every window holding it, and
+`Window::same_ground` names a level's rect in another window (the same window slid, or one
+twice as fine, where level `l` is level `l + 1`). At a new window an ask or answer is kept
+under the new names; let go where the new window does not hold that ground, and after one
+window it was carried into and not taken by (so what is held is bounded by two windows'
+asks).
+
+Measured natively on the rig's own descent (20,000 km to 5 m over Kamchatka, 1,980
+frames, one tile landing a frame, `a_descent_feeds_the_window_from_the_device`, a probe,
+not yet a gate):
+
+| slice | pieces device / store | dropped by a new window, before → after |
+|---|---|---|
+| 12 ms | 3,569 / 216 → 3,637 / 217 | 73 → 10 |
+| 24 ms | 5,924 / 632 → 5,885 / 633 | 323 → 271 |
+
+The answers kept are not what the store's share is made of: of the 633 store pieces, 390
+had their ask in flight and 243 had nothing asked. Natively those follow tiles landing (a
+tile a frame keeps the device's copy behind, and ground a change reaches is not asked
+until it is whole). On the Mac the split was different (window 82% of drops), and the
+native descent does not reproduce that regime; the browser's feed line now prints the
+same split.
 
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
