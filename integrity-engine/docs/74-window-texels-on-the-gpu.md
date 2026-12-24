@@ -256,6 +256,13 @@ altitude band; it is copied beside a build of the branch and a build of live, ea
 on a local port. The Mac's graphics chip is not the 5060 Ti, so what counts there is branch
 against live on the same machine; the 33.3 ms bound is still judged on the 5060 Ti.
 
+**Like for like, natively, the branch is still 1.66 times live.** The native sliced build of
+the same window (Kamchatka, 7 km, RTX 5060 Ti, one run each): live ddeac92 **2.27** µs a
+texel; the branch with the rings from the device 3.76; the branch from the store alone
+7.2–7.4. The browser's 3.75 for live is a browser number and is not to be set beside a
+native one. So the remaining 1.5 µs a texel is the algorithm's, wherever it is timed, and it
+is what the footprint stack and the ladder on the device are for.
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that
