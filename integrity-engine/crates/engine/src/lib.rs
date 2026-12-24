@@ -7553,9 +7553,6 @@ mod app {
         /// the device's ladder and the CPU's at a point, in relief (m), in the variance
         /// beneath, in the coarse slope; and how many points were compared.
         relief_check: [f64; 6],
-        /// Seconds spent placing pieces for the device, the points placed, and the
-        /// longest one piece took.
-        ask_cost: [f64; 3],
         /// The zooms that answer now: which ring a footprint starts from is read off the
         /// whole list, so an answer asked under another list is kept only where that is
         /// the same ring (`PieceGround::starts_alike`).
@@ -7569,28 +7566,13 @@ mod app {
         /// Frames the build stood still for an answer on its way, that being sooner
         /// than the store by the build's own measured costs.
         waited: usize,
-        /// The window last seen, and a count by cause (a probe, docs/74 §10): windows
-        /// seen; asks a new window found in flight, and answers it found not taken;
-        /// pieces left to the store with their ask in flight, with only another cut of
-        /// the same ground asked, and with nothing asked there.
-        /// Last: pieces left to the store in a window's first frames, before anything
-        /// asked for it could be back.
+        /// The window last seen, and the frame it was first seen at.
         seen_window: Option<crate::terra::pyramid::Window>,
         seen_at: usize,
-        why: [usize; 7],
-        /// A probe (docs/74 §11): the longest the field's copy took to bring up to date
-        /// in one frame, ms, the tiles the store held then, and the longest the ladder's
-        /// tables took to make again.
-        field_cost: [f64; 3],
         /// A gate's instrument (docs/74 §13): answers are taken no sooner than this many
         /// frames after they were asked, so a native descent is fed as a slower device
         /// feeds a browser. 0 outside a test.
         answer_delay: usize,
-        /// A probe (docs/74 §13): store pieces whose ask was younger than an answer takes;
-        /// those whose ask was older; answers carried from another window let go by the
-        /// zooms; frames the asking stopped at its share of the slice; asks not made
-        /// because a tile the device does not hold yet reaches the piece.
-        probe: [usize; 5],
         /// The frame the answering zooms last changed, the frame the asking last stopped at
         /// its share of the slice, and the store's epoch at each recent frame.
         zooms_at: usize,
@@ -7616,18 +7598,8 @@ mod app {
         /// slice the wait rule set against it; how many were taken with a cost unmeasured;
         /// and the most any one piece's extra time passed what the rule set against it.
         in_flight: [f64; 4],
-        /// A probe: the pieces let go lately, `(frame, level, rect, when: 0 as the change
-        /// was seen, 1 as the answer came back)`, and of the store's pieces with none of
-        /// the reasons above, how many had been let go each way within two answers' time,
-        /// and how many never.
-        let_go_lately: std::collections::VecDeque<(usize, u32, crate::terra::pyramid::Rect, usize)>,
-        unexcused: [usize; 3],
-        /// A probe: pieces taken so far, and at each recent frame `(frame, taken before it,
-        /// asked ahead)`; of the unexcused, how many lay FURTHER ahead than was asked an
-        /// answer's time before, and how many lay within it and were still not asked.
-        taken_total: usize,
-        asked_ahead: std::collections::VecDeque<(usize, usize, usize)>,
-        short: [usize; 2],
+        /// Counted for the log: how many pieces ahead the last frame's asking reached.
+        asked_ahead: usize,
         asked_n: usize,
         dropped: usize,
         /// Of `dropped`, those dropped because the window moved on (the rest: the store).
@@ -7995,31 +7967,23 @@ mod app {
                 device_epoch: None,
                 relief: None,
                 relief_check: [0.0; 6],
-                ask_cost: [0.0; 3],
                 zooms: Vec::new(),
                 pieces: [0, 0],
                 late: 0,
                 waited: 0,
                 seen_window: None,
                 seen_at: 0,
-                why: [0; 7],
-                field_cost: [0.0; 3],
                 answer_delay: 0,
-                probe: [0; 5],
                 zooms_at: 0,
                 cut_at: None,
                 epochs: Default::default(),
                 classify: false,
+                asked_ahead: 0,
                 excuse: [0; 6],
                 events: [0; 5],
                 taken_log: Default::default(),
                 most_in_reach: 0,
                 in_flight: [0.0; 4],
-                let_go_lately: Default::default(),
-                unexcused: [0; 3],
-                taken_total: 0,
-                asked_ahead: Default::default(),
-                short: [0; 2],
                 asked_n: 0,
                 dropped: 0,
                 dropped_window: 0,
@@ -8092,13 +8056,6 @@ mod app {
                     if let Some(cause) = cause {
                         self.dropped += 1;
                         self.dropped_by[cause] += 1;
-                        if cause == 0 && piece.carried {
-                            self.probe[2] += 1;
-                        }
-                        if self.classify {
-                            self.let_go_lately
-                                .push_back((self.frame, piece.level, piece.rect, 1));
-                        }
                         continue;
                     }
                     self.ready.push(PieceRings {
@@ -8133,7 +8090,6 @@ mod app {
             if self.seen_window != Some(window) {
                 self.seen_window = Some(window);
                 self.seen_at = self.frame;
-                self.why[0] += 1;
                 self.events[0] += 1;
             }
             let (mut dropped, mut by_window, mut by) = (0, 0, [0usize; 4]);
@@ -8152,13 +8108,11 @@ mod app {
                             p.dead = true;
                             dropped += 1;
                             by_window += 1;
-                            self.why[1] += 1;
                         }
                     }
                 }
                 b.window = window;
             }
-            let why = &mut self.why;
             self.ready.retain_mut(|r| {
                 if r.window == window {
                     return true;
@@ -8171,7 +8125,6 @@ mod app {
                     _ => {
                         dropped += 1;
                         by_window += 1;
-                        why[2] += 1;
                         false
                     }
                 }
@@ -8212,10 +8165,6 @@ mod app {
                     if let Some(c) = cause(b.window, &b.zooms, &p.ground, 0.0) {
                         p.dead = true;
                         count(c);
-                        if self.classify {
-                            self.let_go_lately
-                                .push_back((self.frame, p.level, p.rect, 0));
-                        }
                     }
                 }
             }
@@ -8534,7 +8483,7 @@ mod app {
     /// one second at the 30 Hz the engine is held to. The RENDERER's number (docs/68: how a
     /// picture goes from one true state to the next, which nothing in the model reads); both
     /// far fields are the model's, and the picture between them is a straight mix.
-    const FAR_FIELD_ARRIVES_FRAMES: u32 = 30;
+    pub(crate) const FAR_FIELD_ARRIVES_FRAMES: u32 = 30;
     const APPEARANCE_SLICE_MS: f64 = 3.0;
     /// **What a frame aims to take in all, ms, when the window build fills it** (docs/46 row
     /// 104). The bound is 33.3 ms (30 Hz on this workstation); the build takes what the frame
@@ -8836,14 +8785,6 @@ mod app {
         /// goes over to it from the one before (`FAR_FIELD_ARRIVES_FRAMES`); `None` when
         /// it has.
         far_field_arriving: Option<u32>,
-        /// The last frame's making-ready, ms: the storage, the filling, the opening.
-        appearance_fill_trace: [f64; 3],
-        /// The last slice's time before its sampling, ms, by step.
-        appearance_pre_trace: [f64; 8],
-        /// The last slice's longest span between two looks at the clock: `[ms, samples in
-        /// it, kind * 10 + class, the longest span with no sample in it (a piece made
-        /// ready)]`.
-        appearance_look_trace: std::cell::Cell<[f64; 4]>,
         frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
@@ -9612,9 +9553,6 @@ mod app {
                 appearance_open_ms: 0.0,
                 appearance_open_put_off: false,
                 far_field_arriving: None,
-                appearance_fill_trace: [0.0; 3],
-                appearance_pre_trace: [0.0; 8],
-                appearance_look_trace: Default::default(),
                 frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -10587,7 +10525,6 @@ mod app {
             // took no work until it opened: a camera that kept moving ended over ground
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
-            self.appearance_fill_trace = [0.0; 3];
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
@@ -10617,7 +10554,15 @@ mod app {
                 let window_has_work = key != self.appearance_build_key
                     || self.appearance_filling.is_some()
                     || self.appearance_build.as_ref().is_some_and(|b| b.pending());
-                let share = if window_has_work { slice * 0.5 } else { slice };
+                // The floor alone in the frame a window's opening was put off to: the opening
+                // is one piece (21 ms in the browser) and is this frame's work.
+                let share = if self.appearance_open_put_off {
+                    APPEARANCE_SLICE_FLOOR_MS
+                } else if window_has_work {
+                    slice * 0.5
+                } else {
+                    slice
+                };
                 let t0 = crate::clock::now_seconds();
                 self.build_appearance_globe(day, (!whole).then_some(share));
                 if slice > 0.0 {
@@ -10673,30 +10618,15 @@ mod app {
             // A frame whose window work ran far past its slice says where (docs/46 row 104).
             let t_out = crate::clock::now_seconds();
             let total = (t_out - t_in) * 1000.0;
-            #[cfg(not(target_arch = "wasm32"))]
-            if slice > 0.0 && total > slice + 5.0 && std::env::var_os("SLOW_TRACE").is_some() {
-                println!(
-                    "SLOWTRACE {total:.1} ms on {slice:.1}: queue {:.1}, ready {:.1}, build {:.1} {:.1?} looks {:.1?}",
-                    (t_queued - t_in) * 1000.0,
-                    (t_filled - t_queued) * 1000.0,
-                    (t_out - t_filled) * 1000.0,
-                    self.appearance_trace,
-                    self.appearance_look_trace.get()
-                );
-            }
-            if slice > 0.0 && total > slice + 8.0 {
+            if slice > 0.0 && total > 2.0 * slice + 10.0 {
                 let [opening, sampling, passing, upload] = self.appearance_trace;
                 log::info!(
                     "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
-                     ready {:.0} (storage, filling, opening {:.0?}), build {:.0} (opening \
-                     {opening:.0}, sampling {sampling:.0}, passing on {passing:.0}, upload \
-                     {upload:.0}); longest between looks {:.1?}; before sampling {:.0?}",
+                     ready {:.0}, build {:.0} (opening {opening:.0}, sampling {sampling:.0}, \
+                     passing on {passing:.0}, upload {upload:.0})",
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
-                    self.appearance_fill_trace,
                     (t_out - t_filled) * 1000.0,
-                    self.appearance_look_trace.get(),
-                    self.appearance_pre_trace,
                 );
             }
         }
@@ -10749,8 +10679,6 @@ mod app {
                 .filter(|p| {
                     same_day && (p.window.base != window.base || p.window.sub != window.sub)
                 });
-            let tt1 = crate::clock::now_seconds();
-            self.appearance_fill_trace = [(tt1 - tt0) * 1e3, 0.0, 0.0];
             // The slice began before the window's storage was made (2–20 ms for a new
             // window, natively): that is this frame's work too (docs/46 row 115).
             let until = tt0 + slice_ms / 1000.0;
@@ -10769,7 +10697,6 @@ mod app {
                 },
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
-            self.appearance_fill_trace[1] = (crate::clock::now_seconds() - tt1) * 1e3;
             // Opening is work of its own (3–12 ms natively, 21 in the browser): it is done in
             // this frame only if what is left of the slice covers what the last opening
             // took; otherwise the window, whole, opens first thing in the next, once. An
@@ -10797,7 +10724,6 @@ mod app {
                 let t_open = crate::clock::now_seconds();
                 self.open_appearance_patch(filling.finish(), same_day);
                 self.appearance_open_ms = (crate::clock::now_seconds() - t_open) * 1000.0;
-                self.appearance_fill_trace[2] = self.appearance_open_ms;
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
@@ -11182,14 +11108,6 @@ mod app {
                     return;
                 }
             }
-            let mut laps = [0.0f64; 8];
-            let mut lap_t = t0;
-            laps[0] += {
-                let n = crate::clock::now_seconds();
-                let d = (n - lap_t) * 1e3;
-                lap_t = n;
-                d
-            };
             let was_pending = build.pending();
             let mut stopped_at = f64::NAN;
             let done = if was_pending {
@@ -11238,53 +11156,27 @@ mod app {
                     // The ladder's tables are the body's as it is now: its base feature
                     // changes when a body with no raster learns its height field's grid.
                     if f.relief.as_ref().map(|r| r.base_m) != self.raster_step_m() {
-                        let t = crate::clock::now_seconds();
                         f.relief = match self.relief_made.take() {
                             Some(r) if Some(r.base_m) == self.raster_step_m() => Some(r),
                             _ => self.relief_on_device(),
                         };
-                        f.field_cost[2] =
-                            f.field_cost[2].max((crate::clock::now_seconds() - t) * 1e3);
                     }
                     // The body's height field, brought to the device as it arrives
                     // (docs/74 §11).
-                    laps[1] += {
-                        let n = crate::clock::now_seconds();
-                        let d = (n - lap_t) * 1e3;
-                        lap_t = n;
-                        d
-                    };
                     if let (Some(r), Some(h)) = (f.relief.as_mut(), self.heights.as_ref()) {
                         let base_m = r.base_m;
                         // A tile a frame where frames are sliced, as the rings' tiles go.
                         let share = if slice_ms > 0.0 { 1 } else { usize::MAX };
-                        let t = crate::clock::now_seconds();
                         r.sync_field(&self.device, &self.queue, h, share, |texel| {
                             (0..crate::surface_detail::MAX_RUNGS as u32)
                                 .filter(|i| base_m / (1u64 << (i + 1)) as f64 >= 2.0 * texel)
                                 .count() as u32
                         });
-                        let ms = (crate::clock::now_seconds() - t) * 1e3;
-                        if ms > f.field_cost[0] {
-                            f.field_cost = [ms, h.len() as f64, f.field_cost[2]];
-                        }
                     }
-                    laps[2] += {
-                        let n = crate::clock::now_seconds();
-                        let d = (n - lap_t) * 1e3;
-                        lap_t = n;
-                        d
-                    };
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
-                    laps[3] += {
-                        let n = crate::clock::now_seconds();
-                        let d = (n - lap_t) * 1e3;
-                        lap_t = n;
-                        d
-                    };
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
                     f.behind += usize::from(!synced);
@@ -11320,12 +11212,6 @@ mod app {
                             f64::INFINITY
                         },
                     );
-                    laps[4] += {
-                        let n = crate::clock::now_seconds();
-                        let d = (n - lap_t) * 1e3;
-                        lap_t = n;
-                        d
-                    };
                     if synced {
                         f.device_epoch = Some(store);
                     }
@@ -11381,31 +11267,18 @@ mod app {
                             }
                             named = (named * 4).min(MOST_ASKED_AHEAD);
                         };
-                        laps[5] += {
-                            let n = crate::clock::now_seconds();
-                            let d = (n - lap_t) * 1e3;
-                            lap_t = n;
-                            d
-                        };
                         let mut asked_to = 0usize;
                         for (i, (level, rect)) in upcoming.into_iter().enumerate() {
                             asked_to = i + 1;
                             // Asking is the build's own time: a third of the slice at most.
                             if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
-                                f.probe[3] += 1;
                                 f.cut_at = Some(f.frame);
                                 f.events[3] += 1;
                                 break;
                             }
                             if !f.has(level, rect) {
-                                let t_ask = crate::clock::now_seconds();
                                 let ask = self.piece_point_axes(&f, window, level, rect);
-                                let dt = crate::clock::now_seconds() - t_ask;
-                                f.ask_cost[0] += dt;
-                                f.ask_cost[1] += f64::from((rect.w + 1) * (rect.h + 1));
-                                f.ask_cost[2] = f.ask_cost[2].max(dt);
                                 if behind.iter().any(|&t| ask.ground.reached_by(t, 0.0)) {
-                                    f.probe[4] += 1;
                                     continue;
                                 }
                                 pieces.push(PieceAsked {
@@ -11423,16 +11296,7 @@ mod app {
                                 axes.push((ask, rect.w + 1, rect.h + 1));
                             }
                         }
-                        laps[6] += {
-                            let n = crate::clock::now_seconds();
-                            let d = (n - lap_t) * 1e3;
-                            lap_t = n;
-                            d
-                        };
-                        f.asked_ahead.push_back((f.frame, f.taken_total, asked_to));
-                        while f.asked_ahead.len() > 64 {
-                            f.asked_ahead.pop_front();
-                        }
+                        f.asked_ahead = asked_to;
                         if !pieces.is_empty() {
                             f.asked_n += pieces.len();
                             let grids: Vec<_> = axes
@@ -11477,15 +11341,7 @@ mod app {
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
                 let costs = &self.appearance_sample_costs;
-                laps[7] += {
-                    let n = crate::clock::now_seconds();
-                    let d = (n - lap_t) * 1e3;
-                    lap_t = n;
-                    d
-                };
                 let looked_at = std::cell::Cell::new(f64::NAN);
-                let worst_look = &self.appearance_look_trace;
-                worst_look.set([0.0; 4]);
                 let done = build.advance_pieces_timed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
@@ -11597,7 +11453,6 @@ mod app {
                         let synced = f.1;
                         let f = &mut f.0;
                         f.current = None;
-                        f.taken_total += 1;
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
@@ -11693,24 +11548,6 @@ mod app {
                             }
                         }
                         if got.is_none() {
-                            let meets = |l: u32, r: crate::terra::pyramid::Rect| {
-                                l == level && !r.intersect(rect).is_empty()
-                            };
-                            let near = f.ready.iter().any(|r| meets(r.level, r.rect))
-                                || f.batches.iter().any(|b| {
-                                    b.pieces.iter().any(|p| !p.dead && meets(p.level, p.rect))
-                                });
-                            let i = if asked.is_some() {
-                                3
-                            } else if near {
-                                4
-                            } else {
-                                5
-                            };
-                            f.why[i] += 1;
-                            if let Some(age) = asked {
-                                f.probe[usize::from(age >= f.latency_frames)] += 1;
-                            }
                             if f.classify {
                                 // How long ago an ask had to be made to be back by now.
                                 let span = f.latency_frames.ceil() as usize + 1;
@@ -11749,30 +11586,6 @@ mod app {
                                     5
                                 };
                                 f.excuse[why] += 1;
-                                if why == 5 {
-                                    while f.let_go_lately.len() > 4096 {
-                                        f.let_go_lately.pop_front();
-                                    }
-                                    let lately = f.frame.saturating_sub(2 * span);
-                                    let how = f
-                                        .let_go_lately
-                                        .iter()
-                                        .rev()
-                                        .find(|&&(at, l, r, _)| {
-                                            at >= lately && l == level && r == rect
-                                        })
-                                        .map_or(2, |&(_, _, _, how)| how);
-                                    f.unexcused[how] += 1;
-                                    if let Some(&(_, before, ahead)) =
-                                        f.asked_ahead.iter().find(|(at, _, _)| *at >= since)
-                                    {
-                                        let lay = f.taken_total - before;
-                                        f.short[usize::from(lay <= ahead)] += 1;
-                                    }
-                                }
-                            }
-                            if (f.frame - f.seen_at) as f64 <= f.latency_frames + 1.0 {
-                                f.why[6] += 1;
                             }
                         }
                         f.pieces[usize::from(got.is_none())] += 1;
@@ -11784,16 +11597,6 @@ mod app {
                     |look| {
                         // The clock, looked at by what samples have been measured to cost.
                         let now = crate::clock::now_seconds();
-                        let gap = (now - looked_at.get()) * 1e3;
-                        let mut w = worst_look.get();
-                        if look.since > 0 && gap > w[0] {
-                            w[0] = gap;
-                            w[1] = look.since as f64;
-                            w[2] = (look.kind * 10 + look.class) as f64;
-                        } else if look.since == 0 && !look.first && gap > w[3] {
-                            w[3] = gap;
-                        }
-                        worst_look.set(w);
                         let mut c = costs.get();
                         let chunk = crate::terra::pyramid::pace_by_cost(
                             &mut c,
@@ -11870,7 +11673,6 @@ mod app {
             }
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
-            self.appearance_pre_trace = laps;
             self.appearance_trace[1] = (t_sampled - t0) * 1000.0;
             self.appearance_trace[2] = (t_passed - t_sampled) * 1000.0;
             self.appearance_trace[3] = (end - t_passed) * 1000.0;
@@ -11925,11 +11727,7 @@ mod app {
                                 "{} pieces the device's, {} the store's ({} asked but not back); \
                                  {} asked, {} dropped ({} of them by a new window, {:?} by zooms, the forgotten, a tile, a band); an answer takes {:.1} frames, the build \
                                  takes {:.1} pieces a frame, so it asks {} ahead; {} frames \
-                                 behind; waited {} frames; windows, asks and answers a new \
-                                 window let go, store pieces with the ask in flight, another \
-                                 cut asked, nothing asked, and in a window's first frames: \
-                                 {:?}; the field's copy took at most {:.1} ms of a frame \
-                                 ({} tiles held), the ladder's tables {:.1} ms{}",
+                                 behind; waited {} frames{}",
                                 f.pieces[0],
                                 f.pieces[1],
                                 f.late,
@@ -11939,13 +11737,9 @@ mod app {
                                 f.dropped_by,
                                 f.latency_frames,
                                 f.pieces_a_frame,
-                                f.asked_ahead.back().map_or(0, |a| a.2),
+                                f.asked_ahead,
                                 f.behind,
                                 f.waited,
-                                f.why,
-                                f.field_cost[0],
-                                f.field_cost[1],
-                                f.field_cost[2],
                                 if f.sync.too_large {
                                     "; store too large for the device"
                                 } else {
@@ -12008,13 +11802,6 @@ mod app {
             let epoch = self.celestial_epoch_s();
             // The build in hand, if it is this day's on this grid; otherwise a new one, which
             // notes what covers the body as it begins: what lands after is not in it.
-            let mut steps = [0.0f64; 6];
-            let mut lap_t = t0;
-            let mut lap = |k: usize| {
-                let n = crate::clock::now_seconds();
-                steps[k] += (n - lap_t) * 1e3;
-                lap_t = n;
-            };
             let mut b = match self.appearance_globe_build.take() {
                 Some(b) if b.day == day && b.grid == (w, h) => b,
                 _ => GlobeBuild {
@@ -12031,7 +11818,6 @@ mod app {
                     worst_ms: 0.0,
                 },
             };
-            lap(0);
             let until = within_ms.map(|ms| t0 + ms / 1000.0);
             let spent = || until.is_some_and(|u| crate::clock::now_seconds() >= u);
             // 1. The finest level, a sample a texel by the one surface rule.
@@ -12041,7 +11827,6 @@ mod app {
                 // footprint, the level's slopes are the differences of those heights, and what
                 // lies beneath a texel is its roughness (docs/73 §8 rule 3).
                 let footprint = window.texel_m(self.planet_radius, 0)[1];
-                lap(1);
                 'rows: while b.raising.rows() < h {
                     while (b.row.len() as u32) < w {
                         let (lat, lon) = window.centre(b.row.len() as u32, b.raising.rows());
@@ -12063,18 +11848,15 @@ mod app {
                         b.row.clear();
                     }
                 }
-                lap(2);
             }
             // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
             let mut whole = false;
             let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
-            lap(3);
             if raised {
                 let p = &b.raising.pyramid;
                 let gpu = b.gpu.get_or_insert_with(|| {
                     PyramidGpu::create_to_write(&self.device, &self.queue, "appearance-globe", p)
                 });
-                lap(4);
                 whole = true;
                 'levels: while (b.write_at.0 as usize) < p.levels.len() {
                     let level = &p.levels[b.write_at.0 as usize];
@@ -12096,21 +11878,7 @@ mod app {
                     b.write_at = (b.write_at.0 + 1, 0);
                 }
             }
-            lap(5);
             let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
-            #[cfg(not(target_arch = "wasm32"))]
-            if within_ms.is_some_and(|ms| frame_ms > ms + 3.0)
-                && std::env::var_os("SLOW_TRACE").is_some()
-            {
-                println!("FARFIELD {frame_ms:.1} on {within_ms:?}: {steps:.1?}");
-            }
-            if within_ms.is_some_and(|ms| frame_ms > ms + 8.0) {
-                log::info!(
-                    "far field: SLOW {frame_ms:.0} ms on {:.1}: [begin, colours, samples, raise, \
-                     create, write] {steps:.0?}",
-                    within_ms.unwrap_or(0.0)
-                );
-            }
             b.spent_ms += frame_ms;
             b.frames += 1;
             b.worst_ms = b.worst_ms.max(frame_ms);
@@ -14827,33 +14595,6 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn rings_feed_pieces(&self) -> Vec<f64> {
             self.rings_feed.as_ref().map_or(vec![0.0; 2], |f| {
-                if std::env::var_os("RINGS_FEED_TRACE").is_some() {
-                    println!(
-                        "rings feed: {:?} pieces, {} late, {} waited, {} asked, {} dropped ({} by a new \
-                         window, {:?}), why {:?}, probe {:?}, excuse {:?} {:?} {:?}, {} behind; \
-                         latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled; \
-                         ladder check {:?}; placing {:.3} µs a point, longest piece {:.2} ms",
-                        f.pieces,
-                        f.late,
-                        f.waited,
-                        f.asked_n,
-                        f.dropped,
-                        f.dropped_window,
-                        f.dropped_by,
-                        f.why,
-                        f.probe,
-                        f.excuse,
-                        f.unexcused,
-                        f.short,
-                        f.behind,
-                        f.latency_frames,
-                        f.pieces_a_frame,
-                        f.pool.len(),
-                        f.relief_check,
-                        f.ask_cost[0] * 1e6 / f.ask_cost[1].max(1.0),
-                        f.ask_cost[2] * 1e3
-                    );
-                }
                 f.pieces.iter().map(|&n| n as f64).collect()
             })
         }
@@ -20830,8 +20571,7 @@ first undrawable member at {:?}",
 
     /// A probe (docs/74 §11): the Moon's window over Tycho built in slices with the ladder
     /// from the device and then from the store alone, and what a texel cost each way. With
-    /// `RELIEF_DEVICE_CHECK` and `RINGS_FEED_TRACE` it prints how far the device's ladder
-    /// is from the CPU's at every sample.
+    /// `RELIEF_DEVICE_CHECK` it holds the device's ladder to the CPU's at every sample.
     #[test]
     #[ignore]
     fn the_moons_window_with_the_ladder_from_the_device() {
@@ -22152,6 +21892,103 @@ first undrawable member at {:?}",
                  of placing on the CPU"
             );
         }
+    }
+
+    /// ★ **A far field built over frames ARRIVES over frames** (docs/46 row 115): the Earth
+    /// from orbit in January, then the date set to July with the build in slices. The far
+    /// field for the new season is built while the old one is drawn, and when it is whole
+    /// the picture goes over to it through `FAR_FIELD_ARRIVES_FRAMES` pictures, none of
+    /// them a larger step than the whole change shared among a third as many (a straight
+    /// mix is an equal share each; the light is not linear in it). It was one frame, as
+    /// the same change built whole still is (in the frame the date is set, with the Sun's
+    /// own move, which is not counted). `#[ignore]`: needs a GPU.
+    #[test]
+    #[ignore]
+    fn a_far_field_built_over_frames_arrives_over_frames() {
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        let (json, lm, ev, lc) = shipped_earth();
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        let january = 1_768_500_000.0; // 2026-01-15
+        let july = january + 181.0 * 86_400.0;
+        let differ = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs())
+                .sum()
+        };
+        // The steps of the picture from one season to the other: the change of each frame
+        // from the one before, while the picture is on its way.
+        let mut steps_of = |slice_ms: f64| -> (Vec<f64>, f64) {
+            terra.set_appearance_slice_ms(0.0);
+            terra.set_epoch(january);
+            terra.place_camera(50.0, 20.0, 1.2e7, 0.0, -1.5);
+            for _ in 0..60 {
+                terra.render().expect("a frame");
+            }
+            let before = terra.frame_pixels().expect("a picture");
+            terra.set_appearance_slice_ms(slice_ms);
+            // The same Sun over the same ground half a year on, so the change is the season's.
+            terra.set_epoch(july);
+            let mut last = before.clone();
+            let mut steps = Vec::new();
+            let mut still = 0;
+            // The Sun's own move to the new date is the first frame's and is not the far
+            // field's: the steps are counted from the picture after it.
+            terra.render().expect("a frame");
+            let before = terra.frame_pixels().expect("a picture");
+            let mut last = before.clone();
+            for _ in 0..6000 {
+                terra.render().expect("a frame");
+                let now = terra.frame_pixels().expect("a picture");
+                let d = differ(&now, &last);
+                if d > 0.0 {
+                    steps.push(d);
+                    still = 0;
+                } else {
+                    still += 1;
+                    if !steps.is_empty() && still > 100 {
+                        break;
+                    }
+                }
+                last = now;
+            }
+            (steps, differ(&last, &before))
+        };
+        let (whole, whole_change) = steps_of(0.0);
+        let (sliced, change) = steps_of(4.0);
+        let largest = sliced.iter().cloned().fold(0.0, f64::max);
+        println!(
+            "built whole: {} steps of {whole_change:.0} in all; built in slices: {} steps, the \
+             largest {largest:.0} of {change:.0} in all ({:.1} %)",
+            whole.len(),
+            sliced.len(),
+            100.0 * largest / change
+        );
+        assert!(change > 0.0, "the season changes the picture");
+        assert!(
+            sliced.len() as u32 >= app::FAR_FIELD_ARRIVES_FRAMES,
+            "the picture went over in {} steps",
+            sliced.len()
+        );
+        assert!(
+            largest <= change / f64::from(app::FAR_FIELD_ARRIVES_FRAMES / 3),
+            "one frame carried {largest:.0} of a change of {change:.0}"
+        );
     }
 
     /// ★★★ **THE MOON'S GROUND AGAINST PUBLISHED LUNAR SLOPES** (docs/46 row 116): the
