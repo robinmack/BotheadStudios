@@ -244,6 +244,18 @@ every frame and reading one 64 KiB buffer back a frame
 vsync flag, 776 ms headless; with no canvas 1.5–4 ms. It is the same once-a-second
 presentation this machine has always shown (docs/46 row 104).
 
+**On a display that presents normally the answer is back inside the frame.** The same page on
+Robin's Mac mini, built-in browser (Mac-Claude, 2026-12-23, one run, tab visible): with the
+canvas presented, 1,441 asked and 1,441 back, median 1.8 ms, p90 2.7, p99 3.8, longest 4 ms,
+zero frames; animation frames 6.9 ms apart, p99 8.5. With no canvas, median 1.3 ms. Against
+about 46 frames on the recording machine. So the browser numbers in the table above are
+mostly this machine's read-back and not the algorithm, and **parity with live is judged on
+the Mac**: `web/rig/descent.html` runs the standard descent unattended in any browser and
+prints each window's µs a texel, the seconds until it is whole and the frame times by
+altitude band; it is copied beside a build of the branch and a build of live, each served
+on a local port. The Mac's graphics chip is not the 5060 Ti, so what counts there is branch
+against live on the same machine; the 33.3 ms bound is still judged on the 5060 Ti.
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that

@@ -1,0 +1,115 @@
+<!doctype html>
+<!--
+  THE STANDARD DESCENT, UNATTENDED, IN ANY BROWSER (2026-12-23, docs/74 §10).
+
+  web/rig/terra_zoom_descent.mjs drives the engine page from outside, on the recording machine.
+  That machine's browser cannot time a read-back from the device (a second, on a page with no
+  engine), so the build that asks the device is timed on another machine, and this page is how:
+  it holds the engine page (terra.html) in a frame, drives it exactly as the rig does (the same
+  descent, the same pacing, the same numbers read from the same places) and prints the result
+  here. It is a rig page: copied beside a build for a measurement, never shipped with the site.
+
+    descent.html                         Earth, Kamchatka, three runs
+    descent.html?world=moon&lat=-43.3&lon=-11.4&sun_east=60     the Moon at Tycho
+    &runs=N  &secs=66  &top=2e7  &bottom=5
+
+  Keep the tab visible and focused while it runs (about 110 s a run).
+-->
+<meta charset="utf-8">
+<title>Descent rig</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 16px; }
+  iframe { width: 1280px; height: 800px; border: 1px solid #888; display: block; }
+  pre { white-space: pre; overflow-x: auto; font: 12px/1.4 ui-monospace, monospace; }
+  #status { font-weight: 600; }
+</style>
+<p id="status">starting…</p>
+<iframe id="scene"></iframe>
+<pre id="out"></pre>
+<script type="module">
+const P = new URLSearchParams(location.search);
+const num = (k, d) => (P.has(k) ? Number(P.get(k)) : d);
+const WORLD = P.get('world') || '';
+const LAT = num('lat', 54.34), LON = num('lon', 158.23), SUN_LON = LON + num('sun_east', 0);
+const TOP = num('top', 2.0e7), BOTTOM = num('bottom', 5), SECS = num('secs', 66), RUNS = num('runs', 3);
+const FRAME_MS = 33.3;
+const out = document.getElementById('out'), status = document.getElementById('status'), frame = document.getElementById('scene');
+const say = (t) => { out.textContent += t + '\n'; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const q = (a, x) => (a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN);
+const pad = (v, n) => String(v).padStart(n);
+
+async function run(k) {
+  status.textContent = `run ${k} of ${RUNS}: loading the scene…`;
+  const log = [];
+  frame.src = 'about:blank';
+  await sleep(300);
+  const loaded = new Promise((r) => frame.addEventListener('load', r, { once: true }));
+  frame.src = `terra.html${WORLD ? `?world=${encodeURIComponent(WORLD)}` : ''}`;
+  await loaded;
+  const w = frame.contentWindow;
+  const t0 = performance.now();
+  // What the engine says of its window builds arrives on the console.
+  for (const name of ['log', 'info', 'debug', 'warn']) {
+    const orig = w.console[name].bind(w.console);
+    w.console[name] = (...a) => { const t = a.map(String).join(' '); if (/appearance:/.test(t)) log.push([(performance.now() - t0) / 1000, t.replace(/%c/g, '').replace(/\s*(color|font-weight|background)[^;]*;?/g, '').trim()]); orig(...a); };
+  }
+  for (let i = 0; i < 900 && !w.__terra; i++) await sleep(100);
+  if (!w.__terra) { say(`run ${k}: the scene did not start (is WebGPU available here?)`); return; }
+  await sleep(10000);
+  const t = w.__terra;
+  t.set_epoch_sun_over_lon(SUN_LON);
+  t.place_camera(LAT, LON, TOP, 0.0, -1.5);
+  await sleep(6000);
+  status.textContent = `run ${k} of ${RUNS}: descending (${SECS} s, then 25 s held)…`;
+  const f = []; // [t_s, alt_m, render_ms, worst animation-frame gap since the last paced frame]
+  const orig = t.render.bind(t);
+  let last = 0, lastRaf = w.performance.now(), worstGap = 0;
+  const start = w.performance.now();
+  const tick = () => { const n = w.performance.now(); worstGap = Math.max(worstGap, n - lastRaf); lastRaf = n; w.requestAnimationFrame(tick); };
+  w.requestAnimationFrame(tick);
+  t.render = () => {
+    const now = w.performance.now();
+    if (now - last < 16.6) return;
+    last = now;
+    const s = Math.min(1, (now - start) / (SECS * 1000));
+    const alt = TOP * Math.pow(BOTTOM / TOP, s);
+    t.place_camera(LAT, LON, alt, 0.0, -1.5);
+    const a = w.performance.now(); orig(); const ms = w.performance.now() - a;
+    f.push([(now - start) / 1000, alt, ms, worstGap]);
+    worstGap = 0;
+  };
+  await sleep((SECS + 25) * 1000);
+  t.render = orig;
+
+  say(`── run ${k}: ${WORLD || 'earth'} at (${LAT}, ${LON}), ${TOP} m → ${BOTTOM} m in ${SECS} s; ${f.length} paced frames; visibilityState=${document.visibilityState} hasFocus=${document.hasFocus()}`);
+  say('  altitude band        frames  render p50    p99    max | frame gap p50    p99  worst');
+  const bands = [[1e7, 3e7], [1e6, 1e7], [1e5, 1e6], [3e4, 1e5], [1e4, 3e4], [3e3, 1e4], [1e3, 3e3], [300, 1e3], [100, 300], [30, 100], [5.01, 30]];
+  const named = (lo, hi) => `${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`;
+  const row = (name, fr) => {
+    if (!fr.length) return;
+    const r = fr.map((x) => x[2]), g = fr.map((x) => x[3]);
+    say(`${q(r, 0.99) > FRAME_MS ? '✗' : ' '} ${name.padEnd(20)} ${pad(fr.length, 5)}  ${pad(q(r, 0.5).toFixed(2), 9)} ${pad(q(r, 0.99).toFixed(1), 6)} ${pad(Math.max(...r).toFixed(0), 6)} | ${pad(q(g, 0.5).toFixed(1), 13)} ${pad(q(g, 0.99).toFixed(0), 6)} ${pad(Math.max(...g).toFixed(0), 6)}`);
+  };
+  for (const [lo, hi] of bands) row(named(lo, hi), f.filter((x) => x[1] >= lo && x[1] < hi));
+  row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
+  const built = log.filter(([, t]) => /patch pyramid/.test(t));
+  say(`  windows built whole: ${built.length}`);
+  for (const [at, t] of built) {
+    const m = /pyramid (\S+) \((\d+) levels, sub (\d+)\) built in (\d+) ms over (\d+) frames · (\d+) texels · ([\d.]+) µs\/texel · ([\d.]+) s after it opened(?: · rings so far: (.*))?/.exec(t);
+    say(m ? `    +${at.toFixed(1)} s  ${m[1]} sub ${m[3]}: ${m[7]} µs/texel, whole ${m[8]} s after it opened (${m[6]} texels over ${m[5]} frames)${m[9] ? `\n             rings: ${m[9]}` : ''}` : `    +${at.toFixed(1)} s  ${t}`);
+  }
+  const lastBuilt = built.length ? /([\d.]+) µs\/texel · ([\d.]+) s after/.exec(built[built.length - 1][1]) : null;
+  const allR = f.map((x) => x[2]);
+  return { us: lastBuilt ? +lastBuilt[1] : NaN, s: lastBuilt ? +lastBuilt[2] : NaN, p99: q(allR, 0.99), max: Math.max(...allR) };
+}
+
+const results = [];
+for (let k = 1; k <= RUNS; k++) {
+  try { const r = await run(k); if (r) results.push(r); } catch (e) { say(`run ${k} failed: ${e}`); }
+}
+frame.src = 'about:blank';
+say('── summary (the last window of each run)');
+for (const [i, r] of results.entries()) say(`  run ${i + 1}: ${r.us} µs/texel, whole after ${r.s} s; render() p99 ${r.p99.toFixed(1)} ms, worst ${r.max.toFixed(0)} ms over the whole descent`);
+status.textContent = 'done';
+</script>
