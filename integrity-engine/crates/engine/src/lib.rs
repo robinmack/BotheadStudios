@@ -19152,6 +19152,33 @@ first undrawable member at {:?}",
         );
     }
 
+    /// A probe (docs/74 §11): what a window sample costs on a body whose ground is a height
+    /// field, and what of it is the field's.
+    #[test]
+    #[ignore]
+    fn what_a_sample_costs_on_the_moon() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.place_camera(lat, lon, 7_000.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        for f in [7.4, 59.2, 237.0, 1_900.0] {
+            let c = terra.surface_cost_us(lat, lon, 0.08, 300, f);
+            println!(
+                "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule {:.2} ·                  with its appearance {:.2} · with relief {:.2} · coarse slope {:.2}",
+                c[0], c[1], c[2], c[3], c[4], c[10]
+            );
+        }
+    }
+
     #[test]
     #[ignore]
     fn the_moon_descends_through_the_same_loader() {
