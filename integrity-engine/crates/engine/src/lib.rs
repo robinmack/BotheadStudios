@@ -8780,6 +8780,8 @@ mod app {
         /// The time the last frame spent inside device writes, ms (`clock::TimedWrites`).
         frame_writes_ms: f64,
         frame_record_ms: f64,
+        /// What the last window took to open, ms (`fill_appearance_patch`).
+        appearance_open_ms: f64,
         frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
@@ -9545,6 +9547,7 @@ mod app {
                 relief_slack_for: Default::default(),
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
+                appearance_open_ms: 0.0,
                 frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -10597,6 +10600,16 @@ mod app {
             // A frame whose window work ran far past its slice says where (docs/46 row 104).
             let t_out = crate::clock::now_seconds();
             let total = (t_out - t_in) * 1000.0;
+            #[cfg(not(target_arch = "wasm32"))]
+            if slice > 0.0 && total > slice + 5.0 && std::env::var_os("SLOW_TRACE").is_some() {
+                println!(
+                    "SLOWTRACE {total:.1} ms on {slice:.1}: queue {:.1}, ready {:.1}, build {:.1} {:.1?}",
+                    (t_queued - t_in) * 1000.0,
+                    (t_filled - t_queued) * 1000.0,
+                    (t_out - t_filled) * 1000.0,
+                    self.appearance_trace
+                );
+            }
             if slice > 0.0 && total > 2.0 * slice + 10.0 {
                 let [opening, sampling, passing, upload] = self.appearance_trace;
                 log::info!(
@@ -10641,6 +10654,7 @@ mod app {
                 self.open_appearance_patch(build, same_day);
                 return Some(wanted);
             };
+            let tt0 = crate::clock::now_seconds();
             let mut filling = match self.appearance_filling.take() {
                 Some((f, d)) if d == day => f,
                 _ => {
@@ -10657,7 +10671,10 @@ mod app {
                 .filter(|p| {
                     same_day && (p.window.base != window.base || p.window.sub != window.sub)
                 });
-            let until = crate::clock::now_seconds() + slice_ms / 1000.0;
+            let tt1 = crate::clock::now_seconds();
+            // The slice began before the window's storage was made (2–20 ms for a new
+            // window, natively): that is this frame's work too (docs/46 row 115).
+            let until = tt0 + slice_ms / 1000.0;
             let whole = filling.advance(
                 |la, lo, deg| {
                     before.and_then(|p| p.read(la, lo, deg)).unwrap_or_else(|| {
@@ -10673,6 +10690,15 @@ mod app {
                 },
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
+            // Opening is work of its own (3–12 ms natively): it is done in this frame only
+            // if what is left of the slice covers what the last opening took; otherwise the
+            // window, whole, opens first thing in the next.
+            let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
+            if whole && slice_ms > 0.0 && left_ms < self.appearance_open_ms {
+                self.appearance_open_ms = self.appearance_open_ms.min(slice_ms);
+                self.appearance_filling = Some((filling, day));
+                return None;
+            }
             if whole {
                 let (t0, frames) = self.appearance_fill_began;
                 log::info!(
@@ -10685,7 +10711,9 @@ mod app {
                     wanted.sub,
                     if wanted == window { ", this one" } else { "" }
                 );
+                let t_open = crate::clock::now_seconds();
                 self.open_appearance_patch(filling.finish(), same_day);
+                self.appearance_open_ms = (crate::clock::now_seconds() - t_open) * 1000.0;
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
