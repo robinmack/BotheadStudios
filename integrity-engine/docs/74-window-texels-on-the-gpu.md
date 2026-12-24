@@ -231,19 +231,37 @@ window, one run each:
 |---|---|---|
 | live (no relief in the window) | 3.75 | 10.0 s |
 | relief, the store alone | 12.8 | 31.6 s |
-| relief, rings from the device | 6.59 | 17.6 s |
+| relief, rings from the device, 160 pieces ahead (fixed) | 6.59 | 17.6 s |
+| relief, rings from the device, measured look-ahead, batched | 7.15 | 18.5 s |
 
-One band's p99 was 34.4 ms in that run (bound 33.3): asking and feeding are not yet counted
-inside the build's slice. **Not shippable: Earth is still 1.8 times later than live.**
+One band's p99 was 34.4 ms in the fixed look-ahead run (bound 33.3); with batching none is
+over. **Not shippable: Earth is still 1.8 times later than live.**
 
 **The recording machine cannot time a read-back.** A page with no engine, presenting a canvas
 every frame and reading one 64 KiB buffer back a frame
-(`web/rig/readback_latency_control.mjs`): median 999 ms, with or without the vsync flag,
-776 ms headless; with no canvas 1.5–4 ms. It is the same once-a-second presentation this
-machine has always shown (docs/46 row 104). In the engine the answers came back after 28–31
-frames. So here the build asks a second of its work ahead (160 pieces), most of which is
-thrown away each time the store moves on; where a browser presents at the display's rate the
-answer should be a few frames, and that is not measured yet.
+(`web/rig/readback_latency_control.mjs`; the same page stands alone at
+`/shots/readback-latency.html` for any other machine): median 999 ms, with or without the
+vsync flag, 776 ms headless; with no canvas 1.5–4 ms. It is the same once-a-second
+presentation this machine has always shown (docs/46 row 104).
+
+**How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
+2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
+pieces the build took a frame. Each frame it asks for the pieces the build will take in that
+many frames and one more, `ceil(pieces a frame × (frames an answer takes + 1))`; before any
+answer is back, the latency is at least the age of the oldest batch still out, so the rule
+starts itself. Asking stops at a third of the build's slice. On this machine an answer takes
+about 46 frames and the build asks about 48 pieces ahead; natively an answer takes one frame
+and it asks two. Nothing in the rule is fitted to either.
+
+**One dispatch and one read-back a frame.** Every piece asked in a frame goes in one batch:
+one pooled set of buffers, each piece's parameters at its own offset of one uniform buffer.
+Making six buffers and a bind group for every piece was 2–3 ms of a frame now and then, and
+compiling the pipelines inside a window's first slice 3–5 ms once; the pass is now made with
+the scene. The native slice gate passes (largest frame share 4.5 ms on a 3 ms slice, bound
+6.0), and one browser descent has every band inside 33.3 ms (worst p99 30.9).
+The slice gate's "sliced and unbounded agree texel for texel" is asserted on the store's
+path: a sliced build takes a piece from the store where the device's answer is not back, so
+which pieces are the device's depends on timing.
 
 **What is left on the CPU per sample, with the rings in hand** (native, a 9.5 m sample):
 2.05 µs against 0.96 with no relief. Of the 1.1 µs: the raster's own slope 0.31, and the
@@ -253,13 +271,24 @@ ladder with its variance the rest. Reading each rung's amplitude from a table pe
 **What must move next for Earth to be no later than live:** the ladder itself, and with it
 the footprint stack (0.59 µs of the 0.96), so that a texel is the device's whole.
 
-* The lattice hash is integer arithmetic and is exact on the device. The lattice COORDINATE
-  is not: `x = λ_lon · R · cos φ` is a product of the texel's row and column, so it is not
-  separable, and `x / λ` reaches 1.3e9 at the 1 cm rung. `f32` cannot hold it. Either the
-  device carries it as a pair of floats (cell and fraction worked from an `f64` row term and
-  column term with a derived bound on the product's rounding), or the rungs fine enough to
-  need that are the ones a window texel never carries: a texel of 19 m carries rungs down to
-  its own size, where `x / λ` is 3e5 and a float pair is comfortable. The bound decides which.
+* **The lattice on integers, on both sides** (Mac-Claude, 2026-12-23: exactness before a
+  float pair). The hash is integer arithmetic already. The coordinate is restated: a position
+  along an axis is the integer `U = round(x / base × 2^44)`, and rung `i`'s cell is `U`
+  shifted right by `44 − (i + 1)` with the bits below it the place inside the cell. The CPU
+  works `U` out once a point in `f64` (the product `λ · R · cos φ` is not separable, so it is
+  handed per point, not per row and column) and the device reads cells and hashes from the
+  same integer with shifts, as two `u32`: the cell and the hash agree bit for bit, bound
+  zero. Physics asks the same function, so there is still one ground. What is NOT bit for bit
+  is the blend between the four hashed corners: `f32` on the device, `f64` on the CPU, and
+  WGSL does not promise an order of rounding. Its bound is derived from `f32` rounding of a
+  smoothstep and two interpolations per rung, times the rung's amplitude; no tolerance is
+  fitted.
+* **What the ladder needs at a point besides the lattice:** the material's ladder of
+  amplitudes (`relief_amplitudes`, a table per material sent once), the two slope fractions
+  (the device has the fine slope; the raster's slope and the material come from the CPU, per
+  point), the rungs carried (per level), and the datums: the rings' (the device has them) and
+  the height field's levels at the point, which are the CPU's today. Out come the relief the
+  texel carries and the slope variance of the rungs it does not.
 * The Moon has no rings; its extra cost (5.5 against 1.93 µs a texel) is the height field's
   asks at the point, which this pass does not touch. The same port is needed for the
   pyramid's levels.

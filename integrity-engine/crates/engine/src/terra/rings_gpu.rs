@@ -111,7 +111,16 @@ impl RingsPass {
                 entry(1, read),
                 entry(2, read),
                 entry(3, read),
-                entry(7, wgpu::BufferBindingType::Uniform),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
+                    count: None,
+                },
                 entry(8, read),
                 entry(9, read),
                 entry(10, read),
@@ -191,7 +200,15 @@ impl RingsPass {
             .iter()
             .map(|(i, b)| wgpu::BindGroupEntry {
                 binding: *i,
-                resource: b.as_entire_binding(),
+                resource: if *i == 7 {
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: b,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(32),
+                    })
+                } else {
+                    b.as_entire_binding()
+                },
             })
             .collect();
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -209,7 +226,7 @@ impl RingsPass {
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.point_pipeline);
-        pass.set_bind_group(0, &run.bind, &[]);
+        pass.set_bind_group(0, &run.bind, &[0]);
         pass.dispatch_workgroups(run.w.div_ceil(8), run.h.div_ceil(8), 1);
     }
 
@@ -522,72 +539,201 @@ impl RingsSync {
     }
 }
 
-/// A [`PointRun`] dispatched with its answer on the way back: asked for in one frame, taken
-/// in a later one. A frame never waits on the device.
-pub struct PointRequest {
+/// The buffers of one [`PointBatch`], kept and used again: making six buffers for every
+/// grid asked was 2–3 ms of a frame now and then (measured natively, docs/74 §10).
+pub struct BatchBuffers {
+    params: wgpu::Buffer,
+    cols: wgpu::Buffer,
+    rows: wgpu::Buffer,
+    lat: wgpu::Buffer,
+    answer: wgpu::Buffer,
     staging: wgpu::Buffer,
-    done: Arc<AtomicBool>,
-    bytes: u64,
+    /// What they hold: grids, `pcols` entries, `prows` entries, `plat` entries, points.
+    room: [u64; 5],
 }
 
+/// Many grids of points dispatched in one go, with their answer on the way back: asked for
+/// in one frame, taken in a later one. A frame never waits on the device.
+pub struct PointBatch {
+    buffers: BatchBuffers,
+    done: Arc<AtomicBool>,
+    bytes: u64,
+    /// Where each grid's points begin in the answer, in points.
+    pub offsets: Vec<usize>,
+}
+
+/// The stride of one grid's parameters in a batch's uniform buffer: the alignment a
+/// dynamic offset must have.
+const PARAMS_STRIDE: u64 = 256;
+
 impl RingsPass {
-    /// Dispatch one grid of points and ask for its answer back ([`PointRequest::take`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_point(
+    /// Dispatch every grid of `grids` (its axes, its width and height in points) in one
+    /// pass and ask for the answers back ([`PointBatch::take`]). Buffers come from `pool`
+    /// where one is large enough.
+    pub fn request_points(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         on: &RingsOnDevice,
-        point: &DevicePointAxes,
-        w: u32,
-        h: u32,
+        pool: &mut Vec<BatchBuffers>,
+        grids: &[(&DevicePointAxes, u32, u32)],
         raster_step_m: f64,
-    ) -> PointRequest {
-        let run = self.bind_point(device, on, point, w, h, raster_step_m);
-        let bytes = (u64::from(w) * u64::from(h) * (POINT_FLOATS as u64 * 4)).max(32);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rings-point-readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+    ) -> PointBatch {
+        let need = [
+            grids.len() as u64,
+            grids.iter().map(|g| g.0.cols.len() as u64).sum(),
+            grids.iter().map(|g| g.0.rows.len() as u64).sum(),
+            grids.iter().map(|g| g.0.lat.len() as u64).sum(),
+            grids.iter().map(|g| u64::from(g.1) * u64::from(g.2)).sum(),
+        ];
+        let fits = |b: &BatchBuffers| b.room.iter().zip(&need).all(|(r, n)| r >= n);
+        let buffers = match pool.iter().position(fits) {
+            Some(i) => pool.swap_remove(i),
+            None => {
+                let room = need.map(|n| n.max(1).next_power_of_two());
+                let make = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size,
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                };
+                let table = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+                let floats = room[4] * (POINT_FLOATS as u64 * 4);
+                BatchBuffers {
+                    params: make(
+                        "rings-batch-params",
+                        room[0] * PARAMS_STRIDE,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                    cols: make("rings-batch-cols", (room[1] * 8).max(16), table),
+                    rows: make("rings-batch-rows", (room[2] * 16).max(16), table),
+                    lat: make("rings-batch-lat", (room[3] * 16).max(16), table),
+                    answer: make(
+                        "rings-batch-answer",
+                        floats.max(32),
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    ),
+                    staging: make(
+                        "rings-batch-readback",
+                        floats.max(32),
+                        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    ),
+                    room,
+                }
+            }
+        };
+        let mut params = vec![0u8; grids.len() * PARAMS_STRIDE as usize];
+        let (mut cols, mut rows, mut lat) = (Vec::<u8>::new(), Vec::<u8>::new(), Vec::<u8>::new());
+        let mut offsets = Vec::with_capacity(grids.len());
+        let mut points = 0usize;
+        for (k, (axes, w, h)) in grids.iter().enumerate() {
+            let p = &mut params[k * PARAMS_STRIDE as usize..][..32];
+            p[..16].copy_from_slice(bytemuck::cast_slice(&[
+                *w,
+                *h,
+                on.n_rings,
+                (cols.len() / 8) as u32,
+            ]));
+            p[16..20].copy_from_slice(bytemuck::bytes_of(&(raster_step_m as f32)));
+            p[20..32].copy_from_slice(bytemuck::cast_slice(&[
+                (rows.len() / 16) as u32,
+                (lat.len() / 16) as u32,
+                points as u32,
+            ]));
+            cols.extend_from_slice(bytemuck::cast_slice(&axes.cols));
+            rows.extend_from_slice(bytemuck::cast_slice(&axes.rows));
+            lat.extend_from_slice(bytemuck::cast_slice(&axes.lat));
+            offsets.push(points);
+            points += *w as usize * *h as usize;
+        }
+        queue.write_buffer(&buffers.params, 0, &params);
+        queue.write_buffer(&buffers.cols, 0, &cols);
+        queue.write_buffer(&buffers.rows, 0, &rows);
+        queue.write_buffer(&buffers.lat, 0, &lat);
+        let bound: [(u32, &wgpu::Buffer); 8] = [
+            (1, &on.grids),
+            (2, &on.cells),
+            (3, &on.pixels),
+            (7, &buffers.params),
+            (8, &buffers.cols),
+            (9, &buffers.rows),
+            (10, &buffers.lat),
+            (11, &buffers.answer),
+        ];
+        let entries: Vec<wgpu::BindGroupEntry> = bound
+            .iter()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: *i,
+                resource: if *i == 7 {
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: b,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(32),
+                    })
+                } else {
+                    b.as_entire_binding()
+                },
+            })
+            .collect();
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rings-batch-bind"),
+            layout: &self.point_layout,
+            entries: &entries,
         });
+        let bytes = (points as u64 * (POINT_FLOATS as u64 * 4)).max(32);
         let mut enc =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        self.record_point(&mut enc, &run);
-        enc.copy_buffer_to_buffer(&run.answer, 0, &staging, 0, bytes);
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rings-batch"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.point_pipeline);
+            for (k, (_, w, h)) in grids.iter().enumerate() {
+                pass.set_bind_group(0, &bind, &[(k as u64 * PARAMS_STRIDE) as u32]);
+                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            }
+        }
+        enc.copy_buffer_to_buffer(&buffers.answer, 0, &buffers.staging, 0, bytes);
         queue.submit(std::iter::once(enc.finish()));
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            if r.is_ok() {
-                flag.store(true, Ordering::Release);
-            }
-        });
-        PointRequest {
-            staging,
+        buffers
+            .staging
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                if r.is_ok() {
+                    flag.store(true, Ordering::Release);
+                }
+            });
+        PointBatch {
+            buffers,
             done,
             bytes,
+            offsets,
         }
     }
 }
 
-impl PointRequest {
-    /// Whether the answer has come back and not been taken.
+impl PointBatch {
+    /// Whether the answer has come back.
     pub fn is_back(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
 
-    /// The answer, [`POINT_FLOATS`] a point row-major, once it has come back; `None` until
-    /// then. Taken once.
-    pub fn take(&mut self) -> Option<Vec<f32>> {
-        if !self.done.swap(false, Ordering::AcqRel) {
-            return None;
+    /// The answers, [`POINT_FLOATS`] a point, each grid row-major from its offset, and the
+    /// buffers to use again; the batch itself where the answer has not come back.
+    pub fn take(self) -> Result<(Vec<f32>, BatchBuffers), PointBatch> {
+        if !self.is_back() {
+            return Err(self);
         }
         let out = bytemuck::cast_slice::<u8, f32>(
-            &self.staging.slice(..).get_mapped_range()[..self.bytes as usize],
+            &self.buffers.staging.slice(..self.bytes).get_mapped_range(),
         )
         .to_vec();
-        self.staging.unmap();
-        Some(out)
+        self.buffers.staging.unmap();
+        Ok((out, self.buffers))
     }
 }

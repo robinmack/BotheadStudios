@@ -251,12 +251,14 @@ struct PointParams {
     w: u32,
     h: u32,
     n_rings: u32,
-    _pad: u32,
+    // Where this grid's columns begin in `pcols`, its rows in `prows` and `plat`, and its
+    // points in `panswer`: many grids are asked in one go, each with its own parameters.
+    col_off: u32,
     // The coarsest datum's step, metres: the feature size beneath the last ring.
     raster_step: f32,
-    _p1: f32,
-    _p2: f32,
-    _p3: f32,
+    row_off: u32,
+    lat_off: u32,
+    out_off: u32,
 }
 
 @group(0) @binding(7) var<uniform> pparams: PointParams;
@@ -289,8 +291,8 @@ fn stack_beside(x: u32, y: u32, de: f32, dy: f32) -> StackAnswer {
         if n == MAX_RINGS {
             break;
         }
-        let col = pcols[i * pparams.w + x];
-        let row = prows[i * pparams.h + y];
+        let col = pcols[pparams.col_off + i * pparams.w + x];
+        let row = prows[pparams.row_off + i * pparams.h + y];
         let scale = f32(1u << grids[i].w);
         let fx = col.y + de * scale;
         let fy = row.y + dy * scale;
@@ -349,7 +351,7 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     var slope = -1.0;
     if here.trust > 0.0 {
         let run = max(here.base, 1.0);
-        let k = plat[gid.y];
+        let k = plat[pparams.lat_off + gid.y];
         // North and south: the series about the row, in metres signed.
         let dn = k.y * run + 0.5 * k.z * run * run + k.w * run * run * run / 6.0;
         let ds = -k.y * run + 0.5 * k.z * run * run - k.w * run * run * run / 6.0;
@@ -363,7 +365,7 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             slope = sqrt(gn * gn + ge * ge);
         }
     }
-    let o = (gid.y * pparams.w + gid.x) * 8u;
+    let o = (pparams.out_off + gid.y * pparams.w + gid.x) * 8u;
     panswer[o] = here.trust;
     panswer[o + 1u] = here.base;
     panswer[o + 2u] = slope;

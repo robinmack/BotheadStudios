@@ -7448,59 +7448,154 @@ mod app {
         })
     }
 
-    /// How many pieces ahead of the build the rings are asked of the device, and how many
-    /// are asked in one frame. An answer is back in a few frames where the browser presents
-    /// at the display's rate; on the recording machine a read-back from a page presenting a
-    /// canvas takes 0.7–1.0 s whatever is asked (`web/rig/readback_latency_control.mjs`,
-    /// no engine), so the build is asked about a second of its work ahead.
-    const RINGS_PIECES_AHEAD: usize = 160;
-    const RINGS_ASKED_A_FRAME: usize = 24;
-
     /// [`Terra::rings_feed`].
     struct RingsFeed {
         pass: crate::terra::rings_gpu::RingsPass,
         sync: crate::terra::rings_gpu::RingsSync,
-        asked: Vec<PieceAsked>,
+        /// Buffers of batches whose answers have been taken, to use again.
+        pool: Vec<crate::terra::rings_gpu::BatchBuffers>,
+        /// Asked of the device and not back yet.
+        batches: Vec<BatchAsked>,
+        /// Back from the device, each waiting for the build to take its piece.
+        ready: Vec<PieceRings>,
         /// The answer for the piece the build has in hand.
         current: Option<PieceRings>,
-        /// Pieces sampled with the device's answer, and with the store's own.
-        pieces: [usize; 2],
-        /// Asked of the device; answers dropped because the store had moved on; frames on
-        /// which the device did not yet hold the store.
-        asked_n: usize,
-        /// Frames counted; frames on which the store had moved on; answers seen back, and
-        /// the frames they took in all.
+        /// ★ **How far ahead the build asks is measured, not chosen** (docs/74 §10): the
+        /// frames an answer took to come back (a running mean of the batches seen back),
+        /// and the pieces the build takes a frame (a running mean over the frames it
+        /// built). It asks for the pieces it will take in that many frames and one more.
+        latency_frames: f64,
+        pieces_a_frame: f64,
         frame: usize,
-        moved: usize,
         last_epoch: u64,
-        back: usize,
-        back_frames: usize,
+        /// Counted for the log: pieces sampled with the device's answer and with the
+        /// store's own; of the latter, those asked for and not back in time; pieces asked;
+        /// pieces whose answer was dropped because the store or the window moved on;
+        /// frames on which the device did not yet hold the store.
+        pieces: [usize; 2],
         late: usize,
+        asked_n: usize,
         dropped: usize,
         behind: usize,
     }
 
-    /// One piece's grid of points asked of the device, at one state of the store.
-    struct PieceAsked {
+    /// One frame's pieces, asked of the device in one go at one state of the store.
+    struct BatchAsked {
+        batch: Option<crate::terra::rings_gpu::PointBatch>,
         window: crate::terra::pyramid::Window,
-        level: u32,
-        rect: crate::terra::pyramid::Rect,
         epoch: u64,
-        zooms: Vec<u32>,
-        beyond: Vec<bool>,
-        request: crate::terra::rings_gpu::PointRequest,
-        /// The feed's frame it was asked on; whether it has been seen back.
         frame: usize,
-        seen: bool,
+        zooms: std::rc::Rc<Vec<u32>>,
+        /// Each piece: its level, its texels, and which of its rows are the store's.
+        pieces: Vec<(u32, crate::terra::pyramid::Rect, Vec<bool>)>,
+        /// The store or the window has moved on: the answer is not wanted, only the buffers.
+        stale: bool,
     }
 
-    /// A piece's answer: `POINT_FLOATS` a point over its `(w + 1) × (h + 1)` grid.
+    /// A piece's answer: `POINT_FLOATS` a point over its `(w + 1) × (h + 1)` grid, from
+    /// `off` points into its batch's.
     struct PieceRings {
         level: u32,
         rect: crate::terra::pyramid::Rect,
-        zooms: Vec<u32>,
+        zooms: std::rc::Rc<Vec<u32>>,
         beyond: Vec<bool>,
-        floats: Vec<f32>,
+        floats: std::rc::Rc<Vec<f32>>,
+        off: usize,
+        /// The store and the window it was asked of.
+        epoch: u64,
+        window: crate::terra::pyramid::Window,
+    }
+
+    impl RingsFeed {
+        fn new(device: &wgpu::Device) -> RingsFeed {
+            RingsFeed {
+                pass: crate::terra::rings_gpu::RingsPass::new(device),
+                sync: Default::default(),
+                pool: Vec::new(),
+                batches: Vec::new(),
+                ready: Vec::new(),
+                current: None,
+                latency_frames: 0.0,
+                pieces_a_frame: 0.0,
+                frame: 0,
+                last_epoch: 0,
+                pieces: [0, 0],
+                late: 0,
+                asked_n: 0,
+                dropped: 0,
+                behind: 0,
+            }
+        }
+
+        /// Take what has come back: its pieces wait in `ready`, its buffers go to the pool,
+        /// and the latency it took is counted.
+        fn collect(&mut self) {
+            let mut i = 0;
+            while i < self.batches.len() {
+                if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back()) {
+                    i += 1;
+                    continue;
+                }
+                let mut asked = self.batches.swap_remove(i);
+                let batch = asked.batch.take().expect("seen back");
+                let offsets = batch.offsets.clone();
+                let Ok((floats, buffers)) = batch.take() else {
+                    continue;
+                };
+                self.pool.push(buffers);
+                let took = (self.frame - asked.frame) as f64;
+                self.latency_frames = if self.latency_frames > 0.0 {
+                    0.5 * self.latency_frames + 0.5 * took
+                } else {
+                    took
+                };
+                if asked.stale {
+                    continue;
+                }
+                let floats = std::rc::Rc::new(floats);
+                for ((level, rect, beyond), off) in asked.pieces.into_iter().zip(offsets) {
+                    self.ready.push(PieceRings {
+                        level,
+                        rect,
+                        zooms: asked.zooms.clone(),
+                        beyond,
+                        floats: floats.clone(),
+                        off,
+                        epoch: asked.epoch,
+                        window: asked.window,
+                    });
+                }
+            }
+        }
+
+        /// Whether this piece's answer is in hand or on its way.
+        fn has(&self, level: u32, rect: crate::terra::pyramid::Rect) -> bool {
+            self.ready
+                .iter()
+                .any(|r| r.level == level && r.rect == rect)
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.level == level && c.rect == rect)
+                || self
+                    .batches
+                    .iter()
+                    .any(|b| !b.stale && b.pieces.iter().any(|p| p.0 == level && p.1 == rect))
+        }
+
+        /// How many pieces ahead to ask: what the build takes in the frames an answer
+        /// takes, and one frame more. Before any answer is back the latency is at least the
+        /// age of the oldest batch still out.
+        fn ahead(&self) -> usize {
+            let waiting = self
+                .batches
+                .iter()
+                .map(|b| self.frame - b.frame)
+                .max()
+                .unwrap_or(0) as f64;
+            let frames = self.latency_frames.max(waiting) + 1.0;
+            (self.pieces_a_frame.max(1.0) * frames).ceil() as usize
+        }
     }
 
     /// One material's relief ladder on this body under one base feature
@@ -8636,7 +8731,9 @@ mod app {
                 ground_pipeline,
                 kinds: Vec::new(),
                 relief_tables: std::cell::RefCell::new(Vec::new()),
-                rings_feed: None,
+                // Made with the scene, as its other pipelines are: compiling it inside a
+                // window's first slice was 3–5 ms of that frame.
+                rings_feed: Some(RingsFeed::new(&device)),
                 rings_from_device: true,
                 appearance_build: None,
                 appearance_build_key: None,
@@ -10122,85 +10219,72 @@ mod app {
                 let window = build.pyramid.window;
                 let mut feed = None;
                 if self.rings_from_device {
-                    let mut f = self.rings_feed.take().unwrap_or_else(|| RingsFeed {
-                        pass: crate::terra::rings_gpu::RingsPass::new(&self.device),
-                        sync: Default::default(),
-                        asked: Vec::new(),
-                        current: None,
-                        pieces: [0, 0],
-                        asked_n: 0,
-                        frame: 0,
-                        moved: 0,
-                        last_epoch: 0,
-                        back: 0,
-                        back_frames: 0,
-                        late: 0,
-                        dropped: 0,
-                        behind: 0,
-                    });
+                    let mut f = self
+                        .rings_feed
+                        .take()
+                        .unwrap_or_else(|| RingsFeed::new(&self.device));
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
-                    let t_sync = crate::clock::now_seconds();
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
-                    f.moved += usize::from(store != f.last_epoch);
                     f.last_epoch = store;
-                    let now = f.frame;
-                    let (mut back, mut frames) = (0, 0);
-                    for a in f.asked.iter_mut().filter(|a| !a.seen) {
-                        if a.request.is_back() {
-                            a.seen = true;
-                            back += 1;
-                            frames += now - a.frame;
-                        }
-                    }
-                    f.back += back;
-                    f.back_frames += frames;
-                    let before = f.asked.len();
-                    f.asked.retain(|a| a.epoch == store && a.window == window);
-                    f.dropped += before - f.asked.len();
                     f.behind += usize::from(!synced);
-                    if synced && !f.sync.layout().zooms.is_empty() {
-                        let mut asked_now = 0;
-                        for (level, rect) in build.upcoming(RINGS_PIECES_AHEAD) {
-                            // Asking is the build's own time: a third of the slice at most.
-                            if slice_ms > 0.0
-                                && (asked_now >= RINGS_ASKED_A_FRAME
-                                    || crate::clock::now_seconds() - t0 >= slice_ms / 3000.0)
-                            {
-                                break;
-                            }
-                            let have = f.asked.iter().any(|a| a.level == level && a.rect == rect)
-                                || f.current
-                                    .as_ref()
-                                    .is_some_and(|c| c.level == level && c.rect == rect);
-                            if !have {
-                                if let Some(a) = self.ask_piece_rings(&f, window, level, rect) {
-                                    f.asked.push(a);
-                                    f.asked_n += 1;
-                                    asked_now += 1;
-                                }
-                            }
-                        }
-                    }
-                    let t_asked = crate::clock::now_seconds();
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = self.device.poll(wgpu::Maintain::Poll);
-                    let t_polled = crate::clock::now_seconds();
-                    if t_polled - t0 > 0.002 && std::env::var_os("RINGS_FEED_TRACE").is_some() {
-                        println!(
-                            "feeding {:.2} ms: sync {:.2}, asking {:.2} ({} held), poll {:.2}",
-                            (t_polled - t0) * 1e3,
-                            (t_sync - t0) * 1e3,
-                            (t_asked - t_sync) * 1e3,
-                            f.asked.len(),
-                            (t_polled - t_asked) * 1e3
-                        );
+                    // What was asked of a store or a window since left behind is not wanted.
+                    for b in f.batches.iter_mut().filter(|b| !b.stale) {
+                        if b.epoch != store || b.window != window {
+                            b.stale = true;
+                            f.dropped += b.pieces.len();
+                        }
+                    }
+                    f.collect();
+                    let before = f.ready.len();
+                    // An answer in hand is of the store as it stood when it was asked.
+                    f.ready.retain(|r| r.epoch == store && r.window == window);
+                    f.dropped += before - f.ready.len();
+                    if synced && !f.sync.layout().zooms.is_empty() && slice_ms > 0.0 {
+                        let mut axes = Vec::new();
+                        let mut pieces = Vec::new();
+                        for (level, rect) in build.upcoming(f.ahead()) {
+                            // Asking is the build's own time: a third of the slice at most.
+                            if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
+                                break;
+                            }
+                            if !f.has(level, rect) {
+                                let a = self.piece_point_axes(&f, window, level, rect);
+                                pieces.push((level, rect, a.beyond.clone()));
+                                axes.push((a, rect.w + 1, rect.h + 1));
+                            }
+                        }
+                        if !pieces.is_empty() {
+                            f.asked_n += pieces.len();
+                            let grids: Vec<_> = axes.iter().map(|(a, w, h)| (a, *w, *h)).collect();
+                            let on = f.sync.on().expect("synced");
+                            let batch = f.pass.request_points(
+                                &self.device,
+                                &self.queue,
+                                on,
+                                &mut f.pool,
+                                &grids,
+                                self.raster_step_m().max(1.0),
+                            );
+                            f.batches.push(BatchAsked {
+                                batch: Some(batch),
+                                window,
+                                epoch: store,
+                                frame: f.frame,
+                                zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
+                                pieces,
+                                stale: false,
+                            });
+                        }
                     }
                     feed = Some(std::cell::RefCell::new((f, synced)));
                 }
+                let taken = std::cell::Cell::new(0usize);
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
                 let done = build.advance_pieces(
@@ -10233,6 +10317,7 @@ mod app {
                         }
                     },
                     |level, rect| {
+                        taken.set(taken.get() + 1);
                         let Some(f) = feed.as_ref() else {
                             return true;
                         };
@@ -10240,37 +10325,45 @@ mod app {
                         let synced = f.1;
                         let f = &mut f.0;
                         f.current = None;
-                        let mut at = f
-                            .asked
-                            .iter()
-                            .position(|a| a.level == level && a.rect == rect);
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
-                            if at.is_none() {
-                                if let Some(a) = self.ask_piece_rings(f, window, level, rect) {
-                                    f.asked.push(a);
-                                    at = Some(f.asked.len() - 1);
-                                }
+                            let a = self.piece_point_axes(f, window, level, rect);
+                            let on = f.sync.on().expect("synced");
+                            let batch = f.pass.request_points(
+                                &self.device,
+                                &self.queue,
+                                on,
+                                &mut f.pool,
+                                &[(&a, rect.w + 1, rect.h + 1)],
+                                self.raster_step_m().max(1.0),
+                            );
+                            f.asked_n += 1;
+                            f.batches.push(BatchAsked {
+                                batch: Some(batch),
+                                window,
+                                epoch: self.tiles.surface_epoch(),
+                                frame: f.frame,
+                                zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
+                                pieces: vec![(level, rect, a.beyond)],
+                                stale: false,
+                            });
+                            while !f.batches.is_empty() {
+                                let _ = self.device.poll(wgpu::Maintain::Wait);
+                                f.collect();
                             }
-                            let _ = self.device.poll(wgpu::Maintain::Wait);
                         }
                         let _ = synced;
-                        let got = at.and_then(|i| {
-                            let floats = f.asked[i].request.take()?;
-                            let a = f.asked.swap_remove(i);
-                            Some(PieceRings {
-                                level,
-                                rect,
-                                zooms: a.zooms,
-                                beyond: a.beyond,
-                                floats,
+                        let at = f
+                            .ready
+                            .iter()
+                            .position(|r| r.level == level && r.rect == rect);
+                        let got = at.map(|i| f.ready.swap_remove(i));
+                        if got.is_none()
+                            && f.batches.iter().any(|b| {
+                                !b.stale && b.pieces.iter().any(|p| p.0 == level && p.1 == rect)
                             })
-                        });
-                        if let (None, Some(i)) = (&got, at) {
-                            // Its piece is being sampled from the store: the answer is not
-                            // wanted any more.
-                            f.asked.swap_remove(i);
+                        {
                             f.late += 1;
                         }
                         f.pieces[usize::from(got.is_none())] += 1;
@@ -10288,7 +10381,16 @@ mod app {
                     },
                 );
                 drop(by_row);
-                self.rings_feed = feed.map(|f| f.into_inner().0);
+                self.rings_feed = feed.map(|f| {
+                    let mut f = f.into_inner().0;
+                    let n = taken.get() as f64;
+                    f.pieces_a_frame = if f.pieces_a_frame > 0.0 {
+                        0.5 * f.pieces_a_frame + 0.5 * n
+                    } else {
+                        n
+                    };
+                    f
+                });
                 done
             } else {
                 0
@@ -10394,23 +10496,26 @@ mod app {
                         st.ms * 1000.0 / st.texels.max(1) as f64,
                         crate::clock::now_seconds() - st.opened_s,
                         self.rings_feed.as_ref().map_or("the store's".to_string(), |f| {
-                            let line = format!(
-                                "{} pieces the device's, {} the store's ({} asked but not back); {} asked, {} seen \
-                                 back after {:.1} frames, the store moved on {} of {} frames, {} dropped, \
-                                 {} frames behind{}",
+                            format!(
+                                "{} pieces the device's, {} the store's ({} asked but not back); \
+                                 {} asked, {} dropped; an answer takes {:.1} frames, the build \
+                                 takes {:.1} pieces a frame, so it asks {} ahead; {} frames \
+                                 behind{}",
                                 f.pieces[0],
                                 f.pieces[1],
                                 f.late,
                                 f.asked_n,
-                                f.back,
-                                f.back_frames as f64 / f.back.max(1) as f64,
-                                f.moved,
-                                f.frame,
                                 f.dropped,
+                                f.latency_frames,
+                                f.pieces_a_frame,
+                                f.ahead(),
                                 f.behind,
-                                if f.sync.too_large { "; store too large for the device" } else { "" }
-                            );
-                            line
+                                if f.sync.too_large {
+                                    "; store too large for the device"
+                                } else {
+                                    ""
+                                }
+                            )
                         })
                     );
                 }
@@ -12845,7 +12950,7 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_rings_from_device(&mut self, on: bool) {
             self.rings_from_device = on;
-            self.rings_feed = None;
+            self.rings_feed = Some(RingsFeed::new(&self.device));
         }
 
         /// One level of the window in hand, four numbers a texel: the mean slope east and
@@ -12877,24 +12982,32 @@ mod app {
             self.rings_feed.as_ref().map_or(vec![0.0; 2], |f| {
                 if std::env::var_os("RINGS_FEED_TRACE").is_some() {
                     println!(
-                        "rings feed: {:?} pieces, {} late, {} asked, {} dropped, {} behind",
-                        f.pieces, f.late, f.asked_n, f.dropped, f.behind
+                        "rings feed: {:?} pieces, {} late, {} asked, {} dropped, {} behind; \
+                         latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled",
+                        f.pieces,
+                        f.late,
+                        f.asked_n,
+                        f.dropped,
+                        f.behind,
+                        f.latency_frames,
+                        f.pieces_a_frame,
+                        f.pool.len()
                     );
                 }
                 f.pieces.iter().map(|&n| n as f64).collect()
             })
         }
 
-        /// Ask the device for one piece's grid of points: the row north of the piece and its
-        /// rows, each one column past its east edge, as the build samples them.
-        fn ask_piece_rings(
+        /// Where one piece's grid of points falls in the rings as the device holds them: the
+        /// row north of the piece and its rows, each one column past its east edge, as the
+        /// build samples them.
+        fn piece_point_axes(
             &self,
             feed: &RingsFeed,
             window: crate::terra::pyramid::Window,
             level: u32,
             rect: crate::terra::pyramid::Rect,
-        ) -> Option<PieceAsked> {
-            let on = feed.sync.on()?;
+        ) -> crate::terra::tiles::DevicePointAxes {
             let lw = window.at_level(level);
             let lats: Vec<f64> = (0..=rect.h as i64)
                 .map(|j| lw.centre_i(rect.x as i64, rect.y as i64 - 1 + j).0)
@@ -12902,29 +13015,8 @@ mod app {
             let lons: Vec<f64> = (0..=rect.w as i64)
                 .map(|i| lw.centre_i(rect.x as i64 + i, rect.y as i64).1)
                 .collect();
-            let point = self
-                .tiles
-                .device_point_axes(feed.sync.layout(), &lats, &lons);
-            let request = feed.pass.request_point(
-                &self.device,
-                &self.queue,
-                on,
-                &point,
-                rect.w + 1,
-                rect.h + 1,
-                self.raster_step_m().max(1.0),
-            );
-            Some(PieceAsked {
-                window,
-                level,
-                rect,
-                epoch: self.tiles.surface_epoch(),
-                zooms: feed.sync.layout().zooms.clone(),
-                beyond: point.beyond,
-                request,
-                frame: feed.frame,
-                seen: false,
-            })
+            self.tiles
+                .device_point_axes(feed.sync.layout(), &lats, &lons)
         }
 
         /// What the device said of one of a piece's points, as the relief law reads it;
@@ -12941,7 +13033,7 @@ mod app {
             if piece.beyond[row] {
                 return None;
             }
-            let g = &piece.floats[index * POINT_FLOATS..][..POINT_FLOATS];
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
             let mask = g[3] as u32;
             if mask.count_ones() as usize > POINT_WEIGHTS {
                 return None;
@@ -19512,7 +19604,22 @@ first undrawable member at {:?}",
         );
         assert_reaches_the_data(w, h, texel_m, px_m);
         // Unbounded, in a second engine: the same patch, texel for texel, at every level.
+        // Both from the store alone (docs/74 §10): a sliced build takes a piece from the
+        // store where the device's answer is not back, so which pieces are the device's
+        // depends on timing, and the device is held to the store, within its bound, by
+        // `a_window_built_from_the_devices_rings_is_the_stores`. What slicing may not
+        // change is asserted here on the reference, exactly, as it always was.
+        let mut sliced = open(slice_ms);
+        sliced.set_rings_from_device(false);
+        land_the_tiles_unfinished(&mut sliced, &cache);
+        let mut guard = 0;
+        while sliced.appearance_pending() {
+            sliced.render().expect("a frame");
+            guard += 1;
+            assert!(guard < 100_000, "the store's sliced build never finished");
+        }
         let mut whole = open(0.0);
+        whole.set_rings_from_device(false);
         land_the_tiles(&mut whole, &cache);
         for _ in 0..3 {
             whole.render().expect("a frame");
