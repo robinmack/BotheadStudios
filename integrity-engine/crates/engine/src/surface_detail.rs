@@ -263,6 +263,14 @@ pub fn micro_relief_stacked_from(
     }
     let whole = octaves.floor() as u32;
     let frac = octaves - whole as f64;
+    // ★ The position on the integers, once (docs/74 §10): every rung reads its cell from
+    // these by shifting, as the device does, so the lattice is one lattice on both.
+    let (Some(ux), Some(uz)) = (
+        crate::world::lattice_coord(x_m, base_feature_m),
+        crate::world::lattice_coord(z_m, base_feature_m),
+    ) else {
+        return 0.0;
+    };
     let mut relief = 0.0;
     for i in 0..=whole.min(24) {
         // Strictly sub-raster: the first generated octave is half the measured feature.
@@ -290,7 +298,7 @@ pub fn micro_relief_stacked_from(
         // Centred on zero: this is roughness, not a change of elevation. The measured raster stays the
         // truth about height.
         // In full precision: an `f32` of a position on a planet is metres wide (docs/46 row 103).
-        let n = crate::world::value_noise_wide(x_m, z_m, 1.0 / wavelength) - 0.5;
+        let n = crate::world::value_noise_lattice(ux, uz, i + 1) - 0.5;
         relief += n * 2.0 * amp * weight * unmeasured;
     }
     relief
