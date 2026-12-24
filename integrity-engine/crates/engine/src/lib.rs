@@ -11721,7 +11721,8 @@ mod app {
                 0.0
             });
             v.push(self.flora_stage_code);
-            // Last: the time the frame spent inside device writes (docs/74 §11).
+            // Last: the time the frame spent inside the device: its writes, submits, asks
+            // and read-backs (docs/74 §11).
             v.push(self.frame_writes_ms);
             v
         }
@@ -11791,7 +11792,10 @@ mod app {
             let layout_ms = ms(t);
             let t = std::time::Instant::now();
             let on = pass.upload(&self.device, &image);
-            self.queue.submit(std::iter::empty());
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                self.queue.submit(std::iter::empty());
+            }
             let _ = self.device.poll(wgpu::Maintain::Wait);
             let upload_ms = ms(t);
             // The steepest step between neighbouring pixels of any tile, and the greatest
@@ -11841,7 +11845,10 @@ mod app {
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                     pass.record(&mut enc, &run);
-                    self.queue.submit(std::iter::once(enc.finish()));
+                    {
+                        let _in_device = crate::clock::DeviceCall::begin();
+                        self.queue.submit(std::iter::once(enc.finish()));
+                    }
                     let _ = self.device.poll(wgpu::Maintain::Wait);
                     if rep >= 3 {
                         times.push(ms(t));
@@ -11951,7 +11958,10 @@ mod app {
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                     pass.record_point(&mut enc, &run);
-                    self.queue.submit(std::iter::once(enc.finish()));
+                    {
+                        let _in_device = crate::clock::DeviceCall::begin();
+                        self.queue.submit(std::iter::once(enc.finish()));
+                    }
                     let _ = self.device.poll(wgpu::Maintain::Wait);
                     if rep >= 3 {
                         times.push(ms(t));
@@ -13685,7 +13695,10 @@ mod app {
                     ));
                 }
             }
-            self.queue.submit(std::iter::once(encoder.finish()));
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                self.queue.submit(std::iter::once(encoder.finish()));
+            }
             // The map only means anything once the copy has been submitted.
             if let Some(rb) = self.flora_readback.as_ref() {
                 if !self.flora_readback_begun {
@@ -13700,7 +13713,10 @@ mod app {
                     self.flora_readback = None;
                 }
             }
-            output.present();
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                output.present();
+            }
             // How long the frame ran after its window build: what the next one leaves room for.
             if self.frame_after_ms < 0.0 {
                 self.frame_after_ms =

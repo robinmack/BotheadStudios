@@ -691,10 +691,12 @@ impl ReliefOnDevice {
             // (measured in the browser, 2026-12-24).
             Some(f) if f.capacity < held => {
                 let capacity = held.next_power_of_two().min(most);
+                let in_device = crate::clock::DeviceCall::begin();
                 let larger = make(capacity);
                 let mut enc = device.create_command_encoder(&Default::default());
                 enc.copy_buffer_to_buffer(&self.tables, 0, &larger, 0, bytes(f.capacity));
                 queue.submit([enc.finish()]);
+                drop(in_device);
                 self.tables = larger;
                 f.free.extend((f.capacity..capacity).rev());
                 f.capacity = capacity;
@@ -1054,6 +1056,7 @@ impl RingsPass {
                 },
             })
             .collect();
+        let in_device = crate::clock::DeviceCall::begin();
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rings-batch-bind"),
             layout: &self.point_layout,
@@ -1085,6 +1088,7 @@ impl RingsPass {
                     flag.store(true, Ordering::Release);
                 }
             });
+        drop(in_device);
         PointBatch {
             buffers,
             done,
@@ -1106,6 +1110,7 @@ impl PointBatch {
         if !self.is_back() {
             return Err(self);
         }
+        let _in_device = crate::clock::DeviceCall::begin();
         let out = bytemuck::cast_slice::<u8, f32>(
             &self.buffers.staging.slice(..self.bytes).get_mapped_range(),
         )

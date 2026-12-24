@@ -76,17 +76,17 @@ async function run(k) {
     const alt = TOP * Math.pow(BOTTOM / TOP, s);
     t.place_camera(LAT, LON, alt, 0.0, -1.5);
     const a = w.performance.now(); orig(); const ms = w.performance.now() - a;
-    // Last of the engine's frame phases: the time this frame spent inside device writes.
+    // Last of the engine's frame phases: the time this frame spent inside device calls (writes, submits, asks, read-backs).
     const ph = t.frame_phases ? t.frame_phases() : null;
     const wr = ph && ph.length >= 14 ? ph[ph.length - 1] : NaN;
-    f.push([(now - start) / 1000, alt, ms, worstGap, wr]);
+    f.push([(now - start) / 1000, alt, ms, worstGap, wr, ms - (wr || 0) > FRAME_MS && ph ? Array.from(ph).map((v) => +v.toFixed(1)).join(' ') : '']);
     worstGap = 0;
   };
   await sleep((SECS + 25) * 1000);
   t.render = orig;
 
   say(`── run ${k}: ${WORLD || 'earth'} at (${LAT}, ${LON}), ${TOP} m → ${BOTTOM} m in ${SECS} s; ${f.length} paced frames; visibilityState=${document.visibilityState} hasFocus=${document.hasFocus()}`);
-  say('  altitude band        frames  render p50    p99    max | less device writes p99    max | frame gap p50    p99  worst');
+  say('  altitude band        frames  render p50    p99    max | less device calls  p99    max | frame gap p50    p99  worst');
   const bands = [[1e7, 3e7], [1e6, 1e7], [1e5, 1e6], [3e4, 1e5], [1e4, 3e4], [3e3, 1e4], [1e3, 3e3], [300, 1e3], [100, 300], [30, 100], [5.01, 30]];
   const named = (lo, hi) => `${lo >= 1000 ? lo / 1000 + ' km' : lo + ' m'} – ${hi >= 1000 ? hi / 1000 + ' km' : hi + ' m'}`;
   const row = (name, fr) => {
@@ -106,7 +106,7 @@ async function run(k) {
   const allR = f.map((x) => x[2]);
   const allL = f.map((x) => x[2] - (x[4] || 0));
   const over = f.filter((x) => x[2] > FRAME_MS);
-  say(`  frames over ${FRAME_MS.toFixed(1)} ms: ${over.length} of ${f.length}; with the time inside device writes taken off: ${allL.filter((x) => x > FRAME_MS).length}` + (over.length ? '\n' + over.slice(0, 40).map((x) => `    ${x[1].toFixed(0)} m: ${x[2].toFixed(0)} ms, ${isNaN(x[4]) ? '?' : x[4].toFixed(0)} in device writes`).join('\n') : ''));
+  say(`  frames over ${FRAME_MS.toFixed(1)} ms: ${over.length} of ${f.length}; with the time inside device calls taken off: ${allL.filter((x) => x > FRAME_MS).length}` + (over.length ? '\n' + over.slice(0, 40).map((x) => `    ${x[1].toFixed(0)} m: ${x[2].toFixed(0)} ms, ${isNaN(x[4]) ? '?' : x[4].toFixed(0)} in device calls${x[5] ? '; phases [' + x[5] + ']' : ''}`).join('\n') : ''));
   return { us: lastBuilt ? +lastBuilt[1] : NaN, s: lastBuilt ? +lastBuilt[2] : NaN, p99: q(allR, 0.99), max: Math.max(...allR), maxLess: Math.max(...allL) };
 }
 
@@ -116,6 +116,6 @@ for (let k = 1; k <= RUNS; k++) {
 }
 frame.src = 'about:blank';
 say('── summary (the last window of each run)');
-for (const [i, r] of results.entries()) say(`  run ${i + 1}: ${r.us} µs/texel, whole after ${r.s} s; render() p99 ${r.p99.toFixed(1)} ms, worst ${r.max.toFixed(0)} ms (${r.maxLess.toFixed(0)} ms with the time inside device writes taken off) over the whole descent`);
+for (const [i, r] of results.entries()) say(`  run ${i + 1}: ${r.us} µs/texel, whole after ${r.s} s; render() p99 ${r.p99.toFixed(1)} ms, worst ${r.max.toFixed(0)} ms (${r.maxLess.toFixed(0)} ms with the time inside device calls taken off) over the whole descent`);
 status.textContent = 'done';
 </script>

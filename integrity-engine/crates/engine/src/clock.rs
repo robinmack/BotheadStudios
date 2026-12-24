@@ -209,3 +209,20 @@ impl TimedWrites for wgpu::Queue {
         DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - t));
     }
 }
+
+/// Counts the time until it is dropped as time inside the device, as a write's is
+/// ([`TimedWrites`]): for the calls that are not writes (a submit, a bind group or buffer
+/// made, an answer read back). Not to be held across a timed write, which counts itself.
+pub struct DeviceCall(f64);
+
+impl DeviceCall {
+    pub fn begin() -> Self {
+        DeviceCall(now_seconds())
+    }
+}
+
+impl Drop for DeviceCall {
+    fn drop(&mut self) {
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - self.0));
+    }
+}
