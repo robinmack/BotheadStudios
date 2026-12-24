@@ -1224,12 +1224,24 @@ mod app {
         /// Each texel's mean gradient (east, north) and the slope variance beneath it.
         mean_slope: Vec<[f32; 2]>,
         slope_var: Vec<f32>,
-        /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics.
-        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-        relief: (f64, f64),
     }
 
     impl GlobeLook {
+        /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics:
+        /// worked out when asked (two passes over the level, tens of ms in a browser, were
+        /// in the frame that finished a far field).
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        fn relief(&self) -> (f64, f64) {
+            let n = self.mean_slope.len().max(1) as f64;
+            let mean: f64 = self
+                .mean_slope
+                .iter()
+                .map(|s| (s[0] as f64).powi(2) + (s[1] as f64).powi(2))
+                .sum();
+            let below: f64 = self.slope_var.iter().map(|&v| v as f64).sum();
+            ((mean / n).sqrt(), (below / n).sqrt())
+        }
+
         /// The level's shape at a point: its mean gradient and slope variance, read between
         /// its texels' centres as the device reads them.
         fn shape_at(&self, lat: f64, lon: f64) -> ([f32; 2], f32) {
@@ -6655,7 +6667,7 @@ mod app {
         pub fn far_field_relief(&self) -> (f64, f64) {
             self.appearance_globe_look
                 .as_ref()
-                .map_or((0.0, 0.0), |g| g.relief)
+                .map_or((0.0, 0.0), |g| g.relief())
         }
 
         /// ★ **THE TWO ANSWERS, INPUT BY INPUT** — native only. `ground_disp_at` (which places the
@@ -8810,6 +8822,8 @@ mod app {
         frame_record_ms: f64,
         /// What the last window took to open, ms (`fill_appearance_patch`).
         appearance_open_ms: f64,
+        /// A window made ready whose opening was put off to this frame: it opens now.
+        appearance_open_put_off: bool,
         /// Frames since a far field built over several frames was bound, while the picture
         /// goes over to it from the one before (`FAR_FIELD_ARRIVES_FRAMES`); `None` when
         /// it has.
@@ -9588,6 +9602,7 @@ mod app {
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
                 appearance_open_ms: 0.0,
+                appearance_open_put_off: false,
                 far_field_arriving: None,
                 appearance_fill_trace: [0.0; 3],
                 appearance_pre_trace: [0.0; 8],
@@ -10747,16 +10762,19 @@ mod app {
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
             self.appearance_fill_trace[1] = (crate::clock::now_seconds() - tt1) * 1e3;
-            // Opening is work of its own (3–12 ms natively): it is done in this frame only
-            // if what is left of the slice covers what the last opening took; otherwise the
-            // window, whole, opens first thing in the next.
+            // Opening is work of its own (3–12 ms natively, 21 in the browser): it is done in
+            // this frame only if what is left of the slice covers what the last opening
+            // took; otherwise the window, whole, opens first thing in the next, once. An
+            // opening not yet measured (the first) is taken not to fit.
             let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
-            if whole && slice_ms > 0.0 && left_ms < self.appearance_open_ms {
-                self.appearance_open_ms = self.appearance_open_ms.min(slice_ms);
+            let fits = self.appearance_open_ms > 0.0 && left_ms >= self.appearance_open_ms;
+            if whole && slice_ms > 0.0 && !fits && !self.appearance_open_put_off {
+                self.appearance_open_put_off = true;
                 self.appearance_filling = Some((filling, day));
                 return None;
             }
             if whole {
+                self.appearance_open_put_off = false;
                 let (t0, frames) = self.appearance_fill_began;
                 log::info!(
                     "appearance: window {}x{} sub {} made ready over {frames} frames, {:.2} s; \
@@ -12084,29 +12102,23 @@ mod app {
                 self.appearance_globe_build = Some(b);
                 return;
             }
-            let p = b.raising.pyramid;
+            let mut p = b.raising.pyramid;
             self.heights_in_far_field = b.heights;
             self.cover_in_far_field = b.cover;
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
+            // The finest level is HANDED to the engine's own copy, not copied (it is on the
+            // device already): the copy was most of 50 ms of the frame that finished a
+            // far field, in the browser.
+            let levels = p.levels.len();
+            let l0 = &mut p.levels[0];
             self.appearance_globe_look = Some(GlobeLook {
-                w: p.levels[0].w as usize,
-                h: p.levels[0].h as usize,
-                albedo: p.levels[0].albedo.clone(),
-                material: p.levels[0].material.clone(),
-                mean_slope: p.levels[0].mean_slope.clone(),
-                slope_var: p.levels[0].slope_var.clone(),
-                relief: {
-                    let l = &p.levels[0];
-                    let n = l.mean_slope.len().max(1) as f64;
-                    let mean: f64 = l
-                        .mean_slope
-                        .iter()
-                        .map(|s| (s[0] as f64).powi(2) + (s[1] as f64).powi(2))
-                        .sum();
-                    let below: f64 = l.slope_var.iter().map(|&v| v as f64).sum();
-                    ((mean / n).sqrt(), (below / n).sqrt())
-                },
+                w: l0.w as usize,
+                h: l0.h as usize,
+                albedo: std::mem::take(&mut l0.albedo),
+                material: std::mem::take(&mut l0.material),
+                mean_slope: std::mem::take(&mut l0.mean_slope),
+                slope_var: std::mem::take(&mut l0.slope_var),
             });
             let before =
                 std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
@@ -12137,10 +12149,7 @@ mod app {
                 .appearance_globe_cost
                 .2
                 .max((crate::clock::now_seconds() - t0) * 1000.0);
-            log::info!(
-                "appearance: globe pyramid {w}x{h}, {} levels, built in {ms:.0} ms",
-                p.levels.len()
-            );
+            log::info!("appearance: globe pyramid {w}x{h}, {levels} levels, built in {ms:.0} ms");
         }
 
         /// Hand the ground shader where the eye is and where the pyramids' windows lie.
