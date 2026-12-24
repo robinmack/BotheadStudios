@@ -936,6 +936,11 @@ impl TileStore {
         self.body_radius_m.map_or(1.0, |r| r / SCHEME_RADIUS_M)
     }
 
+    /// A length on the body, as the scheme states it.
+    pub fn scheme_m(&self, on_body_m: f64) -> f64 {
+        on_body_m / self.on_body()
+    }
+
     /// The ground size of a pixel of the ring at `z` at this latitude, on the body.
     fn ring_ground_m(&self, z: u32, lat: f64) -> f64 {
         self.pixel_at_zoom(z, lat) * self.on_body()

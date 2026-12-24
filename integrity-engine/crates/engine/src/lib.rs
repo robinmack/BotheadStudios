@@ -7456,6 +7456,10 @@ mod app {
     }
 
     /// [`Terra::rings_feed`].
+    /// The most pieces the feed walks ahead of the build in a frame: a bound on the walk,
+    /// not the rule (the rule is the build's measured cost, `advance_appearance_patch`).
+    const MOST_ASKED_AHEAD: usize = 1024;
+
     struct RingsFeed {
         pass: crate::terra::rings_gpu::RingsPass,
         sync: crate::terra::rings_gpu::RingsSync,
@@ -7518,6 +7522,39 @@ mod app {
         /// in one frame, ms, the tiles the store held then, and the longest the ladder's
         /// tables took to make again.
         field_cost: [f64; 3],
+        /// A gate's instrument (docs/74 §13): answers are taken no sooner than this many
+        /// frames after they were asked, so a native descent is fed as a slower device
+        /// feeds a browser. 0 outside a test.
+        answer_delay: usize,
+        /// A probe (docs/74 §13): store pieces whose ask was younger than an answer takes;
+        /// those whose ask was older; answers carried from another window let go by the
+        /// zooms; frames the asking stopped at its share of the slice; asks not made
+        /// because a tile the device does not hold yet reaches the piece.
+        probe: [usize; 5],
+        /// The frame the answering zooms last changed, the frame the asking last stopped at
+        /// its share of the slice, and the store's epoch at each recent frame.
+        zooms_at: usize,
+        cut_at: Option<usize>,
+        epochs: std::collections::VecDeque<(usize, u64)>,
+        /// ★ **Why each piece the store answered was the store's** (docs/74 §13), where
+        /// `classify` is on: its window opened, the answering zooms changed, a tile within
+        /// its reach landed, or the asking was stopped at its share of the slice, no longer
+        /// ago than an answer takes and a frame; the store no longer remembers; none of
+        /// these. The last is the feed's own failure and what the gate bounds.
+        classify: bool,
+        excuse: [usize; 6],
+        /// A probe: the pieces let go lately, `(frame, level, rect, when: 0 as the change
+        /// was seen, 1 as the answer came back)`, and of the store's pieces with none of
+        /// the reasons above, how many had been let go each way within two answers' time,
+        /// and how many never.
+        let_go_lately: std::collections::VecDeque<(usize, u32, crate::terra::pyramid::Rect, usize)>,
+        unexcused: [usize; 3],
+        /// A probe: pieces taken so far, and at each recent frame `(frame, taken before it,
+        /// asked ahead)`; of the unexcused, how many lay FURTHER ahead than was asked an
+        /// answer's time before, and how many lay within it and were still not asked.
+        taken_total: usize,
+        asked_ahead: std::collections::VecDeque<(usize, usize, usize)>,
+        short: [usize; 2],
         asked_n: usize,
         dropped: usize,
         /// Of `dropped`, those dropped because the window moved on (the rest: the store).
@@ -7894,6 +7931,18 @@ mod app {
                 seen_at: 0,
                 why: [0; 7],
                 field_cost: [0.0; 3],
+                answer_delay: 0,
+                probe: [0; 5],
+                zooms_at: 0,
+                cut_at: None,
+                epochs: Default::default(),
+                classify: false,
+                excuse: [0; 6],
+                let_go_lately: Default::default(),
+                unexcused: [0; 3],
+                taken_total: 0,
+                asked_ahead: Default::default(),
+                short: [0; 2],
                 asked_n: 0,
                 dropped: 0,
                 dropped_window: 0,
@@ -7908,7 +7957,9 @@ mod app {
             use crate::terra::rings_gpu::POINT_FLOATS;
             let mut i = 0;
             while i < self.batches.len() {
-                if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back()) {
+                if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back())
+                    || self.frame - self.batches[i].frame < self.answer_delay
+                {
                     i += 1;
                     continue;
                 }
@@ -7940,7 +7991,8 @@ mod app {
                         .chunks_exact(POINT_FLOATS)
                         .filter(|g| g[0] > 0.0)
                         .fold(0.0_f64, |m, g| m.max(f64::from(g[1]).max(1.0)));
-                    let reach_m = baseline + piece.ground.footprint_scheme_m;
+                    // The baseline is the device's, on the body; the reach is the scheme's.
+                    let reach_m = tiles.scheme_m(baseline) + piece.ground.footprint_scheme_m;
                     let cause = if !piece.ground.starts_alike(tiles, &asked.zooms, &self.zooms) {
                         Some(0)
                     } else {
@@ -7955,6 +8007,13 @@ mod app {
                     if let Some(cause) = cause {
                         self.dropped += 1;
                         self.dropped_by[cause] += 1;
+                        if cause == 0 && piece.carried {
+                            self.probe[2] += 1;
+                        }
+                        if self.classify {
+                            self.let_go_lately
+                                .push_back((self.frame, piece.level, piece.rect, 1));
+                        }
                         continue;
                     }
                     self.ready.push(PieceRings {
@@ -8067,6 +8126,10 @@ mod app {
                     if let Some(c) = cause(b.window, &b.zooms, &p.ground, 0.0) {
                         p.dead = true;
                         count(c);
+                        if self.classify {
+                            self.let_go_lately
+                                .push_back((self.frame, p.level, p.rect, 0));
+                        }
                     }
                 }
             }
@@ -10806,6 +10869,7 @@ mod app {
                 // sampled from the store itself. A frame never waits; an unbounded native
                 // build does, so a gate's window is the device's throughout.
                 let window = build.pyramid.window;
+                let costs_for_asking = self.appearance_sample_costs.get();
                 let mut feed = None;
                 // With nothing measured beneath the rings there is no size to hand the
                 // device (`step_beneath`): such a body's window is the store's.
@@ -10851,6 +10915,11 @@ mod app {
                     }
                     if f.sync.layout().zooms != f.zooms {
                         f.zooms = f.sync.layout().zooms.clone();
+                        f.zooms_at = f.frame;
+                    }
+                    f.epochs.push_back((f.frame, store));
+                    while f.epochs.len() > 64 {
+                        f.epochs.pop_front();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = self.device.poll(wgpu::Maintain::Poll);
@@ -10880,9 +10949,50 @@ mod app {
                         let mut pieces = Vec::new();
                         // The first named may be the piece in hand, which is past asking
                         // for: one more than the build is expected to take.
-                        for (level, rect) in build.upcoming(f.ahead() + 1) {
+                        // ★ **How far ahead: what the build can take before an answer is
+                        // back, by its own measured costs** (docs/74 §13). The pieces next in
+                        // order are walked and each one's samples priced as the device's
+                        // (the cheaper, so the most pieces); the walk stops when their sum
+                        // passes the slices of as many frames as an answer takes and one
+                        // more. A count of what was lately taken stays as the least asked:
+                        // it alone was short whenever the build went from a fine piece over
+                        // several frames to coarse ones several a frame (measured natively
+                        // at two-frame answers: 577 of 708 store pieces with no other cause
+                        // lay further ahead than had been asked).
+                        let least = f.ahead() + 1;
+                        let span_s = f.span() as f64 * slice_ms / 1000.0;
+                        let device_cost = costs_for_asking[0];
+                        // Named a few at a time: the walk seldom goes far, and naming a
+                        // thousand pieces every frame is the build's time too.
+                        let mut named = least.max(32);
+                        let upcoming = loop {
+                            let mut list = build.upcoming(named);
+                            let mut within_s = 0.0;
+                            let mut reach = list.len();
+                            for (i, &(level, rect)) in list.iter().enumerate() {
+                                let class =
+                                    (level as usize).min(crate::terra::pyramid::COST_CLASSES - 1);
+                                let cost = device_cost[class];
+                                if i >= least && (cost <= 0.0 || within_s > span_s) {
+                                    reach = i;
+                                    break;
+                                }
+                                within_s += f64::from((rect.w + 1) * (rect.h + 1)) * cost;
+                            }
+                            if reach < list.len() || list.len() < named || named >= MOST_ASKED_AHEAD
+                            {
+                                list.truncate(reach);
+                                break list;
+                            }
+                            named = (named * 4).min(MOST_ASKED_AHEAD);
+                        };
+                        let mut asked_to = 0usize;
+                        for (i, (level, rect)) in upcoming.into_iter().enumerate() {
+                            asked_to = i + 1;
                             // Asking is the build's own time: a third of the slice at most.
                             if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
+                                f.probe[3] += 1;
+                                f.cut_at = Some(f.frame);
                                 break;
                             }
                             if !f.has(level, rect) {
@@ -10893,6 +11003,7 @@ mod app {
                                 f.ask_cost[1] += f64::from((rect.w + 1) * (rect.h + 1));
                                 f.ask_cost[2] = f.ask_cost[2].max(dt);
                                 if behind.iter().any(|&t| ask.ground.reached_by(t, 0.0)) {
+                                    f.probe[4] += 1;
                                     continue;
                                 }
                                 pieces.push(PieceAsked {
@@ -10909,6 +11020,10 @@ mod app {
                                 });
                                 axes.push((ask, rect.w + 1, rect.h + 1));
                             }
+                        }
+                        f.asked_ahead.push_back((f.frame, f.taken_total, asked_to));
+                        while f.asked_ahead.len() > 64 {
+                            f.asked_ahead.pop_front();
                         }
                         if !pieces.is_empty() {
                             f.asked_n += pieces.len();
@@ -11026,6 +11141,7 @@ mod app {
                         let synced = f.1;
                         let f = &mut f.0;
                         f.current = None;
+                        f.taken_total += 1;
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
@@ -11128,6 +11244,69 @@ mod app {
                                 5
                             };
                             f.why[i] += 1;
+                            if let Some(age) = asked {
+                                f.probe[usize::from(age >= f.latency_frames)] += 1;
+                            }
+                            if f.classify {
+                                // How long ago an ask had to be made to be back by now.
+                                let span = f.latency_frames.ceil() as usize + 1;
+                                let since = f.frame.saturating_sub(span);
+                                let ground = self.piece_point_axes(f, window, level, rect).ground;
+                                // The store as it stood then, and what has landed since.
+                                let landed = f
+                                    .epochs
+                                    .iter()
+                                    .find(|(at, _)| *at >= since)
+                                    .map(|&(_, e)| self.tiles.surface_changes_since(e));
+                                // What the device does not hold yet reaches it too.
+                                let behind = f
+                                    .device_epoch
+                                    .and_then(|e| self.tiles.surface_changes_since(e));
+                                let reach = ground.footprint_scheme_m;
+                                let reaches =
+                                    |c: &Option<Vec<crate::terra::tiles::SurfaceChange>>| {
+                                        c.as_ref().is_some_and(|c| {
+                                            c.iter().any(|&t| ground.reached_by(t, reach))
+                                        })
+                                    };
+                                let why = if f.seen_at >= since {
+                                    0
+                                } else if f.zooms_at >= since {
+                                    1
+                                } else if landed.as_ref().is_some_and(reaches) || reaches(&behind) {
+                                    2
+                                } else if f.cut_at.is_some_and(|at| at >= since) {
+                                    3
+                                } else if !matches!(landed, Some(Some(_)))
+                                    || f.device_epoch.is_none()
+                                {
+                                    4
+                                } else {
+                                    5
+                                };
+                                f.excuse[why] += 1;
+                                if why == 5 {
+                                    while f.let_go_lately.len() > 4096 {
+                                        f.let_go_lately.pop_front();
+                                    }
+                                    let lately = f.frame.saturating_sub(2 * span);
+                                    let how = f
+                                        .let_go_lately
+                                        .iter()
+                                        .rev()
+                                        .find(|&&(at, l, r, _)| {
+                                            at >= lately && l == level && r == rect
+                                        })
+                                        .map_or(2, |&(_, _, _, how)| how);
+                                    f.unexcused[how] += 1;
+                                    if let Some(&(_, before, ahead)) =
+                                        f.asked_ahead.iter().find(|(at, _, _)| *at >= since)
+                                    {
+                                        let lay = f.taken_total - before;
+                                        f.short[usize::from(lay <= ahead)] += 1;
+                                    }
+                                }
+                            }
                             if (f.frame - f.seen_at) as f64 <= f.latency_frames + 1.0 {
                                 f.why[6] += 1;
                             }
@@ -13828,6 +14007,24 @@ mod app {
             self.rings_feed = Some(feed);
         }
 
+        /// A gate's instrument (docs/74 §13): take the device's answers no sooner than
+        /// `frames` after they were asked, as a browser's read-back does.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_rings_answer_delay(&mut self, frames: usize) {
+            if let Some(f) = self.rings_feed.as_mut() {
+                f.answer_delay = frames;
+                f.classify = true;
+            }
+        }
+
+        /// Why each piece the store answered was the store's (`RingsFeed::excuse`).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn rings_feed_excuses(&self) -> Vec<f64> {
+            self.rings_feed.as_ref().map_or(vec![0.0; 6], |f| {
+                f.excuse.iter().map(|&n| n as f64).collect()
+            })
+        }
+
         /// One level of the window in hand, four numbers a texel: the mean slope east and
         /// north, the slope variance, the material.
         #[cfg(not(target_arch = "wasm32"))]
@@ -13858,7 +14055,7 @@ mod app {
                 if std::env::var_os("RINGS_FEED_TRACE").is_some() {
                     println!(
                         "rings feed: {:?} pieces, {} late, {} waited, {} asked, {} dropped ({} by a new \
-                         window, {:?}), why {:?}, {} behind; \
+                         window, {:?}), why {:?}, probe {:?}, excuse {:?} {:?} {:?}, {} behind; \
                          latency {:.1} frames, {:.1} pieces a frame, {} buffers pooled; \
                          ladder check {:?}; placing {:.3} µs a point, longest piece {:.2} ms",
                         f.pieces,
@@ -13869,6 +14066,10 @@ mod app {
                         f.dropped_window,
                         f.dropped_by,
                         f.why,
+                        f.probe,
+                        f.excuse,
+                        f.unexcused,
+                        f.short,
                         f.behind,
                         f.latency_frames,
                         f.pieces_a_frame,
@@ -18292,6 +18493,12 @@ first undrawable member at {:?}",
             .and_then(|v| v.parse().ok())
             .unwrap_or(3.0);
         terra.set_appearance_slice_ms(slice);
+        terra.set_rings_answer_delay(
+            std::env::var("DESCENT_DELAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        );
         let frames = std::env::var("DESCENT_FRAMES")
             .ok()
             .and_then(|v| v.parse().ok())

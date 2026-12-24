@@ -638,3 +638,52 @@ standard deviations of a Poisson count of the rule's own expectation.
   `matter.rs` 779 and `pile.rs` 1154 (9.81), `solar.rs` 92 (a day of insolation),
   `flight.rs` and `ballistics.rs` (288 K), `OrbitDemo`'s 86,164 s.
 
+## 13. The feed in the Mac's regime, natively (2026-12-25; a gate is not written yet)
+
+The Mac's browser answers in two frames and builds 7–16 pieces a frame; natively an answer
+is back the next frame and the store's share was small for a reason the Mac does not have.
+So the native descent (`a_descent_feeds_the_window_from_the_device`: 2e7 m to 5 m over
+Kamchatka in 1,980 frames, a tile landing each frame, 16 windows) is given an instrument,
+`set_rings_answer_delay(2)`: an answer is taken no sooner than two frames after its ask.
+With 24 ms slices the store then answered 870–924 of some 5,650 pieces (15.5–16.3 %,
+three runs), which is the Mac's 13 %.
+
+**Why each store piece was the store's** (`RingsFeed::excuse`, counted when the
+instrument is on). A piece the store answered is given the first of these that holds, no
+longer ago than an answer takes and a frame: its window opened; the answering zooms
+changed; a tile within its reach landed, or the device does not hold one yet; the asking
+was stopped at its third of the slice; the store no longer remembers. Otherwise none.
+
+| run (24 ms slices) | store | window | zooms | tile | share cut | forgotten | none |
+|---|---|---|---|---|---|---|---|
+| before, one run | 870 | 108 | 16 | 61 | 0 | 42 | **643** |
+| after, four runs | 442–539 | 87–92 | 15–23 | 69–77 | 36–60 | 40–41 | **190–250** |
+
+Of the 708 with no cause in one run before, none had had an answer let go in the two
+answers' time before; 577 lay further ahead of the build than had been asked an answer's
+time earlier. The look-ahead was a count: the most pieces taken in any run of frames as
+long as an answer takes. The build goes from one fine piece over several frames to coarse
+ones several a frame, and the count was then short.
+
+**The look-ahead by measured cost** (the change). The pieces next in order are walked and
+each one's samples priced at the device's measured cost a sample (`SampleCosts`, the
+clock's own); the walk stops when the sum passes the slices of as many frames as an
+answer takes and one more. The count stays as the least asked. Latency is still the one
+the feed measures. Store's share after: 7.0–8.4 % natively at two-frame answers.
+
+**What is left with no cause** (190–250): about a quarter lay further ahead than the
+price said (a running mean is not the next piece's cost), the rest lay within what was
+asked and were still not asked, which is the order changing as the view moves:
+`Build::upcoming` is the order "while the view stands", and in a descent it does not.
+
+**Also read off:** the "zooms" drops (492 on the Mac, 2 before answers were keyed by
+ground) are not carried answers (none of them was; counted). They are answers whose
+footprint starts from a different ring than when asked, because a ring began answering in
+between; before keying by ground the same answers were let go a frame earlier under the
+window's name.
+
+**Not done:** the gate itself. Every count above is measured, and a bound for "none" that
+is derived rather than measured is not in hand: the two causes left are a price that is a
+mean and an order that follows the view. Put to the Claude on Robin's Mac. And the
+height field's ladders are still made invalid as a whole when any of its tiles lands.
+
