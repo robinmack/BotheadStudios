@@ -21637,6 +21637,211 @@ first undrawable member at {:?}",
         }
     }
 
+    /// **The Moon's ground about Tycho's centre, as slopes by baseline** (docs/46 row 116): a
+    /// probe. Prints the Sun's elevation as the descent rig sets it, the relief law's inputs,
+    /// and the two-point slope of the model's ground (`ground_heights_about`, the 1 cm floor)
+    /// north-south and east-west at baselines from 0.1 m to 1 km, with the generated rungs
+    /// and with none (`MOON_NO_RELIEF=1`), to set beside the measured slope of SLDEM2015.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_moons_generated_slopes_about_tycho() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon): (f64, f64) = (-43.3, -11.4);
+        let radius = 1_737_400.0_f64;
+        let stood = |relief: bool| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                .expect("a body with no rasters loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon + 60.0);
+            if !relief {
+                terra.set_octave_budget(0.0);
+            }
+            terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+            feed_body_heights(&mut terra, &dir);
+            terra
+        };
+        let (mut with, bare) = (stood(true), stood(false));
+        // What the picture has to show it with, down the descent: the window's finest texel
+        // and the mesh's cell.
+        for alt in [12_590.0, 1_258.0, 126.0, 39.7, 12.6, 5.0] {
+            with.place_camera(lat, lon, alt, 0.0, -1.5);
+            feed_body_heights(&mut with, &dir);
+            with.finish_appearance();
+            for _ in 0..40 {
+                with.render().expect("a frame");
+            }
+            let spikes = with.segment_spikes();
+            println!(
+                "at {alt:.1} m: window (w, h, levels, finest texel m) {:?}; mesh cell {:.3} m, \
+                 steepest mesh edge {:.3}, edges over 1 in 1: {} of {}; a pixel under the eye \
+                 {:.4} m",
+                with.appearance_patch_shape(),
+                spikes.4,
+                spikes.1,
+                spikes.2,
+                spikes.0,
+                alt * 2.0 * (0.5f64 * 60f64.to_radians()).tan() / 800.0
+            );
+        }
+        with.place_camera(lat, lon, 600.0, 0.0, -1.5);
+        feed_body_heights(&mut with, &dir);
+        let sun = with.sun_elevation_deg(lat, lon);
+        println!(
+            "Sun {sun:.2} deg above the horizon at the site; relief inputs at the eye {:?}; \
+             value noise slope power and cross power {:?}",
+            with.ground_relief_inputs_at_eye(),
+            (
+                crate::surface_detail::value_noise_slope_power(),
+                crate::surface_detail::value_noise_slope_cross_power()
+            )
+        );
+        // The Sun in the site's east, north, up.
+        let sub = with.sub_solar();
+        let unit = |la: f64, lo: f64| {
+            let (la, lo) = (la.to_radians(), lo.to_radians());
+            [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()]
+        };
+        let (s, (la, lo)) = (unit(sub[0], sub[1]), (lat.to_radians(), lon.to_radians()));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let sun_enu = [
+            dot(s, [-lo.sin(), lo.cos(), 0.0]),
+            dot(s, [-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()]),
+            dot(s, unit(lat, lon)),
+        ];
+        println!("the Sun in east, north, up at the site: {sun_enu:?}");
+        // The shape of the unlit patches: how long a run of unlit facets is going north-south
+        // and going east-west, on one grid at the window's texel from 1,258 m (7.4 m).
+        for (name, t) in [("ground", &with), ("measured alone", &bare)] {
+            let (n, base) = (256usize, 7.4);
+            let h = t.ground_heights_about(lat, lon, base * n as f64 / 2.0, n);
+            let m = n - 1;
+            let mask: Vec<bool> = (0..m * m)
+                .map(|q| {
+                    let k = (q / m) * n + q % m;
+                    let ge = (h[k + 1] - h[k]) / base;
+                    let gn = (h[k] - h[k + n]) / base;
+                    -ge * sun_enu[0] - gn * sun_enu[1] + sun_enu[2] < 0.0
+                })
+                .collect();
+            let runs = |along_rows: bool| {
+                let (mut total, mut count, mut len) = (0usize, 0usize, 0usize);
+                for a in 0..m {
+                    for b in 0..m {
+                        let on = if along_rows {
+                            mask[a * m + b]
+                        } else {
+                            mask[b * m + a]
+                        };
+                        if on {
+                            len += 1;
+                        }
+                        if (!on || b + 1 == m) && len > 0 {
+                            total += len;
+                            count += 1;
+                            len = 0;
+                        }
+                    }
+                }
+                total as f64 / count.max(1) as f64
+            };
+            println!(
+                "unlit patches of the {name} at 7.4 m over 1.9 km: {:.4} of facets; mean run \
+                 {:.2} facets east-west, {:.2} north-south",
+                mask.iter().filter(|&&b| b).count() as f64 / mask.len() as f64,
+                runs(true),
+                runs(false)
+            );
+        }
+        // One population at every baseline: a 5.7 km box about the site (96 samples of
+        // SLDEM2015 across), read whole at 59.2 m and in 25 smaller grids spread over it
+        // at the finer baselines.
+        let box_m: f64 = 59.2 * 96.0;
+        println!(
+            " baseline_m what    axis median_deg rms_slope p90_deg p99_deg frac_steeper_than_sun"
+        );
+        for base in [0.1, 1.0, 10.0, 59.2, 118.4, 236.8] {
+            let (n, across) = if base >= 59.0 {
+                ((box_m / base).round() as usize, 1usize)
+            } else {
+                (32usize, 5usize)
+            };
+            // [ground, bare, generated alone] x [N-S, E-W]
+            let mut d: [[Vec<f64>; 2]; 3] = Default::default();
+            // Facets the Sun does not reach by their own tilt: [ground, bare], and how many.
+            let mut unlit = [0usize; 3];
+            for cy in 0..across {
+                for cx in 0..across {
+                    let off = |c: usize| {
+                        if across == 1 {
+                            0.0
+                        } else {
+                            (c as f64 / (across - 1) as f64 - 0.5) * box_m * 0.8
+                        }
+                    };
+                    let la = lat + (off(cy) / radius).to_degrees();
+                    let lo = lon + (off(cx) / (radius * lat.to_radians().cos())).to_degrees();
+                    let half = base * n as f64 / 2.0;
+                    let hw = with.ground_heights_about(la, lo, half, n);
+                    let hb = bare.ground_heights_about(la, lo, half, n);
+                    for j in 0..n {
+                        for i in 0..n {
+                            let k = j * n + i;
+                            if j + 1 < n && i + 1 < n {
+                                // Rows run north to south, columns west to east.
+                                for (w, h) in [(0, &hw), (1, &hb)] {
+                                    let ge = (h[k + 1] - h[k]) / base;
+                                    let gn = (h[k] - h[k + n]) / base;
+                                    if -ge * sun_enu[0] - gn * sun_enu[1] + sun_enu[2] < 0.0 {
+                                        unlit[w] += 1;
+                                    }
+                                }
+                                unlit[2] += 1;
+                            }
+                            for (a, step, ok) in [(0, n, j + 1 < n), (1, 1, i + 1 < n)] {
+                                if ok {
+                                    let (w, b) = (hw[k + step] - hw[k], hb[k + step] - hb[k]);
+                                    d[0][a].push(w / base);
+                                    d[1][a].push(b / base);
+                                    d[2][a].push((w - b) / base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                " {base:9.1} facets the Sun does not reach by their own tilt: ground {:.4}, \
+                 measured alone {:.4}",
+                unlit[0] as f64 / unlit[2] as f64,
+                unlit[1] as f64 / unlit[2] as f64
+            );
+            for (what, name) in ["ground ", "measured", "generated"].iter().enumerate() {
+                for (a, axis) in ["N-S", "E-W"].iter().enumerate() {
+                    let mut v: Vec<f64> = d[what][a].iter().map(|x| x.abs()).collect();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize].atan().to_degrees();
+                    let rms = (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
+                    let over = v.iter().filter(|x| x.atan().to_degrees() > sun).count() as f64
+                        / v.len() as f64;
+                    println!(
+                        " {base:9.1} {name:9} {axis} {:9.2} {rms:9.4} {:8.2} {:8.2} {over:8.4}",
+                        at(0.5),
+                        at(0.9),
+                        at(0.99)
+                    );
+                }
+            }
+        }
+    }
+
     /// The device's ladder against the CPU's at every sample checked, within the bounds
     /// `Terra::relief_device_check` derives from `f32` rounding (docs/74 §10).
     fn assert_the_devices_ladder_is_the_cpus(terra: &app::Terra, site: &str, alt: f64) {
