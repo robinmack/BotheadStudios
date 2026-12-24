@@ -368,6 +368,33 @@ impl Level {
         }
     }
 
+    /// A level's storage set aside and not yet made: no texel exists until
+    /// [`grow_rows`](Self::grow_rows) makes its row. A window's finest level is tens of
+    /// megabytes, and making it all at once (zeroed) was 2 to 20 ms of one frame natively and
+    /// more in a browser (docs/46 row 115).
+    fn reserved(w: u32, h: u32) -> Level {
+        let n = (w as usize) * (h as usize);
+        Level {
+            w,
+            h,
+            albedo: Vec::with_capacity(n),
+            mean_slope: Vec::with_capacity(n),
+            slope_var: Vec::with_capacity(n),
+            material: Vec::with_capacity(n),
+        }
+    }
+
+    /// Make the rows up to `rows`, blank, if they are not made yet.
+    fn grow_rows(&mut self, rows: u32) {
+        let n = (self.w as usize) * (rows.min(self.h) as usize);
+        if self.material.len() < n {
+            self.albedo.resize(n, [0.0; 3]);
+            self.mean_slope.resize(n, [0.0; 2]);
+            self.slope_var.resize(n, 0.0);
+            self.material.resize(n, 0);
+        }
+    }
+
     #[inline]
     pub fn idx(&self, x: u32, y: u32) -> usize {
         (y as usize) * (self.w as usize) + x as usize
@@ -1095,7 +1122,8 @@ impl Filling {
         let levels = (0..n)
             .map(|l| {
                 let w = window.at_level(l as u32);
-                Level::blank(w.w, w.h)
+                // Its rows are made as the filling reaches them (`advance`).
+                Level::reserved(w.w, w.h)
             })
             .collect();
         Filling {
@@ -1187,6 +1215,7 @@ impl Filling {
         let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
         while !self.whole {
             let (l, y) = (self.l, self.y);
+            self.levels[l].grow_rows(y + 1);
             if l >= asked_from {
                 self.ask(l, y, 0, self.levels[l].w, &unbuilt);
             } else {
@@ -1234,6 +1263,15 @@ impl Filling {
         let mut above: Option<Rect> = None;
         for l in (0..self.levels.len()).rev() {
             let lw = self.window.at_level(l as u32);
+            // The rows of this level that exist: the filling asks the rest when it reaches
+            // them, and that answer is this one or a later one.
+            let reached = if self.whole || l > self.l {
+                lw.h
+            } else if l == self.l {
+                self.y
+            } else {
+                0
+            };
             if l >= asked_from {
                 if lw.deg_per_texel()[1] * 0.999 <= changed_above_deg {
                     above = None;
@@ -1241,7 +1279,7 @@ impl Filling {
                 }
                 above = lw.rect_covering_deg(lat_s, lat_n, lon_w, lon_e);
                 if let Some(r) = above {
-                    for y in r.y..r.y + r.h {
+                    for y in r.y..(r.y + r.h).min(reached) {
                         self.ask(l, y, r.x, r.x + r.w, &unbuilt);
                     }
                 }
@@ -1250,7 +1288,7 @@ impl Filling {
                 // side: a changed parent reaches one pair further each way.
                 let (k0, k1) = (c.x.saturating_sub(1), (c.x + c.w + 1).min(lw.w.div_ceil(2)));
                 let (y0, y1) = ((2 * c.y).saturating_sub(1), (2 * (c.y + c.h) + 1).min(lw.h));
-                for y in y0..y1 {
+                for y in y0..y1.min(reached) {
                     self.derive(l, y, k0 as usize, k1 as usize);
                 }
                 above = Some(Rect {
