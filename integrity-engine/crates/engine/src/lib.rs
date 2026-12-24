@@ -10138,10 +10138,11 @@ mod app {
                         dropped: 0,
                         behind: 0,
                     });
-                    let budget = if slice_ms > 0.0 { 2 } else { usize::MAX };
+                    let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
+                    let t_sync = crate::clock::now_seconds();
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
                     f.moved += usize::from(store != f.last_epoch);
@@ -10164,7 +10165,11 @@ mod app {
                     if synced && !f.sync.layout().zooms.is_empty() {
                         let mut asked_now = 0;
                         for (level, rect) in build.upcoming(RINGS_PIECES_AHEAD) {
-                            if asked_now >= RINGS_ASKED_A_FRAME && slice_ms > 0.0 {
+                            // Asking is the build's own time: a third of the slice at most.
+                            if slice_ms > 0.0
+                                && (asked_now >= RINGS_ASKED_A_FRAME
+                                    || crate::clock::now_seconds() - t0 >= slice_ms / 3000.0)
+                            {
                                 break;
                             }
                             let have = f.asked.iter().any(|a| a.level == level && a.rect == rect)
@@ -10180,8 +10185,20 @@ mod app {
                             }
                         }
                     }
+                    let t_asked = crate::clock::now_seconds();
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = self.device.poll(wgpu::Maintain::Poll);
+                    let t_polled = crate::clock::now_seconds();
+                    if t_polled - t0 > 0.002 && std::env::var_os("RINGS_FEED_TRACE").is_some() {
+                        println!(
+                            "feeding {:.2} ms: sync {:.2}, asking {:.2} ({} held), poll {:.2}",
+                            (t_polled - t0) * 1e3,
+                            (t_sync - t0) * 1e3,
+                            (t_asked - t_sync) * 1e3,
+                            f.asked.len(),
+                            (t_polled - t_asked) * 1e3
+                        );
+                    }
                     feed = Some(std::cell::RefCell::new((f, synced)));
                 }
                 let epoch = self.celestial_epoch_s();
