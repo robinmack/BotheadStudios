@@ -11966,6 +11966,9 @@ mod app {
         fn write_appear_uniform(&self, eye: glam::DVec3) {
             let g = &self.appearance.globe;
             let [window, window2, mut scale] = self.window_uniform();
+            // The window's own word, as the gate reads it back: the far field's arrival is
+            // not the window's.
+            let told = [window, window2, scale];
             // How far the picture has gone over to a far field just built: 1 when it has.
             scale[2] = self
                 .far_field_arriving
@@ -11990,7 +11993,7 @@ mod app {
                 window2,
                 scale,
             };
-            self.appear_written.set([window, window2, scale]);
+            self.appear_written.set(told);
             self.queue
                 .write_buffer_t(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
         }
@@ -20781,7 +20784,12 @@ first undrawable member at {:?}",
             "the rim stands kilometres over the floor"
         );
         let (land, ..) = terra.ground_relief_inputs_at_eye().2;
-        assert_eq!(land, "basalt", "the ground is the outermost layer");
+        // Was "basalt", the outermost layer: the Moon now declares its ground (docs/46 row
+        // 116, `surface.ground_material`), a regolith over that crust.
+        assert_eq!(
+            land, "lunar_regolith",
+            "the ground is the body's declared ground"
+        );
         let wanted: Vec<serde_json::Value> =
             serde_json::from_str(&terra.data_wanted()).expect("a list");
         assert!(

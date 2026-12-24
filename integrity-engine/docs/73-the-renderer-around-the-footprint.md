@@ -394,7 +394,7 @@ So that Earth's sources are one instance and not a special path:
 | a height field, with its datum and resolution | a pyramid from GEBCO at 15 arc-seconds (`heights_url`), levels 2–6; the 19.5 km raster until it arrives | optional: without it, the sphere |
 | finer height, streamed by necessity | terrarium tiles (`tiles_url`) | optional |
 | liquids: material and surface level | H2O at 0 m | optional: none on the Moon |
-| surface material fractions, per sample | today a class code and a table; cover fractions at 100 m | optional: without it, the outermost layer's material |
+| surface material fractions, per sample | today a class code and a table; cover fractions at 100 m | optional: without it, the body's declared ground (`surface.ground_material`: the Moon's is lunar regolith, a cover on its crust and not a layer of its mass; docs/46 row 116), and without that the outermost layer's material |
 | what stands on it: assemblies and their placement rule | the cover table's species | optional |
 
 **The height field's form, for any body** (`terra::heights`, `tools/body-heights`, 2026-12-22). A
