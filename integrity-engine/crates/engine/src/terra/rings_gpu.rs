@@ -32,7 +32,7 @@ pub struct PointRun {
 }
 
 /// The `f32`s a texel of a [`PointRun`]'s answer holds.
-pub const POINT_FLOATS: usize = 8;
+pub const POINT_FLOATS: usize = 12;
 /// The weights a [`PointRun`]'s answer carries; a stack of more rings is the CPU's to ask.
 pub const POINT_WEIGHTS: usize = 4;
 
@@ -111,13 +111,15 @@ impl RingsPass {
                 entry(1, read),
                 entry(2, read),
                 entry(3, read),
+                entry(4, read),
+                entry(5, read),
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(32),
+                        min_binding_size: wgpu::BufferSize::new(48),
                     },
                     count: None,
                 },
@@ -160,7 +162,7 @@ impl RingsPass {
         h: u32,
         raster_step_m: f64,
     ) -> PointRun {
-        let mut params = [0u8; 32];
+        let mut params = [0u8; 48];
         params[..12].copy_from_slice(bytemuck::cast_slice(&[w, h, on.n_rings]));
         params[16..20].copy_from_slice(bytemuck::bytes_of(&(raster_step_m as f32)));
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -186,10 +188,14 @@ impl RingsPass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let buffers: [(u32, &wgpu::Buffer); 8] = [
+        // No footprint is asked on this path: its tables are one zero entry nothing reads.
+        let none = storage(device, "rings-point-no-footprint", &[]);
+        let buffers: [(u32, &wgpu::Buffer); 10] = [
             (1, &on.grids),
             (2, &on.cells),
             (3, &on.pixels),
+            (4, &none),
+            (5, &none),
             (7, &params),
             (8, &cols),
             (9, &rows),
@@ -204,7 +210,7 @@ impl RingsPass {
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: b,
                         offset: 0,
-                        size: wgpu::BufferSize::new(32),
+                        size: wgpu::BufferSize::new(48),
                     })
                 } else {
                     b.as_entire_binding()
@@ -546,9 +552,12 @@ pub struct BatchBuffers {
     cols: wgpu::Buffer,
     rows: wgpu::Buffer,
     lat: wgpu::Buffer,
+    foot_cols: wgpu::Buffer,
+    foot_rows: wgpu::Buffer,
     answer: wgpu::Buffer,
     staging: wgpu::Buffer,
     /// What they hold: grids, `pcols` entries, `prows` entries, `plat` entries, points.
+    /// The footprint's columns and rows are as many as the point's.
     room: [u64; 5],
 }
 
@@ -576,7 +585,7 @@ impl RingsPass {
         queue: &wgpu::Queue,
         on: &RingsOnDevice,
         pool: &mut Vec<BatchBuffers>,
-        grids: &[(&DevicePointAxes, u32, u32)],
+        grids: &[(&DevicePointAxes, Option<&DeviceAxes>, u32, u32)],
         raster_step_m: f64,
     ) -> PointBatch {
         let need = [
@@ -584,7 +593,7 @@ impl RingsPass {
             grids.iter().map(|g| g.0.cols.len() as u64).sum(),
             grids.iter().map(|g| g.0.rows.len() as u64).sum(),
             grids.iter().map(|g| g.0.lat.len() as u64).sum(),
-            grids.iter().map(|g| u64::from(g.1) * u64::from(g.2)).sum(),
+            grids.iter().map(|g| u64::from(g.2) * u64::from(g.3)).sum(),
         ];
         let fits = |b: &BatchBuffers| b.room.iter().zip(&need).all(|(r, n)| r >= n);
         let buffers = match pool.iter().position(fits) {
@@ -610,6 +619,8 @@ impl RingsPass {
                     cols: make("rings-batch-cols", (room[1] * 8).max(16), table),
                     rows: make("rings-batch-rows", (room[2] * 16).max(16), table),
                     lat: make("rings-batch-lat", (room[3] * 16).max(16), table),
+                    foot_cols: make("rings-batch-foot-cols", (room[1] * 8).max(16), table),
+                    foot_rows: make("rings-batch-foot-rows", (room[2] * 16).max(16), table),
                     answer: make(
                         "rings-batch-answer",
                         floats.max(32),
@@ -626,10 +637,12 @@ impl RingsPass {
         };
         let mut params = vec![0u8; grids.len() * PARAMS_STRIDE as usize];
         let (mut cols, mut rows, mut lat) = (Vec::<u8>::new(), Vec::<u8>::new(), Vec::<u8>::new());
+        // The footprint's tables lie at the point's own offsets: as many entries, or none.
+        let (mut foot_cols, mut foot_rows) = (Vec::<u8>::new(), Vec::<u8>::new());
         let mut offsets = Vec::with_capacity(grids.len());
         let mut points = 0usize;
-        for (k, (axes, w, h)) in grids.iter().enumerate() {
-            let p = &mut params[k * PARAMS_STRIDE as usize..][..32];
+        for (k, (axes, foot, w, h)) in grids.iter().enumerate() {
+            let p = &mut params[k * PARAMS_STRIDE as usize..][..48];
             p[..16].copy_from_slice(bytemuck::cast_slice(&[
                 *w,
                 *h,
@@ -642,6 +655,23 @@ impl RingsPass {
                 (lat.len() / 16) as u32,
                 points as u32,
             ]));
+            let foot =
+                foot.filter(|f| f.cols.len() == axes.cols.len() && f.rows.len() == axes.rows.len());
+            p[32..44].copy_from_slice(bytemuck::cast_slice(&[
+                (cols.len() / 8) as u32,
+                (rows.len() / 16) as u32,
+                u32::from(foot.is_some()),
+            ]));
+            match foot {
+                Some(f) => {
+                    foot_cols.extend_from_slice(bytemuck::cast_slice(&f.cols));
+                    foot_rows.extend_from_slice(bytemuck::cast_slice(&f.rows));
+                }
+                None => {
+                    foot_cols.resize(foot_cols.len() + axes.cols.len() * 8, 0);
+                    foot_rows.resize(foot_rows.len() + axes.rows.len() * 16, 0);
+                }
+            }
             cols.extend_from_slice(bytemuck::cast_slice(&axes.cols));
             rows.extend_from_slice(bytemuck::cast_slice(&axes.rows));
             lat.extend_from_slice(bytemuck::cast_slice(&axes.lat));
@@ -652,10 +682,14 @@ impl RingsPass {
         queue.write_buffer(&buffers.cols, 0, &cols);
         queue.write_buffer(&buffers.rows, 0, &rows);
         queue.write_buffer(&buffers.lat, 0, &lat);
-        let bound: [(u32, &wgpu::Buffer); 8] = [
+        queue.write_buffer(&buffers.foot_cols, 0, &foot_cols);
+        queue.write_buffer(&buffers.foot_rows, 0, &foot_rows);
+        let bound: [(u32, &wgpu::Buffer); 10] = [
             (1, &on.grids),
             (2, &on.cells),
             (3, &on.pixels),
+            (4, &buffers.foot_cols),
+            (5, &buffers.foot_rows),
             (7, &buffers.params),
             (8, &buffers.cols),
             (9, &buffers.rows),
@@ -670,7 +704,7 @@ impl RingsPass {
                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: b,
                         offset: 0,
-                        size: wgpu::BufferSize::new(32),
+                        size: wgpu::BufferSize::new(48),
                     })
                 } else {
                     b.as_entire_binding()
@@ -691,7 +725,7 @@ impl RingsPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.point_pipeline);
-            for (k, (_, w, h)) in grids.iter().enumerate() {
+            for (k, (_, _, w, h)) in grids.iter().enumerate() {
                 pass.set_bind_group(0, &bind, &[(k as u64 * PARAMS_STRIDE) as u32]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }

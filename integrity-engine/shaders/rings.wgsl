@@ -259,6 +259,12 @@ struct PointParams {
     row_off: u32,
     lat_off: u32,
     out_off: u32,
+    // The same grid asked OVER each point's footprint as well (`cols` and `rows`, as
+    // `cs_rings` reads them, from these offsets), where `has_foot` is not zero.
+    foot_col_off: u32,
+    foot_row_off: u32,
+    has_foot: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(7) var<uniform> pparams: PointParams;
@@ -268,8 +274,10 @@ struct PointParams {
 @group(0) @binding(9) var<storage, read> prows: array<vec4<f32>>;
 // For each row: the easting of a metre of baseline, and the northing's series, unit square.
 @group(0) @binding(10) var<storage, read> plat: array<vec4<f32>>;
-// Eight a texel: trust, feature size m, slope (-1 where there is none), which rings are in
-// the stack (a bit a ring), and the first four of their weights, finest first.
+// Twelve a texel: trust, feature size m, slope (-1 where there is none), which rings are in
+// the stack (a bit a ring), the first four of their weights, finest first; then the stack
+// OVER the footprint: its height above a beneath of zero, its trust, its feature size, and
+// one where it was asked.
 @group(0) @binding(11) var<storage, read_write> panswer: array<f32>;
 
 struct StackAnswer {
@@ -365,7 +373,54 @@ fn cs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             slope = sqrt(gn * gn + ge * ge);
         }
     }
-    let o = (pparams.out_off + gid.y * pparams.w + gid.x) * 8u;
+    // The stack over the footprint: `cs_rings`' walk, and the feature size folded with it.
+    var foot = vec4<f32>(0.0, 0.0, pparams.raster_step, 0.0);
+    if pparams.has_foot != 0u {
+        var es: array<f32, 7>;
+        var ws: array<f32, 7>;
+        var ps: array<f32, 7>;
+        var n = 0u;
+        for (var i = 0u; i < pparams.n_rings; i++) {
+            if n == MAX_RINGS {
+                break;
+            }
+            let col = cols[pparams.foot_col_off + i * pparams.w + gid.x];
+            let row = rows[pparams.foot_row_off + i * pparams.h + gid.y];
+            if col.x < 0.0 || row.x < 0.0 {
+                continue;
+            }
+            let a = ring_eval(i, i32(col.x), i32(row.x), col.y, row.y, row.z, u32(row.w));
+            if !a.ok || a.w <= 0.0 {
+                continue;
+            }
+            es[n] = a.e;
+            ws[n] = a.w;
+            ps[n] = prows[pparams.row_off + i * pparams.h + gid.y].z;
+            n += 1u;
+            if a.w >= 1.0 {
+                break;
+            }
+        }
+        for (var k = n; k > 0u; k--) {
+            let e = es[k - 1u];
+            let w = ws[k - 1u];
+            if w >= 1.0 {
+                foot.x = e;
+                foot.y = 1.0;
+                foot.z = ps[k - 1u];
+            } else {
+                foot.x = foot.x + w * (e - foot.x);
+                foot.y = 1.0 - (1.0 - w) * (1.0 - foot.y);
+                foot.z = foot.z * pow(ps[k - 1u] / foot.z, w);
+            }
+        }
+        foot.w = 1.0;
+    }
+    let o = (pparams.out_off + gid.y * pparams.w + gid.x) * 12u;
+    panswer[o + 8u] = foot.x;
+    panswer[o + 9u] = foot.y;
+    panswer[o + 10u] = foot.z;
+    panswer[o + 11u] = foot.w;
     panswer[o] = here.trust;
     panswer[o + 1u] = here.base;
     panswer[o + 2u] = slope;

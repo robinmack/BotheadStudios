@@ -7466,6 +7466,9 @@ mod app {
         /// built). It asks for the pieces it will take in that many frames and one more.
         latency_frames: f64,
         pieces_a_frame: f64,
+        /// The pieces the build took on each of the last frames it built on, newest last:
+        /// twice as many frames as an answer takes, and two more.
+        recent: std::collections::VecDeque<usize>,
         frame: usize,
         last_epoch: u64,
         /// Counted for the log: pieces sampled with the device's answer and with the
@@ -7517,6 +7520,7 @@ mod app {
                 current: None,
                 latency_frames: 0.0,
                 pieces_a_frame: 0.0,
+                recent: Default::default(),
                 frame: 0,
                 last_epoch: 0,
                 pieces: [0, 0],
@@ -7583,18 +7587,45 @@ mod app {
                     .any(|b| !b.stale && b.pieces.iter().any(|p| p.0 == level && p.1 == rect))
         }
 
-        /// How many pieces ahead to ask: what the build takes in the frames an answer
-        /// takes, and one frame more. Before any answer is back the latency is at least the
-        /// age of the oldest batch still out.
-        fn ahead(&self) -> usize {
+        /// The frames an answer takes, and one more: measured, and before any answer is
+        /// back at least the age of the oldest batch still out.
+        fn span(&self) -> usize {
             let waiting = self
                 .batches
                 .iter()
                 .map(|b| self.frame - b.frame)
                 .max()
                 .unwrap_or(0) as f64;
-            let frames = self.latency_frames.max(waiting) + 1.0;
-            (self.pieces_a_frame.max(1.0) * frames).ceil() as usize
+            self.latency_frames.max(waiting).ceil() as usize + 1
+        }
+
+        /// How many pieces ahead to ask: the most the build took in any run of frames as
+        /// long as an answer takes and one more, among the frames remembered. The mean
+        /// was too few: the build takes its small coarse pieces several a frame and a
+        /// fine one over several frames, and 90 of 847 pieces came back late natively.
+        fn ahead(&self) -> usize {
+            let span = self.span();
+            let counts: Vec<usize> = self.recent.iter().copied().collect();
+            let most = counts
+                .windows(span.min(counts.len()).max(1))
+                .map(|w| w.iter().sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            most.max(1)
+        }
+
+        /// Remember what the build took this frame.
+        fn took(&mut self, pieces: usize) {
+            self.pieces_a_frame = if self.pieces_a_frame > 0.0 {
+                0.5 * self.pieces_a_frame + 0.5 * pieces as f64
+            } else {
+                pieces as f64
+            };
+            self.recent.push_back(pieces);
+            let keep = 2 * self.span() + 2;
+            while self.recent.len() > keep {
+                self.recent.pop_front();
+            }
         }
     }
 
@@ -7607,6 +7638,17 @@ mod app {
         mu: f64,
         h_crit: f64,
         amplitudes: [f64; crate::surface_detail::MAX_RUNGS],
+    }
+
+    /// What the rings say OVER a texel's footprint (docs/74 §10), as `Stack::blend` folds
+    /// them: the height they give above a beneath of zero, how far they are believed, and
+    /// the feature size. Over any beneath `r` the height is `above_zero_m + r (1 − trust)`.
+    /// From the device, for the picture's window; held to the store by a gate.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct RingsOverFootprint {
+        pub above_zero_m: f64,
+        pub trust: f64,
+        pub base_m: f64,
     }
 
     /// What the rings say AT a point, for the relief law (docs/74 §10): the stack's datums
@@ -10248,20 +10290,25 @@ mod app {
                     if synced && !f.sync.layout().zooms.is_empty() && slice_ms > 0.0 {
                         let mut axes = Vec::new();
                         let mut pieces = Vec::new();
-                        for (level, rect) in build.upcoming(f.ahead()) {
+                        // The first named may be the piece in hand, which is past asking
+                        // for: one more than the build is expected to take.
+                        for (level, rect) in build.upcoming(f.ahead() + 1) {
                             // Asking is the build's own time: a third of the slice at most.
                             if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
                                 break;
                             }
                             if !f.has(level, rect) {
-                                let a = self.piece_point_axes(&f, window, level, rect);
+                                let (a, foot) = self.piece_point_axes(&f, window, level, rect);
                                 pieces.push((level, rect, a.beyond.clone()));
-                                axes.push((a, rect.w + 1, rect.h + 1));
+                                axes.push((a, foot, rect.w + 1, rect.h + 1));
                             }
                         }
                         if !pieces.is_empty() {
                             f.asked_n += pieces.len();
-                            let grids: Vec<_> = axes.iter().map(|(a, w, h)| (a, *w, *h)).collect();
+                            let grids: Vec<_> = axes
+                                .iter()
+                                .map(|(a, f, w, h)| (a, Some(f), *w, *h))
+                                .collect();
                             let on = f.sync.on().expect("synced");
                             let batch = f.pass.request_points(
                                 &self.device,
@@ -10293,13 +10340,19 @@ mod app {
                         // generated relief, from the same function and lattice, down to the
                         // texel's own size; the rungs below it come back as roughness
                         // (docs/46 row 115).
-                        let rings = feed.as_ref().and_then(|f| {
-                            let f = f.borrow();
-                            let c = f.0.current.as_ref()?;
-                            (c.level == p.level && c.rect == p.piece)
-                                .then(|| self.rings_at_point_from_device(c, p.index, p.lat))
-                                .flatten()
-                        });
+                        let (rings, foot) = feed
+                            .as_ref()
+                            .and_then(|f| {
+                                let f = f.borrow();
+                                let c = f.0.current.as_ref()?;
+                                (c.level == p.level && c.rect == p.piece).then(|| {
+                                    (
+                                        self.rings_at_point_from_device(c, p.index, p.lat),
+                                        self.rings_over_footprint_from_device(c, p.index),
+                                    )
+                                })
+                            })
+                            .unwrap_or((None, None));
                         let (la, lo, footprint) = (p.lat, p.lon, p.footprint_m);
                         let s = self.surface_over_with(
                             la,
@@ -10307,6 +10360,7 @@ mod app {
                             Some(footprint),
                             Some(footprint),
                             rings.as_ref(),
+                            foot.as_ref(),
                         );
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
@@ -10328,14 +10382,14 @@ mod app {
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
-                            let a = self.piece_point_axes(f, window, level, rect);
+                            let (a, foot) = self.piece_point_axes(f, window, level, rect);
                             let on = f.sync.on().expect("synced");
                             let batch = f.pass.request_points(
                                 &self.device,
                                 &self.queue,
                                 on,
                                 &mut f.pool,
-                                &[(&a, rect.w + 1, rect.h + 1)],
+                                &[(&a, Some(&foot), rect.w + 1, rect.h + 1)],
                                 self.raster_step_m().max(1.0),
                             );
                             f.asked_n += 1;
@@ -10383,12 +10437,7 @@ mod app {
                 drop(by_row);
                 self.rings_feed = feed.map(|f| {
                     let mut f = f.into_inner().0;
-                    let n = taken.get() as f64;
-                    f.pieces_a_frame = if f.pieces_a_frame > 0.0 {
-                        0.5 * f.pieces_a_frame + 0.5 * n
-                    } else {
-                        n
-                    };
+                    f.took(taken.get());
                     f
                 });
                 done
@@ -11090,8 +11139,15 @@ mod app {
                 // making them is taken out by timing it alone (the part before) and both.
                 per(&|la, lo| {
                     let r = self.rings_at_point_from_store(la, lo);
-                    self.surface_over_with(la, lo, Some(footprint_m), Some(footprint_m), Some(&r))
-                        .height_m
+                    self.surface_over_with(
+                        la,
+                        lo,
+                        Some(footprint_m),
+                        Some(footprint_m),
+                        Some(&r),
+                        None,
+                    )
+                    .height_m
                 }),
                 per(&|la, lo| self.rings_at_point_from_store(la, lo).trust),
                 per(&|la, lo| self.coarse_slope_at(la, lo)),
@@ -12715,6 +12771,32 @@ mod app {
             )
         }
 
+        /// **What lies beneath the rings at a point**: the body's own height field where it
+        /// answers (docs/46 row 101), else the shipped raster, bounded to the liquid's level
+        /// where the mask says sea (docs/46 row 93). What [`ground_elev_from`]
+        /// (Self::ground_elev_from) folds the rings over.
+        #[allow(clippy::too_many_arguments)]
+        fn beneath_the_rings_m(
+            elevation: Option<&crate::terra::raster::Raster>,
+            elev_lo: f64,
+            elev_hi: f64,
+            lat: f64,
+            lon: f64,
+            mask_sea: bool,
+            sea_level_m: f64,
+            field_m: Option<f64>,
+        ) -> f64 {
+            if let Some(h) = field_m {
+                return h;
+            }
+            let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
+            if mask_sea {
+                e_raster.min(sea_level_m)
+            } else {
+                e_raster
+            }
+        }
+
         /// [`ground_elev_m`](Self::ground_elev_m) from the rings' answers already in hand — the
         /// surface rule asks the stack once per point and reads the height, the datums and the
         /// slope's trust from that one answer (docs/46 row 99).
@@ -12733,27 +12815,21 @@ mod app {
             // is then the ground beneath the rings, and the raster and its mask are not asked.
             field_m: Option<f64>,
         ) -> (f64, f64) {
-            if let Some(h) = field_m {
-                let (h, _, base) = stack.blend(h, raster_step_m.max(1e-3));
-                return (h, base);
-            }
-            let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
-            // ★ **The mask's one remaining job** (docs/46 row 93). Where the 1:110 m mask says sea,
-            // the raster's texel there is a coastal mean of hills and sea floor (Galway Bay's mouth
-            // reads +34 m) and cannot be the surface — so the ground is bounded to the water's
-            // level. The mask no longer decides where water IS; the ground and the level do.
-            let e_raster = if mask_sea {
-                e_raster.min(sea_level_m)
-            } else {
-                e_raster
-            };
-            // ★ UNCLAMPED, both branches. `.max(0.0)` stood here and drew every sea floor a tile
-            // measured as a plain at exactly sea level, wearing the land-cover class (the Ireland gun
-            // site: tile −20 m, drawn as grass at 0 m, 2026-11-02). The water that covers a floor
-            // is `terra::hydro`'s to place; a shore in a declared dry basin is land below zero.
-            // Down the whole stack of rings (docs/46 row 97): each ring fades to the one beneath
-            // it, and only the coarsest to the raster.
-            let (h, _, base) = stack.blend(e_raster, raster_step_m.max(1e-3));
+            // ★ UNCLAMPED (docs/46 row 93 and the Ireland gun site, 2026-11-02): the water
+            // that covers a floor is `terra::hydro`'s to place. Down the whole stack of rings
+            // (docs/46 row 97): each ring fades to the one beneath it, and only the coarsest
+            // to what lies beneath them all.
+            let beneath = Self::beneath_the_rings_m(
+                elevation,
+                elev_lo,
+                elev_hi,
+                lat,
+                lon,
+                mask_sea,
+                sea_level_m,
+                field_m,
+            );
+            let (h, _, base) = stack.blend(beneath, raster_step_m.max(1e-3));
             (h, base)
         }
 
@@ -13007,7 +13083,10 @@ mod app {
             window: crate::terra::pyramid::Window,
             level: u32,
             rect: crate::terra::pyramid::Rect,
-        ) -> crate::terra::tiles::DevicePointAxes {
+        ) -> (
+            crate::terra::tiles::DevicePointAxes,
+            crate::terra::tiles::DeviceAxes,
+        ) {
             let lw = window.at_level(level);
             let lats: Vec<f64> = (0..=rect.h as i64)
                 .map(|j| lw.centre_i(rect.x as i64, rect.y as i64 - 1 + j).0)
@@ -13015,8 +13094,36 @@ mod app {
             let lons: Vec<f64> = (0..=rect.w as i64)
                 .map(|i| lw.centre_i(rect.x as i64 + i, rect.y as i64).1)
                 .collect();
-            self.tiles
-                .device_point_axes(feed.sync.layout(), &lats, &lons)
+            // The footprint the build asks this level over (`pyramid::Build`), in the tile
+            // scheme's metres as `surface_over` hands it to the store.
+            let foot = lw.texel_m(self.planet_radius, 0)[1] * crate::terra::tiles::SCHEME_RADIUS_M
+                / self.planet_radius;
+            (
+                self.tiles
+                    .device_point_axes(feed.sync.layout(), &lats, &lons),
+                self.tiles
+                    .device_axes(feed.sync.layout(), &lats, &lons, foot),
+            )
+        }
+
+        /// What the device said of the rings OVER the footprint of one of a piece's points;
+        /// `None` where that is the store's to answer.
+        fn rings_over_footprint_from_device(
+            &self,
+            piece: &PieceRings,
+            index: usize,
+        ) -> Option<RingsOverFootprint> {
+            use crate::terra::rings_gpu::POINT_FLOATS;
+            let row = index / (piece.rect.w as usize + 1);
+            if piece.beyond[row] {
+                return None;
+            }
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
+            (g[11] != 0.0).then(|| RingsOverFootprint {
+                above_zero_m: f64::from(g[8]),
+                trust: f64::from(g[9]),
+                base_m: f64::from(g[10]),
+            })
         }
 
         /// What the device said of one of a piece's points, as the relief law reads it;
@@ -13300,7 +13407,7 @@ mod app {
             finest_m: Option<f64>,
             footprint_m: Option<f64>,
         ) -> SurfaceHere {
-            self.surface_over_with(lat, lon, finest_m, footprint_m, None)
+            self.surface_over_with(lat, lon, finest_m, footprint_m, None, None)
         }
 
         /// [`surface_over`](Self::surface_over) with what the rings say AT the point already
@@ -13313,6 +13420,7 @@ mod app {
             finest_m: Option<f64>,
             footprint_m: Option<f64>,
             rings_at_point: Option<&RingsAtPoint>,
+            rings_over_footprint: Option<&RingsOverFootprint>,
         ) -> SurfaceHere {
             let sampler = self.surface_sampler();
             // The body's own height field where it answers; the shipped raster, bounded by its
@@ -13332,33 +13440,49 @@ mod app {
             // are all read from the one answer.
             // Over the footprint when one is asked for (docs/46 row 104): the rings answer as
             // the field does, the mean of what lies under the texel, not one pixel of it.
-            let stack = match footprint_m {
-                Some(f) => self.tiles.stack_over(
+            // The footprint's stack in hand from the device (docs/74 §10) is used only
+            // where a footprint was asked for; the store is then not asked over it at all.
+            let over = rings_over_footprint.filter(|_| footprint_m.is_some());
+            let stack = match (over, footprint_m) {
+                (Some(_), _) => None,
+                (None, Some(f)) => Some(self.tiles.stack_over(
                     lat,
                     lon,
                     f * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
-                ),
-                None => self.tiles.stack_at(lat, lon),
+                )),
+                (None, None) => Some(self.tiles.stack_at(lat, lon)),
             };
-            let (elev_m, base_feature_m) = Self::ground_elev_from(
-                &stack,
+            let beneath_m = Self::beneath_the_rings_m(
                 self.elevation.as_ref(),
                 self.elev_range[0],
                 self.elev_range[1],
-                self.raster_step_m(),
                 lat,
                 lon,
                 mask_sea,
                 self.sea_level_m,
                 field.map(|a| a.height_m),
             );
+            let (elev_m, base_feature_m, stack_trust) = match (over, &stack) {
+                // `Stack::blend` over a beneath `r` is its answer over zero plus
+                // `r (1 − trust)`: the fold is linear in what lies beneath.
+                (Some(o), _) => (
+                    o.above_zero_m + beneath_m * (1.0 - o.trust),
+                    o.base_m,
+                    o.trust,
+                ),
+                (None, Some(stack)) => {
+                    let (h, trust, base) = stack.blend(beneath_m, self.raster_step_m().max(1e-3));
+                    (h, base, trust)
+                }
+                (None, None) => unreachable!("a stack where the device gave none"),
+            };
             // The datums the relief law stacks on: the rings', then the field's levels.
             // Room for every ring and every level of the field: seven rings and four levels
             // do not fit the eight this once held (docs/46 row 105).
             let mut datums =
                 [(0.0, 0.0); crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
             let mut n_datums = 0;
-            {
+            if let Some(stack) = &stack {
                 let (rings, n_rings) = stack.datums();
                 let levels = field.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
                 for d in rings[..n_rings].iter().chain(levels) {
@@ -13392,6 +13516,8 @@ mod app {
                 let mut at_point = [(0.0, 0.0);
                     crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
                 let mut n_at_point = 0;
+                // (With the footprint's stack from the device there is no store's stack
+                // over it, so the point's is asked wherever the device did not give that.)
                 let point_stack = footprint_m
                     .filter(|_| rings_at_point.is_none())
                     .map(|_| self.tiles.stack_at(lat, lon));
@@ -13424,7 +13550,11 @@ mod app {
                         }
                     }
                     None => {
-                        self.ground_slopes_from(point_stack.as_ref().unwrap_or(&stack), lat, lon)
+                        let of = point_stack
+                            .as_ref()
+                            .or(stack.as_ref())
+                            .expect("the point's stack or the footprint's");
+                        self.ground_slopes_from(of, lat, lon)
                     }
                 };
                 slopes = Some((s_coarse, s_fine, s_trust));
@@ -13493,7 +13623,7 @@ mod app {
                 height_m,
                 is_water,
                 slope_var_below: match field {
-                    Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
+                    Some(a) if !is_water => a.slope_var * (1.0 - stack_trust),
                     _ => 0.0,
                 },
                 relief_slope_var_below: if is_water { 0.0 } else { relief_var_below },
@@ -13507,10 +13637,14 @@ mod app {
                 // and 30 km. Not attributed; until it is, Earth's ground is lit from the
                 // straight reading.
                 lit_offset_m: match field {
-                    Some(a) if !is_water && self.tiles_url.is_none() => {
-                        stack.blend(a.lit_m, self.raster_step_m().max(1e-3)).0
-                            - stack.blend(a.height_m, self.raster_step_m().max(1e-3)).0
-                    }
+                    Some(a) if !is_water && self.tiles_url.is_none() => match &stack {
+                        Some(stack) => {
+                            stack.blend(a.lit_m, self.raster_step_m().max(1e-3)).0
+                                - stack.blend(a.height_m, self.raster_step_m().max(1e-3)).0
+                        }
+                        // The fold is linear in what lies beneath the rings.
+                        None => (a.lit_m - a.height_m) * (1.0 - stack_trust),
+                    },
                     _ => 0.0,
                 },
                 material: if is_water { water_idx } else { land_material },
