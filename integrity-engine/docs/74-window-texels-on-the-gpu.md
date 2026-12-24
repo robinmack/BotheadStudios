@@ -263,12 +263,31 @@ texel; the branch with the rings from the device 3.76; the branch from the store
 native one. So the remaining 1.5 µs a texel is the algorithm's, wherever it is timed, and it
 is what the footprint stack and the ladder on the device are for.
 
+**The footprint's stack from the device as well** (2026-12-23, f571d4d). The same pass
+walks the rings OVER each point's footprint, as `cs_rings` does, and folds the feature size;
+the surface rule then asks the store nothing about the rings for a texel the device carries.
+The fold is linear in what lies beneath the rings, so the device answers over a beneath of
+zero and the CPU adds `beneath × (1 − trust)` with the height field's or the raster's own
+`f64` reading. Native sliced build, same window: **2.78** µs a texel (live 2.27; 3.76 with
+only the point's rings from the device). The window gate still has every texel's material
+equal; the mean slope now differs by up to 5.2e-5, the device's heights being `f32` (half a
+millimetre at 8 km of height, over a 19 m texel). That bound is owed with the others.
+
+**What a sample costs now, with both stacks in hand** (native, µs, samples over 9.5 m to
+2.4 km): 0.34–0.44 with no relief asked, 1.21–1.43 with it; live's sample is 0.95. So the
+relief left on the CPU is about 1.0 µs a sample: the raster's own slope 0.32, and the
+relief's inputs, ladder and two variance sums the rest. With all of it on the device a
+sample would be under half of live's.
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that
-many frames and one more, `ceil(pieces a frame × (frames an answer takes + 1))`; before any
-answer is back, the latency is at least the age of the oldest batch still out, so the rule
-starts itself. Asking stops at a third of the build's slice. On this machine an answer takes
+many frames and one more; before any answer is back, the latency is at least the age of
+the oldest batch still out, so the rule starts itself. "What the build will take" is the
+most it took in any run of that many frames among the frames remembered (twice the run and
+two), plus the piece in hand: the mean was too few, because the build takes its small coarse
+pieces several a frame and a fine one over several frames (90 of 847 pieces came back late
+natively with the mean, about 45 with the most). Asking stops at a third of the build's slice. On this machine an answer takes
 about 46 frames and the build asks about 48 pieces ahead; natively an answer takes one frame
 and it asks two. Nothing in the rule is fitted to either.
 

@@ -11151,6 +11151,37 @@ mod app {
                 }),
                 per(&|la, lo| self.rings_at_point_from_store(la, lo).trust),
                 per(&|la, lo| self.coarse_slope_at(la, lo)),
+                // With both the point's rings and the footprint's in hand, as the device
+                // hands them: making them is timed alone (the part after) and taken out.
+                per(&|la, lo| {
+                    let r = self.rings_at_point_from_store(la, lo);
+                    let o = self.rings_over_footprint_from_store(la, lo, footprint_m);
+                    self.surface_over_with(
+                        la,
+                        lo,
+                        Some(footprint_m),
+                        Some(footprint_m),
+                        Some(&r),
+                        Some(&o),
+                    )
+                    .height_m
+                }),
+                per(&|la, lo| {
+                    self.rings_at_point_from_store(la, lo).trust
+                        + self
+                            .rings_over_footprint_from_store(la, lo, footprint_m)
+                            .trust
+                }),
+                // The same with no relief asked: what is left of the rule without it.
+                per(&|la, lo| {
+                    let o = self.rings_over_footprint_from_store(la, lo, footprint_m);
+                    self.surface_over_with(la, lo, None, Some(footprint_m), None, Some(&o))
+                        .height_m
+                }),
+                per(&|la, lo| {
+                    self.rings_over_footprint_from_store(la, lo, footprint_m)
+                        .trust
+                }),
             ]
         }
 
@@ -13196,6 +13227,26 @@ mod app {
                     });
                     amplitudes
                 }
+            }
+        }
+
+        /// The rings over a footprint as [`RingsOverFootprint`] states them, from the store.
+        fn rings_over_footprint_from_store(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: f64,
+        ) -> RingsOverFootprint {
+            let stack = self.tiles.stack_over(
+                lat,
+                lon,
+                footprint_m * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+            );
+            let (above_zero_m, trust, base_m) = stack.blend(0.0, self.raster_step_m().max(1.0));
+            RingsOverFootprint {
+                above_zero_m,
+                trust,
+                base_m,
             }
         }
 
@@ -19652,6 +19703,11 @@ first undrawable member at {:?}",
                     c[8] - c[9],
                     c[9],
                     c[10]
+                );
+                println!(
+                    "   both stacks in hand: with relief {:.2} · without {:.2}",
+                    c[11] - c[12],
+                    c[13] - c[14]
                 );
                 println!(
                     "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule \
