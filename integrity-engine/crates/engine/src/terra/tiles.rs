@@ -169,6 +169,10 @@ pub fn pixel_ground_m(z: u32, lat_deg: f64, tile_px: u32) -> f64 {
 /// or more ground: on a body of radius `r`, a ground size `g` is the scheme's `g × this / r`.
 pub const SCHEME_RADIUS_M: f64 = Z0_PIXEL_M * 256.0 / std::f64::consts::TAU;
 
+/// One degree of arc in the scheme's ground metres: what turns a run stated in the scheme's
+/// sizes (a ring's pixel, a feature size) into a step in degrees. Not a body's.
+pub const SCHEME_M_PER_DEG: f64 = SCHEME_RADIUS_M * std::f64::consts::PI / 180.0;
+
 /// **The zoom whose pixels are about the size the observer can resolve** — the same angular budget that
 /// sizes particle granularity and the raster hand-off, asked about a tile pyramid instead (Law II: "how
 /// fine can this viewer resolve" has one answer). Clamped to what the set actually publishes.
@@ -1565,9 +1569,13 @@ impl TileStore {
         if trust <= 0.0 {
             return (trust, None);
         }
+        // ★ `run` is in the SCHEME's metres, as every size the store states is, and the
+        // slope returned is rise over that run: on a body of radius `r` the ground's own
+        // slope is this times `SCHEME_RADIUS_M / r`, which the caller who knows the body
+        // applies (`Terra::tile_slope_on_body`, docs/46 row 115).
         let run = base.max(1.0);
         let cos_lat = lat.to_radians().cos().abs().max(1e-6);
-        let dlat = run / 111_320.0;
+        let dlat = run / SCHEME_M_PER_DEG;
         let dlon = dlat / cos_lat;
         let at = |la: f64, lo: f64| -> Option<f64> {
             let (h, t, _) = self.blend(la, lo, 0.0, raster_step_m);
@@ -2092,7 +2100,7 @@ impl TileStore {
             lat: Vec::with_capacity(lats.len()),
             beyond: lats.iter().map(|&lat| edge(lat)).collect(),
         };
-        const M_PER_DEG: f64 = 111_320.0;
+        const M_PER_DEG: f64 = SCHEME_M_PER_DEG;
         for (i, &z) in zooms.iter().enumerate() {
             let n = 1i64 << z;
             let [x0, y0, _, _, _] = rings.grids[i];

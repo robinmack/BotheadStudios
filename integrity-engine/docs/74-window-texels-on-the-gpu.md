@@ -398,6 +398,44 @@ until it is whole). On the Mac the split was different (window 82% of drops), an
 native descent does not reproduce that regime; the browser's feed line now prints the
 same split.
 
+**A slope's run is metres on the body it is on** (2026-12-24, decided by Mac-Claude).
+The coarse slope's baseline, the ladder's raster step and the feed's reach turned a run in
+metres into degrees with 111,320, Earth's figure. On the Moon a degree is 30,323 m: the
+coarse slope was taken over 0.27 of the baseline it was divided by, 3.67 times too small,
+and the gate that holds the picture to the standing ground could not see it, both using
+the one number. Now:
+
+- `world::metres_per_degree(radius)` is the one conversion for a body
+  (`Terra::coarse_slope_of`, `Terra::relief_ask`);
+- the tile store states every size in the scheme's metres, so its own baseline uses
+  `tiles::SCHEME_M_PER_DEG` (exact; it was 111,320 against 111,319.49), and the slope it
+  or the device returns, rise over a run in the scheme's metres, is turned into the
+  ground's by `Terra::tile_slope_on_body` (`SCHEME_RADIUS_M / radius`; 1.0011 on Earth).
+  The device's ladder is handed the same factor;
+- gate, no GPU: `body_radius_tests`, the coarse slope of `h = A sin(lat)` from a height
+  field and from a raster on bodies of 250 km, the Moon's and Earth's radius, against
+  `A cos(lat) / R` within a bound from the sample spacing and the code's quantum. With
+  the old number it fails at ratio 0.039 on the smallest.
+
+How far Earth's standing ground moved (57,600 heights a site, 12 km on a side):
+
+| site | greatest | 99th percentile | over 1 cm |
+|---|---|---|---|
+| Ireland | 1.7 cm | 0.5 cm | 37 |
+| Chile | 2.2 cm | 0.5 cm | 50 |
+| Mumbai | none | none | 0 |
+| Sydney | 1.0 cm | 0.4 cm | 1 |
+| Kamchatka | 1.2 cm | 0.1 cm | 3 |
+
+Other Earth figures found in code that serves every body, not changed here:
+`terra/flora.rs` places plants and measures a walk with 111,320 (a plant's offset from
+the anchor is 0.11% out on Earth); `shaders/globe.wgsl` sizes the ground texture's tile
+from `EARTH_RADIUS_M`; `Terra::epoch_day` keys the season's cache on 86,400 s; the
+world loader states surface pressure as a ratio to 101,325 Pa; `raster_step_m` answers
+90 m for a body with neither raster nor height field; and the store's ring pixels and
+feature sizes reach the relief law in the scheme's metres (0.11% from Earth's, the
+radius ratio on any other body with tiles).
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that

@@ -292,7 +292,9 @@ struct PointParams {
     k: f32,
     cross: f32,
     base_m: f32,
-    _pad0: u32,
+    // The stack's slope is rise over a run in the scheme's metres; the ground's on this
+    // body is that times this (`Terra::tile_slope_on_body`).
+    slope_on_body: f32,
     _pad1: u32,
 }
 
@@ -531,7 +533,7 @@ fn relief_at(x: u32, y: u32, here: StackAnswer, slope: f32) -> Relief {
     let mu = rtables[table + 25u];
     var s_fine = out.s_coarse;
     if slope >= 0.0 {
-        s_fine = slope;
+        s_fine = slope * pparams.slope_on_body;
     }
     let fc = clamp(out.s_coarse / mu, 0.0, 1.0);
     let ff = clamp(s_fine / mu, 0.0, 1.0);

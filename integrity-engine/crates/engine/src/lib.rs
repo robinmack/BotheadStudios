@@ -7527,6 +7527,133 @@ mod app {
         pieces: Vec<PieceAsked>,
     }
 
+    /// ★ **A SLOPE IS RISE OVER RUN ON THE BODY IT IS ON** (docs/46 row 115). The picture
+    /// and the standing ground share one slope, so holding one to the other cannot see a
+    /// baseline in another body's metres: Earth's 111,320 m a degree stood in the coarse
+    /// slope, and on the Moon (30,323) the slope came out 3.67 times too small while every
+    /// gate passed. Here the ground is a surface whose slope is known from the body alone:
+    /// `h = A sin(lat)`, so `A cos(lat) / R` north and none east, on bodies of three radii.
+    #[cfg(test)]
+    mod body_radius_tests {
+        use crate::terra::heights::{
+            tile_bytes, tiles_of, Encoding, Grid, Level, LevelInfo, Manifest, Store, TileKey,
+        };
+        use crate::terra::raster::Raster;
+
+        const A_M: f64 = 5_000.0;
+        const RADII_M: [f64; 3] = [2.5e5, 1.7374e6, 6.371e6];
+        const LATS: [f64; 4] = [8.0, 31.0, 47.5, 66.0];
+
+        /// The surface's own slope and the most a centred difference over `run_m` of samples
+        /// `step_rad` apart, read to `quantum_m`, can differ from it: the difference's and
+        /// the interpolation's second-order terms, each under `step_rad²` of the slope, and
+        /// two readings a quantum apart over the baseline.
+        fn slope_and_bound(radius_m: f64, lat: f64, step_rad: f64, quantum_m: f64) -> (f64, f64) {
+            let slope = A_M * lat.to_radians().cos() / radius_m;
+            let run_m = step_rad * radius_m;
+            (
+                slope,
+                (A_M / radius_m) * step_rad * step_rad + quantum_m / run_m,
+            )
+        }
+
+        #[test]
+        fn a_height_fields_slope_is_the_surfaces_on_a_body_of_any_radius() {
+            for radius_m in RADII_M {
+                let grid = Grid {
+                    w: 1024,
+                    h: 512,
+                    west_deg: -180.0,
+                    radius_m,
+                };
+                let heights = (0..grid.h)
+                    .flat_map(|y| {
+                        let h = (A_M * grid.lat_deg(y).to_radians().sin()) as f32;
+                        std::iter::repeat_n(h, grid.w as usize)
+                    })
+                    .collect();
+                let level = Level::measured(grid, heights);
+                let enc = Encoding {
+                    height_step_m: 0.25,
+                };
+                let mut store = Store::new(Manifest {
+                    enc,
+                    levels: vec![LevelInfo {
+                        level: 0,
+                        grid,
+                        held: None,
+                    }],
+                });
+                let (cols, rows) = tiles_of(&grid);
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let key = TileKey { level: 0, row, col };
+                        assert!(store.insert(key, &tile_bytes(&level, enc, col, row), 3));
+                    }
+                }
+                let step_rad = std::f64::consts::PI / grid.h as f64;
+                for lat in LATS {
+                    let got = super::Terra::coarse_slope_of(
+                        None,
+                        [0.0, 0.0],
+                        Some(&store),
+                        radius_m,
+                        lat,
+                        12.3,
+                    );
+                    let (slope, bound) = slope_and_bound(radius_m, lat, step_rad, 0.25);
+                    assert!(
+                        (got - slope).abs() <= bound,
+                        "radius {radius_m} m, lat {lat}: slope {got}, the surface's {slope} \
+                         (bound {bound}), ratio {}",
+                        got / slope
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_rasters_slope_is_the_surfaces_on_a_body_of_any_radius() {
+            let (w, h) = (1024usize, 512usize);
+            let range = [-A_M, A_M];
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                let lat = 90.0 - y as f64 / h as f64 * 180.0;
+                let code = ((A_M * lat.to_radians().sin() - range[0]) / (range[1] - range[0])
+                    * 65_535.0)
+                    .round() as u16;
+                for _ in 0..w {
+                    data.extend_from_slice(&[(code >> 8) as u8, code as u8, 0, 255]);
+                }
+            }
+            let raster = Raster::new(w, h, 4, data).expect("a raster");
+            // The reading is what was written: the bound's quantum is then the code's.
+            let read = raster.elevation_m_at(45.0, 0.0, range[0], range[1]);
+            assert!((read - A_M * 45f64.to_radians().sin()).abs() <= 2.0 * A_M / 65_535.0 + 1.0);
+            let step_rad = std::f64::consts::TAU / w as f64;
+            for radius_m in RADII_M {
+                for lat in LATS {
+                    let got = super::Terra::coarse_slope_of(
+                        Some(&raster),
+                        range,
+                        None,
+                        radius_m,
+                        lat,
+                        12.3,
+                    );
+                    let (slope, bound) =
+                        slope_and_bound(radius_m, lat, step_rad, 2.0 * A_M / 65_535.0);
+                    assert!(
+                        (got - slope).abs() <= bound,
+                        "radius {radius_m} m, lat {lat}: slope {got}, the surface's {slope} \
+                         (bound {bound}), ratio {}",
+                        got / slope
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     mod rings_feed_tests {
         use super::PieceGround;
@@ -7555,7 +7682,7 @@ mod app {
                 lons: Some((20.0, 20.1)),
                 band: false,
             };
-            let gap_m = 0.1 * 111_320.0;
+            let gap_m = 0.1 * crate::terra::tiles::SCHEME_M_PER_DEG;
             assert!(!piece.reached_by(north, 0.0));
             assert!(!piece.reached_by(north, gap_m * 0.999));
             assert!(piece.reached_by(north, gap_m * 1.001));
@@ -7567,7 +7694,7 @@ mod app {
             };
             // The piece's own widest degree of longitude: at its row farthest from the
             // equator.
-            let gap_m = 0.1 * 111_320.0 * 10.1_f64.to_radians().cos();
+            let gap_m = 0.1 * crate::terra::tiles::SCHEME_M_PER_DEG * 10.1_f64.to_radians().cos();
             assert!(!piece.reached_by(east, gap_m * 0.999));
             assert!(piece.reached_by(east, gap_m * 1.001));
             let every_longitude = SurfaceChange { lons: None, ..east };
@@ -7663,10 +7790,11 @@ mod app {
         /// only so far from a change (`terra::tiles::SurfaceChange`); a point's
         /// answer asks the rings at the point, at the four ends of its slope's baseline and
         /// across its footprint, all within `reach_m`. The baseline is the surface rule's
-        /// own: `run / 111 320` degrees of latitude, and that over the cosine in longitude.
+        /// own, in the scheme's metres: `run / SCHEME_M_PER_DEG` degrees of latitude, and that
+        /// over the cosine in longitude. (`reach_m` is the scheme's metres too.)
         fn reached_by(&self, change: crate::terra::tiles::SurfaceChange, reach_m: f64) -> bool {
             let (south, north, lons) = (change.south, change.north, change.lons);
-            let dlat = reach_m / 111_320.0;
+            let dlat = reach_m / crate::terra::tiles::SCHEME_M_PER_DEG;
             if self.south - dlat > north || self.north + dlat < south {
                 return false;
             }
@@ -7800,7 +7928,7 @@ mod app {
                         .chunks_exact(POINT_FLOATS)
                         .filter(|g| g[0] > 0.0)
                         .fold(0.0_f64, |m, g| m.max(f64::from(g[1]).max(1.0)));
-                    let reach_m = baseline + piece.ground.footprint_m;
+                    let reach_m = baseline + piece.ground.footprint_scheme_m;
                     let cause = if !piece.ground.starts_alike(tiles, &asked.zooms, &self.zooms) {
                         Some(0)
                     } else {
@@ -13752,6 +13880,7 @@ mod app {
                 raster: [raster.w as u32, raster.h as u32, raster_off],
                 base_m,
                 moments: crate::surface_detail::value_noise_slope_moments(),
+                slope_on_body: self.tile_slope_on_body(1.0),
             })
         }
 
@@ -13783,7 +13912,7 @@ mod app {
             };
             // The same baseline `coarse_slope_at` takes: one step of the raster.
             let run = base_m.max(1.0);
-            let dlat = run / 111_320.0;
+            let dlat = run / crate::world::metres_per_degree(self.planet_radius);
             for &lat in lats {
                 let uz = lattice_coord(lat.to_radians() * self.planet_radius, base_m);
                 let [lo, hi] = split(uz);
@@ -13912,7 +14041,7 @@ mod app {
                 datums,
                 n,
                 trust: f64::from(g[0]),
-                slope: (g[2] >= 0.0).then(|| f64::from(g[2])),
+                slope: (g[2] >= 0.0).then(|| self.tile_slope_on_body(f64::from(g[2]))),
             })
         }
 
@@ -13986,8 +14115,15 @@ mod app {
                 datums,
                 n,
                 trust,
-                slope,
+                slope: slope.map(|s| self.tile_slope_on_body(s)),
             }
+        }
+
+        /// **A slope the tile store or the device states, as the ground's on this body**
+        /// (docs/46 row 115): theirs is rise over a run in the scheme's metres; the run on
+        /// the ground is that times `radius / SCHEME_RADIUS_M`.
+        fn tile_slope_on_body(&self, slope: f64) -> f64 {
+            slope * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius
         }
 
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
@@ -14059,7 +14195,7 @@ mod app {
             // size of the datum trusted here — never the raster: a sample the stack does not
             // measure makes the slope unknown, and the raster's is the only honest answer.
             match self.tiles.stack_slope(stack, lat, lon, step) {
-                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
+                (trust, Some(s_tile)) => (s_raster, self.tile_slope_on_body(s_tile), trust),
                 _ => (s_raster, s_raster, 0.0),
             }
         }
@@ -14068,12 +14204,41 @@ mod app {
         /// body with no raster its height field's over the texel that answers. The first of
         /// [`ground_slopes_at`](Self::ground_slopes_at)'s three.
         fn coarse_slope_at(&self, lat: f64, lon: f64) -> f64 {
-            let (lo, hi) = (self.elev_range[0], self.elev_range[1]);
-            let step = self.raster_step_m().max(1.0);
+            Self::coarse_slope_of(
+                self.elevation.as_ref(),
+                self.elev_range,
+                self.heights.as_ref(),
+                self.planet_radius,
+                lat,
+                lon,
+            )
+        }
+
+        /// [`coarse_slope_at`](Self::coarse_slope_at) of a body given by its parts: its
+        /// raster and the range its codes span, or with no raster its height field, and its
+        /// radius. The baseline is metres ON THIS BODY (`world::metres_per_degree`): with
+        /// Earth's figure written here the Moon's slope was taken over 0.27 of the baseline
+        /// it was then divided by (docs/46 row 115).
+        pub(crate) fn coarse_slope_of(
+            elevation: Option<&crate::terra::raster::Raster>,
+            elev_range: [f64; 2],
+            heights: Option<&crate::terra::heights::Store>,
+            planet_radius: f64,
+            lat: f64,
+            lon: f64,
+        ) -> f64 {
+            let (lo, hi) = (elev_range[0], elev_range[1]);
+            let step = match (elevation, heights) {
+                (Some(r), _) => std::f64::consts::TAU * planet_radius / r.w.max(1) as f64,
+                (None, Some(h)) => h.whole_grid().texel_m(h.whole_grid().h / 2)[1],
+                (None, None) => 90.0,
+            }
+            .max(1.0);
+            let m_per_deg = crate::world::metres_per_degree(planet_radius);
             let cos_lat = lat.to_radians().cos().abs().max(1e-6);
             // Gradient magnitude of `e` over a baseline `run`, or None if `e` cannot answer everywhere.
             let grad = |e: &dyn Fn(f64, f64) -> Option<f64>, run: f64| -> Option<f64> {
-                let dlat = run / 111_320.0;
+                let dlat = run / m_per_deg;
                 let dlon = dlat / cos_lat;
                 let dn = (e(lat + dlat, lon)? - e(lat - dlat, lon)?) / (2.0 * run);
                 let de = (e(lat, lon + dlon)? - e(lat, lon - dlon)?) / (2.0 * run);
@@ -14082,8 +14247,7 @@ mod app {
             // Sea level is the floor for both, as it is for `ground_elev_m`: the ground stands on it.
             let raster = |la: f64, lo_: f64| -> Option<f64> {
                 Some(
-                    self.elevation
-                        .as_ref()
+                    elevation
                         .map_or(0.0, |r| r.elevation_m_at(la, lo_, lo, hi))
                         .max(0.0),
                 )
@@ -14091,8 +14255,8 @@ mod app {
             // A body with no raster: the slope of its height field over the texel that answers
             // here. (Where there IS a raster the coarse slope is still the raster's — docs/46
             // row 101, open.)
-            let field = self.heights.as_ref().filter(|_| self.elevation.is_none());
-            let s_raster = match field.and_then(|h| h.height_at(lat, lon, None)) {
+            let field = heights.filter(|_| elevation.is_none());
+            match field.and_then(|h| h.height_at(lat, lon, None)) {
                 Some((_, texel)) => {
                     let h = field.expect("just answered");
                     grad(
@@ -14102,8 +14266,7 @@ mod app {
                     .unwrap_or(0.0)
                 }
                 None => grad(&raster, step).unwrap_or(0.0),
-            };
-            s_raster
+            }
         }
 
         /// **THE surface sampler for this body, built in ONE place** — the mesh, the model's ground

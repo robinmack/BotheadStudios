@@ -1203,6 +1203,14 @@ pub(crate) fn lattice_deepest(u: Option<i64>) -> u32 {
         .unwrap_or(0)
 }
 
+/// **Metres along the ground in one degree of arc on a body of radius `radius_m`**
+/// (docs/46 row 115): the one conversion between a run in metres and a step in degrees.
+/// Earth's figure written as a number (111,320) is a statement about Earth; on the Moon a
+/// degree is 30,323 m.
+pub fn metres_per_degree(radius_m: f64) -> f64 {
+    radius_m.to_radians()
+}
+
 pub(crate) fn value_noise_lattice(ux: i64, uz: i64, halvings: u32) -> f64 {
     let (Some((x0, fx)), Some((z0, fz))) = (lattice_cell(ux, halvings), lattice_cell(uz, halvings))
     else {

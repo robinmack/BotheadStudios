@@ -588,6 +588,9 @@ pub struct ReliefOnDevice {
     /// The ladder's base feature, metres, and the value noise's two slope moments.
     pub base_m: f64,
     pub moments: (f64, f64),
+    /// What turns the stack's slope (rise over a run in the scheme's metres) into the
+    /// ground's on this body.
+    pub slope_on_body: f64,
 }
 
 /// How many `f32`s a material's entry in [`ReliefOnDevice::tables`] is: its amplitudes,
@@ -777,10 +780,11 @@ impl RingsPass {
                 p[104..108].copy_from_slice(bytemuck::bytes_of(
                     &(u32::from(r.some[0]) | u32::from(r.some[1]) << 1),
                 ));
-                p[108..120].copy_from_slice(bytemuck::cast_slice(&[
+                p[108..124].copy_from_slice(bytemuck::cast_slice(&[
                     body.moments.0 as f32,
                     body.moments.1 as f32,
                     body.base_m as f32,
+                    body.slope_on_body as f32,
                 ]));
             }
             offsets.push(points);
