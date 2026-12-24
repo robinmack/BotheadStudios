@@ -3,6 +3,41 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 — the picture has the ground physics stands on; the work is the device's (row 115)
+
+**What.** Below a body's finest measurement the picture had no relief while the ground
+things stand on did (row 113 C). A window texel now asks the one surface rule for the
+generated relief its own size carries and for the slope variance of the rungs beneath it;
+the far field's texels and the direct integral by the same rule.
+
+**Why it took a branch.** On the CPU that made a window sample five times dearer and
+Earth's last window three times later: our algorithm, so not shipped that way. The point's
+rings, the footprint's stack, the relief ladder and the body's height field are asked of
+the device a piece at a time; the CPU decides, the device evaluates, physics reads neither.
+A feed asks ahead by measured cost and latency, keeps answers by ground, and waits for an
+answer or asks the store by which is sooner.
+
+**Also in it.** Earth's figures taken out of code meant for any body (metres a degree, the
+tile store's sizes and slope, the plant lattice, the texture tile, the season key); no
+measured ground means no generated relief; two gates restated from "no variance" to
+equality with the variance law, zero still asserted where nothing is generated.
+
+**Verified.**
+- Device against the CPU's ladder at every sample of three windows on each body: relief
+  within 1.7e-4 m. Measured, not yet derived from `f32` rounding.
+- On Robin's Mac mini both bodies' last windows are whole sooner than live (the Moon
+  0.6–0.7 s against 0.9; Earth 2.4–2.7 s against 2.7–2.9), `render()` worst 29–31 ms.
+- On the 5060 Ti every altitude band's `render()` p99 is under 33.3 ms natively and in the
+  browser with the time inside device calls set aside; the 70–680 ms frames here are inside
+  device calls on this display and the Mac shows none (docs/74 §11).
+- Earth's standing ground is byte-identical at the five scene sites across the sweep.
+- Things I got wrong on the way, each found by a measurement: every held tile sent in one
+  frame (a 2 s frame); a gate assertion written as a sum that passed with its rule switched
+  off; a reach compared in two kinds of metres; a look-ahead that was a count and ran short
+  whenever the build changed from fine pieces to coarse ones.
+
+**Open:** docs/46 row 115 lists them.
+
 ## 2026-12-23 — a body measured more finely in part: Tycho at 59 m (row 114)
 
 The Moon's bands (row 113) are in the 64 px/deg LOLA grid, and measured data is not to be
