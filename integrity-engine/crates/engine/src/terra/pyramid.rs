@@ -482,41 +482,19 @@ impl Pyramid {
         radius_m: f64,
         sample: impl Fn(f64, f64) -> Sample,
     ) -> Pyramid {
-        let (w, h) = (window.w as usize, window.h as usize);
-        let mut l0 = Level::blank(window.w, window.h);
-        let mut north: Vec<f64> = Vec::new();
-        let mut cur = vec![0.0f64; w];
-        for y in 0..h {
-            for (x, height) in cur.iter_mut().enumerate() {
-                let (lat, lon) = window.centre(x as u32, y as u32);
-                let s = sample(lat, lon);
-                let i = l0.idx(x as u32, y as u32);
-                l0.albedo[i] = s.albedo;
-                l0.material[i] = s.material;
-                l0.slope_var[i] = s.slope_var;
-                *height = s.height_m;
+        // One way to make it: the builder a frame's slice drives, driven to its end here.
+        let mut r = Raising::new(window);
+        let mut row = Vec::with_capacity(window.w as usize);
+        for y in 0..window.h {
+            row.clear();
+            for x in 0..window.w {
+                let (lat, lon) = window.centre(x, y);
+                row.push(sample(lat, lon));
             }
-            let size = window.texel_m(radius_m, y as u32);
-            // East over as many columns as span one north–south step: one column over most of
-            // the body, more toward a pole, where neighbouring columns are metres apart and
-            // their difference is the heights' rounding (`heights::Grid::east_stride`, the one
-            // rule and its declared excess; docs/46 rows 101, 102).
-            let stride = crate::terra::heights::Grid {
-                w: window.w,
-                h: window.h,
-                west_deg: -180.0,
-                radius_m,
-            }
-            .east_stride(y as u32) as usize;
-            for x in 0..w {
-                let i = l0.idx(x as u32, y as u32);
-                let east = (cur[(x + stride) % w] - cur[x]) / (stride as f64 * size[0]);
-                let up = north.get(x).map_or(0.0, |n| (n - cur[x]) / size[1]);
-                l0.mean_slope[i] = [east as f32, up as f32];
-            }
-            north.clone_from(&cur);
+            r.add_row(radius_m, &row);
         }
-        Self::raise(window, radius_m, l0)
+        r.raise(radius_m, &|| false);
+        r.pyramid
     }
 
     /// **One level from the level below it: the law of total variance, area-weighted.** Each texel
@@ -774,6 +752,109 @@ impl Rect {
             w: (self.x + self.w).div_ceil(2) - x,
             h: (self.y + self.h).div_ceil(2) - y,
         }
+    }
+}
+
+/// **A far field's pyramid, made a piece at a time** ([`Pyramid::from_samples`] is this
+/// driven to its end): the finest level a row of samples at a time, then each coarser level
+/// a row at a time, so a frame's slice can stop between any two rows.
+pub struct Raising {
+    pub pyramid: Pyramid,
+    /// The heights of the row north of the next.
+    north: Vec<f64>,
+    /// Rows of the finest level filled.
+    rows: u32,
+    /// The coarser level being combined and its next row.
+    level: u32,
+    row: u32,
+}
+
+impl Raising {
+    pub fn new(window: Window) -> Raising {
+        let mut levels = vec![Level::blank(window.w, window.h)];
+        for _ in 1..window.levels() {
+            let (w, h) = {
+                let below = levels.last().expect("a level");
+                (below.w / 2, below.h / 2)
+            };
+            levels.push(Level::blank(w, h));
+        }
+        Raising {
+            pyramid: Pyramid { window, levels },
+            north: Vec::new(),
+            rows: 0,
+            level: 1,
+            row: 0,
+        }
+    }
+
+    /// Rows of the finest level filled so far.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The finest level's next row, from one sample a texel, west to east.
+    pub fn add_row(&mut self, radius_m: f64, samples: &[Sample]) {
+        let window = self.pyramid.window;
+        let (w, y) = (window.w as usize, self.rows);
+        assert_eq!(samples.len(), w, "a row of the finest level");
+        let l0 = &mut self.pyramid.levels[0];
+        let size = window.texel_m(radius_m, y);
+        // East over as many columns as span one north–south step: one column over most of
+        // the body, more toward a pole, where neighbouring columns are metres apart and
+        // their difference is the heights' rounding (`heights::Grid::east_stride`, the one
+        // rule and its declared excess; docs/46 rows 101, 102).
+        let stride = crate::terra::heights::Grid {
+            w: window.w,
+            h: window.h,
+            west_deg: -180.0,
+            radius_m,
+        }
+        .east_stride(y) as usize;
+        for (x, s) in samples.iter().enumerate() {
+            let i = l0.idx(x as u32, y);
+            l0.albedo[i] = s.albedo;
+            l0.material[i] = s.material;
+            l0.slope_var[i] = s.slope_var;
+            let east =
+                (samples[(x + stride) % w].height_m - s.height_m) / (stride as f64 * size[0]);
+            let up = self
+                .north
+                .get(x)
+                .map_or(0.0, |n| (n - s.height_m) / size[1]);
+            l0.mean_slope[i] = [east as f32, up as f32];
+        }
+        self.north.clear();
+        self.north.extend(samples.iter().map(|s| s.height_m));
+        self.rows += 1;
+    }
+
+    /// Combine the coarser levels, a row at a time, until every one is whole or `stop()`
+    /// says to leave the rest. Whether the pyramid is whole. Asks nothing of rows the
+    /// finest level does not have yet.
+    pub fn raise(&mut self, radius_m: f64, stop: &dyn Fn() -> bool) -> bool {
+        let window = self.pyramid.window;
+        if self.rows < window.h {
+            return false;
+        }
+        while (self.level as usize) < self.pyramid.levels.len() {
+            let l = self.level as usize;
+            let below = window.at_level(self.level - 1);
+            let (fine, coarse) = self.pyramid.levels.split_at_mut(l);
+            let (fine, out) = (&fine[l - 1], &mut coarse[0]);
+            while self.row < out.h {
+                for x in 0..out.w {
+                    Pyramid::coarsen_one(fine, &below, radius_m, x, self.row, out);
+                }
+                self.row += 1;
+                if stop() {
+                    return false;
+                }
+            }
+            self.level += 1;
+            self.row = 0;
+        }
+        true
     }
 }
 
@@ -4072,5 +4153,45 @@ mod tests {
         }
         assert!(slices > 20, "{slices} slices");
         assert_eq!(f.finish().pyramid.levels, whole.pyramid.levels);
+    }
+    /// **A far field made a row at a time is the far field made at once** (docs/46 row 115):
+    /// the builder a frame's slice drives, stopped after every row it combines, ends with the
+    /// same levels as `from_samples`, to the bit. And it combines nothing before the finest
+    /// level is whole.
+    #[test]
+    fn a_far_field_raised_a_row_at_a_time_is_the_far_field_raised_at_once() {
+        let (w, h, radius) = (64u32, 32u32, 1_737_400.0);
+        let window = Window::globe(w, h);
+        let sample = |lat: f64, lon: f64| Sample {
+            height_m: 900.0 * (lat.to_radians() * 7.0).sin() * (lon.to_radians() * 5.0).cos(),
+            albedo: [0.1 + (lat / 400.0) as f32, 0.2, 0.3 + (lon / 900.0) as f32],
+            material: ((lat + lon).abs() as u16) % 3,
+            slope_var: (lat.abs() / 900.0) as f32,
+        };
+        let whole = Pyramid::from_samples(window, radius, sample);
+        let mut r = Raising::new(window);
+        let mut stops = 0usize;
+        for y in 0..h {
+            assert!(
+                !r.raise(radius, &|| true),
+                "nothing is combined before row {y} is in"
+            );
+            let row: Vec<Sample> = (0..w)
+                .map(|x| {
+                    let (lat, lon) = window.centre(x, y);
+                    sample(lat, lon)
+                })
+                .collect();
+            r.add_row(radius, &row);
+        }
+        while !r.raise(radius, &|| true) {
+            stops += 1;
+            assert!(stops < 10_000, "the pyramid is never whole");
+        }
+        assert!(stops > 10, "it was stopped between rows: {stops} times");
+        assert_eq!(r.pyramid.levels.len(), whole.levels.len());
+        for (l, (a, b)) in r.pyramid.levels.iter().zip(&whole.levels).enumerate() {
+            assert!(a == b, "level {l} differs");
+        }
     }
 }

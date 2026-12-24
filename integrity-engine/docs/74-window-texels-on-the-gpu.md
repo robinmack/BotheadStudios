@@ -650,6 +650,28 @@ made in `set_heights_manifest`, as the data arrives, and the frame takes them
 `render()`. The Mac's `render()` worst was 31 ms in the same runs, so the 33 ms frame fell
 before the page began counting; that is an inference from the two figures, not a measurement.
 
+### The far field is built in the frame's slice (2026-12-24)
+
+The long frames at load, natively (RTX 5060 Ti, 1280×720, `a_descent_by_altitude_band`):
+
+| frame | what | before | after |
+|---|---|---|---|
+| Earth 0 | the first far field, the first mesh; nothing presented yet | 2.4 s | 2.4 s: loading |
+| Earth 1 to 4 | the first window laid out (one piece) and the mesh's first slices | 45–47 ms | 35 and 46 ms: ours, the window's lay-out past its slice |
+| Moon, first ground | the first mesh, whole, because nothing is drawn yet | 0.19 s | the same: loading of the first ground |
+| Moon, as its height field comes to cover the body | the far field rebuilt whole | **4.1 s** | 213 frames, the most any one spent on it **27.8 ms** |
+
+The far field was sampled, combined and sent whole in whichever frame found it stale. The
+first of all still is. Every later one (a height field or a cover map that has come to cover
+the body, a new day's season) is made in the slice the window build is given
+(`FRAME_TARGET_MS` less what the frame has spent), the whole of it while the window has no
+work and half while it has: the finest level a row of samples at a time, the coarser levels a
+row at a time (`pyramid::Raising`, which `Pyramid::from_samples` now is, driven to its end),
+then rows to the device, and bound when whole. The far field drawn stays drawn meanwhile. The
+cost of the bound: the Moon's relief from orbit arrives over about 7 s of frames natively
+instead of in one 4.1 s frame; in the browser it will be longer in proportion to a sample's
+cost there (not yet measured).
+
 ## 12. The Earth figures in code that is meant for any body (2026-12-24)
 
 One rule: the body's own quantity. What was changed, and what each change moved.

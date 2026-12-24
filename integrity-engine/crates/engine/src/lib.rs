@@ -1453,12 +1453,36 @@ mod app {
             Self::make(device, queue, label, p, false)
         }
 
+        /// The textures for a pyramid that is whole on the CPU, sized and EMPTY, with every
+        /// level marked to be looked at: for a far field written rows at a time
+        /// (`write_rect`) and bound once all are written.
+        fn create_to_write(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+        ) -> PyramidGpu {
+            Self::make_with(device, queue, label, p, true, false)
+        }
+
         fn make(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
             label: &str,
             p: &crate::terra::pyramid::Pyramid,
             fill: bool,
+        ) -> PyramidGpu {
+            Self::make_with(device, queue, label, p, fill, fill)
+        }
+
+        /// `fill`: every level is to be looked at; `write`: and is written here.
+        fn make_with(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+            fill: bool,
+            write: bool,
         ) -> PyramidGpu {
             let levels = p.levels.len() as u32;
             let (w, h) = (p.levels[0].w, p.levels[0].h);
@@ -1481,7 +1505,7 @@ mod app {
             let look = mk("look", wgpu::TextureFormat::Rgba8UnormSrgb);
             let slope = mk("slope", wgpu::TextureFormat::Rg16Float);
             let mat = mk("material", wgpu::TextureFormat::R8Uint);
-            for (l, level) in p.levels.iter().enumerate().filter(|_| fill) {
+            for (l, level) in p.levels.iter().enumerate().filter(|_| write) {
                 let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
                     queue.write_texture_t(
                         wgpu::TexelCopyTextureInfo {
@@ -8318,6 +8342,26 @@ mod app {
         pub relief_reach: (f64, f64),
     }
 
+    /// A far field part-way through being made (`Terra::build_appearance_globe`): sampled a
+    /// row at a time, then its coarser levels combined, then written to the device, each in
+    /// the frame's slice.
+    struct GlobeBuild {
+        day: i64,
+        grid: (u32, u32),
+        raising: crate::terra::pyramid::Raising,
+        /// The row being sampled.
+        row: Vec<crate::terra::pyramid::Sample>,
+        /// Its textures, once its levels are whole, and the next (level, row) to write.
+        gpu: Option<PyramidGpu>,
+        write_at: (u32, u32),
+        /// Whether the height field and the cover map covered the body when it began.
+        heights: bool,
+        cover: bool,
+        spent_ms: f64,
+        frames: u32,
+        worst_ms: f64,
+    }
+
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
     #[cfg(not(target_arch = "wasm32"))]
     #[derive(Clone, Copy, Debug, Default)]
@@ -8811,6 +8855,11 @@ mod app {
         frames_since_tile_rebuild: u32,
         /// The day the globe pyramid's season was taken for.
         appearance_globe_key: Option<i64>,
+        /// The far field being sampled, a slice a frame, while the one drawn stays drawn.
+        appearance_globe_build: Option<GlobeBuild>,
+        /// The last far field's build: ms in all, frames it was spread over, and the most
+        /// any one of them spent on it.
+        appearance_globe_cost: (f64, u32, f64),
         /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
         appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
@@ -9520,6 +9569,8 @@ mod app {
                 appearance_opening: None,
                 frames_since_tile_rebuild: 0,
                 appearance_globe_key: None,
+                appearance_globe_build: None,
+                appearance_globe_cost: (0.0, 0, 0.0),
                 appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
@@ -10431,6 +10482,14 @@ mod app {
             [acc[0] / total, acc[1] / total, acc[2] / total]
         }
 
+        /// The last far field's build: `(ms in all, frames it was spread over, the most any
+        /// one frame spent on it)`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_globe_cost(&self) -> Vec<f64> {
+            let c = self.appearance_globe_cost;
+            vec![c.0, f64::from(c.1), c.2]
+        }
+
         /// **Keep the appearance pyramids current with their inputs** (docs/73 §2a). The globe is
         /// keyed on the day (its season); the patch on its window — which follows the tile patch the
         /// camera asked for — and the day. A tile landing is not a new patch: it is a rect of work
@@ -10438,9 +10497,6 @@ mod app {
         /// the camera: a texel's content is a fact about the ground.
         fn refresh_appearance(&mut self) {
             let day = self.epoch_day();
-            if self.appearance_globe_key != Some(day) {
-                self.build_appearance_globe(day);
-            }
             let window = self.patch_window();
             let key = window.map(|w| (w, day));
             // ★ **Work done on a window is never thrown away because the camera moved**
@@ -10468,6 +10524,27 @@ mod app {
                 None => self.appearance_slice_ms,
             };
             self.frame_phases_ms[5] = slice;
+            // ★ **The far field is built in the frame's slice too** (docs/46 row 115). It was
+            // built whole in whichever frame found it stale: 2.4 s for Earth's and 4.1 s for
+            // the Moon's, natively. The first of all, with nothing to show yet, still is:
+            // that frame is loading. Every later one (a height field or a cover map that has
+            // come to cover the body, a new day's season) is sampled a slice a frame while
+            // the far field drawn stays drawn: the whole slice while the window has no work,
+            // half while it has.
+            let mut slice = slice;
+            if self.appearance_globe_key != Some(day) {
+                let whole = self.appearance_globe_look.is_none() || slice <= 0.0;
+                let window_has_work = key != self.appearance_build_key
+                    || self.appearance_filling.is_some()
+                    || self.appearance_build.as_ref().is_some_and(|b| b.pending());
+                let share = if window_has_work { slice * 0.5 } else { slice };
+                let t0 = crate::clock::now_seconds();
+                self.build_appearance_globe(day, (!whole).then_some(share));
+                if slice > 0.0 {
+                    let spent = (crate::clock::now_seconds() - t0) * 1000.0;
+                    slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
+                }
+            }
             let mut build_ms = Some(slice);
             if key != self.appearance_build_key {
                 match window {
@@ -11709,36 +11786,101 @@ mod app {
         /// class's mixture in the season at that latitude — and every coarser level by combination.
         /// The season and each class's colour in it are computed once per row, since both depend on
         /// the latitude alone.
-        fn build_appearance_globe(&mut self, day: i64) {
+        fn build_appearance_globe(&mut self, day: i64, within_ms: Option<f64>) {
             let (w, h) = self.appearance_grid().unwrap_or((2, 1));
             let window = crate::terra::pyramid::Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
-            let p = {
+            // The build in hand, if it is this day's on this grid; otherwise a new one, which
+            // notes what covers the body as it begins: what lands after is not in it.
+            let mut b = match self.appearance_globe_build.take() {
+                Some(b) if b.day == day && b.grid == (w, h) => b,
+                _ => GlobeBuild {
+                    day,
+                    grid: (w, h),
+                    raising: crate::terra::pyramid::Raising::new(window),
+                    row: Vec::with_capacity(w as usize),
+                    gpu: None,
+                    write_at: (0, 0),
+                    heights: self.heights.as_ref().is_some_and(|h| h.covers_the_body()),
+                    cover: self.cover.as_ref().is_some_and(|c| c.covers_the_body()),
+                    spent_ms: 0.0,
+                    frames: 0,
+                    worst_ms: 0.0,
+                },
+            };
+            let until = within_ms.map(|ms| t0 + ms / 1000.0);
+            let spent = || until.is_some_and(|u| crate::clock::now_seconds() >= u);
+            // 1. The finest level, a sample a texel by the one surface rule.
+            if b.raising.rows() < h {
                 let by_row = self.appearance_by_row(epoch);
                 // Sampled at the globe's own texel: the height field answers over that
                 // footprint, the level's slopes are the differences of those heights, and what
                 // lies beneath a texel is its roughness (docs/73 §8 rule 3).
                 let footprint = window.texel_m(self.planet_radius, 0)[1];
-                crate::terra::pyramid::Pyramid::from_samples(
-                    window,
-                    self.planet_radius,
-                    |lat, lon| {
+                'rows: while b.raising.rows() < h {
+                    while (b.row.len() as u32) < w {
+                        let (lat, lon) = window.centre(b.row.len() as u32, b.raising.rows());
                         // The same rule as a detail window (docs/46 row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
-                        crate::terra::pyramid::Sample {
+                        b.row.push(crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
                             slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
+                        });
+                        if b.row.len() % 64 == 0 && spent() {
+                            break 'rows;
                         }
-                    },
-                )
-            };
-            self.heights_in_far_field = self.heights.as_ref().is_some_and(|h| h.covers_the_body());
-            self.cover_in_far_field = self.cover.as_ref().is_some_and(|c| c.covers_the_body());
-            let ms = (crate::clock::now_seconds() - t0) * 1000.0;
+                    }
+                    if (b.row.len() as u32) == w {
+                        b.raising.add_row(self.planet_radius, &b.row);
+                        b.row.clear();
+                    }
+                }
+            }
+            // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
+            let mut whole = false;
+            if b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent) {
+                let p = &b.raising.pyramid;
+                let gpu = b.gpu.get_or_insert_with(|| {
+                    PyramidGpu::create_to_write(&self.device, &self.queue, "appearance-globe", p)
+                });
+                whole = true;
+                'levels: while (b.write_at.0 as usize) < p.levels.len() {
+                    let level = &p.levels[b.write_at.0 as usize];
+                    let rows = (PATCH_OPEN_CHUNK_TEXELS / level.w.max(1)).max(1);
+                    while b.write_at.1 < level.h {
+                        if spent() {
+                            whole = false;
+                            break 'levels;
+                        }
+                        let r = crate::terra::pyramid::Rect {
+                            x: 0,
+                            y: b.write_at.1,
+                            w: level.w,
+                            h: rows.min(level.h - b.write_at.1),
+                        };
+                        gpu.write_rect(&self.queue, b.write_at.0, r, level);
+                        b.write_at.1 += r.h;
+                    }
+                    b.write_at = (b.write_at.0 + 1, 0);
+                }
+            }
+            let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            b.spent_ms += frame_ms;
+            b.frames += 1;
+            b.worst_ms = b.worst_ms.max(frame_ms);
+            if !whole {
+                self.appearance_globe_build = Some(b);
+                return;
+            }
+            let p = b.raising.pyramid;
+            self.heights_in_far_field = b.heights;
+            self.cover_in_far_field = b.cover;
+            let ms = b.spent_ms;
+            self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
             self.appearance_globe_look = Some(GlobeLook {
                 w: p.levels[0].w as usize,
                 h: p.levels[0].h as usize,
@@ -11758,11 +11900,22 @@ mod app {
                     ((mean / n).sqrt(), (below / n).sqrt())
                 },
             });
-            self.appearance.globe =
-                PyramidGpu::upload(&self.device, &self.queue, "appearance-globe", &p);
+            self.appearance.globe = b.gpu.expect("written above");
             self.appearance.rebind(&self.device);
             self.appearance_globe_key = Some(day);
+            // What came to cover the body while this was being built is not in it.
+            if (!self.heights_in_far_field
+                && self.heights.as_ref().is_some_and(|h| h.covers_the_body()))
+                || (!self.cover_in_far_field
+                    && self.cover.as_ref().is_some_and(|c| c.covers_the_body()))
+            {
+                self.appearance_globe_key = None;
+            }
             self.appearance_cost.2 = ms;
+            self.appearance_globe_cost.2 = self
+                .appearance_globe_cost
+                .2
+                .max((crate::clock::now_seconds() - t0) * 1000.0);
             log::info!(
                 "appearance: globe pyramid {w}x{h}, {} levels, built in {ms:.0} ms",
                 p.levels.len()
@@ -19018,6 +19171,14 @@ first undrawable member at {:?}",
                 println!("  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}");
             }
             rows.push([alt, ms, writes]);
+            if i == 600 {
+                println!(
+                    "  the far field's last build (ms in all, frames, most in a frame): {:.1?}; \
+                     its relief (RMS mean slope, RMS beneath) {:?}",
+                    terra.appearance_globe_cost(),
+                    terra.far_field_relief()
+                );
+            }
             // The host's part, between frames as a browser's fetches are.
             if moon {
                 feed_body_heights_once(&mut terra, &dir);
