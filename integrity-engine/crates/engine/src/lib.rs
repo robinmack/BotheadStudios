@@ -9114,6 +9114,12 @@ mod app {
             {
                 self.advance_appearance_patch(0.0);
             }
+            // And a far field on its way in has arrived: the next frame shows it alone. (A
+            // rig compares pictures a moment apart; an arrival counted on the wall clock
+            // would stand at a different point in each.)
+            if self.far_field_arriving.is_some() {
+                self.far_field_arriving = Some(f64::INFINITY);
+            }
         }
 
         /// **The appearance integral asked DIRECTLY over a footprint here**, by the same probes the
