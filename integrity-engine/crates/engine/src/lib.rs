@@ -8493,10 +8493,10 @@ mod app {
     /// has left under 25, so that it never causes a miss by itself: the 8 ms between are the
     /// margin for what a frame cannot know when it sizes the slice (the submit, the browser).
     /// The frame's own work comes first and is measured; the build is last and takes the rest.
-    const FRAME_TARGET_MS: f64 = 25.0;
+    pub(crate) const FRAME_TARGET_MS: f64 = 25.0;
     /// What the window build gets on a frame that is already over the target, ms: it never
     /// stops, and it adds this at most to a slow frame.
-    const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
+    pub(crate) const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
 
     /// (fixed topology) is built once. **One resolution for every scene's SEGMENT** — Terra's descent and
     /// the space band's corridor build the same surface, by the same builder, at the same density
@@ -8782,6 +8782,8 @@ mod app {
         frame_record_ms: f64,
         /// What the last window took to open, ms (`fill_appearance_patch`).
         appearance_open_ms: f64,
+        /// The last frame's making-ready, ms: the storage, the filling, the opening.
+        appearance_fill_trace: [f64; 3],
         frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
@@ -9548,6 +9550,7 @@ mod app {
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
                 appearance_open_ms: 0.0,
+                appearance_fill_trace: [0.0; 3],
                 frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
@@ -10520,6 +10523,7 @@ mod app {
             // took no work until it opened: a camera that kept moving ended over ground
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
+            self.appearance_fill_trace = [0.0; 3];
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
@@ -10615,14 +10619,16 @@ mod app {
                     self.appearance_trace
                 );
             }
-            if slice > 0.0 && total > 2.0 * slice + 10.0 {
+            if slice > 0.0 && total > slice + 8.0 {
                 let [opening, sampling, passing, upload] = self.appearance_trace;
                 log::info!(
                     "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
-                     ready {:.0}, build {:.0} (opening {opening:.0}, sampling {sampling:.0}, \
-                     passing on {passing:.0}, upload {upload:.0})",
+                     ready {:.0} (storage, filling, opening {:.0?}), build {:.0} (opening \
+                     {opening:.0}, sampling {sampling:.0}, passing on {passing:.0}, upload \
+                     {upload:.0})",
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
+                    self.appearance_fill_trace,
                     (t_out - t_filled) * 1000.0,
                 );
             }
@@ -10677,6 +10683,7 @@ mod app {
                     same_day && (p.window.base != window.base || p.window.sub != window.sub)
                 });
             let tt1 = crate::clock::now_seconds();
+            self.appearance_fill_trace = [(tt1 - tt0) * 1e3, 0.0, 0.0];
             // The slice began before the window's storage was made (2–20 ms for a new
             // window, natively): that is this frame's work too (docs/46 row 115).
             let until = tt0 + slice_ms / 1000.0;
@@ -10695,6 +10702,7 @@ mod app {
                 },
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
+            self.appearance_fill_trace[1] = (crate::clock::now_seconds() - tt1) * 1e3;
             // Opening is work of its own (3–12 ms natively): it is done in this frame only
             // if what is left of the slice covers what the last opening took; otherwise the
             // window, whole, opens first thing in the next.
@@ -10719,6 +10727,7 @@ mod app {
                 let t_open = crate::clock::now_seconds();
                 self.open_appearance_patch(filling.finish(), same_day);
                 self.appearance_open_ms = (crate::clock::now_seconds() - t_open) * 1000.0;
+                self.appearance_fill_trace[2] = self.appearance_open_ms;
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
@@ -19134,65 +19143,71 @@ first undrawable member at {:?}",
         let (lat, lon) = (54.34f64, 158.23f64);
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
         std::fs::create_dir_all(&cache).expect("a tile cache directory");
-        let (json, lm, ev, lc) = shipped_earth();
-        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
-        terra
-            .load_world(
-                &json,
-                &lm.data,
-                lm.w as u32,
-                lm.h as u32,
-                &ev.data,
-                ev.w as u32,
-                ev.h as u32,
-                &lc.data,
-                lc.w as u32,
-                lc.h as u32,
-            )
-            .expect("the shipped Earth loads");
-        terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(lon);
-        terra.set_draw_flora(false);
-        terra.set_appearance_slice_ms(24.0);
-        terra.set_rings_answer_delay(2);
-        let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
-        let g = terra.rings_feed_gate();
-        let (store, excuse, events, most) = (g[0], &g[1..7], &g[7..12], g[12]);
-        let (extra_s, allowed_s, unmeasured, worst_s) = (g[13], g[14], g[15], g[16]);
-        println!(
-            "the feed gate: {} pieces the device's, {store} the store's ({:.1} %); reasons \
-             [window, zooms, tile, share, forgotten, NONE] {excuse:?}; events {events:?}; most \
-             taken in an event's reach {most}; in flight: {:.1} ms over the device's against \
-             {:.1} ms of slice, {unmeasured} with a cost unmeasured",
-            pieces[0],
-            100.0 * store / (pieces[0] + store),
-            extra_s * 1e3,
-            allowed_s * 1e3,
-        );
-        assert!(
-            pieces[0] > 1000.0 && store > 0.0,
-            "the descent was fed: {pieces:?}"
-        );
-        assert_eq!(
-            excuse.iter().sum::<f64>(),
-            store,
-            "every piece the store answered has one reason"
-        );
-        for (name, (pieces, events)) in
-            ["a window", "the zooms", "a tile", "the share", "forgetting"]
-                .iter()
-                .zip(excuse.iter().zip(events))
-        {
+        // ★ At both ends of what the engine can ever give a build (docs/74 §13): its
+        // slice's floor and its frame target. A build fed at the Mac's rate (10 pieces a
+        // frame) lies between them; a slice fitted to that machine would be a tuned number.
+        for slice_ms in [app::APPEARANCE_SLICE_FLOOR_MS, app::FRAME_TARGET_MS] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.set_appearance_slice_ms(slice_ms);
+            terra.set_rings_answer_delay(2);
+            let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
+            let g = terra.rings_feed_gate();
+            let (store, excuse, events, most) = (g[0], &g[1..7], &g[7..12], g[12]);
+            let (extra_s, allowed_s, unmeasured, worst_s) = (g[13], g[14], g[15], g[16]);
+            println!(
+                "the feed gate at a {slice_ms} ms slice: {} pieces the device's, {store} the store's ({:.1} %); reasons \
+                 [window, zooms, tile, share, forgotten, NONE] {excuse:?}; events {events:?}; most \
+                 taken in an event's reach {most}; in flight: {:.1} ms over the device's against \
+                 {:.1} ms of slice, {unmeasured} with a cost unmeasured",
+                pieces[0],
+                100.0 * store / (pieces[0] + store),
+                extra_s * 1e3,
+                allowed_s * 1e3,
+            );
             assert!(
-                *pieces <= events * most,
-                "{name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
+                pieces[0] > 100.0 && store > 0.0,
+                "the descent was fed: {pieces:?}"
+            );
+            assert_eq!(
+                excuse.iter().sum::<f64>(),
+                store,
+                "every piece the store answered has one reason"
+            );
+            for (name, (pieces, events)) in
+                ["a window", "the zooms", "a tile", "the share", "forgetting"]
+                    .iter()
+                    .zip(excuse.iter().zip(events))
+            {
+                assert!(
+                    *pieces <= events * most,
+                    "{name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
+                );
+            }
+            assert!(
+                worst_s <= 0.0,
+                "a piece taken from the store with its ask in flight cost {worst_s} s more than \
+                 the wait rule set against it"
             );
         }
-        assert!(
-            worst_s <= 0.0,
-            "a piece taken from the store with its ask in flight cost {worst_s} s more than \
-             the wait rule set against it"
-        );
     }
 
     /// ★ **A descent's frames by altitude band, natively** (docs/74 §11): `render()` as the
@@ -21938,6 +21953,98 @@ first undrawable member at {:?}",
                  of placing on the CPU"
             );
         }
+    }
+
+    /// ★★★ **THE MOON'S GROUND AGAINST PUBLISHED LUNAR SLOPES** (docs/46 row 116): the
+    /// independent statement. The device gate holds the picture to the model; this holds the
+    /// model to the Moon, by two figures nobody here measured:
+    ///
+    /// 1. **Henriksen et al. (2017, Icarus 283, 122–137)**, 81 highland terrain models from
+    ///    LROC narrow-angle stereo: at a 15 m baseline the highland slope has median 9.1°,
+    ///    mean 11.0°, standard deviation 7.0°. Held: the ground's median slope at 15 m over
+    ///    old far-side highland is within one of their standard deviations of their median.
+    /// 2. **Kreslavsky & Head (2016, Icarus 273, 329–336)**, LOLA at a 25 m baseline:
+    ///    terrain of Early Imbrian age and older is devoid of slopes steeper than about
+    ///    35°. Held: over the same highland, no facet at 25 m is steeper than 35°.
+    ///
+    /// The ground is the model's own (`ground_heights_about`: the measured field and every
+    /// generated rung down to the 1 cm floor), five boxes 3 km on a side across 120 km of
+    /// the Feldspathic Highlands (30° N, 160° W). Both figures are printed for Tycho's
+    /// central peak too, which is young and steep and is NOT held to them. Before the slope
+    /// sum was held (`surface_detail::SlopeSum`) the second failed. `#[ignore]`: needs a
+    /// GPU and the Moon's height tiles.
+    #[test]
+    #[ignore]
+    fn the_moons_ground_against_published_lunar_slopes() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        // Slopes in degrees of the facets of a square grid `step` m apart, sorted.
+        let slopes = |terra: &mut app::Terra, lat: f64, lon: f64, step: f64| -> Vec<f64> {
+            terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+            feed_body_heights(terra, &dir);
+            let n = (3000.0 / step).round() as usize;
+            let h = terra.ground_heights_about(lat, lon, 0.5 * n as f64 * step, n);
+            assert_eq!(h.len(), n * n, "the ground answered");
+            let mut out = Vec::with_capacity(n * n);
+            for y in 0..n - 1 {
+                for x in 0..n - 1 {
+                    let e = (h[y * n + x + 1] - h[y * n + x]) / step;
+                    let s = (h[(y + 1) * n + x] - h[y * n + x]) / step;
+                    out.push(e.hypot(s).atan().to_degrees());
+                }
+            }
+            out.sort_by(|a, b| a.total_cmp(b));
+            out
+        };
+        let report = |name: &str, at15: &[f64], at25: &[f64]| {
+            let q = |v: &[f64], f: f64| v[((v.len() - 1) as f64 * f) as usize];
+            println!(
+                "{name}: 15 m baseline median {:.2} deg, mean {:.2}, p99 {:.2}; 25 m baseline \
+                 median {:.2}, steepest {:.2}, steeper than 35 deg {} of {}",
+                q(at15, 0.5),
+                at15.iter().sum::<f64>() / at15.len() as f64,
+                q(at15, 0.99),
+                q(at25, 0.5),
+                at25[at25.len() - 1],
+                at25.iter().filter(|&&s| s > 35.0).count(),
+                at25.len()
+            );
+        };
+        let (mut all15, mut all25) = (Vec::new(), Vec::new());
+        for k in 0..5 {
+            let (lat, lon) = (30.0 + k as f64, -160.0 - 0.7 * k as f64);
+            all15.extend(slopes(&mut terra, lat, lon, 15.0));
+            all25.extend(slopes(&mut terra, lat, lon, 25.0));
+        }
+        all15.sort_by(|a, b| a.total_cmp(b));
+        all25.sort_by(|a, b| a.total_cmp(b));
+        report("far-side highland, five boxes", &all15, &all25);
+        let (t15, t25) = (
+            slopes(&mut terra, -43.3, -11.4, 15.0),
+            slopes(&mut terra, -43.3, -11.4, 25.0),
+        );
+        report("Tycho's central peak (not held)", &t15, &t25);
+        let median = all15[(all15.len() - 1) / 2];
+        let (published, spread) = (9.1, 7.0);
+        assert!(
+            (median - published).abs() <= spread,
+            "the highland's median slope at 15 m is {median:.2} deg; published {published} \
+             with a standard deviation of {spread}"
+        );
+        let steepest = all25[all25.len() - 1];
+        assert!(
+            steepest <= 35.0,
+            "old highland has a slope of {steepest:.2} deg at 25 m; published: none steeper \
+             than about 35"
+        );
     }
 
     /// **The Moon's ground about Tycho's centre, as slopes by baseline** (docs/46 row 116): a
