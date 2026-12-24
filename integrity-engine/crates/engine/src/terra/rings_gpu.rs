@@ -412,6 +412,9 @@ pub struct RingsSync {
     epoch: Option<u64>,
     /// The store needs more than this device gives one buffer: the CPU answers.
     pub too_large: bool,
+    /// The buffer of tiles was made anew by the last [`Self::sync`]: every tile is being
+    /// written again, and until that is done nothing on the device is the store's.
+    pub regrown: bool,
 }
 
 impl RingsSync {
@@ -479,6 +482,7 @@ impl RingsSync {
                 self.slots.clear();
                 self.free = (0..self.capacity).rev().collect();
                 self.pending.clear();
+                self.regrown = true;
             }
             for (id, _) in &tiles {
                 if !self.slots.contains_key(id) {

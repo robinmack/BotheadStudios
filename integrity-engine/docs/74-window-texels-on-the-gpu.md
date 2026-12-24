@@ -279,6 +279,38 @@ relief left on the CPU is about 1.0 µs a sample: the raster's own slope 0.32, a
 relief's inputs, ladder and two variance sums the rest. With all of it on the device a
 sample would be under half of live's.
 
+**What a change to the store lets go of** (2026-12-23). Every ask and every answer in
+hand used to be dropped whenever the store's epoch moved: at each landing, each eviction,
+each band smoothed again, anywhere. Robin's Mac mini showed what that cost with an answer
+two frames away: 5,530 pieces the device's, 3,911 the store's, 3,741 of 9,511 asks dropped.
+Counted by cause on the recording machine (one descent): 3,302 dropped, 337 by a new window,
+2,965 by a change to the store. The rule now is the store's own reach:
+
+- the store logs where each change was (`TileStore::surface_changes_since`): a landing or
+  an eviction reaches the tile and its eight neighbours (the bilinear read across an edge,
+  and the fade toward a neighbour not held, which runs one tile); a band smoothed again
+  reaches the band and a pixel around it. Past what the log holds (4,096 changes) the
+  answer is "anything may have", so that number is a cost and never a correctness;
+- a piece's points ask the rings at themselves, at the ends of their slope's baseline and
+  across their footprint. The longest baseline among them is in the answer (the feature
+  size the device returns), so once an answer is back its reach is known: an answer is
+  dropped where a change lies within that reach of the piece (`PieceGround::reached_by`).
+  Before it is back, only where a change lies on the piece itself;
+- which ring a footprint starts from is read off the whole list of answering zooms, so an
+  answer asked under another list is kept only where that is still the same ring
+  (`TileStore::first_ring_over`, the one text `device_axes` uses);
+- the device is asked while it is still being brought to the store: it holds the store as
+  it stood when last whole except at the tiles changed since, so a piece none of those
+  reaches is asked, and its answer is judged against every change since that epoch. While
+  the buffer of tiles is being made anew nothing is asked.
+
+Same descent, recording machine, after: 5,237 asked, 3,658 dropped, 742 by a new window,
+483 by a change of zooms, 2,423 by a tile landed or gone within reach, 10 by a band. So
+here the drops are now real ones: an answer takes about 50 frames on this display, the
+tiles under the eye land all through a descent, and a tile that lands within reach of a
+piece does change its answer. The share that survives depends on how long an answer is
+out, which is why it is to be read on the Mac. Natively (one frame): 0 dropped.
+
 **How far ahead the build asks is measured at run time, not chosen** (Mac-Claude,
 2026-12-23). The feed keeps two running means: the frames a batch took to come back, and the
 pieces the build took a frame. Each frame it asks for the pieces the build will take in that

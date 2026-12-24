@@ -810,6 +810,20 @@ impl TileId {
 
     /// This tile's ground, `(lat_s, lat_n, lon_w, lon_e)` degrees — the inverse of [`tile_coords`]
     /// at the tile's corners.
+    /// **Where this tile landing or going can move what the rings answer**: the tile and
+    /// its eight neighbours ([`SurfaceChange`]).
+    pub fn influence(&self) -> SurfaceChange {
+        let n = 1u32 << self.z;
+        let at = |x: u32, y: u32| TileId { z: self.z, x, y }.bounds_deg();
+        SurfaceChange {
+            north: at(self.x, self.y.saturating_sub(1)).1,
+            south: at(self.x, (self.y + 1).min(n - 1)).0,
+            lons: (self.x > 0 && self.x + 1 < n)
+                .then(|| (at(self.x - 1, self.y).2, at(self.x + 1, self.y).3)),
+            band: false,
+        }
+    }
+
     pub fn bounds_deg(&self) -> (f64, f64, f64, f64) {
         let n = (1u64 << self.z) as f64;
         let lon = |x: f64| x / n * 360.0 - 180.0;
@@ -865,9 +879,59 @@ pub struct TileStore {
     /// The measuring tiles whose surface is new or has moved since
     /// [`take_device_dirty`](Self::take_device_dirty).
     device_dirty: Vec<TileId>,
+    /// Which tile each of the last changes counted by `surface_epoch` was to, oldest
+    /// first: `(the epoch it made, the tile)`. An eviction of several tiles is several
+    /// entries of one epoch. ([`surface_changes_since`](Self::surface_changes_since).)
+    surface_changes: std::collections::VecDeque<(u64, SurfaceChange)>,
 }
 
+/// **Where one change to the store's surface can move what the rings answer**, degrees.
+/// A landing or an eviction: the tile and its eight neighbours (the bilinear read across an
+/// edge, and the fade toward a neighbour that is not held, which runs one tile). A band
+/// smoothed again: the band and one pixel around it (the bilinear read; no fade moves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceChange {
+    pub south: f64,
+    pub north: f64,
+    /// `(west, east)`; `None` where the region wraps the scheme's edge: every longitude.
+    pub lons: Option<(f64, f64)>,
+    /// A band smoothed again, not a tile landed or gone.
+    pub band: bool,
+}
+
+/// How many changes [`TileStore::surface_changes_since`] remembers. Past them it answers
+/// "everything may have changed", so the number is a cost and never a correctness.
+const SURFACE_CHANGES_KEPT: usize = 4096;
+
 impl TileStore {
+    fn note_surface_change(&mut self, change: SurfaceChange) {
+        if self.surface_changes.len() == SURFACE_CHANGES_KEPT {
+            self.surface_changes.pop_front();
+        }
+        self.surface_changes.push_back((self.surface_epoch, change));
+    }
+
+    /// **Where the store's surface changed since it stood at `epoch`** (a landing, an
+    /// eviction, a band smoothed again), or `None` where that is further back than is
+    /// remembered and anything may have.
+    pub fn surface_changes_since(&self, epoch: u64) -> Option<Vec<SurfaceChange>> {
+        if epoch >= self.surface_epoch {
+            return Some(Vec::new());
+        }
+        // Every epoch after `epoch` must be in the log: the oldest entry is at or before
+        // the first of them.
+        match self.surface_changes.front() {
+            Some(&(first, _)) if first <= epoch + 1 => Some(
+                self.surface_changes
+                    .iter()
+                    .filter(|c| c.0 > epoch)
+                    .map(|c| c.1)
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.tiles.len()
     }
@@ -954,10 +1018,19 @@ impl TileStore {
                     .flat_map(|&rz| tiles_around(la, lo, rz, reach(rz, lz, lr))),
             );
         }
+        let gone: Vec<TileId> = self
+            .tiles
+            .keys()
+            .filter(|id| !keep.contains(id))
+            .copied()
+            .collect();
         self.tiles.retain(|id, _| keep.contains(id));
         if self.tiles.len() != before {
             self.generation += 1;
             self.surface_epoch += 1;
+            for id in gone {
+                self.note_surface_change(id.influence());
+            }
             self.note_neighbours();
         }
     }
@@ -1102,6 +1175,7 @@ impl TileStore {
         self.note_neighbours();
         self.generation += 1;
         self.surface_epoch += 1;
+        self.note_surface_change(id.influence());
         if measured {
             self.device_dirty.push(id);
         }
@@ -1170,6 +1244,27 @@ impl TileStore {
             if self.smooth_terraces_rect(id, x, y, w, h) {
                 self.resmoothed.push((id, x, y, w, h));
                 self.surface_epoch += 1;
+                if let Some(px) = self.tiles.get(&id).map(|t| t.px) {
+                    // One pixel around the band, kept inside the tile's own row of the
+                    // scheme: past its edge the neighbour's pixel is the neighbour's.
+                    let (x0, y0) = (x.saturating_sub(1), y.saturating_sub(1));
+                    let (x1, y1) = ((x + w + 1).min(px as usize), (y + h + 1).min(px as usize));
+                    let (south, north, west, east) =
+                        id.bounds_deg_of_px(x0, y0, x1 - x0, y1 - y0, px);
+                    // A neighbour's bilinear read reaches half a pixel into this tile's
+                    // edge: a band on an edge reaches a pixel of the neighbour's ground.
+                    let (ps, pn, pw, pe) = id.bounds_deg_of_px(0, 0, 1, 1, px);
+                    let (dlat, dlon) = (pn - ps, pe - pw);
+                    self.note_surface_change(SurfaceChange {
+                        south: south - dlat,
+                        north: north + dlat,
+                        lons: (west - dlon > -180.0 && east + dlon < 180.0)
+                            .then_some((west - dlon, east + dlon)),
+                        band: true,
+                    });
+                } else {
+                    self.note_surface_change(id.influence());
+                }
                 if !self.device_dirty.contains(&id) {
                     self.device_dirty.push(id);
                 }
@@ -1899,6 +1994,27 @@ impl TileStore {
         self.pixel_at_zoom(z, lat)
     }
 
+    /// **Which of the answering `zooms` (finest first) a footprint at `lat` starts from**:
+    /// the rings finer than it are passed over, their pixel times the step to the ring
+    /// beneath being no more than the footprint. Read off the whole list, so a device's
+    /// answer asked under another list is the store's only where this is the same ring.
+    pub fn first_ring_over(&self, zooms: &[u32], lat: f64, footprint_m: f64) -> usize {
+        let ratio_at = |i: usize| -> f64 {
+            let step = match zooms.get(i + 1) {
+                Some(&below) => zooms[i] - below,
+                None => RING_STEP,
+            };
+            f64::from(1u32 << step)
+        };
+        let mut first = 0;
+        while first + 1 < zooms.len()
+            && self.pixel_at_zoom(zooms[first], lat) * ratio_at(first) <= footprint_m * (1.0 + 1e-9)
+        {
+            first += 1;
+        }
+        first
+    }
+
     /// ★ **Where each column and each row of a grid of points falls in each ring** (docs/74),
     /// worked out in `f64` so that a device working in `f32` is never asked which tile a point
     /// is in, or how many taps its footprint takes: those are decisions, and a decision made
@@ -1928,21 +2044,9 @@ impl TileStore {
                     [-1.0, 0.0]
                 });
             }
-            let ratio_at = |i: usize| -> f64 {
-                let step = match zooms.get(i + 1) {
-                    Some(&below) => zooms[i] - below,
-                    None => RING_STEP,
-                };
-                f64::from(1u32 << step)
-            };
             for &lat in lats {
                 let pixel_of = |z: u32| self.pixel_at_zoom(z, lat);
-                let mut first = 0;
-                while first + 1 < zooms.len()
-                    && pixel_of(zooms[first]) * ratio_at(first) <= footprint_m * (1.0 + 1e-9)
-                {
-                    first += 1;
-                }
+                let first = self.first_ring_over(zooms, lat, footprint_m);
                 let fy = tile_coords(lat, 0.0, z).1;
                 let cy = fy.floor() as i64 - i64::from(y0);
                 let pixel = pixel_of(z);
@@ -2584,6 +2688,61 @@ mod tests {
             data.extend_from_slice(&[r, g, 0]);
         }
         Tile::new(id, px, 3, data)
+    }
+
+    /// **The store says where its surface changed, and no further back than it remembers**
+    /// (docs/74 §10): a landing is the tile and its eight neighbours, and past what the log
+    /// holds the answer is "anything", never "nothing".
+    #[test]
+    fn the_store_says_where_its_surface_changed() {
+        let mut store = TileStore::default();
+        let before = store.surface_epoch();
+        assert_eq!(store.surface_changes_since(before), Some(vec![]));
+        let id = TileId {
+            z: 14,
+            x: 8600,
+            y: 5700,
+        };
+        store.insert(flat_tile(id, 1000.0));
+        assert_eq!(
+            store.surface_changes_since(before),
+            Some(vec![id.influence()])
+        );
+        assert_eq!(
+            store.surface_changes_since(store.surface_epoch()),
+            Some(vec![])
+        );
+        let at = |dx: i32, dy: i32| {
+            TileId {
+                z: id.z,
+                x: (id.x as i32 + dx) as u32,
+                y: (id.y as i32 + dy) as u32,
+            }
+            .bounds_deg()
+        };
+        let reach = id.influence();
+        assert_eq!(reach.lons, Some((at(-1, 0).2, at(1, 0).3)));
+        assert_eq!((reach.south, reach.north), (at(0, 1).0, at(0, -1).1));
+        assert!(!reach.band);
+        // At the scheme's edge the block wraps: every longitude.
+        assert_eq!(TileId { z: 3, x: 0, y: 2 }.influence().lons, None);
+        assert_eq!(TileId { z: 3, x: 7, y: 2 }.influence().lons, None);
+        for k in 0..=SURFACE_CHANGES_KEPT as u32 {
+            store.insert(flat_tile(
+                TileId {
+                    x: id.x + k % 3,
+                    ..id
+                },
+                1000.0,
+            ));
+        }
+        assert_eq!(
+            store.surface_changes_since(before),
+            None,
+            "the first landing is past what is remembered"
+        );
+        let last = store.surface_epoch() - 1;
+        assert_eq!(store.surface_changes_since(last).map(|c| c.len()), Some(1));
     }
 
     /// **The stream settles when every tile asked for is answered and smoothed** — and a void

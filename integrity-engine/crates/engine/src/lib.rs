@@ -7471,6 +7471,14 @@ mod app {
         recent: std::collections::VecDeque<usize>,
         frame: usize,
         last_epoch: u64,
+        /// The store's epoch the device last held it whole at; `None` until it has, and
+        /// while its buffer of tiles is being written anew. An answer asked now is of the
+        /// store as it stood then, except within reach of a tile changed since.
+        device_epoch: Option<u64>,
+        /// The zooms that answer now: which ring a footprint starts from is read off the
+        /// whole list, so an answer asked under another list is kept only where that is
+        /// the same ring (`PieceGround::starts_alike`).
+        zooms: Vec<u32>,
         /// Counted for the log: pieces sampled with the device's answer and with the
         /// store's own; of the latter, those asked for and not back in time; pieces asked;
         /// pieces whose answer was dropped because the store or the window moved on;
@@ -7479,6 +7487,11 @@ mod app {
         late: usize,
         asked_n: usize,
         dropped: usize,
+        /// Of `dropped`, those dropped because the window moved on (the rest: the store).
+        dropped_window: usize,
+        /// Of the rest: by a change of the answering zooms, by changes further back than
+        /// the store remembers, by a tile landed or gone, by a band smoothed again.
+        dropped_by: [usize; 4],
         behind: usize,
     }
 
@@ -7489,10 +7502,165 @@ mod app {
         epoch: u64,
         frame: usize,
         zooms: std::rc::Rc<Vec<u32>>,
-        /// Each piece: its level, its texels, and which of its rows are the store's.
-        pieces: Vec<(u32, crate::terra::pyramid::Rect, Vec<bool>)>,
-        /// The store or the window has moved on: the answer is not wanted, only the buffers.
-        stale: bool,
+        pieces: Vec<PieceAsked>,
+    }
+
+    #[cfg(test)]
+    mod rings_feed_tests {
+        use super::PieceGround;
+        use crate::terra::tiles::{SurfaceChange, TileStore};
+
+        fn piece(footprint_scheme_m: f64) -> PieceGround {
+            PieceGround {
+                south: 10.0,
+                north: 10.1,
+                west: 20.0,
+                east: 20.1,
+                footprint_m: 100.0,
+                footprint_scheme_m,
+            }
+        }
+
+        /// **A change to the store reaches a piece only as far as its points ask**
+        /// (docs/74 §10), by the surface rule's own baseline: a metre is 1/111 320 of a
+        /// degree of latitude, and that over the cosine in longitude.
+        #[test]
+        fn a_change_reaches_a_piece_only_as_far_as_its_points_ask() {
+            let piece = piece(100.0);
+            let north = SurfaceChange {
+                south: 10.2,
+                north: 10.3,
+                lons: Some((20.0, 20.1)),
+                band: false,
+            };
+            let gap_m = 0.1 * 111_320.0;
+            assert!(!piece.reached_by(north, 0.0));
+            assert!(!piece.reached_by(north, gap_m * 0.999));
+            assert!(piece.reached_by(north, gap_m * 1.001));
+            let east = SurfaceChange {
+                south: 10.0,
+                north: 10.1,
+                lons: Some((20.2, 20.3)),
+                band: false,
+            };
+            // The piece's own widest degree of longitude: at its row farthest from the
+            // equator.
+            let gap_m = 0.1 * 111_320.0 * 10.1_f64.to_radians().cos();
+            assert!(!piece.reached_by(east, gap_m * 0.999));
+            assert!(piece.reached_by(east, gap_m * 1.001));
+            let every_longitude = SurfaceChange { lons: None, ..east };
+            assert!(piece.reached_by(every_longitude, 0.0));
+            let touching = SurfaceChange {
+                south: 10.1,
+                north: 10.2,
+                lons: Some((20.1, 20.2)),
+                band: true,
+            };
+            assert!(piece.reached_by(touching, 0.0), "a shared edge is reached");
+        }
+
+        /// **An answer outlives a change of the answering zooms where its footprint still
+        /// starts from the same ring**, and not where it would start from another.
+        #[test]
+        fn a_footprint_keeps_its_answer_while_it_starts_from_the_same_ring() {
+            let tiles = TileStore::default();
+            let p14 = tiles.ring_pixel_m(14, 10.05);
+            // A footprint between ring 14's pixel and ring 12's starts from ring 14
+            // whatever is finer, and whatever is missing beneath.
+            let fine = piece(1.5 * p14);
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[14, 12, 10]));
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[16, 14, 12, 10]));
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[14, 10]));
+            // One between ring 12's pixel and ring 10's passes ring 14 over while ring 12
+            // is there, and starts from ring 14 once it is not.
+            let coarse = piece(6.0 * p14);
+            assert!(coarse.starts_alike(&tiles, &[14, 12, 10], &[16, 14, 12, 10]));
+            assert!(!coarse.starts_alike(&tiles, &[14, 12, 10], &[14, 10]));
+        }
+    }
+
+    /// One piece of a [`BatchAsked`]: its level, its texels, which of its rows are the
+    /// store's, and where it lies.
+    struct PieceAsked {
+        level: u32,
+        rect: crate::terra::pyramid::Rect,
+        beyond: Vec<bool>,
+        ground: PieceGround,
+        /// Its answer is no longer wanted: the window moved on, or the store changed
+        /// where the piece lies.
+        dead: bool,
+    }
+
+    /// Where a piece's points lie, and the footprint they are asked over.
+    #[derive(Clone, Copy, Debug)]
+    struct PieceGround {
+        south: f64,
+        north: f64,
+        west: f64,
+        east: f64,
+        footprint_m: f64,
+        /// The footprint in the tile scheme's metres, as the store is asked over it.
+        footprint_scheme_m: f64,
+    }
+
+    impl PieceGround {
+        /// **Does a footprint here start from the same ring under two lists of answering
+        /// zooms?** (`TileStore::first_ring_over`.) The ring's pixel follows the cosine of
+        /// the latitude, so the answer over a piece is its answer at both ends, and at
+        /// the equator where the piece crosses it. A ring one list has and the other has
+        /// not is a tile landed or gone, which is asked of the changes, not here.
+        fn starts_alike(
+            &self,
+            tiles: &crate::terra::tiles::TileStore,
+            asked: &[u32],
+            now: &[u32],
+        ) -> bool {
+            if asked == now {
+                return true;
+            }
+            let crosses = self.south < 0.0 && self.north > 0.0;
+            [Some(self.south), Some(self.north), crosses.then_some(0.0)]
+                .into_iter()
+                .flatten()
+                .all(|lat| {
+                    let of = |zooms: &[u32]| {
+                        zooms
+                            .get(tiles.first_ring_over(zooms, lat, self.footprint_scheme_m))
+                            .copied()
+                    };
+                    of(asked) == of(now)
+                })
+        }
+
+        /// **Can a change to `tile` have moved what the rings answer at any of these points,
+        /// each asked as far as `reach_m` from itself?** A ring's answer at a place reads
+        /// only so far from a change (`terra::tiles::SurfaceChange`); a point's
+        /// answer asks the rings at the point, at the four ends of its slope's baseline and
+        /// across its footprint, all within `reach_m`. The baseline is the surface rule's
+        /// own: `run / 111 320` degrees of latitude, and that over the cosine in longitude.
+        fn reached_by(&self, change: crate::terra::tiles::SurfaceChange, reach_m: f64) -> bool {
+            let (south, north, lons) = (change.south, change.north, change.lons);
+            let dlat = reach_m / 111_320.0;
+            if self.south - dlat > north || self.north + dlat < south {
+                return false;
+            }
+            let Some((west, east)) = lons else {
+                return true;
+            };
+            // A piece across the date line is not worked out: it is taken as reached.
+            if self.west > self.east {
+                return true;
+            }
+            let cos = self
+                .south
+                .abs()
+                .max(self.north.abs())
+                .to_radians()
+                .cos()
+                .max(1e-6);
+            let dlon = dlat / cos;
+            !(self.west - dlon > east || self.east + dlon < west)
+        }
     }
 
     /// A piece's answer: `POINT_FLOATS` a point over its `(w + 1) × (h + 1)` grid, from
@@ -7507,6 +7675,10 @@ mod app {
         /// The store and the window it was asked of.
         epoch: u64,
         window: crate::terra::pyramid::Window,
+        ground: PieceGround,
+        /// The farthest from itself any of its points was asked: the longest baseline of
+        /// a slope among them, and the footprint.
+        reach_m: f64,
     }
 
     impl RingsFeed {
@@ -7523,17 +7695,22 @@ mod app {
                 recent: Default::default(),
                 frame: 0,
                 last_epoch: 0,
+                device_epoch: None,
+                zooms: Vec::new(),
                 pieces: [0, 0],
                 late: 0,
                 asked_n: 0,
                 dropped: 0,
+                dropped_window: 0,
+                dropped_by: [0; 4],
                 behind: 0,
             }
         }
 
         /// Take what has come back: its pieces wait in `ready`, its buffers go to the pool,
         /// and the latency it took is counted.
-        fn collect(&mut self) {
+        fn collect(&mut self, tiles: &crate::terra::tiles::TileStore) {
+            use crate::terra::rings_gpu::POINT_FLOATS;
             let mut i = 0;
             while i < self.batches.len() {
                 if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back()) {
@@ -7553,22 +7730,117 @@ mod app {
                 } else {
                     took
                 };
-                if asked.stale {
-                    continue;
-                }
+                // What changed in the store since the device stood as it was asked: an
+                // answer within reach of any of it is not the store's.
+                let changed = tiles.surface_changes_since(asked.epoch);
                 let floats = std::rc::Rc::new(floats);
-                for ((level, rect, beyond), off) in asked.pieces.into_iter().zip(offsets) {
+                for (piece, off) in asked.pieces.into_iter().zip(offsets) {
+                    if piece.dead {
+                        continue;
+                    }
+                    let points = (piece.rect.w as usize + 1) * (piece.rect.h as usize + 1);
+                    // A point whose stack is trusted nowhere has no slope and asks nothing
+                    // beside itself.
+                    let baseline = floats[off * POINT_FLOATS..][..points * POINT_FLOATS]
+                        .chunks_exact(POINT_FLOATS)
+                        .filter(|g| g[0] > 0.0)
+                        .fold(0.0_f64, |m, g| m.max(f64::from(g[1]).max(1.0)));
+                    let reach_m = baseline + piece.ground.footprint_m;
+                    let cause = if !piece.ground.starts_alike(tiles, &asked.zooms, &self.zooms) {
+                        Some(0)
+                    } else {
+                        match &changed {
+                            None => Some(1),
+                            Some(c) => c
+                                .iter()
+                                .find(|&&t| piece.ground.reached_by(t, reach_m))
+                                .map(|t| 2 + usize::from(t.band)),
+                        }
+                    };
+                    if let Some(cause) = cause {
+                        self.dropped += 1;
+                        self.dropped_by[cause] += 1;
+                        continue;
+                    }
                     self.ready.push(PieceRings {
-                        level,
-                        rect,
+                        level: piece.level,
+                        rect: piece.rect,
                         zooms: asked.zooms.clone(),
-                        beyond,
+                        beyond: piece.beyond,
                         floats: floats.clone(),
                         off,
                         epoch: asked.epoch,
                         window: asked.window,
+                        ground: piece.ground,
+                        reach_m,
                     });
                 }
+            }
+        }
+
+        /// **Let go of what the store or the window has left behind** (docs/74 §10): asks
+        /// and answers of another window; those whose footprint would now start from
+        /// another ring; and those within reach of a tile in `changed`, the tiles changed
+        /// since this was last called. `None` for them: anything may have changed.
+        fn let_go(
+            &mut self,
+            tiles: &crate::terra::tiles::TileStore,
+            window: crate::terra::pyramid::Window,
+            changed: Option<&[crate::terra::tiles::SurfaceChange]>,
+        ) {
+            let now = self.zooms.clone();
+            let (mut dropped, mut by_window, mut by) = (0, 0, [0usize; 4]);
+            // Why a piece asked at `epoch` of `asked` window lying on `ground`, its points
+            // asking `reach_m` from themselves, is let go: `Some(4)` the window, else the
+            // index into `dropped_by`.
+            let cause = |asked: crate::terra::pyramid::Window,
+                         zooms: &[u32],
+                         ground: &PieceGround,
+                         reach_m: f64| {
+                if asked != window {
+                    return Some(4);
+                }
+                if !ground.starts_alike(tiles, zooms, &now) {
+                    return Some(0);
+                }
+                match changed {
+                    None => Some(1),
+                    Some(c) => c
+                        .iter()
+                        .find(|&&t| ground.reached_by(t, reach_m))
+                        .map(|t| 2 + usize::from(t.band)),
+                }
+            };
+            let mut count = |c: usize| {
+                dropped += 1;
+                if c == 4 {
+                    by_window += 1;
+                } else {
+                    by[c] += 1;
+                }
+            };
+            for b in &mut self.batches {
+                for p in b.pieces.iter_mut().filter(|p| !p.dead) {
+                    // How far its points ask is not known until the answer is back: here
+                    // only what a change reaches at no distance at all.
+                    if let Some(c) = cause(b.window, &b.zooms, &p.ground, 0.0) {
+                        p.dead = true;
+                        count(c);
+                    }
+                }
+            }
+            self.ready
+                .retain(|r| match cause(r.window, &r.zooms, &r.ground, r.reach_m) {
+                    Some(c) => {
+                        count(c);
+                        false
+                    }
+                    None => true,
+                });
+            self.dropped += dropped;
+            self.dropped_window += by_window;
+            for (a, b) in self.dropped_by.iter_mut().zip(by) {
+                *a += b;
             }
         }
 
@@ -7581,10 +7853,11 @@ mod app {
                     .current
                     .as_ref()
                     .is_some_and(|c| c.level == level && c.rect == rect)
-                || self
-                    .batches
-                    .iter()
-                    .any(|b| !b.stale && b.pieces.iter().any(|p| p.0 == level && p.1 == rect))
+                || self.batches.iter().any(|b| {
+                    b.pieces
+                        .iter()
+                        .any(|p| !p.dead && p.level == level && p.rect == rect)
+                })
         }
 
         /// The frames an answer takes, and one more: measured, and before any answer is
@@ -10271,23 +10544,37 @@ mod app {
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
-                    f.last_epoch = store;
                     f.behind += usize::from(!synced);
+                    if std::mem::take(&mut f.sync.regrown) {
+                        f.device_epoch = None;
+                    }
+                    if f.sync.layout().zooms != f.zooms {
+                        f.zooms = f.sync.layout().zooms.clone();
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     let _ = self.device.poll(wgpu::Maintain::Poll);
-                    // What was asked of a store or a window since left behind is not wanted.
-                    for b in f.batches.iter_mut().filter(|b| !b.stale) {
-                        if b.epoch != store || b.window != window {
-                            b.stale = true;
-                            f.dropped += b.pieces.len();
-                        }
+                    // What the store or the window has left behind is not wanted: but a
+                    // change to a tile reaches only so far (`PieceGround::reached_by`), and
+                    // letting go of everything at every landing left half a descent's
+                    // pieces to the store (measured: 2,965 of 4,753 asks, docs/74 §10).
+                    let changed = self.tiles.surface_changes_since(f.last_epoch);
+                    f.last_epoch = store;
+                    f.let_go(&self.tiles, window, changed.as_deref());
+                    f.collect(&self.tiles);
+                    if synced {
+                        f.device_epoch = Some(store);
                     }
-                    f.collect();
-                    let before = f.ready.len();
-                    // An answer in hand is of the store as it stood when it was asked.
-                    f.ready.retain(|r| r.epoch == store && r.window == window);
-                    f.dropped += before - f.ready.len();
-                    if synced && !f.sync.layout().zooms.is_empty() && slice_ms > 0.0 {
+                    // While the device is still being brought to the store it holds the
+                    // store as it stood at `device_epoch` except at the tiles changed
+                    // since: a piece none of them reaches may be asked now.
+                    let behind = f
+                        .device_epoch
+                        .and_then(|e| self.tiles.surface_changes_since(e).map(|c| (e, c)));
+                    if let (Some((device_epoch, behind)), true, true) = (
+                        behind,
+                        f.sync.on().is_some() && !f.sync.layout().zooms.is_empty(),
+                        slice_ms > 0.0,
+                    ) {
                         let mut axes = Vec::new();
                         let mut pieces = Vec::new();
                         // The first named may be the piece in hand, which is past asking
@@ -10298,8 +10585,18 @@ mod app {
                                 break;
                             }
                             if !f.has(level, rect) {
-                                let (a, foot) = self.piece_point_axes(&f, window, level, rect);
-                                pieces.push((level, rect, a.beyond.clone()));
+                                let (a, foot, ground) =
+                                    self.piece_point_axes(&f, window, level, rect);
+                                if behind.iter().any(|&t| ground.reached_by(t, 0.0)) {
+                                    continue;
+                                }
+                                pieces.push(PieceAsked {
+                                    level,
+                                    rect,
+                                    beyond: a.beyond.clone(),
+                                    ground,
+                                    dead: false,
+                                });
                                 axes.push((a, foot, rect.w + 1, rect.h + 1));
                             }
                         }
@@ -10309,7 +10606,7 @@ mod app {
                                 .iter()
                                 .map(|(a, f, w, h)| (a, Some(f), *w, *h))
                                 .collect();
-                            let on = f.sync.on().expect("synced");
+                            let on = f.sync.on().expect("seen above");
                             let batch = f.pass.request_points(
                                 &self.device,
                                 &self.queue,
@@ -10321,11 +10618,10 @@ mod app {
                             f.batches.push(BatchAsked {
                                 batch: Some(batch),
                                 window,
-                                epoch: store,
+                                epoch: device_epoch,
                                 frame: f.frame,
                                 zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
                                 pieces,
-                                stale: false,
                             });
                         }
                     }
@@ -10382,7 +10678,7 @@ mod app {
                         // An unbounded native build waits for the device.
                         #[cfg(not(target_arch = "wasm32"))]
                         if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
-                            let (a, foot) = self.piece_point_axes(f, window, level, rect);
+                            let (a, foot, ground) = self.piece_point_axes(f, window, level, rect);
                             let on = f.sync.on().expect("synced");
                             let batch = f.pass.request_points(
                                 &self.device,
@@ -10399,12 +10695,17 @@ mod app {
                                 epoch: self.tiles.surface_epoch(),
                                 frame: f.frame,
                                 zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
-                                pieces: vec![(level, rect, a.beyond)],
-                                stale: false,
+                                pieces: vec![PieceAsked {
+                                    level,
+                                    rect,
+                                    beyond: a.beyond,
+                                    ground,
+                                    dead: false,
+                                }],
                             });
                             while !f.batches.is_empty() {
                                 let _ = self.device.poll(wgpu::Maintain::Wait);
-                                f.collect();
+                                f.collect(&self.tiles);
                             }
                         }
                         let _ = synced;
@@ -10415,7 +10716,9 @@ mod app {
                         let got = at.map(|i| f.ready.swap_remove(i));
                         if got.is_none()
                             && f.batches.iter().any(|b| {
-                                !b.stale && b.pieces.iter().any(|p| p.0 == level && p.1 == rect)
+                                b.pieces
+                                    .iter()
+                                    .any(|p| !p.dead && p.level == level && p.rect == rect)
                             })
                         {
                             f.late += 1;
@@ -10547,7 +10850,7 @@ mod app {
                         self.rings_feed.as_ref().map_or("the store's".to_string(), |f| {
                             format!(
                                 "{} pieces the device's, {} the store's ({} asked but not back); \
-                                 {} asked, {} dropped; an answer takes {:.1} frames, the build \
+                                 {} asked, {} dropped ({} of them by a new window, {:?} by zooms, the forgotten, a tile, a band); an answer takes {:.1} frames, the build \
                                  takes {:.1} pieces a frame, so it asks {} ahead; {} frames \
                                  behind{}",
                                 f.pieces[0],
@@ -10555,6 +10858,8 @@ mod app {
                                 f.late,
                                 f.asked_n,
                                 f.dropped,
+                                f.dropped_window,
+                                f.dropped_by,
                                 f.latency_frames,
                                 f.pieces_a_frame,
                                 f.ahead(),
@@ -13117,6 +13422,7 @@ mod app {
         ) -> (
             crate::terra::tiles::DevicePointAxes,
             crate::terra::tiles::DeviceAxes,
+            PieceGround,
         ) {
             let lw = window.at_level(level);
             let lats: Vec<f64> = (0..=rect.h as i64)
@@ -13129,11 +13435,21 @@ mod app {
             // scheme's metres as `surface_over` hands it to the store.
             let foot = lw.texel_m(self.planet_radius, 0)[1] * crate::terra::tiles::SCHEME_RADIUS_M
                 / self.planet_radius;
+            // The rows run north to south and the columns west to east.
+            let ground = PieceGround {
+                south: lats[lats.len() - 1],
+                north: lats[0],
+                west: lons[0],
+                east: lons[lons.len() - 1],
+                footprint_m: lw.texel_m(self.planet_radius, 0)[1],
+                footprint_scheme_m: foot,
+            };
             (
                 self.tiles
                     .device_point_axes(feed.sync.layout(), &lats, &lons),
                 self.tiles
                     .device_axes(feed.sync.layout(), &lats, &lons, foot),
+                ground,
             )
         }
 
