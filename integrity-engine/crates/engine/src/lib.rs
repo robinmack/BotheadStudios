@@ -7448,6 +7448,29 @@ mod app {
         })
     }
 
+    /// One material's relief ladder on this body under one base feature
+    /// (`Terra::relief_tables`): what it was made with, and each rung's amplitude.
+    #[derive(Clone, Copy)]
+    struct ReliefTable {
+        base_feature_m: f64,
+        gravity: f64,
+        mu: f64,
+        h_crit: f64,
+        amplitudes: [f64; crate::surface_detail::MAX_RUNGS],
+    }
+
+    /// What the rings say AT a point, for the relief law (docs/74 §10): the stack's datums
+    /// `(pixel_m, weight)` finest first, how far the point is measured ground, and the slope
+    /// of the stack's surface there (`TileStore::stack_slope`). From the store, or for the
+    /// picture's window from the device, which is held to the store by a gate.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct RingsAtPoint {
+        pub datums: [(f64, f64); crate::terra::tiles::MAX_RINGS],
+        pub n: usize,
+        pub trust: f64,
+        pub slope: Option<f64>,
+    }
+
     // ---------------------------------------------------------------------------------------------
     // docs/43 — Terra: a planet/terrain scene built from a DATA "world" (the first worlds-as-data scene).
     // Phase 1 renders the Earth as the reused grain shell, recolored by the loaded world + its declared
@@ -7923,6 +7946,10 @@ mod app {
         /// **The patch pyramid, under construction or complete** (`pyramid::Build`): its texels are
         /// built a slice per frame as tiles land, and it is kept natively so a test can ask a texel
         /// what it holds.
+        /// The relief ladder's amplitudes by material, for the base feature and gravity they
+        /// were made with (`surface_detail::relief_amplitudes`): the same numbers the law
+        /// returns, asked once instead of per texel (docs/46 row 115).
+        relief_tables: std::cell::RefCell<Vec<Option<ReliefTable>>>,
         appearance_build: Option<crate::terra::pyramid::Build>,
         /// What the patch is built OVER — its window and the day (season): the key whose change
         /// opens a new build (the lesson of `flora::Built`, docs/46 row 52). The tiles are not in
@@ -8547,6 +8574,7 @@ mod app {
                 appearance,
                 ground_pipeline,
                 kinds: Vec::new(),
+                relief_tables: std::cell::RefCell::new(Vec::new()),
                 appearance_build: None,
                 appearance_build_key: None,
                 appearance_filling: None,
@@ -10722,6 +10750,15 @@ mod app {
                     let st = self.tiles.stack_at(la, lo);
                     self.ground_slopes_from(&st, la, lo).0
                 }),
+                // With the rings at the point in hand, as the device hands them: the cost of
+                // making them is taken out by timing it alone (the part before) and both.
+                per(&|la, lo| {
+                    let r = self.rings_at_point_from_store(la, lo);
+                    self.surface_over_with(la, lo, Some(footprint_m), Some(footprint_m), Some(&r))
+                        .height_m
+                }),
+                per(&|la, lo| self.rings_at_point_from_store(la, lo).trust),
+                per(&|la, lo| self.coarse_slope_at(la, lo)),
             ]
         }
 
@@ -12572,6 +12609,60 @@ mod app {
             (to_floor - to_carried).max(0.0)
         }
 
+        /// This material's relief ladder (`ReliefTable`), made when first asked for and again
+        /// when the base feature, the gravity or the material's numbers are not the ones it
+        /// was made with.
+        fn relief_table(
+            &self,
+            material: usize,
+            base_feature_m: f64,
+            mu: f64,
+            h_crit: f64,
+        ) -> [f64; crate::surface_detail::MAX_RUNGS] {
+            let mut tables = self.relief_tables.borrow_mut();
+            if tables.len() <= material {
+                tables.resize(material + 1, None);
+            }
+            match tables[material] {
+                Some(t)
+                    if t.base_feature_m == base_feature_m
+                        && t.gravity == self.surface_gravity
+                        && t.mu == mu
+                        && t.h_crit == h_crit =>
+                {
+                    t.amplitudes
+                }
+                _ => {
+                    let amplitudes =
+                        crate::surface_detail::relief_amplitudes(base_feature_m, mu, h_crit);
+                    tables[material] = Some(ReliefTable {
+                        base_feature_m,
+                        gravity: self.surface_gravity,
+                        mu,
+                        h_crit,
+                        amplitudes,
+                    });
+                    amplitudes
+                }
+            }
+        }
+
+        /// [`surface_over_with`](Self::surface_over_with): the rings' stack at a point as the
+        /// relief law reads it, and the stack's own slope there.
+        fn rings_at_point_from_store(&self, lat: f64, lon: f64) -> RingsAtPoint {
+            let stack = self.tiles.stack_at(lat, lon);
+            let (datums, n) = stack.datums();
+            let (trust, slope) =
+                self.tiles
+                    .stack_slope(&stack, lat, lon, self.raster_step_m().max(1.0));
+            RingsAtPoint {
+                datums,
+                n,
+                trust,
+                slope,
+            }
+        }
+
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
         /// trust)` per ring that covers the point, finest first, and nothing where none does. The
         /// relief law's inputs beside the raster's step (docs/46 rows 89, 97): the ladder is the
@@ -12635,6 +12726,21 @@ mod app {
             lat: f64,
             lon: f64,
         ) -> (f64, f64, f64) {
+            let s_raster = self.coarse_slope_at(lat, lon);
+            let step = self.raster_step_m().max(1.0);
+            // The measured stack's own surface (docs/46 row 97), differentiated over the feature
+            // size of the datum trusted here — never the raster: a sample the stack does not
+            // measure makes the slope unknown, and the raster's is the only honest answer.
+            match self.tiles.stack_slope(stack, lat, lon, step) {
+                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
+                _ => (s_raster, s_raster, 0.0),
+            }
+        }
+
+        /// The coarsest datum's own slope at a point, over its own step: the raster's, or on a
+        /// body with no raster its height field's over the texel that answers. The first of
+        /// [`ground_slopes_at`](Self::ground_slopes_at)'s three.
+        fn coarse_slope_at(&self, lat: f64, lon: f64) -> f64 {
             let (lo, hi) = (self.elev_range[0], self.elev_range[1]);
             let step = self.raster_step_m().max(1.0);
             let cos_lat = lat.to_radians().cos().abs().max(1e-6);
@@ -12670,13 +12776,7 @@ mod app {
                 }
                 None => grad(&raster, step).unwrap_or(0.0),
             };
-            // The measured stack's own surface (docs/46 row 97), differentiated over the feature
-            // size of the datum trusted here — never the raster: a sample the stack does not
-            // measure makes the slope unknown, and the raster's is the only honest answer.
-            match self.tiles.stack_slope(stack, lat, lon, step) {
-                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
-                _ => (s_raster, s_raster, 0.0),
-            }
+            s_raster
         }
 
         /// **THE surface sampler for this body, built in ONE place** — the mesh, the model's ground
@@ -12754,6 +12854,20 @@ mod app {
             lon: f64,
             finest_m: Option<f64>,
             footprint_m: Option<f64>,
+        ) -> SurfaceHere {
+            self.surface_over_with(lat, lon, finest_m, footprint_m, None)
+        }
+
+        /// [`surface_over`](Self::surface_over) with what the rings say AT the point already
+        /// in hand (docs/74 §10): the picture's window has it from the device for a whole
+        /// piece at once. Physics never passes one; `None` asks the store, and is the truth.
+        fn surface_over_with(
+            &self,
+            lat: f64,
+            lon: f64,
+            finest_m: Option<f64>,
+            footprint_m: Option<f64>,
+            rings_at_point: Option<&RingsAtPoint>,
         ) -> SurfaceHere {
             let sampler = self.surface_sampler();
             // The body's own height field where it answers; the shipped raster, bounded by its
@@ -12833,9 +12947,15 @@ mod app {
                 let mut at_point = [(0.0, 0.0);
                     crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
                 let mut n_at_point = 0;
-                let point_stack = footprint_m.map(|_| self.tiles.stack_at(lat, lon));
-                if let Some(ps) = &point_stack {
-                    let (rings, n_rings) = ps.datums();
+                let point_stack = footprint_m
+                    .filter(|_| rings_at_point.is_none())
+                    .map(|_| self.tiles.stack_at(lat, lon));
+                let rings_here = match (rings_at_point, &point_stack) {
+                    (Some(r), _) => Some((r.datums, r.n)),
+                    (None, Some(ps)) => Some(ps.datums()),
+                    (None, None) => None,
+                };
+                if let Some((rings, n_rings)) = rings_here {
                     let known = self
                         .heights
                         .as_ref()
@@ -12846,43 +12966,76 @@ mod app {
                         n_at_point += 1;
                     }
                 }
-                let datums = match &point_stack {
+                let datums = match rings_here {
                     Some(_) => &at_point[..n_at_point],
                     None => &datums[..n_datums],
                 };
-                let (s_coarse, s_fine, s_trust) =
-                    self.ground_slopes_from(point_stack.as_ref().unwrap_or(&stack), lat, lon);
+                let (s_coarse, s_fine, s_trust) = match rings_at_point {
+                    Some(r) => {
+                        let s_coarse = self.coarse_slope_at(lat, lon);
+                        match r.slope {
+                            Some(s) => (s_coarse, s, r.trust),
+                            None => (s_coarse, s_coarse, 0.0),
+                        }
+                    }
+                    None => {
+                        self.ground_slopes_from(point_stack.as_ref().unwrap_or(&stack), lat, lon)
+                    }
+                };
                 slopes = Some((s_coarse, s_fine, s_trust));
-                relief_m = Self::ground_relief_m(
-                    &self.mats,
-                    &self.detail,
-                    self.cap_octave_budget,
-                    self.surface_gravity,
-                    land_material,
-                    water_idx,
-                    self.planet_radius,
-                    lat,
-                    lon,
-                    self.raster_step_m(),
-                    s_coarse,
-                    s_fine,
-                    finest_m,
-                    datums,
-                );
-                if footprint_m.is_some() {
-                    relief_var_below = Self::ground_relief_slope_var(
+                // The same law with the same numbers as `ground_relief_m` and
+                // `ground_relief_slope_var` ask it, each rung's amplitude read from this
+                // material's table and not worked out again (docs/46 row 115).
+                let base_feature_m = self.raster_step_m();
+                let inputs = |to_m: f64| {
+                    Self::ground_relief_inputs(
                         &self.mats,
                         &self.detail,
                         self.cap_octave_budget,
                         self.surface_gravity,
                         land_material,
                         water_idx,
-                        self.raster_step_m(),
+                        base_feature_m,
                         s_coarse,
                         s_fine,
-                        finest_m,
+                        to_m,
+                    )
+                };
+                let carried = inputs(finest_m);
+                let table =
+                    carried
+                        .or_else(|| inputs(GROUND_DETAIL_FLOOR_M))
+                        .map(|(mu, h_crit, ..)| {
+                            self.relief_table(land_material, base_feature_m, mu, h_crit)
+                        });
+                let read = |i: usize, _: f64| table.map_or(0.0, |t| t[i]);
+                if let Some((_, _, octaves, fc, ff)) = carried {
+                    let px = lon.to_radians() * self.planet_radius * lat.to_radians().cos();
+                    let pz = lat.to_radians() * self.planet_radius;
+                    relief_m = crate::surface_detail::micro_relief_stacked_from(
+                        px,
+                        pz,
+                        base_feature_m,
+                        octaves,
+                        &read,
+                        fc,
+                        ff,
                         datums,
                     );
+                }
+                if footprint_m.is_some() {
+                    if let Some((_, _, all, fc, ff)) = inputs(GROUND_DETAIL_FLOOR_M) {
+                        let [to_floor, to_carried] =
+                            crate::surface_detail::relief_slope_variances_from(
+                                base_feature_m,
+                                [all, carried.map_or(0.0, |c| c.2)],
+                                &read,
+                                fc,
+                                ff,
+                                datums,
+                            );
+                        relief_var_below = (to_floor - to_carried).max(0.0);
+                    }
                 }
                 relief_m
             });
@@ -18835,7 +18988,17 @@ first undrawable member at {:?}",
             sliced.finish_appearance();
             for f in [9.5, 19.1, 76.0, 305.0, 2440.0] {
                 let c = sliced.surface_cost_us(lat, lon, 0.08, 300, f);
-                println!("   with relief {:.2} · point stack {:.2} · point field {:.2} · stack+slopes {:.2}", c[4], c[5], c[6], c[7]);
+                println!(
+                    "   with relief {:.2} · point stack {:.2} · point field {:.2} · stack+slopes \
+                     {:.2} · rings in hand {:.2} (making them {:.2}) · coarse slope {:.2}",
+                    c[4],
+                    c[5],
+                    c[6],
+                    c[7],
+                    c[8] - c[9],
+                    c[9],
+                    c[10]
+                );
                 println!(
                     "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule \
                      {:.2} · with its appearance {:.2}",

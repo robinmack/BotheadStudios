@@ -217,6 +217,44 @@ pub fn micro_relief_stacked_m(
     slope_fraction_fine: f64,
     datums: &[(f64, f64)],
 ) -> f64 {
+    micro_relief_stacked_from(
+        x_m,
+        z_m,
+        base_feature_m,
+        octaves,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )
+}
+
+/// The most rungs a ladder has: [`micro_relief_stacked_m`] stops at the twenty-fifth halving.
+pub const MAX_RUNGS: usize = 25;
+
+/// **Every rung's amplitude for one material on one body under one base feature** —
+/// [`relief_amplitude_m`] at each of the ladder's wavelengths, worked out once. A window asks
+/// the ladder a million times with the same three numbers; read from this, each rung is the
+/// same `f64` the law returns (`a_ladder_read_from_its_table_is_the_same_ladder`).
+pub fn relief_amplitudes(base_feature_m: f64, mu: f64, h_crit_m: f64) -> [f64; MAX_RUNGS] {
+    std::array::from_fn(|i| {
+        relief_amplitude_m(base_feature_m / (1u64 << (i + 1)) as f64, mu, h_crit_m)
+    })
+}
+
+/// [`micro_relief_stacked_m`] with each rung's amplitude asked of `amplitude(rung,
+/// wavelength_m)`: the law itself, or [`relief_amplitudes`]' table of it.
+#[allow(clippy::too_many_arguments)]
+pub fn micro_relief_stacked_from(
+    x_m: f64,
+    z_m: f64,
+    base_feature_m: f64,
+    octaves: f64,
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
     if octaves <= 0.0 || base_feature_m <= 0.0 {
         return 0.0;
     }
@@ -248,7 +286,7 @@ pub fn micro_relief_stacked_m(
         if unmeasured <= 0.0 || weight <= 0.0 || slope_fraction <= 0.0 {
             continue;
         }
-        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        let amp = amplitude(i as usize, wavelength) * slope_fraction;
         // Centred on zero: this is roughness, not a change of elevation. The measured raster stays the
         // truth about height.
         // In full precision: an `f32` of a position on a planet is metres wide (docs/46 row 103).
@@ -411,6 +449,26 @@ pub fn relief_slope_variances(
     slope_fraction_fine: f64,
     datums: &[(f64, f64)],
 ) -> [f64; 2] {
+    relief_slope_variances_from(
+        base_feature_m,
+        octaves,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )
+}
+
+/// [`relief_slope_variances`] with each rung's amplitude asked of `amplitude(rung,
+/// wavelength_m)`, as [`micro_relief_stacked_from`] asks it.
+pub fn relief_slope_variances_from(
+    base_feature_m: f64,
+    octaves: [f64; 2],
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> [f64; 2] {
     if base_feature_m <= 0.0 {
         return [0.0; 2];
     }
@@ -435,7 +493,7 @@ pub fn relief_slope_variances(
         let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
             + believed
                 * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
-        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        let amp = amplitude(i as usize, wavelength) * slope_fraction;
         for j in 0..2 {
             if octaves[j] <= 0.0 || i > whole[j].min(24) {
                 continue;
@@ -495,6 +553,45 @@ fn relief_slope_variance_single(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A ladder read from its table of amplitudes is the same ladder, to the last bit**
+    /// (docs/46 row 115): height and both variances, 20,000 cases.
+    #[test]
+    fn a_ladder_read_from_its_table_is_the_same_ladder() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut generated = 0;
+        for _ in 0..20_000 {
+            let base = 500.0 + 30_000.0 * rnd();
+            let (a, b) = (26.0 * rnd() - 1.0, 26.0 * rnd() - 1.0);
+            let (mu, h_crit) = (0.2 + rnd(), 3.0 * rnd());
+            let (fc, ff) = (1.4 * rnd() - 0.2, 1.4 * rnd() - 0.2);
+            let datums = [
+                (5.0 + 30.0 * rnd(), rnd().round()),
+                (300.0 * rnd(), 1.3 * rnd()),
+            ];
+            let n = (3.0 * rnd()) as usize;
+            let (x, z) = (6.0e6 * (rnd() - 0.5), 6.0e6 * (rnd() - 0.5));
+            let table = relief_amplitudes(base, mu, h_crit);
+            let read = |i: usize, _: f64| table[i];
+            let h = micro_relief_stacked_m(x, z, base, a, mu, h_crit, fc, ff, &datums[..n]);
+            let h_t = micro_relief_stacked_from(x, z, base, a, &read, fc, ff, &datums[..n]);
+            assert_eq!(h.to_bits(), h_t.to_bits());
+            let v = relief_slope_variances(base, [a, b], mu, h_crit, fc, ff, &datums[..n]);
+            let v_t = relief_slope_variances_from(base, [a, b], &read, fc, ff, &datums[..n]);
+            assert_eq!(v.map(f64::to_bits), v_t.map(f64::to_bits));
+            generated += usize::from(h != 0.0);
+        }
+        assert!(
+            generated > 5_000,
+            "most cases must generate something: {generated}"
+        );
+    }
 
     /// **Asked two at a time, each variance is the one asked alone, to the last bit** (docs/46
     /// row 115): the window asks the whole ladder and the rungs a texel carries in one pass,
