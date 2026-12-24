@@ -9061,46 +9061,144 @@ mod app {
             let epoch = self.celestial_epoch_s();
             let water_kind = self.water_kind();
             let mut scratch = crate::terra::appearance::Moments::new();
+            // The sum of what lies beneath the probes, and how many there were.
+            let beneath = std::cell::Cell::new((0.0f64, 0.0f64));
+            // The step the surface VARIES at here: the pixel of the finest ring with any
+            // say, not the one feature size the blend reports. In a ring's fade the two
+            // differ: at weight 0.18 the surface still carries that ring's pixels, a
+            // window's texels find land and liquid among them, and an integral told the
+            // data is coarser than its footprint answers with one point (docs/46 row
+            // 105: Clew Bay's shore, a texel part land in the window and wholly liquid
+            // in the reference).
+            let step_m = {
+                let (rings, n) = self.tiles.stack_at(lat, lon).datums();
+                let coarse = self.surface_at(lat, lon, None).base_feature_m;
+                match rings[..n].first() {
+                    Some(&(pixel_m, _)) => coarse.min(pixel_m),
+                    None => coarse,
+                }
+            };
+            // The probes' own spacing north, as `integrate_rect` lays them: what a probe
+            // stands for, and so the footprint its "beneath" is asked over.
+            let spacing_m = size_m[1]
+                / ((size_m[1] / step_m).floor() as usize).clamp(1, max_side.max(1)) as f64;
             let a = crate::terra::appearance::integrate_rect_on_sphere(
                 &mut scratch,
                 crate::geo::dir_from_lat_lon(lat, lon),
                 self.planet_radius,
                 size_m,
-                // The step the surface VARIES at here: the pixel of the finest ring with any
-                // say, not the one feature size the blend reports. In a ring's fade the two
-                // differ: at weight 0.18 the surface still carries that ring's pixels, a
-                // window's texels find land and liquid among them, and an integral told the
-                // data is coarser than its footprint answers with one point (docs/46 row
-                // 105: Clew Bay's shore, a texel part land in the window and wholly liquid
-                // in the reference).
-                {
-                    let (rings, n) = self.tiles.stack_at(lat, lon).datums();
-                    let coarse = self.surface_at(lat, lon, None).base_feature_m;
-                    match rings[..n].first() {
-                        Some(&(pixel_m, _)) => coarse.min(pixel_m),
-                        None => coarse,
-                    }
-                },
+                step_m,
                 max_side,
                 &self.mats,
                 &self.kinds,
                 crate::solar::senescence_fraction(lat, epoch),
                 |la, lo| {
-                    let s = self.surface_at(la, lo, None);
+                    // ★ The ground a window's texel of the probes' spacing shows (docs/46
+                    // row 115): the measured heights with the generated rungs that spacing
+                    // carries, and beneath each probe the variance of the rungs it does
+                    // not, by the one law. (Asked with no rungs at all, the integral left
+                    // out those between its spacing and its footprint, and a texel four
+                    // steps across was up to e^1.55 rougher than its own reference.)
+                    let s = self.surface_over(la, lo, Some(spacing_m), Some(spacing_m));
                     let kind = if s.is_water {
                         water_kind
                     } else {
                         self.kind_of_class(s.class)
                     };
+                    let (sum, n) = beneath.get();
+                    beneath.set((sum + s.slope_var_below + s.relief_slope_var_below, n + 1.0));
                     (s.height_m, kind)
                 },
             );
             if a.mix.is_empty() {
+                // One point: what it carries is what lies beneath a texel of this size, the
+                // same call the window makes for it (a texel's footprint is its north side).
                 let (albedo, m) = self.appearance_point(lat, lon, epoch);
-                (albedo, 0.0, m as u32)
+                let s = self.surface_over(lat, lon, Some(size_m[1]), Some(size_m[1]));
+                let var = (s.slope_var_below + s.relief_slope_var_below) as f32;
+                (albedo, var.max(0.0).sqrt().atan(), m as u32)
             } else {
-                (a.albedo, a.sigma_rad() as f32, a.material as u32)
+                // The law of total variance: the variance among the probes, and the mean of
+                // what lies beneath each.
+                let (sum, n) = beneath.get();
+                let var = a.slope_variance.max(0.0) + if n > 0.0 { sum / n } else { 0.0 };
+                (a.albedo, var.sqrt().atan() as f32, a.material as u32)
             }
+        }
+
+        /// **The variance law asked afresh at a point** (docs/46 row 115), for a gate: the
+        /// slope variance of the generated rungs a texel `footprint_m` across does not carry,
+        /// by the law's own function (`ground_relief_slope_var`, each amplitude worked out,
+        /// no table) from the point's material, slopes and datums. Returns it with what the
+        /// surface rule gave for the same texel, and whether the point is under the liquid.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn relief_var_law_at(&self, lat: f64, lon: f64, footprint_m: f64) -> (f64, f64, bool) {
+            let s = self.surface_over(lat, lon, Some(footprint_m), Some(footprint_m));
+            if s.is_water {
+                return (0.0, s.relief_slope_var_below, true);
+            }
+            let stack = self.tiles.stack_at(lat, lon);
+            let (rings, n) = stack.datums();
+            let known = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, None));
+            let levels = known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
+            let datums: Vec<(f64, f64)> = rings[..n].iter().chain(levels).copied().collect();
+            let (s_coarse, s_fine, _) = self.ground_slopes_from(&stack, lat, lon);
+            let law = Self::ground_relief_slope_var(
+                &self.mats,
+                &self.detail,
+                self.cap_octave_budget,
+                self.surface_gravity,
+                self.surface_sampler().land_material_at(lat, lon) as usize,
+                materials::index_of(&self.mats, "water"),
+                self.step_beneath(),
+                s_coarse,
+                s_fine,
+                footprint_m,
+                &datums,
+            );
+            (law, s.relief_slope_var_below, false)
+        }
+
+        /// **The far field against the variance law** (docs/46 row 115), for a gate: over
+        /// every texel of its finest level, `[the RMS slope beneath a texel by the law asked
+        /// afresh, the most a texel's stored variance differs from the law's with the height
+        /// field's own part added, the texels where the law generates nothing, the largest
+        /// generated variance the surface rule gave at one of those, the largest variance
+        /// MEASURED beneath a texel (the height field's)]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_field_against_the_law(&self) -> [f64; 5] {
+            let Some(g) = self.appearance_globe_look.as_ref() else {
+                return [0.0; 5];
+            };
+            let mut measured = 0.0f64;
+            let window = crate::terra::pyramid::Window::globe(g.w as u32, g.h as u32);
+            let footprint = window.texel_m(self.planet_radius, 0)[1];
+            let (mut sum, mut worst, mut zeros, mut at_zero) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    let (lat, lon) = window.centre(x as u32, y as u32);
+                    let (law, given, _) = self.relief_var_law_at(lat, lon, footprint);
+                    let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
+                    measured = measured.max(s.slope_var_below);
+                    let want = (s.slope_var_below + law) as f32;
+                    sum += f64::from(want);
+                    worst = worst.max(f64::from((g.slope_var[y * g.w + x] - want).abs()));
+                    if law == 0.0 {
+                        zeros += 1.0;
+                        at_zero = at_zero.max(given);
+                    }
+                }
+            }
+            [
+                (sum / (g.w * g.h).max(1) as f64).sqrt(),
+                worst,
+                zeros,
+                at_zero,
+                measured,
+            ]
         }
     }
 
@@ -19782,6 +19880,7 @@ first undrawable member at {:?}",
         terra.place_camera(gun_lat, gun_lon, 20_000_000.0, 0.0, pitch);
         terra.render().expect("a frame");
         let before = terra.far_field_relief();
+        let law = terra.far_field_against_the_law();
         let raster = terra.surface_probe(gun_lat, gun_lon);
         let high = feed_body_heights(&mut terra, &dir);
         let after = terra.far_field_relief();
@@ -19791,7 +19890,31 @@ first undrawable member at {:?}",
             before.0, after.0, before.1, after.1
         );
         assert_eq!(high, 18, "the coarsest level, whole, and nothing else");
-        assert_eq!(before.1, 0.0, "one raster states nothing beneath its texel");
+        // ★ RESTATED 2026-12-25 (docs/46 row 115; decided 2026-12-23). This read
+        //     assert_eq!(before.1, 0.0, "one raster states nothing beneath its texel");
+        // One raster still MEASURES nothing beneath its texel, and that stays asserted. But
+        // the ground things stand on has generated rungs beneath a far-field texel, and the
+        // texel now carries their slope variance, so the figure is the variance law's and
+        // not zero: held equal to the law asked afresh at every texel, and zero wherever the
+        // law generates nothing (under the liquid; and a body with no measured ground at
+        // all, in `a_body_with_no_measured_ground_is_a_smooth_sphere`).
+        println!(
+            "one raster: RMS slope beneath a texel by the law {:.6}; a texel differs from it \
+             by {:e} at most; {} texels where nothing is generated, the most carried there \
+             {:e}; the most measured beneath a texel {:e}",
+            law[0], law[1], law[2], law[3], law[4]
+        );
+        assert_eq!(law[4], 0.0, "one raster measures nothing beneath its texel");
+        assert_eq!(
+            law[1], 0.0,
+            "every far-field texel carries the variance the law generates beneath it"
+        );
+        assert_eq!(before.1, law[0], "and so the level's figure is the law's");
+        assert!(
+            law[2] > 0.0 && law[3] == 0.0,
+            "where nothing is generated beneath a texel it carries none: {law:?}"
+        );
+        assert!(before.1 > 0.0, "and the law generates something on land");
         assert!(
             after.1 > 0.01,
             "the far field carries the roughness beneath its texels"
@@ -20012,6 +20135,11 @@ first undrawable member at {:?}",
         );
         // And it states no datum: not Earth's 90 m, not any size.
         let (_, _, (_, _, base_m, relief_m), _) = terra.ground_relief_inputs_at_eye();
+        assert_eq!(
+            terra.far_field_relief().1,
+            0.0,
+            "nothing is generated beneath a far-field texel of a body with no measured ground"
+        );
         assert!(
             !base_m.is_finite() && relief_m == 0.0,
             "nothing is measured, yet the coarsest datum is stated as {base_m} m \
@@ -20535,6 +20663,9 @@ first undrawable member at {:?}",
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon);
         terra.set_draw_flora(false);
+        // The store's path: "equal, not close" is a statement about one function, and the
+        // device's answers are held to the store's by their own gate (docs/74 §10).
+        terra.set_rings_from_device(false);
         terra.place_camera(lat, lon, 300.0, 0.0, -1.2);
         land_the_tiles(&mut terra, &cache);
         for _ in 0..3 {
@@ -20546,6 +20677,7 @@ first undrawable member at {:?}",
         );
         let (pw, ph, levels, texel_m) = terra.appearance_patch_shape().expect("a patch");
         let px_m = terra.tile_pixel_m().expect("tiles held");
+        let (mut nothing_beneath, mut something_beneath) = (0usize, 0usize);
         println!(
             "patch over Clew Bay: {pw}x{ph} texels, {levels} levels, finest texel {texel_m:.1} m \
              against a {px_m:.1} m tile pixel"
@@ -20586,11 +20718,34 @@ first undrawable member at {:?}",
                     material, d_material,
                     "texel at ({cla:.5}, {clo:.5}) names material {material}, the integral {d_material}"
                 );
+                // ★ RESTATED 2026-12-25 (docs/46 row 115; decided 2026-12-23). This read
+                //     assert_eq!(sigma, 0.0, "at the data's step a texel is one point: no variance");
+                //     assert_eq!(d_sigma, 0.0, "and the direct integral says the same there");
+                // At the data's step a texel is still one point of the MEASURED ground. The
+                // ground things stand on has generated rungs beneath it, and the texel
+                // carries their slope variance: the variance law's value, equal to the law
+                // asked afresh, with the direct integral saying the same; and exactly the
+                // old statement, zero, wherever the law generates nothing beneath the texel.
+                let (law, _, _) = terra.relief_var_law_at(cla, clo, size_m[1]);
                 assert_eq!(
-                    sigma, 0.0,
-                    "at the data's step a texel is one point: no variance"
+                    sigma,
+                    (law as f32).max(0.0).sqrt().atan(),
+                    "at the data's step a texel is one point: it carries what the law \
+                     generates beneath it, at ({cla:.5}, {clo:.5})"
                 );
-                assert_eq!(d_sigma, 0.0, "and the direct integral says the same there");
+                assert_eq!(
+                    d_sigma, sigma,
+                    "and the direct integral says the same there"
+                );
+                if law == 0.0 {
+                    nothing_beneath += 1;
+                    assert_eq!(
+                        sigma, 0.0,
+                        "nothing generated beneath a texel that is one point: no variance"
+                    );
+                } else {
+                    something_beneath += 1;
+                }
                 // Four data steps across: the combination against the direct integral.
                 if let Some((a2, s2, m2, size2, (c2la, c2lo))) =
                     terra.appearance_patch_level_at(2, la, lo)
@@ -20641,6 +20796,17 @@ first undrawable member at {:?}",
                             }
                         } else {
                             l2_trusted_checked += 1;
+                            if log >= std::f64::consts::LN_2 {
+                                println!(
+                                    "  trusted in full, level-2 texel at ({c2la:.5}, {c2lo:.5}), \
+                                     {size2:?} m: roughness {s2:.4} against the integral's \
+                                     {ds2:.4}; the law beneath a texel this size {:?}, beneath \
+                                     the data's step {:?}; rings here {:?}",
+                                    terra.relief_var_law_at(c2la, c2lo, size2[1]),
+                                    terra.relief_var_law_at(c2la, c2lo, size2[1] / 4.0),
+                                    terra.ground_parts_at(c2la, c2lo)
+                                );
+                            }
                             l2_worst_log_sigma = l2_worst_log_sigma.max(log);
                         }
                     }
@@ -20656,6 +20822,15 @@ first undrawable member at {:?}",
              {l2_worst_albedo:.4}, worst sigma ratio e^{l2_worst_log_sigma:.3}"
         );
         assert!(checked > 0, "the patch covers the gun site");
+        println!(
+            "level 0: {something_beneath} texels carry the law's variance, {nothing_beneath} \
+             have nothing generated beneath them and carry none"
+        );
+        assert!(
+            nothing_beneath > 0 && something_beneath > 0,
+            "both cases are met: {something_beneath} with generated rungs beneath, \
+             {nothing_beneath} with none"
+        );
         assert!(
             water > 0 && land > 0,
             "a shore holds both sea and land: {water} water, {land} land"
