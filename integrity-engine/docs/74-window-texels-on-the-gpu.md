@@ -572,6 +572,43 @@ beside the frame's whole time, so a frame over the bound is either the engine's 
 outside the writes is over) or the display's (it is not), and nothing is left out of
 either column. The Mac's browser table stands beside them.
 
+**Done (2026-12-25, f3fde44, RTX 5060 Ti).** The engine counts a frame's time inside the
+device (`clock::TimedWrites` for writes, `clock::DeviceCall` for the batch ask, the
+read-back, the field's growth, the frame's submits and the present) and gives it as the
+last of `frame_phases()`. Writes alone were not enough: on the first pass 5–12 long
+frames a descent were left, 73–242 ms inside the window build where the native build
+overruns by 13 ms at most; they were the ask and the read-back.
+
+*Native* (`a_descent_by_altitude_band`, 1280×720, the page's descent in 3,960 frames and
+1,500 held, mesh and plants sliced as in the browser, three descents a body): every
+band's `render()` p99 is under 33.3 ms (highest: Earth 32.2–32.6 in the top band, the
+Moon 28.8). Frames over, in the descent: Earth 1, 2 and 0 (33.5, 38.1, 34.2 ms), the Moon
+0, 0 and 2 (33.4, 35.3). Each is the window build past its slice (24.7–24.9 ms given,
+32–38 taken): **ours**. Apart from the descent, at load: Earth's first frame 2.4 s and
+its third or fifth 45–47 ms; the Moon's 0.19 s and 4.1 s frames as its height field
+arrives. In the window build and the mesh; **not examined**, and the page does not time
+them (it waits 16 s before it starts).
+
+*Browser here* (`descent.html` on the frozen build, three descents a body):
+
+| | frames | over 33.3 ms | of them inside the device | left |
+|---|---|---|---|---|
+| Earth | 10,099 | 51 | 43 | 8 |
+| Moon | 10,313 | 57 | 55 | 2 |
+
+Every band's p99 with the device's time taken off: Earth 31.9 ms at most, the Moon 29.8.
+`render()` p99 over a whole descent 27.5–29.8. The ten left, by the engine's phases:
+six are the window being made ready or built past its slice (26–36 ms taken, 16–25
+given; one near 1.87 Mm in each of Earth's three descents): **ours**, the same frames
+the native table has. Three are 41–51 ms after the build, in drawing, which is not
+counted: not classified. One is 136 ms in the build with 10 ms in the device: not
+classified.
+
+So on this card: the bound holds at p99 in every band, natively and in the browser with
+the device's time set aside; a handful of frames a descent pass it by 1–5 ms (the
+browser: up to 11) and are the window build overrunning its slice; and what is far over
+(70–680 ms) is inside device calls on this display, which the Mac does not show.
+
 ## 12. The Earth figures in code that is meant for any body (2026-12-24)
 
 One rule: the body's own quantity. What was changed, and what each change moved.
