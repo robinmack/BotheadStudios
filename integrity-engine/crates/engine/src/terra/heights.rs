@@ -562,6 +562,20 @@ impl Store {
         Store::new(manifest)
     }
 
+    /// Every tile held: its key, its heights in codes (`TILE_SPAN²`, row 0 the row north of
+    /// the tile's own) and whether the tiles north, east, south and west of it are held.
+    /// What a device's copy of the field is made from (docs/74 §11).
+    pub fn held(&self) -> impl Iterator<Item = (TileKey, &[i16], [bool; 4])> {
+        self.tiles
+            .iter()
+            .map(|(k, t)| (*k, t.height.as_slice(), t.beside))
+    }
+
+    /// The coarsest level is whole: there is an answer everywhere.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
     /// The grid of the level held whole.
     pub fn whole_grid(&self) -> Grid {
         self.coarsest().grid
@@ -850,6 +864,16 @@ impl Store {
     /// footprint instead: no level with a texel smaller than it answers, so what comes back is
     /// band-limited at the footprint and its `slope_var` is everything below. `None` until the
     /// coarsest level is whole.
+    /// The finest texel any level has, metres: no datum [`answer_at`](Self::answer_at)
+    /// gives is finer.
+    pub fn finest_texel_m(&self) -> f64 {
+        self.manifest
+            .levels
+            .iter()
+            .map(|info| info.grid.texel_m(info.grid.h / 2)[1])
+            .fold(f64::INFINITY, f64::min)
+    }
+
     pub fn answer_at(&self, lat: f64, lon: f64, footprint_m: Option<f64>) -> Option<Answer> {
         if !self.whole {
             return None;

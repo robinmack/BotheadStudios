@@ -161,4 +161,174 @@ mod step_clock_tests {
             "the frame runs its cap, not 1,800 steps"
         );
     }
+
+    /// The record a stretch of work keeps of itself: each step with its size, steps of one
+    /// name that took no time counted together, and no more than are kept.
+    #[test]
+    fn a_stretch_of_work_keeps_its_steps() {
+        super::looks_begin();
+        super::look("piece", 3.0);
+        super::look("piece", 4.0);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        super::look("sampled", 7.0);
+        let line = super::looks_line();
+        assert!(line.contains("piece ×2 (Σ7) +0"), "{line}");
+        assert!(line.contains("sampled 7 +"), "{line}");
+        super::looks_begin();
+        assert_eq!(super::looks_line(), "", "a new stretch begins empty");
+        for _ in 0..super::LOOKS_KEPT + 10 {
+            super::look("step", 1.0);
+        }
+        assert!(super::looks_line().ends_with("(more looks than are kept)"));
+    }
+}
+
+thread_local! {
+    static DEVICE_WRITE_S: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// The seconds spent inside device writes since they were last taken, left where they are.
+pub fn device_write_s_so_far() -> f64 {
+    DEVICE_WRITE_S.with(|c| c.get())
+}
+
+thread_local! {
+    static LOOKS: std::cell::RefCell<(f64, Vec<(&'static str, f64, f64, f64)>)> =
+        const { std::cell::RefCell::new((0.0, Vec::new())) };
+}
+
+/// The most looks one stretch of work keeps: what a frame's window work notes is tens.
+const LOOKS_KEPT: usize = 400;
+
+/// ★ **A stretch of work that explains itself when it runs long** (docs/46 row 115, asked
+/// by the Claude on Robin's Mac under her delegation, 2026-12-24): the work begins a
+/// record here, notes each step as it passes it ([`look`]), and whoever finds the stretch
+/// ran long writes the record out ([`looks_line`]). A step's note is its name, a number
+/// that sizes it (rows, texels, pieces), the clock, and the time inside device writes so
+/// far, so a long step is seen to be the engine's or the device's. One record a thread,
+/// begun again each frame; a look is a clock read and a push.
+pub fn looks_begin() {
+    let now = now_seconds();
+    LOOKS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.0 = now;
+        l.1.clear();
+    });
+    let _ = now;
+}
+
+/// Note a step just passed: its name and a number that sizes it.
+pub fn look(step: &'static str, n: f64) {
+    let (now, device) = (now_seconds(), device_write_s_so_far());
+    LOOKS.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.1.len() < LOOKS_KEPT {
+            l.1.push((step, n, now, device));
+        }
+    });
+}
+
+/// The record since [`looks_begin`], one step after another: `name n +ms since the step
+/// before (of them, ms inside device writes)`; steps of the same name that took no time
+/// are counted together.
+pub fn looks_line() -> String {
+    LOOKS.with(|l| {
+        let l = l.borrow();
+        let (mut last, mut last_device) = (l.0, l.1.first().map_or(0.0, |f| f.3));
+        let mut out = String::new();
+        let mut quiet: Option<(&'static str, usize, f64)> = None;
+        let flush = |out: &mut String, q: &mut Option<(&'static str, usize, f64)>| {
+            if let Some((name, count, sum)) = q.take() {
+                out.push_str(&format!(" · {name} ×{count} (Σ{sum:.0}) +0"));
+            }
+        };
+        for &(step, n, at, device) in &l.1 {
+            let (ms, dev) = ((at - last) * 1e3, (device - last_device) * 1e3);
+            (last, last_device) = (at, device);
+            if ms < 0.5 {
+                match quiet.as_mut() {
+                    Some(q) if q.0 == step => {
+                        q.1 += 1;
+                        q.2 += n;
+                        continue;
+                    }
+                    _ => {
+                        flush(&mut out, &mut quiet);
+                        quiet = Some((step, 1, n));
+                        continue;
+                    }
+                }
+            }
+            flush(&mut out, &mut quiet);
+            out.push_str(&format!(" · {step} {n:.0} +{ms:.0}"));
+            if dev >= 0.5 {
+                out.push_str(&format!(" ({dev:.0} device)"));
+            }
+        }
+        flush(&mut out, &mut quiet);
+        if l.1.len() >= LOOKS_KEPT {
+            out.push_str(" · (more looks than are kept)");
+        }
+        out
+    })
+}
+
+/// The seconds spent inside device writes since this was last asked, on this thread.
+pub fn take_device_write_s() -> f64 {
+    DEVICE_WRITE_S.with(|c| c.replace(0.0))
+}
+
+/// ★ **A device write, with the time spent inside it counted** (docs/74 §11). A write of
+/// bytes to the device is the browser's code and the driver's, not the engine's: on one
+/// workstation's display a single write of a few hundred kilobytes has taken 70–400 ms,
+/// and on another machine the same build's whole frame never passed 31 ms. So a frame's
+/// time is reported with this beside it, and a long frame can be said to be the engine's
+/// or not. The clock in a browser has millisecond steps: a frame's many short writes sum
+/// to within about a millisecond, which is enough to tell a 100 ms write from none.
+pub trait TimedWrites {
+    fn write_buffer_t(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]);
+    fn write_texture_t(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    );
+}
+
+impl TimedWrites for wgpu::Queue {
+    fn write_buffer_t(&self, buffer: &wgpu::Buffer, offset: wgpu::BufferAddress, data: &[u8]) {
+        let t = now_seconds();
+        self.write_buffer(buffer, offset, data);
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - t));
+    }
+
+    fn write_texture_t(
+        &self,
+        texture: wgpu::TexelCopyTextureInfo<'_>,
+        data: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        size: wgpu::Extent3d,
+    ) {
+        let t = now_seconds();
+        self.write_texture(texture, data, layout, size);
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - t));
+    }
+}
+
+/// Counts the time until it is dropped as time inside the device, as a write's is
+/// ([`TimedWrites`]): for the calls that are not writes (a submit, a bind group or buffer
+/// made, an answer read back). Not to be held across a timed write, which counts itself.
+pub struct DeviceCall(f64);
+
+impl DeviceCall {
+    pub fn begin() -> Self {
+        DeviceCall(now_seconds())
+    }
+}
+
+impl Drop for DeviceCall {
+    fn drop(&mut self) {
+        DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - self.0));
+    }
 }

@@ -383,6 +383,7 @@ fn live_resolution_crossing(
 }
 
 mod app {
+    use crate::clock::TimedWrites as _;
     use crate::mesher::{self, Mesh, Vertex};
     use crate::{materials, matter, texture};
     use glam::{Mat4, Vec3};
@@ -1223,12 +1224,24 @@ mod app {
         /// Each texel's mean gradient (east, north) and the slope variance beneath it.
         mean_slope: Vec<[f32; 2]>,
         slope_var: Vec<f32>,
-        /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics.
-        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-        relief: (f64, f64),
     }
 
     impl GlobeLook {
+        /// `(RMS mean slope, RMS slope beneath a texel)` over the level, for diagnostics:
+        /// worked out when asked (two passes over the level, tens of ms in a browser, were
+        /// in the frame that finished a far field).
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        fn relief(&self) -> (f64, f64) {
+            let n = self.mean_slope.len().max(1) as f64;
+            let mean: f64 = self
+                .mean_slope
+                .iter()
+                .map(|s| (s[0] as f64).powi(2) + (s[1] as f64).powi(2))
+                .sum();
+            let below: f64 = self.slope_var.iter().map(|&v| v as f64).sum();
+            ((mean / n).sqrt(), (below / n).sqrt())
+        }
+
         /// The level's shape at a point: its mean gradient and slope variance, read between
         /// its texels' centres as the device reads them.
         fn shape_at(&self, lat: f64, lon: f64) -> ([f32; 2], f32) {
@@ -1452,12 +1465,36 @@ mod app {
             Self::make(device, queue, label, p, false)
         }
 
+        /// The textures for a pyramid that is whole on the CPU, sized and EMPTY, with every
+        /// level marked to be looked at: for a far field written rows at a time
+        /// (`write_rect`) and bound once all are written.
+        fn create_to_write(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+        ) -> PyramidGpu {
+            Self::make_with(device, queue, label, p, true, false)
+        }
+
         fn make(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
             label: &str,
             p: &crate::terra::pyramid::Pyramid,
             fill: bool,
+        ) -> PyramidGpu {
+            Self::make_with(device, queue, label, p, fill, fill)
+        }
+
+        /// `fill`: every level is to be looked at; `write`: and is written here.
+        fn make_with(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            label: &str,
+            p: &crate::terra::pyramid::Pyramid,
+            fill: bool,
+            write: bool,
         ) -> PyramidGpu {
             let levels = p.levels.len() as u32;
             let (w, h) = (p.levels[0].w, p.levels[0].h);
@@ -1480,9 +1517,9 @@ mod app {
             let look = mk("look", wgpu::TextureFormat::Rgba8UnormSrgb);
             let slope = mk("slope", wgpu::TextureFormat::Rg16Float);
             let mat = mk("material", wgpu::TextureFormat::R8Uint);
-            for (l, level) in p.levels.iter().enumerate().filter(|_| fill) {
+            for (l, level) in p.levels.iter().enumerate().filter(|_| write) {
                 let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
-                    queue.write_texture(
+                    queue.write_texture_t(
                         wgpu::TexelCopyTextureInfo {
                             texture: tex,
                             mip_level: l as u32,
@@ -1556,7 +1593,7 @@ mod app {
 
         /// Write the level-to-look-at map (`pyramid::Build::floor_for_device`).
         fn write_floor(&self, queue: &wgpu::Queue, bw: u32, bh: u32, levels: &[u8]) {
-            queue.write_texture(
+            queue.write_texture_t(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.floor_tex,
                     mip_level: 0,
@@ -1591,7 +1628,7 @@ mod app {
                 return;
             }
             let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
-                queue.write_texture(
+                queue.write_texture_t(
                     wgpu::TexelCopyTextureInfo {
                         texture: tex,
                         mip_level: level,
@@ -1646,6 +1683,9 @@ mod app {
         samp_patch: wgpu::Sampler,
         uni: wgpu::Buffer,
         globe: PyramidGpu,
+        /// The far field shown before this one, while the picture goes over from it
+        /// (`Terra::far_field_arriving`); a placeholder otherwise.
+        globe_before: PyramidGpu,
         patch: PyramidGpu,
         bind: wgpu::BindGroup,
     }
@@ -1691,6 +1731,9 @@ mod app {
                     tex(7, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(8, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(9, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(10, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(11, wgpu::TextureSampleType::Float { filterable: true }),
+                    tex(12, wgpu::TextureSampleType::Uint),
                 ],
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1724,12 +1767,14 @@ mod app {
                 mapped_at_creation: false,
             });
             let globe = PyramidGpu::placeholder(device, queue);
+            let globe_before = PyramidGpu::placeholder(device, queue);
             let patch = PyramidGpu::placeholder(device, queue);
             let bind = Self::make_bind(
                 device,
                 &layout,
                 &uni,
                 &globe,
+                &globe_before,
                 &patch,
                 &samp_globe,
                 &samp_patch,
@@ -1740,6 +1785,7 @@ mod app {
                 samp_patch,
                 uni,
                 globe,
+                globe_before,
                 patch,
                 bind,
             }
@@ -1750,6 +1796,7 @@ mod app {
             layout: &wgpu::BindGroupLayout,
             uni: &wgpu::Buffer,
             globe: &PyramidGpu,
+            globe_before: &PyramidGpu,
             patch: &PyramidGpu,
             samp_globe: &wgpu::Sampler,
             samp_patch: &wgpu::Sampler,
@@ -1798,6 +1845,18 @@ mod app {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(&patch.floor),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.look),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.slope),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&globe_before.mat),
+                    },
                 ],
             })
         }
@@ -1809,6 +1868,7 @@ mod app {
                 &self.layout,
                 &self.uni,
                 &self.globe,
+                &self.globe_before,
                 &self.patch,
                 &self.samp_globe,
                 &self.samp_patch,
@@ -5194,7 +5254,7 @@ mod app {
                     ],
                 };
                 self.queue
-                    .write_buffer(&self.sph_cam.buf, 0, bytemuck::bytes_of(&cam));
+                    .write_buffer_t(&self.sph_cam.buf, 0, bytemuck::bytes_of(&cam));
             }
 
             // Light direction = TO the real Sun from each body (per-body; the Sun is the illuminant,
@@ -5320,7 +5380,7 @@ mod app {
                             mapped_at_creation: false,
                         }));
                     }
-                    queue.write_buffer(site_buf.as_ref().unwrap(), 0, &bytes);
+                    queue.write_buffer_t(site_buf.as_ref().unwrap(), 0, &bytes);
                     let origin = ((earth_center - focus) * display_scale()).as_vec3();
                     let cam = crate::gpu_sph::SphCam {
                         view_proj: view_proj.to_cols_array_2d(),
@@ -5329,7 +5389,7 @@ mod app {
                         // ejecta-radius param is pushed out so that ramp never fires for ground.
                         params: [display_scale() as f32, 0.006, 1.0e12, 0.0],
                     };
-                    queue.write_buffer(&site_cam.buf, 0, bytemuck::bytes_of(&cam));
+                    queue.write_buffer_t(&site_cam.buf, 0, bytemuck::bytes_of(&cam));
                     inst.len() as u32
                 } else {
                     0
@@ -5741,7 +5801,7 @@ mod app {
                             sample,
                         );
                     }
-                    self.queue.write_buffer(
+                    self.queue.write_buffer_t(
                         &self.cap_gpu.vertex_buf,
                         0,
                         bytemuck::cast_slice(&verts),
@@ -6227,7 +6287,7 @@ mod app {
             for (which, mips) in [(&albedo_tex, &t.mips), (&normal_tex, &t.normal_mips)] {
                 for (mip, data) in mips.iter().enumerate() {
                     let msize = (texture::TEX_SIZE >> mip) as u32;
-                    queue.write_texture(
+                    queue.write_texture_t(
                         wgpu::TexelCopyTextureInfo {
                             texture: which,
                             mip_level: mip as u32,
@@ -6383,7 +6443,8 @@ mod app {
         // Never read: with tau = 0 the integral returns before it looks at any of this.
         up: [0.0, 1.0, 0.0],
         alt_m: 0.0,
-        metres_per_display: 1.0,
+        // Not stated: the scene's own display unit (`write_space_uniform`).
+        metres_per_display: 0.0,
     };
 
     /// What `camera_follow` is riding. An assembly the engine can point at — today that is anything in
@@ -6534,13 +6595,79 @@ mod app {
             (s.elev_m, s.height_m, s.is_water, s.slope_var_below)
         }
 
+        /// **The picture's ground against the ground things stand on, at one point** (native;
+        /// docs/46 row 115): `(the generated relief a window texel `footprint_m` across
+        /// carries, the relief `surface_here` answers at the model's floor, the most the two
+        /// may differ, this body's surface gravity)`. The bound is the rungs the texel does not
+        /// carry, each at its largest (`surface_detail::relief_rungs_bound_m`), asked with the
+        /// inputs the surface rule itself used. `None` under a liquid.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn picture_against_standing_ground(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: f64,
+        ) -> Option<(f64, f64, f64, f64)> {
+            let picture = self.surface_over(lat, lon, Some(footprint_m), Some(footprint_m));
+            let standing = self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M);
+            if picture.is_water || standing.is_water {
+                return None;
+            }
+            let (s_coarse, s_fine, _) = standing.slopes?;
+            let stack = self.tiles.stack_at(lat, lon);
+            let (rings, n_rings) = stack.datums();
+            let known = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, None));
+            let datums: Vec<(f64, f64)> = rings[..n_rings]
+                .iter()
+                .chain(known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]))
+                .copied()
+                .collect();
+            let water_idx = materials::index_of(&self.mats, "water");
+            let inputs = |finest_m: f64| {
+                Self::ground_relief_inputs(
+                    &self.mats,
+                    &self.detail,
+                    self.cap_octave_budget,
+                    self.surface_gravity,
+                    standing.material,
+                    water_idx,
+                    self.step_beneath(),
+                    s_coarse,
+                    s_fine,
+                    finest_m,
+                )
+            };
+            let bound = match inputs(GROUND_DETAIL_FLOOR_M) {
+                None => 0.0,
+                Some((mu, h_crit, all, fc, ff)) => crate::surface_detail::relief_rungs_bound_m(
+                    self.step_beneath(),
+                    inputs(footprint_m).map_or(0.0, |i| i.2),
+                    all,
+                    mu,
+                    h_crit,
+                    fc,
+                    ff,
+                    &datums,
+                ),
+            };
+            Some((
+                picture.relief_m,
+                standing.relief_m,
+                bound,
+                self.surface_gravity,
+            ))
+        }
+
         /// What the far field's finest level carries of the ground's shape: `(RMS of its
         /// texels' mean slope, RMS slope beneath a texel)`, over every texel. Native diagnostics.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn far_field_relief(&self) -> (f64, f64) {
             self.appearance_globe_look
                 .as_ref()
-                .map_or((0.0, 0.0), |g| g.relief)
+                .map_or((0.0, 0.0), |g| g.relief())
         }
 
         /// ★ **THE TWO ANSWERS, INPUT BY INPUT** — native only. `ground_disp_at` (which places the
@@ -6857,7 +6984,7 @@ mod app {
                 &mesh.indices,
             );
             self.queue
-                .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&mesh.vertices));
+                .write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&mesh.vertices));
             self.cannon_gpu = Some(gpu);
         }
 
@@ -6995,7 +7122,13 @@ mod app {
                 air.scale_height_m,
                 air.radius_m,
                 air.top_m,
-                air.metres_per_display,
+                // Read by the ground's texture tile too (`globe.wgsl`), air or no air: where
+                // no view of the air stated it, the scene's display unit.
+                if air.metres_per_display > 0.0 {
+                    air.metres_per_display
+                } else {
+                    (1.0 / display_scale()) as f32
+                },
             ],
             sky_ambient: [
                 air.sky.ambient[0],
@@ -7022,7 +7155,7 @@ mod app {
                 0.0,
             ],
         };
-        queue.write_buffer(&slot.buf, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer_t(&slot.buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// Blackbody-ish incandescence for a material at temperature `temp` (K): a self-emissive glow colour
@@ -7382,6 +7515,773 @@ mod app {
         })
     }
 
+    /// [`Terra::rings_feed`].
+    /// The most pieces the feed walks ahead of the build in a frame: a bound on the walk,
+    /// not the rule (the rule is the build's measured cost, `advance_appearance_patch`).
+    const MOST_ASKED_AHEAD: usize = 1024;
+
+    struct RingsFeed {
+        pass: crate::terra::rings_gpu::RingsPass,
+        sync: crate::terra::rings_gpu::RingsSync,
+        /// Buffers of batches whose answers have been taken, to use again.
+        pool: Vec<crate::terra::rings_gpu::BatchBuffers>,
+        /// Asked of the device and not back yet.
+        batches: Vec<BatchAsked>,
+        /// Back from the device, each waiting for the build to take its piece.
+        ready: Vec<PieceRings>,
+        /// The answer for the piece the build has in hand.
+        current: Option<PieceRings>,
+        /// ★ **How far ahead the build asks is measured, not chosen** (docs/74 §10): the
+        /// frames an answer took to come back (a running mean of the batches seen back),
+        /// and the pieces the build takes a frame (a running mean over the frames it
+        /// built). It asks for the pieces it will take in that many frames and one more.
+        latency_frames: f64,
+        pieces_a_frame: f64,
+        /// The pieces the build took on each of the last frames it built on, newest last:
+        /// twice as many frames as an answer takes, and two more.
+        recent: std::collections::VecDeque<usize>,
+        frame: usize,
+        last_epoch: u64,
+        /// The store's epoch the device last held it whole at; `None` until it has, and
+        /// while its buffer of tiles is being written anew. An answer asked now is of the
+        /// store as it stood then, except within reach of a tile changed since.
+        device_epoch: Option<u64>,
+        /// The relief ladder's tables on the device, made with the world; `None` where
+        /// the body has none to make (no raster: its coarse slope is its height field's).
+        relief: Option<crate::terra::rings_gpu::ReliefOnDevice>,
+        /// Native check (`RELIEF_DEVICE_CHECK=1`): the largest difference seen between
+        /// the device's ladder and the CPU's at a point, in relief (m), in the variance
+        /// beneath, in the coarse slope; and how many points were compared.
+        relief_check: [f64; 6],
+        /// The zooms that answer now: which ring a footprint starts from is read off the
+        /// whole list, so an answer asked under another list is kept only where that is
+        /// the same ring (`PieceGround::starts_alike`).
+        zooms: Vec<u32>,
+        /// Counted for the log: pieces sampled with the device's answer and with the
+        /// store's own; of the latter, those asked for and not back in time; pieces asked;
+        /// pieces whose answer was dropped because the store or the window moved on;
+        /// frames on which the device did not yet hold the store.
+        pieces: [usize; 2],
+        late: usize,
+        /// Frames the build stood still for an answer on its way, that being sooner
+        /// than the store by the build's own measured costs.
+        waited: usize,
+        /// The window last seen, and the frame it was first seen at.
+        seen_window: Option<crate::terra::pyramid::Window>,
+        seen_at: usize,
+        /// A gate's instrument (docs/74 §13): answers are taken no sooner than this many
+        /// frames after they were asked, so a native descent is fed as a slower device
+        /// feeds a browser. 0 outside a test.
+        answer_delay: usize,
+        /// The frame the answering zooms last changed, the frame the asking last stopped at
+        /// its share of the slice, and the store's epoch at each recent frame.
+        zooms_at: usize,
+        cut_at: Option<usize>,
+        epochs: std::collections::VecDeque<(usize, u64)>,
+        /// ★ **Why each piece the store answered was the store's** (docs/74 §13), where
+        /// `classify` is on: its window opened, the answering zooms changed, a tile within
+        /// its reach landed, or the asking was stopped at its share of the slice, no longer
+        /// ago than an answer takes and a frame; the store no longer remembers; none of
+        /// these. The last is the feed's own failure and what the gate bounds.
+        classify: bool,
+        excuse: [usize; 6],
+        /// What happened that could excuse a store piece, counted apart from the pieces:
+        /// windows opened, changes of the answering zooms, tiles landed, frames the asking
+        /// was stopped at its share, frames the store or the device had forgotten.
+        events: [usize; 5],
+        /// What the build took in each recent frame, and the most it took in any run of
+        /// frames as long as the classification looks back.
+        taken_log: std::collections::VecDeque<usize>,
+        most_in_reach: usize,
+        /// For the store's pieces whose ask was in flight: the build time the store cost
+        /// over the device's, by the costs measured when each was taken; the frames of
+        /// slice the wait rule set against it; how many were taken with a cost unmeasured;
+        /// and the most any one piece's extra time passed what the rule set against it.
+        in_flight: [f64; 4],
+        /// Counted for the log: how many pieces ahead the last frame's asking reached.
+        asked_ahead: usize,
+        asked_n: usize,
+        dropped: usize,
+        /// Of `dropped`, those dropped because the window moved on (the rest: the store).
+        dropped_window: usize,
+        /// Of the rest: by a change of the answering zooms, by changes further back than
+        /// the store remembers, by a tile landed or gone, by a band smoothed again.
+        dropped_by: [usize; 4],
+        behind: usize,
+    }
+
+    /// One frame's pieces, asked of the device in one go at one state of the store.
+    struct BatchAsked {
+        batch: Option<crate::terra::rings_gpu::PointBatch>,
+        window: crate::terra::pyramid::Window,
+        epoch: u64,
+        frame: usize,
+        zooms: std::rc::Rc<Vec<u32>>,
+        pieces: Vec<PieceAsked>,
+    }
+
+    /// ★ **A SLOPE IS RISE OVER RUN ON THE BODY IT IS ON** (docs/46 row 115). The picture
+    /// and the standing ground share one slope, so holding one to the other cannot see a
+    /// baseline in another body's metres: Earth's 111,320 m a degree stood in the coarse
+    /// slope, and on the Moon (30,323) the slope came out 3.67 times too small while every
+    /// gate passed. Here the ground is a surface whose slope is known from the body alone:
+    /// `h = A sin(lat)`, so `A cos(lat) / R` north and none east, on bodies of three radii.
+    #[cfg(test)]
+    mod body_radius_tests {
+        use crate::terra::heights::{
+            tile_bytes, tiles_of, Encoding, Grid, Level, LevelInfo, Manifest, Store, TileKey,
+        };
+        use crate::terra::raster::Raster;
+
+        const A_M: f64 = 5_000.0;
+        const RADII_M: [f64; 3] = [2.5e5, 1.7374e6, 6.371e6];
+        const LATS: [f64; 4] = [8.0, 31.0, 47.5, 66.0];
+
+        /// The surface's own slope and the most a centred difference over `run_m` of samples
+        /// `step_rad` apart, read to `quantum_m`, can differ from it: the difference's and
+        /// the interpolation's second-order terms, each under `step_rad²` of the slope, and
+        /// two readings a quantum apart over the baseline.
+        fn slope_and_bound(radius_m: f64, lat: f64, step_rad: f64, quantum_m: f64) -> (f64, f64) {
+            let slope = A_M * lat.to_radians().cos() / radius_m;
+            let run_m = step_rad * radius_m;
+            (
+                slope,
+                (A_M / radius_m) * step_rad * step_rad + quantum_m / run_m,
+            )
+        }
+
+        #[test]
+        fn a_height_fields_slope_is_the_surfaces_on_a_body_of_any_radius() {
+            for radius_m in RADII_M {
+                let grid = Grid {
+                    w: 1024,
+                    h: 512,
+                    west_deg: -180.0,
+                    radius_m,
+                };
+                let heights = (0..grid.h)
+                    .flat_map(|y| {
+                        let h = (A_M * grid.lat_deg(y).to_radians().sin()) as f32;
+                        std::iter::repeat_n(h, grid.w as usize)
+                    })
+                    .collect();
+                let level = Level::measured(grid, heights);
+                let enc = Encoding {
+                    height_step_m: 0.25,
+                };
+                let mut store = Store::new(Manifest {
+                    enc,
+                    levels: vec![LevelInfo {
+                        level: 0,
+                        grid,
+                        held: None,
+                    }],
+                });
+                let (cols, rows) = tiles_of(&grid);
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let key = TileKey { level: 0, row, col };
+                        assert!(store.insert(key, &tile_bytes(&level, enc, col, row), 3));
+                    }
+                }
+                let step_rad = std::f64::consts::PI / grid.h as f64;
+                for lat in LATS {
+                    let got = super::Terra::coarse_slope_of(
+                        None,
+                        [0.0, 0.0],
+                        Some(&store),
+                        radius_m,
+                        lat,
+                        12.3,
+                    );
+                    let (slope, bound) = slope_and_bound(radius_m, lat, step_rad, 0.25);
+                    assert!(
+                        (got - slope).abs() <= bound,
+                        "radius {radius_m} m, lat {lat}: slope {got}, the surface's {slope} \
+                         (bound {bound}), ratio {}",
+                        got / slope
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_rasters_slope_is_the_surfaces_on_a_body_of_any_radius() {
+            let (w, h) = (1024usize, 512usize);
+            let range = [-A_M, A_M];
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                let lat = 90.0 - y as f64 / h as f64 * 180.0;
+                let code = ((A_M * lat.to_radians().sin() - range[0]) / (range[1] - range[0])
+                    * 65_535.0)
+                    .round() as u16;
+                for _ in 0..w {
+                    data.extend_from_slice(&[(code >> 8) as u8, code as u8, 0, 255]);
+                }
+            }
+            let raster = Raster::new(w, h, 4, data).expect("a raster");
+            // The reading is what was written: the bound's quantum is then the code's.
+            let read = raster.elevation_m_at(45.0, 0.0, range[0], range[1]);
+            assert!((read - A_M * 45f64.to_radians().sin()).abs() <= 2.0 * A_M / 65_535.0 + 1.0);
+            let step_rad = std::f64::consts::TAU / w as f64;
+            for radius_m in RADII_M {
+                for lat in LATS {
+                    let got = super::Terra::coarse_slope_of(
+                        Some(&raster),
+                        range,
+                        None,
+                        radius_m,
+                        lat,
+                        12.3,
+                    );
+                    let (slope, bound) =
+                        slope_and_bound(radius_m, lat, step_rad, 2.0 * A_M / 65_535.0);
+                    assert!(
+                        (got - slope).abs() <= bound,
+                        "radius {radius_m} m, lat {lat}: slope {got}, the surface's {slope} \
+                         (bound {bound}), ratio {}",
+                        got / slope
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod rings_feed_tests {
+        use super::PieceGround;
+        use crate::terra::tiles::{SurfaceChange, TileStore};
+
+        fn piece(footprint_scheme_m: f64) -> PieceGround {
+            PieceGround {
+                south: 10.0,
+                north: 10.1,
+                west: 20.0,
+                east: 20.1,
+                footprint_m: 100.0,
+                footprint_scheme_m,
+            }
+        }
+
+        /// **A change to the store reaches a piece only as far as its points ask**
+        /// (docs/74 §10), by the surface rule's own baseline: a metre is 1/111 320 of a
+        /// degree of latitude, and that over the cosine in longitude.
+        #[test]
+        fn a_change_reaches_a_piece_only_as_far_as_its_points_ask() {
+            let piece = piece(100.0);
+            let north = SurfaceChange {
+                south: 10.2,
+                north: 10.3,
+                lons: Some((20.0, 20.1)),
+                band: false,
+            };
+            let gap_m = 0.1 * crate::terra::tiles::SCHEME_M_PER_DEG;
+            assert!(!piece.reached_by(north, 0.0));
+            assert!(!piece.reached_by(north, gap_m * 0.999));
+            assert!(piece.reached_by(north, gap_m * 1.001));
+            let east = SurfaceChange {
+                south: 10.0,
+                north: 10.1,
+                lons: Some((20.2, 20.3)),
+                band: false,
+            };
+            // The piece's own widest degree of longitude: at its row farthest from the
+            // equator.
+            let gap_m = 0.1 * crate::terra::tiles::SCHEME_M_PER_DEG * 10.1_f64.to_radians().cos();
+            assert!(!piece.reached_by(east, gap_m * 0.999));
+            assert!(piece.reached_by(east, gap_m * 1.001));
+            let every_longitude = SurfaceChange { lons: None, ..east };
+            assert!(piece.reached_by(every_longitude, 0.0));
+            let touching = SurfaceChange {
+                south: 10.1,
+                north: 10.2,
+                lons: Some((20.1, 20.2)),
+                band: true,
+            };
+            assert!(piece.reached_by(touching, 0.0), "a shared edge is reached");
+        }
+
+        /// **An answer outlives a change of the answering zooms where its footprint still
+        /// starts from the same ring**, and not where it would start from another.
+        #[test]
+        fn a_footprint_keeps_its_answer_while_it_starts_from_the_same_ring() {
+            let tiles = TileStore::default();
+            let p14 = tiles.ring_pixel_m(14, 10.05);
+            // A footprint between ring 14's pixel and ring 12's starts from ring 14
+            // whatever is finer, and whatever is missing beneath.
+            let fine = piece(1.5 * p14);
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[14, 12, 10]));
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[16, 14, 12, 10]));
+            assert!(fine.starts_alike(&tiles, &[14, 12, 10], &[14, 10]));
+            // One between ring 12's pixel and ring 10's passes ring 14 over while ring 12
+            // is there, and starts from ring 14 once it is not.
+            let coarse = piece(6.0 * p14);
+            assert!(coarse.starts_alike(&tiles, &[14, 12, 10], &[16, 14, 12, 10]));
+            assert!(!coarse.starts_alike(&tiles, &[14, 12, 10], &[14, 10]));
+        }
+    }
+
+    /// One piece of a [`BatchAsked`]: its level, its texels, which of its rows are the
+    /// store's, and where it lies.
+    struct PieceAsked {
+        level: u32,
+        rect: crate::terra::pyramid::Rect,
+        beyond: Vec<bool>,
+        ground: PieceGround,
+        /// The relief ladder was asked with it, and whether the body had a height field.
+        ladder: Option<(bool, Option<u64>)>,
+        /// Its answer is no longer wanted: the window moved on, or the store changed
+        /// where the piece lies.
+        dead: bool,
+        /// Asked for the window before this one and kept for the same ground in it.
+        carried: bool,
+    }
+
+    /// Where a piece's points lie, and the footprint they are asked over.
+    #[derive(Clone, Copy, Debug)]
+    struct PieceGround {
+        south: f64,
+        north: f64,
+        west: f64,
+        east: f64,
+        footprint_m: f64,
+        /// The footprint in the tile scheme's metres, as the store is asked over it.
+        footprint_scheme_m: f64,
+    }
+
+    impl PieceGround {
+        /// **Does a footprint here start from the same ring under two lists of answering
+        /// zooms?** (`TileStore::first_ring_over`.) The ring's pixel follows the cosine of
+        /// the latitude, so the answer over a piece is its answer at both ends, and at
+        /// the equator where the piece crosses it. A ring one list has and the other has
+        /// not is a tile landed or gone, which is asked of the changes, not here.
+        fn starts_alike(
+            &self,
+            tiles: &crate::terra::tiles::TileStore,
+            asked: &[u32],
+            now: &[u32],
+        ) -> bool {
+            if asked == now {
+                return true;
+            }
+            let crosses = self.south < 0.0 && self.north > 0.0;
+            [Some(self.south), Some(self.north), crosses.then_some(0.0)]
+                .into_iter()
+                .flatten()
+                .all(|lat| {
+                    let of = |zooms: &[u32]| {
+                        zooms
+                            .get(tiles.first_ring_over(zooms, lat, self.footprint_scheme_m))
+                            .copied()
+                    };
+                    of(asked) == of(now)
+                })
+        }
+
+        /// **Can a change to `tile` have moved what the rings answer at any of these points,
+        /// each asked as far as `reach_m` from itself?** A ring's answer at a place reads
+        /// only so far from a change (`terra::tiles::SurfaceChange`); a point's
+        /// answer asks the rings at the point, at the four ends of its slope's baseline and
+        /// across its footprint, all within `reach_m`. The baseline is the surface rule's
+        /// own, in the scheme's metres: `run / SCHEME_M_PER_DEG` degrees of latitude, and that
+        /// over the cosine in longitude. (`reach_m` is the scheme's metres too.)
+        fn reached_by(&self, change: crate::terra::tiles::SurfaceChange, reach_m: f64) -> bool {
+            let (south, north, lons) = (change.south, change.north, change.lons);
+            let dlat = reach_m / crate::terra::tiles::SCHEME_M_PER_DEG;
+            if self.south - dlat > north || self.north + dlat < south {
+                return false;
+            }
+            let Some((west, east)) = lons else {
+                return true;
+            };
+            // A piece across the date line is not worked out: it is taken as reached.
+            if self.west > self.east {
+                return true;
+            }
+            let cos = self
+                .south
+                .abs()
+                .max(self.north.abs())
+                .to_radians()
+                .cos()
+                .max(1e-6);
+            let dlon = dlat / cos;
+            !(self.west - dlon > east || self.east + dlon < west)
+        }
+    }
+
+    /// A piece's answer: `POINT_FLOATS` a point over its `(w + 1) × (h + 1)` grid, from
+    /// `off` points into its batch's.
+    struct PieceRings {
+        level: u32,
+        rect: crate::terra::pyramid::Rect,
+        zooms: std::rc::Rc<Vec<u32>>,
+        beyond: Vec<bool>,
+        floats: std::rc::Rc<Vec<f32>>,
+        off: usize,
+        /// The store and the window it was asked of.
+        epoch: u64,
+        window: crate::terra::pyramid::Window,
+        ground: PieceGround,
+        /// The relief ladder was asked with it, and whether the body then had a height
+        /// field: its levels measure rungs, so an answer from before one arrived is not
+        /// the ladder's any more.
+        ladder: Option<(bool, Option<u64>)>,
+        /// The farthest from itself any of its points was asked: the longest baseline of
+        /// a slope among them, and the footprint.
+        reach_m: f64,
+        /// Asked for the window before this one and kept for the same ground in it.
+        carried: bool,
+    }
+
+    /// What the device said of the relief ladder at a point (docs/74 §10).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct ReliefAtPoint {
+        pub relief_m: f64,
+        pub var_below: f64,
+        pub slope_coarse: f64,
+    }
+
+    /// A piece of the window as the device is asked about it.
+    struct PieceAsk {
+        axes: crate::terra::tiles::DevicePointAxes,
+        foot: crate::terra::tiles::DeviceAxes,
+        ground: PieceGround,
+        relief: Option<crate::terra::rings_gpu::ReliefAsk>,
+    }
+
+    impl RingsFeed {
+        fn new(device: &wgpu::Device) -> RingsFeed {
+            RingsFeed {
+                pass: crate::terra::rings_gpu::RingsPass::new(device),
+                sync: Default::default(),
+                pool: Vec::new(),
+                batches: Vec::new(),
+                ready: Vec::new(),
+                current: None,
+                latency_frames: 0.0,
+                pieces_a_frame: 0.0,
+                recent: Default::default(),
+                frame: 0,
+                last_epoch: 0,
+                device_epoch: None,
+                relief: None,
+                relief_check: [0.0; 6],
+                zooms: Vec::new(),
+                pieces: [0, 0],
+                late: 0,
+                waited: 0,
+                seen_window: None,
+                seen_at: 0,
+                answer_delay: 0,
+                zooms_at: 0,
+                cut_at: None,
+                epochs: Default::default(),
+                classify: false,
+                asked_ahead: 0,
+                excuse: [0; 6],
+                events: [0; 5],
+                taken_log: Default::default(),
+                most_in_reach: 0,
+                in_flight: [0.0; 4],
+                asked_n: 0,
+                dropped: 0,
+                dropped_window: 0,
+                dropped_by: [0; 4],
+                behind: 0,
+            }
+        }
+
+        /// Take what has come back: its pieces wait in `ready`, its buffers go to the pool,
+        /// and the latency it took is counted.
+        fn collect(&mut self, tiles: &crate::terra::tiles::TileStore, until: f64) {
+            use crate::terra::rings_gpu::POINT_FLOATS;
+            let mut i = 0;
+            let mut taken = 0;
+            while i < self.batches.len() {
+                // Reading an answer back is a copy of all of it: several that came back
+                // together were 10 to 15 ms of one frame in the browser (docs/46 row 115).
+                // One is always taken; the rest wait a frame once the time is spent.
+                if taken > 0 && crate::clock::now_seconds() >= until {
+                    break;
+                }
+                if !self.batches[i].batch.as_ref().is_some_and(|b| b.is_back())
+                    || self.frame - self.batches[i].frame < self.answer_delay
+                {
+                    i += 1;
+                    continue;
+                }
+                let mut asked = self.batches.swap_remove(i);
+                taken += 1;
+                let batch = asked.batch.take().expect("seen back");
+                let offsets = batch.offsets.clone();
+                let Ok((floats, buffers)) = batch.take() else {
+                    continue;
+                };
+                self.pool.push(buffers);
+                let took = (self.frame - asked.frame) as f64;
+                self.latency_frames = if self.latency_frames > 0.0 {
+                    0.5 * self.latency_frames + 0.5 * took
+                } else {
+                    took
+                };
+                // What changed in the store since the device stood as it was asked: an
+                // answer within reach of any of it is not the store's.
+                let changed = tiles.surface_changes_since(asked.epoch);
+                let floats = std::rc::Rc::new(floats);
+                for (piece, off) in asked.pieces.into_iter().zip(offsets) {
+                    if piece.dead {
+                        continue;
+                    }
+                    let points = (piece.rect.w as usize + 1) * (piece.rect.h as usize + 1);
+                    // A point whose stack is trusted nowhere has no slope and asks nothing
+                    // beside itself.
+                    let baseline = floats[off * POINT_FLOATS..][..points * POINT_FLOATS]
+                        .chunks_exact(POINT_FLOATS)
+                        .filter(|g| g[0] > 0.0)
+                        .fold(0.0_f64, |m, g| m.max(f64::from(g[1]).max(1.0)));
+                    // The baseline is the device's, on the body; the reach is the scheme's.
+                    let reach_m = tiles.scheme_m(baseline) + piece.ground.footprint_scheme_m;
+                    let cause = if !piece.ground.starts_alike(tiles, &asked.zooms, &self.zooms) {
+                        Some(0)
+                    } else {
+                        match &changed {
+                            None => Some(1),
+                            Some(c) => c
+                                .iter()
+                                .find(|&&t| piece.ground.reached_by(t, reach_m))
+                                .map(|t| 2 + usize::from(t.band)),
+                        }
+                    };
+                    if let Some(cause) = cause {
+                        self.dropped += 1;
+                        self.dropped_by[cause] += 1;
+                        continue;
+                    }
+                    self.ready.push(PieceRings {
+                        level: piece.level,
+                        rect: piece.rect,
+                        zooms: asked.zooms.clone(),
+                        beyond: piece.beyond,
+                        floats: floats.clone(),
+                        off,
+                        epoch: asked.epoch,
+                        window: asked.window,
+                        ground: piece.ground,
+                        ladder: piece.ladder,
+                        reach_m,
+                        carried: piece.carried,
+                    });
+                }
+            }
+        }
+
+        /// **Let go of what the store or the window has left behind** (docs/74 §10): asks
+        /// and answers of another window; those whose footprint would now start from
+        /// another ring; and those within reach of a tile in `changed`, the tiles changed
+        /// since this was last called. `None` for them: anything may have changed.
+        fn let_go(
+            &mut self,
+            tiles: &crate::terra::tiles::TileStore,
+            window: crate::terra::pyramid::Window,
+            changed: Option<&[crate::terra::tiles::SurfaceChange]>,
+        ) {
+            let now = self.zooms.clone();
+            if self.seen_window != Some(window) {
+                self.seen_window = Some(window);
+                self.seen_at = self.frame;
+                self.events[0] += 1;
+            }
+            let (mut dropped, mut by_window, mut by) = (0, 0, [0usize; 4]);
+            // ★ An answer is keyed by GROUND, not by window (docs/74 §10): a window that
+            // opens over the same texels of the world's grid is asked the same points, so
+            // what was asked for the window before is kept under the new window's names
+            // for them. Once: an answer the next window did not take either is let go, so
+            // what is held stays bounded by two windows' asks.
+            for b in self.batches.iter_mut().filter(|b| b.window != window) {
+                for p in b.pieces.iter_mut().filter(|p| !p.dead) {
+                    match b.window.same_ground(p.level, p.rect, &window) {
+                        Some((level, rect)) if !p.carried => {
+                            (p.level, p.rect, p.carried) = (level, rect, true);
+                        }
+                        _ => {
+                            p.dead = true;
+                            dropped += 1;
+                            by_window += 1;
+                        }
+                    }
+                }
+                b.window = window;
+            }
+            self.ready.retain_mut(|r| {
+                if r.window == window {
+                    return true;
+                }
+                match r.window.same_ground(r.level, r.rect, &window) {
+                    Some((level, rect)) if !r.carried => {
+                        (r.level, r.rect, r.carried, r.window) = (level, rect, true, window);
+                        true
+                    }
+                    _ => {
+                        dropped += 1;
+                        by_window += 1;
+                        false
+                    }
+                }
+            });
+            // Why a piece asked at `epoch` of `asked` window lying on `ground`, its points
+            // asking `reach_m` from themselves, is let go: `Some(4)` the window, else the
+            // index into `dropped_by`.
+            let cause = |asked: crate::terra::pyramid::Window,
+                         zooms: &[u32],
+                         ground: &PieceGround,
+                         reach_m: f64| {
+                if asked != window {
+                    return Some(4);
+                }
+                if !ground.starts_alike(tiles, zooms, &now) {
+                    return Some(0);
+                }
+                match changed {
+                    None => Some(1),
+                    Some(c) => c
+                        .iter()
+                        .find(|&&t| ground.reached_by(t, reach_m))
+                        .map(|t| 2 + usize::from(t.band)),
+                }
+            };
+            let mut count = |c: usize| {
+                dropped += 1;
+                if c == 4 {
+                    by_window += 1;
+                } else {
+                    by[c] += 1;
+                }
+            };
+            for b in &mut self.batches {
+                for p in b.pieces.iter_mut().filter(|p| !p.dead) {
+                    // How far its points ask is not known until the answer is back: here
+                    // only what a change reaches at no distance at all.
+                    if let Some(c) = cause(b.window, &b.zooms, &p.ground, 0.0) {
+                        p.dead = true;
+                        count(c);
+                    }
+                }
+            }
+            self.ready
+                .retain(|r| match cause(r.window, &r.zooms, &r.ground, r.reach_m) {
+                    Some(c) => {
+                        count(c);
+                        false
+                    }
+                    None => true,
+                });
+            self.dropped += dropped;
+            self.dropped_window += by_window;
+            for (a, b) in self.dropped_by.iter_mut().zip(by) {
+                *a += b;
+            }
+        }
+
+        /// Whether this piece's answer is in hand or on its way.
+        fn has(&self, level: u32, rect: crate::terra::pyramid::Rect) -> bool {
+            self.ready
+                .iter()
+                .any(|r| r.level == level && r.rect == rect)
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.level == level && c.rect == rect)
+                || self.batches.iter().any(|b| {
+                    b.pieces
+                        .iter()
+                        .any(|p| !p.dead && p.level == level && p.rect == rect)
+                })
+        }
+
+        /// The frames an answer takes, and one more: measured, and before any answer is
+        /// back at least the age of the oldest batch still out.
+        fn span(&self) -> usize {
+            let waiting = self
+                .batches
+                .iter()
+                .map(|b| self.frame - b.frame)
+                .max()
+                .unwrap_or(0) as f64;
+            self.latency_frames.max(waiting).ceil() as usize + 1
+        }
+
+        /// How many pieces ahead to ask: the most the build took in any run of frames as
+        /// long as an answer takes and one more, among the frames remembered. The mean
+        /// was too few: the build takes its small coarse pieces several a frame and a
+        /// fine one over several frames, and 90 of 847 pieces came back late natively.
+        fn ahead(&self) -> usize {
+            let span = self.span();
+            let counts: Vec<usize> = self.recent.iter().copied().collect();
+            let most = counts
+                .windows(span.min(counts.len()).max(1))
+                .map(|w| w.iter().sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            most.max(1)
+        }
+
+        /// Remember what the build took this frame.
+        fn took(&mut self, pieces: usize) {
+            self.pieces_a_frame = if self.pieces_a_frame > 0.0 {
+                0.5 * self.pieces_a_frame + 0.5 * pieces as f64
+            } else {
+                pieces as f64
+            };
+            // The classification looks back an answer's frames and one, this frame included.
+            let reach = self.latency_frames.ceil() as usize + 2;
+            self.taken_log.push_back(pieces);
+            while self.taken_log.len() > reach {
+                self.taken_log.pop_front();
+            }
+            self.most_in_reach = self.most_in_reach.max(self.taken_log.iter().sum());
+            self.recent.push_back(pieces);
+            let keep = 2 * self.span() + 2;
+            while self.recent.len() > keep {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    /// One material's relief ladder on this body under one base feature
+    /// (`Terra::relief_tables`): what it was made with, and each rung's amplitude.
+    #[derive(Clone, Copy)]
+    struct ReliefTable {
+        base_feature_m: f64,
+        gravity: f64,
+        mu: f64,
+        h_crit: f64,
+        amplitudes: [f64; crate::surface_detail::MAX_RUNGS],
+    }
+
+    /// What the rings say OVER a texel's footprint (docs/74 §10), as `Stack::blend` folds
+    /// them: the height they give above a beneath of zero, how far they are believed, and
+    /// the feature size. Over any beneath `r` the height is `above_zero_m + r (1 − trust)`.
+    /// From the device, for the picture's window; held to the store by a gate.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct RingsOverFootprint {
+        pub above_zero_m: f64,
+        pub trust: f64,
+        pub base_m: f64,
+    }
+
+    /// What the rings say AT a point, for the relief law (docs/74 §10): the stack's datums
+    /// `(pixel_m, weight)` finest first, how far the point is measured ground, and the slope
+    /// of the stack's surface there (`TileStore::stack_slope`). From the store, or for the
+    /// picture's window from the device, which is held to the store by a gate.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct RingsAtPoint {
+        pub datums: [(f64, f64); crate::terra::tiles::MAX_RINGS],
+        pub n: usize,
+        pub trust: f64,
+        pub slope: Option<f64>,
+    }
+
     // ---------------------------------------------------------------------------------------------
     // docs/43 — Terra: a planet/terrain scene built from a DATA "world" (the first worlds-as-data scene).
     // Phase 1 renders the Earth as the reused grain shell, recolored by the loaded world + its declared
@@ -7409,6 +8309,10 @@ mod app {
         /// height field states it (rise over run squared, both axes summed); 0 under a liquid,
         /// and where a streamed ring measures the ground finer than the field does.
         pub slope_var_below: f64,
+        /// The slope variance of the GENERATED rungs finer than the band limit this answer was
+        /// asked at, down to the ground things stand on (`ground_relief_slope_var`); 0 where no
+        /// relief was asked for over a footprint, and under a liquid.
+        pub relief_slope_var_below: f64,
         /// What to add to `height_m` to read the ground's SLOPE for light: the body's height
         /// field reconstructed with a continuous slope, less the same samples as the ground
         /// reads them (`heights::Answer::lit_m`). 0 under a liquid, and on a body with a
@@ -7425,6 +8329,29 @@ mod app {
         pub slopes: Option<(f64, f64, f64)>,
         /// The footprint this answer was asked over, if one was (`surface_over`).
         pub footprint_m: Option<f64>,
+        /// `surface_detail::relief_ladder_reach` of the rungs carried and of the whole
+        /// ladder's slopes, where a gate is checking the device (else zero).
+        pub relief_reach: [f64; 5],
+    }
+
+    /// A far field part-way through being made (`Terra::build_appearance_globe`): sampled a
+    /// row at a time, then its coarser levels combined, then written to the device, each in
+    /// the frame's slice.
+    struct GlobeBuild {
+        day: i64,
+        grid: (u32, u32),
+        raising: crate::terra::pyramid::Raising,
+        /// The row being sampled.
+        row: Vec<crate::terra::pyramid::Sample>,
+        /// Its textures, once its levels are whole, and the next (level, row) to write.
+        gpu: Option<PyramidGpu>,
+        write_at: (u32, u32),
+        /// Whether the height field and the cover map covered the body when it began.
+        heights: bool,
+        cover: bool,
+        spent_ms: f64,
+        frames: u32,
+        worst_ms: f64,
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -7558,10 +8485,10 @@ mod app {
     /// has left under 25, so that it never causes a miss by itself: the 8 ms between are the
     /// margin for what a frame cannot know when it sizes the slice (the submit, the browser).
     /// The frame's own work comes first and is measured; the build is last and takes the rest.
-    const FRAME_TARGET_MS: f64 = 25.0;
+    pub(crate) const FRAME_TARGET_MS: f64 = 25.0;
     /// What the window build gets on a frame that is already over the target, ms: it never
     /// stops, and it adds this at most to a slow frame.
-    const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
+    pub(crate) const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
 
     /// (fixed topology) is built once. **One resolution for every scene's SEGMENT** — Terra's descent and
     /// the space band's corridor build the same surface, by the same builder, at the same density
@@ -7764,6 +8691,14 @@ mod app {
         mats: Vec<materials::Material>,
         fly: crate::terra::fly_camera::FlyCamera,
         planet_radius: f64,
+        /// The body's own day (s): its world's `rotation_period_s`. `None` where the world
+        /// states none.
+        body_day_s: Option<f64>,
+        /// **This body's own gravity at its surface** (m/s²), from its matter (`gravity_at` its
+        /// radius), set when the world loads. The ground's relief law reads it: how tall a bank
+        /// stands depends on the weight it carries, and 9.81 on every body was Earth's number on
+        /// the Moon (docs/46 rows 113, 115).
+        surface_gravity: f64,
         /// ★ **This body's air, held once** (docs/66) — the optical depth of its whole column, its scale
         /// height, and the surface it stands on. The sky, the aerial perspective over the ground and
         /// the blue marble all read THIS, so they cannot disagree about what the atmosphere is.
@@ -7829,6 +8764,30 @@ mod app {
         frame_started_s: f64,
         frame_after_ms: f64,
         frame_phases_ms: [f64; 6],
+        /// A gate's switch: every ladder answer of the device is checked against the CPU's
+        /// (`relief_device_check`). Doubles a sample's cost.
+        relief_device_checking: bool,
+        #[cfg(not(target_arch = "wasm32"))]
+        relief_slack_for: std::cell::Cell<Option<(Option<u64>, [f64; 3])>>,
+        /// The time the last frame spent inside device writes, ms (`clock::TimedWrites`).
+        frame_writes_ms: f64,
+        frame_record_ms: f64,
+        /// What the last window took to open, ms (`fill_appearance_patch`).
+        /// What a block of the map of levels cost at the last opening, ms.
+        appearance_open_ms: f64,
+        /// A window made ready whose opening was put off to this frame: it opens now.
+        appearance_open_put_off: bool,
+        /// Frames since a far field built over several frames was bound, while the picture
+        /// goes over to it from the one before (`renderer::SETTINGS.far_field_arrives_s`); `None` when
+        /// it has.
+        far_field_arriving: Option<f64>,
+        /// **The picture's own time**, for what the renderer spreads over time (the far
+        /// field's arrival): the seconds the frame in hand shows after the one before. The
+        /// wall clock's, unless the host says how long each frame is shown
+        /// ([`advance`](Self::advance)), as a rig that writes one picture a frame must.
+        shown_last_s: f64,
+        shown_by_host: Option<f64>,
+        frame_between_ms: f64,
         /// Of the time before the surface: the camera against the ground, the plants, the sun
         /// and sky, and asking for the tile patch.
         frame_pre_ms: [f64; 4],
@@ -7848,6 +8807,19 @@ mod app {
         /// **The patch pyramid, under construction or complete** (`pyramid::Build`): its texels are
         /// built a slice per frame as tiles land, and it is kept natively so a test can ask a texel
         /// what it holds.
+        /// The relief ladder's amplitudes by material, for the base feature and gravity they
+        /// were made with (`surface_detail::relief_amplitudes`): the same numbers the law
+        /// returns, asked once instead of per texel (docs/46 row 115).
+        relief_tables: std::cell::RefCell<Vec<Option<ReliefTable>>>,
+        /// The rings at a point, from the device, for the window's pieces (docs/74 §10):
+        /// the store kept there tile by tile, and the answers asked for ahead of the build.
+        rings_feed: Option<RingsFeed>,
+        /// The ladder's tables made ahead of the frame that will want them (with the world,
+        /// or as a height field's manifest arrives).
+        relief_made: Option<crate::terra::rings_gpu::ReliefOnDevice>,
+        /// Whether the window asks the device at all. The CPU's answer is the reference and
+        /// is what any piece gets whose answer has not come back.
+        rings_from_device: bool,
         appearance_build: Option<crate::terra::pyramid::Build>,
         /// What the patch is built OVER — its window and the day (season): the key whose change
         /// opens a new build (the lesson of `flora::Built`, docs/46 row 52). The tiles are not in
@@ -7865,6 +8837,12 @@ mod app {
         appear_written: std::cell::Cell<[[f32; 4]; 3]>,
         /// What a build slice spends after its sampling stops, as a share of the sampling.
         appearance_tail_ratio: f64,
+        /// What a window sample has been measured to cost, by kind (the device's, the
+        /// store's) and class of level: the build's own running means (docs/74 §10),
+        /// which pace its looks at the clock and say when waiting for the device is
+        /// sooner than asking the store.
+        appearance_sample_costs: std::cell::Cell<crate::terra::pyramid::SampleCosts>,
+
         /// **How far from the point under the eye the frame's farthest ray meets the ground**,
         /// metres along it; `None` when a ray of the frame does not come down within reach
         /// (a view toward the horizon). The window samples the ground inside it first
@@ -7886,6 +8864,11 @@ mod app {
         frames_since_tile_rebuild: u32,
         /// The day the globe pyramid's season was taken for.
         appearance_globe_key: Option<i64>,
+        /// The far field being sampled, a slice a frame, while the one drawn stays drawn.
+        appearance_globe_build: Option<GlobeBuild>,
+        /// The last far field's build: ms in all, frames it was spread over, and the most
+        /// any one of them spent on it.
+        appearance_globe_cost: (f64, u32, f64),
         /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
         appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
@@ -8021,7 +9004,7 @@ mod app {
                 .map_or(0.0, |r| r.elevation_m_at(lat, lon, lo, hi));
             let (beneath, _, _) =
                 self.tiles
-                    .blend_beneath_finest(lat, lon, raster, self.raster_step_m().max(1e-3));
+                    .blend_beneath_finest(lat, lon, raster, self.step_beneath().max(1e-3));
             let finest = self.tiles.ring_zooms().first().copied();
             (
                 beneath,
@@ -8131,6 +9114,12 @@ mod app {
             {
                 self.advance_appearance_patch(0.0);
             }
+            // And a far field on its way in has arrived: the next frame shows it alone. (A
+            // rig compares pictures a moment apart; an arrival counted on the wall clock
+            // would stand at a different point in each.)
+            if self.far_field_arriving.is_some() {
+                self.far_field_arriving = Some(f64::INFINITY);
+            }
         }
 
         /// **The appearance integral asked DIRECTLY over a footprint here**, by the same probes the
@@ -8147,48 +9136,144 @@ mod app {
             let epoch = self.celestial_epoch_s();
             let water_kind = self.water_kind();
             let mut scratch = crate::terra::appearance::Moments::new();
+            // The sum of what lies beneath the probes, and how many there were.
+            let beneath = std::cell::Cell::new((0.0f64, 0.0f64));
+            // The step the surface VARIES at here: the pixel of the finest ring with any
+            // say, not the one feature size the blend reports. In a ring's fade the two
+            // differ: at weight 0.18 the surface still carries that ring's pixels, a
+            // window's texels find land and liquid among them, and an integral told the
+            // data is coarser than its footprint answers with one point (docs/46 row
+            // 105: Clew Bay's shore, a texel part land in the window and wholly liquid
+            // in the reference).
+            let step_m = {
+                let (rings, n) = self.tiles.stack_at(lat, lon).datums();
+                let coarse = self.surface_at(lat, lon, None).base_feature_m;
+                match rings[..n].first() {
+                    Some(&(pixel_m, _)) => coarse.min(pixel_m),
+                    None => coarse,
+                }
+            };
+            // The probes' own spacing north, as `integrate_rect` lays them: what a probe
+            // stands for, and so the footprint its "beneath" is asked over.
+            let spacing_m = size_m[1]
+                / ((size_m[1] / step_m).floor() as usize).clamp(1, max_side.max(1)) as f64;
             let a = crate::terra::appearance::integrate_rect_on_sphere(
                 &mut scratch,
                 crate::geo::dir_from_lat_lon(lat, lon),
                 self.planet_radius,
                 size_m,
-                // The step the surface VARIES at here: the pixel of the finest ring with any
-                // say, not the one feature size the blend reports. In a ring's fade the two
-                // differ: at weight 0.18 the surface still carries that ring's pixels, a
-                // window's texels find land and liquid among them, and an integral told the
-                // data is coarser than its footprint answers with one point (docs/46 row
-                // 105: Clew Bay's shore, a texel part land in the window and wholly liquid
-                // in the reference).
-                {
-                    let (rings, n) = self.tiles.stack_at(lat, lon).datums();
-                    let coarse = self.surface_at(lat, lon, None).base_feature_m;
-                    match rings[..n].first() {
-                        Some(&(pixel_m, _)) => coarse.min(
-                            pixel_m * self.planet_radius / crate::terra::tiles::SCHEME_RADIUS_M,
-                        ),
-                        None => coarse,
-                    }
-                },
+                step_m,
                 max_side,
                 &self.mats,
                 &self.kinds,
                 crate::solar::senescence_fraction(lat, epoch),
                 |la, lo| {
-                    let s = self.surface_at(la, lo, None);
+                    // ★ The ground a window's texel of the probes' spacing shows (docs/46
+                    // row 115): the measured heights with the generated rungs that spacing
+                    // carries, and beneath each probe the variance of the rungs it does
+                    // not, by the one law. (Asked with no rungs at all, the integral left
+                    // out those between its spacing and its footprint, and a texel four
+                    // steps across was up to e^1.55 rougher than its own reference.)
+                    let s = self.surface_over(la, lo, Some(spacing_m), Some(spacing_m));
                     let kind = if s.is_water {
                         water_kind
                     } else {
                         self.kind_of_class(s.class)
                     };
+                    let (sum, n) = beneath.get();
+                    beneath.set((sum + s.slope_var_below + s.relief_slope_var_below, n + 1.0));
                     (s.height_m, kind)
                 },
             );
             if a.mix.is_empty() {
+                // One point: what it carries is what lies beneath a texel of this size, the
+                // same call the window makes for it (a texel's footprint is its north side).
                 let (albedo, m) = self.appearance_point(lat, lon, epoch);
-                (albedo, 0.0, m as u32)
+                let s = self.surface_over(lat, lon, Some(size_m[1]), Some(size_m[1]));
+                let var = (s.slope_var_below + s.relief_slope_var_below) as f32;
+                (albedo, var.max(0.0).sqrt().atan(), m as u32)
             } else {
-                (a.albedo, a.sigma_rad() as f32, a.material as u32)
+                // The law of total variance: the variance among the probes, and the mean of
+                // what lies beneath each.
+                let (sum, n) = beneath.get();
+                let var = a.slope_variance.max(0.0) + if n > 0.0 { sum / n } else { 0.0 };
+                (a.albedo, var.sqrt().atan() as f32, a.material as u32)
             }
+        }
+
+        /// **The variance law asked afresh at a point** (docs/46 row 115), for a gate: the
+        /// slope variance of the generated rungs a texel `footprint_m` across does not carry,
+        /// by the law's own function (`ground_relief_slope_var`, each amplitude worked out,
+        /// no table) from the point's material, slopes and datums. Returns it with what the
+        /// surface rule gave for the same texel, and whether the point is under the liquid.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn relief_var_law_at(&self, lat: f64, lon: f64, footprint_m: f64) -> (f64, f64, bool) {
+            let s = self.surface_over(lat, lon, Some(footprint_m), Some(footprint_m));
+            if s.is_water {
+                return (0.0, s.relief_slope_var_below, true);
+            }
+            let stack = self.tiles.stack_at(lat, lon);
+            let (rings, n) = stack.datums();
+            let known = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, None));
+            let levels = known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
+            let datums: Vec<(f64, f64)> = rings[..n].iter().chain(levels).copied().collect();
+            let (s_coarse, s_fine, _) = self.ground_slopes_from(&stack, lat, lon);
+            let law = Self::ground_relief_slope_var(
+                &self.mats,
+                &self.detail,
+                self.cap_octave_budget,
+                self.surface_gravity,
+                self.surface_sampler().land_material_at(lat, lon) as usize,
+                materials::index_of(&self.mats, "water"),
+                self.step_beneath(),
+                s_coarse,
+                s_fine,
+                footprint_m,
+                &datums,
+            );
+            (law, s.relief_slope_var_below, false)
+        }
+
+        /// **The far field against the variance law** (docs/46 row 115), for a gate: over
+        /// every texel of its finest level, `[the RMS slope beneath a texel by the law asked
+        /// afresh, the most a texel's stored variance differs from the law's with the height
+        /// field's own part added, the texels where the law generates nothing, the largest
+        /// generated variance the surface rule gave at one of those, the largest variance
+        /// MEASURED beneath a texel (the height field's)]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_field_against_the_law(&self) -> [f64; 5] {
+            let Some(g) = self.appearance_globe_look.as_ref() else {
+                return [0.0; 5];
+            };
+            let mut measured = 0.0f64;
+            let window = crate::terra::pyramid::Window::globe(g.w as u32, g.h as u32);
+            let footprint = window.texel_m(self.planet_radius, 0)[1];
+            let (mut sum, mut worst, mut zeros, mut at_zero) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for y in 0..g.h {
+                for x in 0..g.w {
+                    let (lat, lon) = window.centre(x as u32, y as u32);
+                    let (law, given, _) = self.relief_var_law_at(lat, lon, footprint);
+                    let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
+                    measured = measured.max(s.slope_var_below);
+                    let want = (s.slope_var_below + law) as f32;
+                    sum += f64::from(want);
+                    worst = worst.max(f64::from((g.slope_var[y * g.w + x] - want).abs()));
+                    if law == 0.0 {
+                        zeros += 1.0;
+                        at_zero = at_zero.max(given);
+                    }
+                }
+            }
+            [
+                (sum / (g.w * g.h).max(1) as f64).sqrt(),
+                worst,
+                zeros,
+                at_zero,
+                measured,
+            ]
         }
     }
 
@@ -8392,7 +9477,7 @@ mod app {
                     crate::assembly::compiled::parse(crate::assembly::compiled::NAVAL_24PDR_GUN);
                 let m = a.mesh(&mats, 20);
                 let gpu = make_dynamic_mesh(&device, "terra-cannon", m.vertices.len(), &m.indices);
-                queue.write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&m.vertices));
+                queue.write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&m.vertices));
                 (
                     Some(gpu),
                     Some(make_space_uniform(
@@ -8468,10 +9553,27 @@ mod app {
                 frame_started_s: 0.0,
                 frame_after_ms: 0.0,
                 frame_phases_ms: [0.0; 6],
+                relief_device_checking: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                relief_slack_for: Default::default(),
+                frame_writes_ms: 0.0,
+                frame_record_ms: 0.0,
+                appearance_open_ms: 0.0,
+                appearance_open_put_off: false,
+                far_field_arriving: None,
+                shown_last_s: crate::clock::now_seconds(),
+                shown_by_host: None,
+                frame_between_ms: 0.0,
                 frame_pre_ms: [0.0; 4],
                 appearance,
                 ground_pipeline,
                 kinds: Vec::new(),
+                relief_tables: std::cell::RefCell::new(Vec::new()),
+                // Made with the scene, as its other pipelines are: compiling it inside a
+                // window's first slice was 3–5 ms of that frame.
+                rings_feed: Some(RingsFeed::new(&device)),
+                relief_made: None,
+                rings_from_device: true,
                 appearance_build: None,
                 appearance_build_key: None,
                 appearance_filling: None,
@@ -8479,6 +9581,8 @@ mod app {
                 appearance_trace: [0.0; 4],
                 appear_written: std::cell::Cell::new([[0.0; 4]; 3]),
                 appearance_tail_ratio: 1.0,
+                appearance_sample_costs: Default::default(),
+
                 appearance_view_reach_m: None,
                 adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
@@ -8487,6 +9591,8 @@ mod app {
                 appearance_opening: None,
                 frames_since_tile_rebuild: 0,
                 appearance_globe_key: None,
+                appearance_globe_build: None,
+                appearance_globe_cost: (0.0, 0, 0.0),
                 appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
@@ -8566,7 +9672,11 @@ mod app {
                 },
                 surface_loaded: false,
                 segment_verts: Vec::new(),
-                tiles: Default::default(),
+                tiles: {
+                    let mut tiles = crate::terra::tiles::TileStore::default();
+                    tiles.set_body_radius(earth_radius_m());
+                    tiles
+                },
                 heights: None,
                 heights_landed: Vec::new(),
                 heights_url: None,
@@ -8593,6 +9703,8 @@ mod app {
                 mats,
                 fly,
                 planet_radius: earth_radius_m(),
+                body_day_s: None,
+                surface_gravity: crate::planet::earth().gravity_at(earth_radius_m()),
                 atm_twilight,
                 air_column,
                 world_name: String::new(),
@@ -8634,11 +9746,26 @@ mod app {
             self.planet_radius = crate::declared_planet_radius(&w).ok_or_else(|| {
                 JsValue::from_str("Terra world names no body and declares no radius")
             })?;
+            self.tiles.set_body_radius(self.planet_radius);
+            self.body_day_s = w
+                .planet
+                .as_ref()
+                .and_then(|p| p.rotation_period_s)
+                .filter(|d| d.is_finite() && *d > 0.0);
             // ONE SOURCE for surface pressure: the declared atmosphere MASS, weighed. Reading a declared
             // `surface_pressure_pa` here was a docs/46 violation with a measured cost — Earth's world file
             // said 101,325 Pa while the emergent value is 99,049 Pa, so Terra's sky was a 2.2%-different
             // atmosphere from the one the terrain and orbit scenes render. Same planet, two airs.
-            let g_surface = crate::planet::earth().gravity_at(self.planet_radius);
+            // The body's own gravity, from its own matter. A body the engine has no definition for
+            // keeps Earth's matter at its declared radius, as the air below always did (declared).
+            let g_surface = crate::body_definition(
+                w.body
+                    .as_deref()
+                    .or_else(|| w.planet.as_ref().and_then(|p| p.profile.as_deref())),
+            )
+            .unwrap_or_else(crate::planet::earth)
+            .gravity_at(self.planet_radius);
+            self.surface_gravity = g_surface;
             let p_ratio = w
                 .atmosphere
                 .as_ref()
@@ -8714,6 +9841,14 @@ mod app {
                 self.biome_mix = s.biome_mixtures(&self.mats);
                 self.sea_level_m = s.sea_level_m;
             }
+            // The relief ladder's tables for the device, made here with the world and not
+            // in a frame: 13 ms of one, measured (docs/74 §10).
+            let relief = self.relief_on_device();
+            match self.rings_feed.as_mut() {
+                Some(f) => f.relief = relief,
+                // No feed yet: kept for the frame that makes one.
+                None => self.relief_made = relief,
+            }
             // Where the body's own data is served, from the BODY's definition (docs/73 §8.3).
             self.heights_url = body_surface.as_ref().and_then(|s| s.heights_url.clone());
             self.tiles_url = body_surface.as_ref().and_then(|s| s.tiles_url.clone());
@@ -8721,13 +9856,18 @@ mod app {
             // A body that declares no cover map is covered by its own outermost layer
             // (docs/73 §8.3): class 1, the class a point has where no cover is loaded.
             if self.landcover.is_none() && self.biome_mix.get(1).is_none_or(|m| m.is_empty()) {
-                if let Some(layer) = w
-                    .body
-                    .as_deref()
-                    .map(crate::planet::body)
-                    .and_then(|b| b.layers.last().cloned())
-                {
-                    let i = materials::index_of(&self.mats, &layer.material);
+                // The surface's own word for its ground, or the outermost layer's material.
+                let ground = body_surface
+                    .as_ref()
+                    .and_then(|s| s.ground_material.clone())
+                    .or_else(|| {
+                        w.body
+                            .as_deref()
+                            .map(crate::planet::body)
+                            .and_then(|b| b.layers.last().map(|l| l.material.clone()))
+                    });
+                if let Some(material) = ground {
+                    let i = materials::index_of(&self.mats, &material);
                     self.biome_mix.resize(2, Vec::new());
                     self.biome_mix[1] = vec![(i, 1.0)];
                 }
@@ -9142,10 +10282,17 @@ mod app {
             }
         }
 
-        /// The day the scene is drawn for — the key the pyramids' season is taken under. A season
-        /// moves by less than a code of the texture in a day.
+        /// The day the scene is drawn for — the key the pyramids' season is taken under: the
+        /// BODY's own day, from its world. A world that states no rotation is counted in the
+        /// day that is a unit of time (d = 86,400 s), nobody's rotation.
+        ///
+        /// ★ The season itself is still Earth's: `solar::senescence_fraction` reads Earth's
+        /// orbit and tilt whatever body this is (declared, docs/74 §12). On a body with no
+        /// foliage it colours nothing.
         fn epoch_day(&self) -> i64 {
-            (self.celestial_epoch_s() / 86_400.0).floor() as i64
+            /// The day, the unit of time accepted for use with the SI.
+            const DAY_UNIT_S: f64 = 86_400.0;
+            (self.celestial_epoch_s() / self.body_day_s.unwrap_or(DAY_UNIT_S)).floor() as i64
         }
 
         /// ★ [`appearance_point`](Self::appearance_point) with the season and each kind's colour
@@ -9362,6 +10509,14 @@ mod app {
             [acc[0] / total, acc[1] / total, acc[2] / total]
         }
 
+        /// The last far field's build: `(ms in all, frames it was spread over, the most any
+        /// one frame spent on it)`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_globe_cost(&self) -> Vec<f64> {
+            let c = self.appearance_globe_cost;
+            vec![c.0, f64::from(c.1), c.2]
+        }
+
         /// **Keep the appearance pyramids current with their inputs** (docs/73 §2a). The globe is
         /// keyed on the day (its season); the patch on its window — which follows the tile patch the
         /// camera asked for — and the day. A tile landing is not a new patch: it is a rect of work
@@ -9369,9 +10524,6 @@ mod app {
         /// the camera: a texel's content is a fact about the ground.
         fn refresh_appearance(&mut self) {
             let day = self.epoch_day();
-            if self.appearance_globe_key != Some(day) {
-                self.build_appearance_globe(day);
-            }
             let window = self.patch_window();
             let key = window.map(|w| (w, day));
             // ★ **Work done on a window is never thrown away because the camera moved**
@@ -9383,9 +10535,11 @@ mod app {
             // took no work until it opened: a camera that kept moving ended over ground
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
+            crate::clock::looks_begin();
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
+            crate::clock::look("tiles queued", 0.0);
             let t_queued = crate::clock::now_seconds();
             // ★ The slice is the frame's measured headroom (docs/46 row 104): what is left
             // under the target after what this frame has already spent and what the last one
@@ -9399,6 +10553,38 @@ mod app {
                 None => self.appearance_slice_ms,
             };
             self.frame_phases_ms[5] = slice;
+            // The slice as the frame gave it, before the far field took its share.
+            let slice_given = slice;
+            // ★ **The far field is built in the frame's slice too** (docs/46 row 115). It was
+            // built whole in whichever frame found it stale: 2.4 s for Earth's and 4.1 s for
+            // the Moon's, natively. The first of all, with nothing to show yet, still is:
+            // that frame is loading. Every later one (a height field or a cover map that has
+            // come to cover the body, a new day's season) is sampled a slice a frame while
+            // the far field drawn stays drawn: the whole slice while the window has no work,
+            // half while it has.
+            let mut slice = slice;
+            if self.appearance_globe_key != Some(day) {
+                let whole = self.appearance_globe_look.is_none() || slice <= 0.0;
+                let window_has_work = key != self.appearance_build_key
+                    || self.appearance_filling.is_some()
+                    || self.appearance_build.as_ref().is_some_and(|b| b.pending());
+                // The floor alone in the frame a window's opening was put off to: the opening
+                // is one piece (21 ms in the browser) and is this frame's work.
+                let share = if self.appearance_open_put_off {
+                    APPEARANCE_SLICE_FLOOR_MS
+                } else if window_has_work {
+                    slice * 0.5
+                } else {
+                    slice
+                };
+                let t0 = crate::clock::now_seconds();
+                self.build_appearance_globe(day, (!whole).then_some(share));
+                if slice > 0.0 {
+                    let spent = (crate::clock::now_seconds() - t0) * 1000.0;
+                    slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
+                }
+            }
+            crate::clock::look("far field, ms left for the window", slice);
             let mut build_ms = Some(slice);
             if key != self.appearance_build_key {
                 match window {
@@ -9439,23 +10625,47 @@ mod app {
                     }
                 }
             }
+            crate::clock::look("made ready, ms left for the build", build_ms.unwrap_or(0.0));
             let t_filled = crate::clock::now_seconds();
             self.appearance_trace = [0.0; 4];
             if let (true, Some(ms)) = (self.appearance_build.is_some(), build_ms) {
                 self.advance_appearance_patch(ms);
             }
-            // A frame whose window work ran far past its slice says where (docs/46 row 104).
+            // ★ A frame whose window work ran past twice its slice says what it was doing
+            // (docs/46 rows 104, 115): every step it passed, sized and timed
+            // (`clock::look`), so an overrun explains itself wherever it is met. The page a
+            // descent is timed on prints the line (`web/rig/descent.html`).
             let t_out = crate::clock::now_seconds();
             let total = (t_out - t_in) * 1000.0;
-            if slice > 0.0 && total > 2.0 * slice + 10.0 {
+            if slice_given > 0.0 && total > 2.0 * slice_given {
                 let [opening, sampling, passing, upload] = self.appearance_trace;
                 log::info!(
-                    "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
-                     ready {:.0}, build {:.0} (opening {opening:.0}, sampling {sampling:.0}, \
-                     passing on {passing:.0}, upload {upload:.0})",
+                    "appearance: OVER {total:.0} ms of window work on a {slice_given:.1} ms \
+                     slice at {:.0} m: queue {:.0}, far field and make ready {:.0}, build {:.0} \
+                     (opening {opening:.0}, sampling {sampling:.0}, passing on {passing:.0}, \
+                     upload {upload:.0}); drawn {}; making ready {}; steps{}",
+                    self.altitude_m(),
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
                     (t_out - t_filled) * 1000.0,
+                    self.appearance_build.as_ref().map_or("none".into(), |b| {
+                        let w = b.pyramid.window;
+                        format!(
+                            "sub {} {}x{} shown {} pending {}",
+                            w.sub,
+                            w.w,
+                            w.h,
+                            b.shown(),
+                            b.pending()
+                        )
+                    }),
+                    self.appearance_filling
+                        .as_ref()
+                        .map_or("none".into(), |(f, _)| {
+                            let w = f.window();
+                            format!("sub {} {}x{} at {:?}", w.sub, w.w, w.h, f.at())
+                        }),
+                    crate::clock::looks_line(),
                 );
             }
         }
@@ -9491,6 +10701,7 @@ mod app {
                 self.open_appearance_patch(build, same_day);
                 return Some(wanted);
             };
+            let tt0 = crate::clock::now_seconds();
             let mut filling = match self.appearance_filling.take() {
                 Some((f, d)) if d == day => f,
                 _ => {
@@ -9507,7 +10718,9 @@ mod app {
                 .filter(|p| {
                     same_day && (p.window.base != window.base || p.window.sub != window.sub)
                 });
-            let until = crate::clock::now_seconds() + slice_ms / 1000.0;
+            // The slice began before the window's storage was made (2–20 ms for a new
+            // window, natively): that is this frame's work too (docs/46 row 115).
+            let until = tt0 + slice_ms / 1000.0;
             let whole = filling.advance(
                 |la, lo, deg| {
                     before.and_then(|p| p.read(la, lo, deg)).unwrap_or_else(|| {
@@ -9523,7 +10736,38 @@ mod app {
                 },
                 || slice_ms > 0.0 && crate::clock::now_seconds() >= until,
             );
+            // ★ The texels shared with the window drawn are taken over here, a row at a time
+            // inside the slice (docs/46 row 115): in one piece at the opening it was 7 to
+            // 15 ms of a frame in the browser, and the 38–39 ms frame of a first descent.
+            crate::clock::look("window made ready to row", f64::from(filling.at().1));
+            let whole = whole
+                && match (self.appearance_build.as_ref(), same_day) {
+                    (Some(b), true) if slice_ms > 0.0 => {
+                        filling.adopt_rows(&b.pyramid, || crate::clock::now_seconds() >= until)
+                    }
+                    (Some(b), true) => filling.adopt_rows(&b.pyramid, || false),
+                    _ => true,
+                };
+            // What is left of an opening is work of its own, the map of levels to look at
+            // above all (a block's five points asked of the window drawn): it is done in this
+            // frame only if what is left of the slice covers what THIS opening will take, its
+            // blocks at what a block was measured to cost at the last; otherwise the window,
+            // whole, opens first thing in the next, once. Before any opening is measured
+            // (the first) it is taken not to fit.
+            crate::clock::look("shared texels taken to row", f64::from(filling.at().3));
+            let blocks = f64::from(
+                window.w.div_ceil(crate::terra::pyramid::FLOOR_BLOCK)
+                    * window.h.div_ceil(crate::terra::pyramid::FLOOR_BLOCK),
+            );
+            let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
+            let fits = self.appearance_open_ms > 0.0 && left_ms >= self.appearance_open_ms * blocks;
+            if whole && slice_ms > 0.0 && !fits && !self.appearance_open_put_off {
+                self.appearance_open_put_off = true;
+                self.appearance_filling = Some((filling, day));
+                return None;
+            }
             if whole {
+                self.appearance_open_put_off = false;
                 let (t0, frames) = self.appearance_fill_began;
                 log::info!(
                     "appearance: window {}x{} sub {} made ready over {frames} frames, {:.2} s; \
@@ -9535,7 +10779,12 @@ mod app {
                     wanted.sub,
                     if wanted == window { ", this one" } else { "" }
                 );
+                let t_open = crate::clock::now_seconds();
                 self.open_appearance_patch(filling.finish(), same_day);
+                self.appearance_open_ms = ((crate::clock::now_seconds() - t_open) * 1000.0
+                    / blocks)
+                    .max(f64::MIN_POSITIVE);
+                crate::clock::look("window opened, blocks", blocks);
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
@@ -9546,11 +10795,13 @@ mod app {
         /// **What the window drawn has just built, given to the window being made ready**
         /// (docs/46 row 104): the pieces of ground in `built` (level, rect of that level of the
         /// drawn window) are asked again of the drawn window as it stands now. A window on the
-        /// drawn one's own grid needs none of it: it adopts those texels when it opens.
+        /// drawn one's own grid takes over the texels themselves (`touched`, every level
+        /// changed), where it has already taken their rows.
         fn pass_built_to_filling(
             &mut self,
             drawn: &crate::terra::pyramid::Pyramid,
             built: &[(u32, crate::terra::pyramid::Rect)],
+            touched: &[(u32, crate::terra::pyramid::Rect)],
         ) {
             use crate::terra::pyramid::Unbuilt;
             let Some((mut filling, day)) = self.appearance_filling.take() else {
@@ -9559,6 +10810,14 @@ mod app {
             let window = filling.window();
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
             let other_grid = drawn.window.base != window.base || drawn.window.sub != window.sub;
+            if same_day && !other_grid {
+                // On the drawn window's grid: what it changed where its rows have already
+                // been taken over is taken over again (docs/46 row 115).
+                for (l, r) in touched {
+                    filling.readopt(drawn, *l, *r);
+                }
+                crate::clock::look("built pieces taken again", touched.len() as f64);
+            }
             if let (true, true, Some(far)) =
                 (same_day, other_grid, self.appearance_globe_look.as_ref())
             {
@@ -9592,6 +10851,7 @@ mod app {
                     );
                 }
             }
+            crate::clock::look("built pieces passed on", built.len() as f64);
             self.appearance_filling = Some((filling, day));
         }
 
@@ -9601,6 +10861,18 @@ mod app {
             same_day: bool,
         ) {
             let window = build.pyramid.window;
+            // ★ What a sample costs is measured again on a window on another grid (docs/46 row
+            // 115): a level's sample is a mean over ITS footprint, and a chunk planned from the
+            // last window's cost ran 20 to 30 ms past the slice where the new window's samples
+            // cost more (in the browser, at the same altitudes every descent). Unmeasured,
+            // a kind is timed over its first sixteen samples (`pyramid::FIRST_TIMED`).
+            if self
+                .appearance_build
+                .as_ref()
+                .is_none_or(|b| b.pyramid.window.sub != window.sub)
+            {
+                self.appearance_sample_costs.set(Default::default());
+            }
             // ★ What the window shows when it opens (docs/46 row 104): the level its first
             // picture is complete at. From the window before, that is the level IT showed,
             // moved by the two windows' texels (a window twice as fine holds the same picture
@@ -9626,8 +10898,10 @@ mod app {
                 _ => build.set_shown(from_far),
             }
             let old = self.appearance_build.take().map(|b| b.pyramid);
+            // Taken over while the window was made ready (`Filling::adopt_rows`); a window
+            // opened without being made ready over frames takes them over here.
             let shared = match (&old, same_day) {
-                (Some(p), true) => build.adopt(p),
+                (Some(p), true) => build.adopted().or_else(|| build.adopt(p)),
                 _ => None,
             };
             // A tile's ground is kept as built only when the window before had finished every
@@ -9897,6 +11171,7 @@ mod app {
                         opening.todo.front().map_or(0, |(l, _)| l + 1);
                 }
                 self.appearance_trace[0] = (crate::clock::now_seconds() - t0) * 1000.0;
+                crate::clock::look("opening's pieces left to upload", opening.todo.len() as f64);
                 if !opening.todo.is_empty() {
                     self.appearance_opening = Some(opening);
                 }
@@ -9924,8 +11199,6 @@ mod app {
                 } else {
                     f64::INFINITY
                 };
-                let epoch = self.celestial_epoch_s();
-                let by_row = self.appearance_by_row(epoch);
                 // ★ The ground in view first (docs/46 row 107): the disc under the eye that
                 // the frame's farthest ray reaches, as texels of this window.
                 build.set_view(self.appearance_view_reach_m.and_then(|reach_m| {
@@ -9940,30 +11213,505 @@ mod app {
                 }));
                 // A level samples the ground at its own texel: the height field answers over
                 // that footprint, and what lies beneath it comes back as roughness.
-                build.advance(
-                    |la, lo, footprint| {
-                        let s = self.surface_over(la, lo, None, Some(footprint));
+                // ★ The rings at each point of a piece, from the device (docs/74 §10): the
+                // store is brought there a few tiles a frame, the pieces the build will take
+                // next are asked for ahead of it, and a piece whose answer is not back is
+                // sampled from the store itself. A frame never waits; an unbounded native
+                // build does, so a gate's window is the device's throughout.
+                let window = build.pyramid.window;
+                let costs_for_asking = self.appearance_sample_costs.get();
+                let mut feed = None;
+                // With nothing measured beneath the rings there is no size to hand the
+                // device (`step_beneath`): such a body's window is the store's.
+                if self.rings_from_device && self.raster_step_m().is_some() {
+                    let mut f = self
+                        .rings_feed
+                        .take()
+                        .unwrap_or_else(|| RingsFeed::new(&self.device));
+                    // The ladder's tables are the body's as it is now: its base feature
+                    // changes when a body with no raster learns its height field's grid.
+                    if f.relief.as_ref().map(|r| r.base_m) != self.raster_step_m() {
+                        f.relief = match self.relief_made.take() {
+                            Some(r) if Some(r.base_m) == self.raster_step_m() => Some(r),
+                            _ => self.relief_on_device(),
+                        };
+                    }
+                    // The body's height field, brought to the device as it arrives
+                    // (docs/74 §11).
+                    if let (Some(r), Some(h)) = (f.relief.as_mut(), self.heights.as_ref()) {
+                        let base_m = r.base_m;
+                        // A tile a frame where frames are sliced, as the rings' tiles go.
+                        let share = if slice_ms > 0.0 { 1 } else { usize::MAX };
+                        r.sync_field(&self.device, &self.queue, h, share, |texel| {
+                            (0..crate::surface_detail::MAX_RUNGS as u32)
+                                .filter(|i| base_m / (1u64 << (i + 1)) as f64 >= 2.0 * texel)
+                                .count() as u32
+                        });
+                    }
+                    crate::clock::look("height field synced", 0.0);
+                    let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
+                    let synced = f
+                        .sync
+                        .sync(&self.device, &self.queue, &mut self.tiles, budget);
+                    crate::clock::look("tiles synced to the device", f64::from(u8::from(synced)));
+                    let store = self.tiles.surface_epoch();
+                    f.frame += 1;
+                    f.behind += usize::from(!synced);
+                    if std::mem::take(&mut f.sync.regrown) {
+                        f.device_epoch = None;
+                    }
+                    if f.sync.layout().zooms != f.zooms {
+                        f.zooms = f.sync.layout().zooms.clone();
+                        f.zooms_at = f.frame;
+                        f.events[1] += 1;
+                    }
+                    f.epochs.push_back((f.frame, store));
+                    while f.epochs.len() > 64 {
+                        f.epochs.pop_front();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = self.device.poll(wgpu::Maintain::Poll);
+                    // What the store or the window has left behind is not wanted: but a
+                    // change to a tile reaches only so far (`PieceGround::reached_by`), and
+                    // letting go of everything at every landing left half a descent's
+                    // pieces to the store (measured: 2,965 of 4,753 asks, docs/74 §10).
+                    let changed = self.tiles.surface_changes_since(f.last_epoch);
+                    f.last_epoch = store;
+                    f.events[2] += changed.as_ref().map_or(0, |c| c.len());
+                    f.events[4] += usize::from(changed.is_none() || f.device_epoch.is_none());
+                    f.let_go(&self.tiles, window, changed.as_deref());
+                    // Within the third of the slice the asks are held to; unbounded for a rig.
+                    f.collect(
+                        &self.tiles,
+                        if slice_ms > 0.0 {
+                            t0 + slice_ms / 3000.0
+                        } else {
+                            f64::INFINITY
+                        },
+                    );
+                    crate::clock::look("answers collected, ready", f.ready.len() as f64);
+                    if synced {
+                        f.device_epoch = Some(store);
+                    }
+                    // While the device is still being brought to the store it holds the
+                    // store as it stood at `device_epoch` except at the tiles changed
+                    // since: a piece none of them reaches may be asked now.
+                    let behind = f
+                        .device_epoch
+                        .and_then(|e| self.tiles.surface_changes_since(e).map(|c| (e, c)));
+                    if let (Some((device_epoch, behind)), true, true) = (
+                        behind,
+                        f.sync.on().is_some() && !f.sync.layout().zooms.is_empty(),
+                        slice_ms > 0.0,
+                    ) {
+                        let mut axes = Vec::new();
+                        let mut pieces = Vec::new();
+                        // The first named may be the piece in hand, which is past asking
+                        // for: one more than the build is expected to take.
+                        // ★ **How far ahead: what the build can take before an answer is
+                        // back, by its own measured costs** (docs/74 §13). The pieces next in
+                        // order are walked and each one's samples priced as the device's
+                        // (the cheaper, so the most pieces); the walk stops when their sum
+                        // passes the slices of as many frames as an answer takes and one
+                        // more. A count of what was lately taken stays as the least asked:
+                        // it alone was short whenever the build went from a fine piece over
+                        // several frames to coarse ones several a frame (measured natively
+                        // at two-frame answers: 577 of 708 store pieces with no other cause
+                        // lay further ahead than had been asked).
+                        let least = f.ahead() + 1;
+                        let span_s = f.span() as f64 * slice_ms / 1000.0;
+                        let device_cost = costs_for_asking[0];
+                        // Named a few at a time: the walk seldom goes far, and naming a
+                        // thousand pieces every frame is the build's time too.
+                        let mut named = least.max(32);
+                        let upcoming = loop {
+                            let mut list = build.upcoming(named);
+                            let mut within_s = 0.0;
+                            let mut reach = list.len();
+                            for (i, &(level, rect)) in list.iter().enumerate() {
+                                let class =
+                                    (level as usize).min(crate::terra::pyramid::COST_CLASSES - 1);
+                                let cost = device_cost[class];
+                                if i >= least && (cost <= 0.0 || within_s > span_s) {
+                                    reach = i;
+                                    break;
+                                }
+                                within_s += f64::from((rect.w + 1) * (rect.h + 1)) * cost;
+                            }
+                            if reach < list.len() || list.len() < named || named >= MOST_ASKED_AHEAD
+                            {
+                                list.truncate(reach);
+                                break list;
+                            }
+                            named = (named * 4).min(MOST_ASKED_AHEAD);
+                        };
+                        let mut asked_to = 0usize;
+                        for (i, (level, rect)) in upcoming.into_iter().enumerate() {
+                            asked_to = i + 1;
+                            // Asking is the build's own time: a third of the slice at most.
+                            if crate::clock::now_seconds() - t0 >= slice_ms / 3000.0 {
+                                f.cut_at = Some(f.frame);
+                                f.events[3] += 1;
+                                break;
+                            }
+                            if !f.has(level, rect) {
+                                let ask = self.piece_point_axes(&f, window, level, rect);
+                                crate::clock::look(
+                                    "a piece's axes, points",
+                                    f64::from((rect.w + 1) * (rect.h + 1)),
+                                );
+                                if behind.iter().any(|&t| ask.ground.reached_by(t, 0.0)) {
+                                    continue;
+                                }
+                                pieces.push(PieceAsked {
+                                    level,
+                                    rect,
+                                    beyond: ask.axes.beyond.clone(),
+                                    ground: ask.ground,
+                                    ladder: ask
+                                        .relief
+                                        .as_ref()
+                                        .map(|r| (r.heights_present, r.field_generation)),
+                                    dead: false,
+                                    carried: false,
+                                });
+                                axes.push((ask, rect.w + 1, rect.h + 1));
+                            }
+                        }
+                        f.asked_ahead = asked_to;
+                        crate::clock::look("pieces named to ask ahead", pieces.len() as f64);
+                        if !pieces.is_empty() {
+                            f.asked_n += pieces.len();
+                            let grids: Vec<_> = axes
+                                .iter()
+                                .map(|(a, w, h)| crate::terra::rings_gpu::PointGrid {
+                                    axes: &a.axes,
+                                    foot: Some(&a.foot),
+                                    relief: a.relief.as_ref(),
+                                    w: *w,
+                                    h: *h,
+                                })
+                                .collect();
+                            let on = f.sync.on().expect("seen above");
+                            let batch = f.pass.request_points(
+                                &self.device,
+                                &self.queue,
+                                on,
+                                f.relief.as_ref(),
+                                &mut f.pool,
+                                &grids,
+                                self.step_beneath().max(1.0),
+                            );
+                            f.batches.push(BatchAsked {
+                                batch: Some(batch),
+                                window,
+                                epoch: device_epoch,
+                                frame: f.frame,
+                                zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
+                                pieces,
+                            });
+                        }
+                    }
+                    feed = Some(std::cell::RefCell::new((f, synced)));
+                }
+                let taken = std::cell::Cell::new(0usize);
+                #[cfg(not(target_arch = "wasm32"))]
+                let relief_check = {
+                    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *CHECK.get_or_init(|| std::env::var_os("RELIEF_DEVICE_CHECK").is_some())
+                        || self.relief_device_checking
+                };
+                crate::clock::look("feed ready", 0.0);
+                let epoch = self.celestial_epoch_s();
+                let by_row = self.appearance_by_row(epoch);
+                let costs = &self.appearance_sample_costs;
+                let looked_at = std::cell::Cell::new(f64::NAN);
+                crate::clock::look("rows' season ready", 0.0);
+                let done = build.advance_pieces_timed(
+                    |p| {
+                        // ★ The ground things stand on, band-limited to this texel: the same
+                        // generated relief, from the same function and lattice, down to the
+                        // texel's own size; the rungs below it come back as roughness
+                        // (docs/46 row 115).
+                        let (rings, foot, relief) = feed
+                            .as_ref()
+                            .and_then(|f| {
+                                let f = f.borrow();
+                                let c = f.0.current.as_ref()?;
+                                (c.level == p.level && c.rect == p.piece).then(|| {
+                                    let rings = self.rings_at_point_from_device(c, p.index, p.lat);
+                                    (
+                                        rings,
+                                        self.rings_over_footprint_from_device(c, p.index),
+                                        // The ladder was asked down to the piece's own
+                                        // footprint: it is this sample's only at that one.
+                                        rings
+                                            .filter(|_| c.ground.footprint_m == p.footprint_m)
+                                            .and_then(|_| self.relief_from_device(c, p.index)),
+                                    )
+                                })
+                            })
+                            .unwrap_or((None, None, None));
+                        let (la, lo, footprint) = (p.lat, p.lon, p.footprint_m);
+                        let s = self.surface_over_with(
+                            la,
+                            lo,
+                            Some(footprint),
+                            Some(footprint),
+                            rings.as_ref(),
+                            foot.as_ref(),
+                            relief.as_ref(),
+                        );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let (true, Some(f), Some(_)) = (relief_check, feed.as_ref(), relief) {
+                            let cpu = self.surface_over_with(
+                                la,
+                                lo,
+                                Some(footprint),
+                                Some(footprint),
+                                rings.as_ref(),
+                                foot.as_ref(),
+                                None,
+                            );
+                            // (The feed is out of `self` while the window builds.)
+                            let relief_slack = f
+                                .borrow()
+                                .0
+                                .relief
+                                .as_ref()
+                                .map(|r| self.relief_slack_of(r));
+                            let c = &mut f.borrow_mut().0.relief_check;
+                            let (dr, dv) = (
+                                (s.relief_m - cpu.relief_m).abs(),
+                                (s.relief_slope_var_below - cpu.relief_slope_var_below).abs(),
+                            );
+                            c[0] = c[0].max(dr);
+                            c[1] = c[1].max(dv);
+                            // Of its bound at this point; a difference where the bound is
+                            // nothing is beyond any.
+                            if let Some(slack) = relief_slack {
+                                let of = |d: f64, bound: f64| {
+                                    if d == 0.0 {
+                                        0.0
+                                    } else {
+                                        d / bound
+                                    }
+                                };
+                                // The rungs friction holds take a fraction capped at
+                                // `(1 − s/μ)·μ/G`: a slope off by `D` moves it `D/G`, and
+                                // `G` (≤ 25 terms of 3·A·U/λ, f32) and the cap's own
+                                // arithmetic are within 40 ε of it (docs/74 §10).
+                                let [reach, slopes, reach_held, slopes_held, g] = cpu.relief_reach;
+                                let eps = 2f64.powi(-24);
+                                let held = if g > 0.0 {
+                                    slack[0] / g + 40.0 * eps
+                                } else {
+                                    0.0
+                                };
+                                let (k, cross) = crate::surface_detail::value_noise_slope_moments();
+                                c[4] = c[4].max(of(dr, reach * slack[1] + reach_held * held));
+                                c[5] = c[5].max(of(
+                                    dv,
+                                    slopes * slack[2]
+                                        + slopes_held * 4.0 * held * (k + 2.0 * cross.abs()),
+                                ));
+                            }
+                            if let (Some(a), Some(b)) = (s.slopes, cpu.slopes) {
+                                c[2] = c[2].max((a.0 - b.0).abs());
+                            }
+                            c[3] += 1.0;
+                        }
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
-                            slope_var: s.slope_var_below as f32,
+                            slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
                         }
                     },
-                    || {
+                    |level, rect| {
+                        crate::clock::look("piece taken, level", f64::from(level));
+                        crate::clock::look("its texels", f64::from(rect.w * rect.h));
+                        taken.set(taken.get() + 1);
+                        let Some(f) = feed.as_ref() else {
+                            return Some(1);
+                        };
+                        let mut f = f.borrow_mut();
+                        let synced = f.1;
+                        let f = &mut f.0;
+                        f.current = None;
+                        // An unbounded native build waits for the device.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if slice_ms <= 0.0 && synced && !f.sync.layout().zooms.is_empty() {
+                            let ask = self.piece_point_axes(f, window, level, rect);
+                            let (a, ground) = (ask.axes, ask.ground);
+                            let on = f.sync.on().expect("synced");
+                            let batch = f.pass.request_points(
+                                &self.device,
+                                &self.queue,
+                                on,
+                                f.relief.as_ref(),
+                                &mut f.pool,
+                                &[crate::terra::rings_gpu::PointGrid {
+                                    axes: &a,
+                                    foot: Some(&ask.foot),
+                                    relief: ask.relief.as_ref(),
+                                    w: rect.w + 1,
+                                    h: rect.h + 1,
+                                }],
+                                self.step_beneath().max(1.0),
+                            );
+                            f.asked_n += 1;
+                            f.batches.push(BatchAsked {
+                                batch: Some(batch),
+                                window,
+                                epoch: self.tiles.surface_epoch(),
+                                frame: f.frame,
+                                zooms: std::rc::Rc::new(f.sync.layout().zooms.clone()),
+                                pieces: vec![PieceAsked {
+                                    level,
+                                    rect,
+                                    beyond: a.beyond,
+                                    ground,
+                                    ladder: ask
+                                        .relief
+                                        .as_ref()
+                                        .map(|r| (r.heights_present, r.field_generation)),
+                                    dead: false,
+                                    carried: false,
+                                }],
+                            });
+                            while !f.batches.is_empty() {
+                                let _ = self.device.poll(wgpu::Maintain::Wait);
+                                f.collect(&self.tiles, f64::INFINITY);
+                            }
+                        }
+                        let _ = synced;
+                        let at = f
+                            .ready
+                            .iter()
+                            .position(|r| r.level == level && r.rect == rect);
+                        let got = at.map(|i| f.ready.swap_remove(i));
+                        // Its answer is on its way: how many frames ago was it asked?
+                        let asked = f
+                            .batches
+                            .iter()
+                            .find(|b| {
+                                b.pieces
+                                    .iter()
+                                    .any(|p| !p.dead && p.level == level && p.rect == rect)
+                            })
+                            .map(|b| (f.frame - b.frame) as f64);
+                        if let (None, Some(age), true) = (&got, asked, slice_ms > 0.0) {
+                            // ★ Wait for it, or ask the store? Whichever has the piece
+                            // built sooner, by the build's own measured costs: from the
+                            // store it is `points × store cost` of slices away; from the
+                            // device, the frames until the answer and then `points ×
+                            // device cost`. The answer is expected when answers have been
+                            // taking; one already later than that, as much later again.
+                            let class =
+                                (level as usize).min(crate::terra::pyramid::COST_CLASSES - 1);
+                            let c = costs.get();
+                            let (device_s, store_s) = (c[0][class], c[1][class]);
+                            let frames = (f.latency_frames - age).max(age - f.latency_frames + 1.0);
+                            let points = f64::from((rect.w + 1) * (rect.h + 1));
+                            let slice_s = slice_ms / 1000.0;
+                            if device_s > 0.0
+                                && store_s > 0.0
+                                && points * store_s > frames * slice_s + points * device_s
+                            {
+                                f.waited += 1;
+                                taken.set(taken.get() - 1);
+                                return None;
+                            }
+                            f.late += 1;
+                            if device_s > 0.0 && store_s > 0.0 {
+                                f.in_flight[0] += points * (store_s - device_s);
+                                f.in_flight[1] += frames * slice_s;
+                                f.in_flight[3] = f.in_flight[3]
+                                    .max(points * (store_s - device_s) - frames * slice_s);
+                            } else {
+                                f.in_flight[2] += 1.0;
+                            }
+                        }
+                        if got.is_none() {
+                            if f.classify {
+                                // How long ago an ask had to be made to be back by now.
+                                let span = f.latency_frames.ceil() as usize + 1;
+                                let since = f.frame.saturating_sub(span);
+                                let ground = self.piece_point_axes(f, window, level, rect).ground;
+                                // The store as it stood then, and what has landed since.
+                                let landed = f
+                                    .epochs
+                                    .iter()
+                                    .find(|(at, _)| *at >= since)
+                                    .map(|&(_, e)| self.tiles.surface_changes_since(e));
+                                // What the device does not hold yet reaches it too.
+                                let behind = f
+                                    .device_epoch
+                                    .and_then(|e| self.tiles.surface_changes_since(e));
+                                let reach = ground.footprint_scheme_m;
+                                let reaches =
+                                    |c: &Option<Vec<crate::terra::tiles::SurfaceChange>>| {
+                                        c.as_ref().is_some_and(|c| {
+                                            c.iter().any(|&t| ground.reached_by(t, reach))
+                                        })
+                                    };
+                                let why = if f.seen_at >= since {
+                                    0
+                                } else if f.zooms_at >= since {
+                                    1
+                                } else if landed.as_ref().is_some_and(reaches) || reaches(&behind) {
+                                    2
+                                } else if f.cut_at.is_some_and(|at| at >= since) {
+                                    3
+                                } else if !matches!(landed, Some(Some(_)))
+                                    || f.device_epoch.is_none()
+                                {
+                                    4
+                                } else {
+                                    5
+                                };
+                                f.excuse[why] += 1;
+                            }
+                        }
+                        f.pieces[usize::from(got.is_none())] += 1;
+                        // A piece the device did not answer is sampled from the store.
+                        let kind = usize::from(got.is_none());
+                        f.current = got;
+                        Some(kind)
+                    },
+                    |look| {
+                        crate::clock::look("samples since the last look", look.since as f64);
+                        // The clock, looked at by what samples have been measured to cost.
                         let now = crate::clock::now_seconds();
+                        let mut c = costs.get();
+                        let chunk = crate::terra::pyramid::pace_by_cost(
+                            &mut c,
+                            look,
+                            now - looked_at.get(),
+                            deadline - now,
+                        );
+                        costs.set(c);
+                        crate::clock::look("samples planned to the next", chunk as f64);
+                        looked_at.set(now);
                         if now >= deadline {
                             stopped_at = now;
-                            true
-                        } else {
-                            false
                         }
+                        chunk
                     },
-                )
+                );
+                drop(by_row);
+                self.rings_feed = feed.map(|f| {
+                    let mut f = f.into_inner().0;
+                    f.took(taken.get());
+                    f
+                });
+                done
             } else {
                 0
             };
+            crate::clock::look("sampled", 0.0);
             let t_sampled = crate::clock::now_seconds();
             let touched = build.take_touched();
             // A native diagnostic: `PATCH_SLICE_TRACE=1` prints every slice that overran by more
@@ -9979,8 +11727,9 @@ mod app {
                 Vec::new()
             };
             let sampled = build.take_sampled();
-            self.pass_built_to_filling(&build.pyramid, &sampled);
+            self.pass_built_to_filling(&build.pyramid, &sampled, &touched);
             let t_passed = crate::clock::now_seconds();
+            crate::clock::look("touched regions", touched.len() as f64);
             if !self
                 .appearance_opening
                 .as_ref()
@@ -10013,6 +11762,7 @@ mod app {
                         slice_ms > 0.0 && crate::clock::now_seconds() >= until
                     });
             }
+            crate::clock::look("uploaded", 0.0);
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
             self.appearance_trace[1] = (t_sampled - t0) * 1000.0;
@@ -10054,7 +11804,7 @@ mod app {
                     self.appearance_cost = (st.ms, st.texels, self.appearance_cost.2);
                     log::info!(
                         "appearance: patch pyramid {}x{} ({} levels, sub {}) built in {:.0} ms over {} \
-                         frames · {} texels · {:.2} µs/texel · {:.1} s after it opened",
+                         frames · {} texels · {:.2} µs/texel · {:.1} s after it opened · rings so far: {}",
                         w.w,
                         w.h,
                         w.levels(),
@@ -10063,7 +11813,32 @@ mod app {
                         st.frames,
                         st.texels,
                         st.ms * 1000.0 / st.texels.max(1) as f64,
-                        crate::clock::now_seconds() - st.opened_s
+                        crate::clock::now_seconds() - st.opened_s,
+                        self.rings_feed.as_ref().map_or("the store's".to_string(), |f| {
+                            format!(
+                                "{} pieces the device's, {} the store's ({} asked but not back); \
+                                 {} asked, {} dropped ({} of them by a new window, {:?} by zooms, the forgotten, a tile, a band); an answer takes {:.1} frames, the build \
+                                 takes {:.1} pieces a frame, so it asks {} ahead; {} frames \
+                                 behind; waited {} frames{}",
+                                f.pieces[0],
+                                f.pieces[1],
+                                f.late,
+                                f.asked_n,
+                                f.dropped,
+                                f.dropped_window,
+                                f.dropped_by,
+                                f.latency_frames,
+                                f.pieces_a_frame,
+                                f.asked_ahead,
+                                f.behind,
+                                f.waited,
+                                if f.sync.too_large {
+                                    "; store too large for the device"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
                     );
                 }
             }
@@ -10112,63 +11887,145 @@ mod app {
         /// class's mixture in the season at that latitude — and every coarser level by combination.
         /// The season and each class's colour in it are computed once per row, since both depend on
         /// the latitude alone.
-        fn build_appearance_globe(&mut self, day: i64) {
+        fn build_appearance_globe(&mut self, day: i64, within_ms: Option<f64>) {
             let (w, h) = self.appearance_grid().unwrap_or((2, 1));
             let window = crate::terra::pyramid::Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
-            let p = {
+            // The build in hand, if it is this day's on this grid; otherwise a new one, which
+            // notes what covers the body as it begins: what lands after is not in it.
+            let mut b = match self.appearance_globe_build.take() {
+                Some(b) if b.day == day && b.grid == (w, h) => b,
+                _ => GlobeBuild {
+                    day,
+                    grid: (w, h),
+                    raising: crate::terra::pyramid::Raising::new(window),
+                    row: Vec::with_capacity(w as usize),
+                    gpu: None,
+                    write_at: (0, 0),
+                    heights: self.heights.as_ref().is_some_and(|h| h.covers_the_body()),
+                    cover: self.cover.as_ref().is_some_and(|c| c.covers_the_body()),
+                    spent_ms: 0.0,
+                    frames: 0,
+                    worst_ms: 0.0,
+                },
+            };
+            let until = within_ms.map(|ms| t0 + ms / 1000.0);
+            let spent = || until.is_some_and(|u| crate::clock::now_seconds() >= u);
+            // 1. The finest level, a sample a texel by the one surface rule.
+            if b.raising.rows() < h {
                 let by_row = self.appearance_by_row(epoch);
                 // Sampled at the globe's own texel: the height field answers over that
                 // footprint, the level's slopes are the differences of those heights, and what
                 // lies beneath a texel is its roughness (docs/73 §8 rule 3).
                 let footprint = window.texel_m(self.planet_radius, 0)[1];
-                crate::terra::pyramid::Pyramid::from_samples(
-                    window,
-                    self.planet_radius,
-                    |lat, lon| {
-                        let s = self.surface_over(lat, lon, None, Some(footprint));
+                'rows: while b.raising.rows() < h {
+                    while (b.row.len() as u32) < w {
+                        let (lat, lon) = window.centre(b.row.len() as u32, b.raising.rows());
+                        // The same rule as a detail window (docs/46 row 115).
+                        let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
-                        crate::terra::pyramid::Sample {
+                        b.row.push(crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
-                            slope_var: s.slope_var_below as f32,
+                            slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
+                        });
+                        if b.row.len() % 64 == 0 && spent() {
+                            break 'rows;
                         }
-                    },
-                )
-            };
-            self.heights_in_far_field = self.heights.as_ref().is_some_and(|h| h.covers_the_body());
-            self.cover_in_far_field = self.cover.as_ref().is_some_and(|c| c.covers_the_body());
-            let ms = (crate::clock::now_seconds() - t0) * 1000.0;
+                    }
+                    if (b.row.len() as u32) == w {
+                        b.raising.add_row(self.planet_radius, &b.row);
+                        b.row.clear();
+                    }
+                }
+            }
+            // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
+            let mut whole = false;
+            let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
+            if raised {
+                let p = &b.raising.pyramid;
+                let gpu = b.gpu.get_or_insert_with(|| {
+                    PyramidGpu::create_to_write(&self.device, &self.queue, "appearance-globe", p)
+                });
+                whole = true;
+                'levels: while (b.write_at.0 as usize) < p.levels.len() {
+                    let level = &p.levels[b.write_at.0 as usize];
+                    let rows = (PATCH_OPEN_CHUNK_TEXELS / level.w.max(1)).max(1);
+                    while b.write_at.1 < level.h {
+                        if spent() {
+                            whole = false;
+                            break 'levels;
+                        }
+                        let r = crate::terra::pyramid::Rect {
+                            x: 0,
+                            y: b.write_at.1,
+                            w: level.w,
+                            h: rows.min(level.h - b.write_at.1),
+                        };
+                        gpu.write_rect(&self.queue, b.write_at.0, r, level);
+                        b.write_at.1 += r.h;
+                    }
+                    b.write_at = (b.write_at.0 + 1, 0);
+                }
+            }
+            let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            b.spent_ms += frame_ms;
+            b.frames += 1;
+            b.worst_ms = b.worst_ms.max(frame_ms);
+            if !whole {
+                self.appearance_globe_build = Some(b);
+                return;
+            }
+            let mut p = b.raising.pyramid;
+            self.heights_in_far_field = b.heights;
+            self.cover_in_far_field = b.cover;
+            let ms = b.spent_ms;
+            self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
+            // The finest level is HANDED to the engine's own copy, not copied (it is on the
+            // device already): the copy was most of 50 ms of the frame that finished a
+            // far field, in the browser.
+            let levels = p.levels.len();
+            let l0 = &mut p.levels[0];
             self.appearance_globe_look = Some(GlobeLook {
-                w: p.levels[0].w as usize,
-                h: p.levels[0].h as usize,
-                albedo: p.levels[0].albedo.clone(),
-                material: p.levels[0].material.clone(),
-                mean_slope: p.levels[0].mean_slope.clone(),
-                slope_var: p.levels[0].slope_var.clone(),
-                relief: {
-                    let l = &p.levels[0];
-                    let n = l.mean_slope.len().max(1) as f64;
-                    let mean: f64 = l
-                        .mean_slope
-                        .iter()
-                        .map(|s| (s[0] as f64).powi(2) + (s[1] as f64).powi(2))
-                        .sum();
-                    let below: f64 = l.slope_var.iter().map(|&v| v as f64).sum();
-                    ((mean / n).sqrt(), (below / n).sqrt())
-                },
+                w: l0.w as usize,
+                h: l0.h as usize,
+                albedo: std::mem::take(&mut l0.albedo),
+                material: std::mem::take(&mut l0.material),
+                mean_slope: std::mem::take(&mut l0.mean_slope),
+                slope_var: std::mem::take(&mut l0.slope_var),
             });
-            self.appearance.globe =
-                PyramidGpu::upload(&self.device, &self.queue, "appearance-globe", &p);
+            let before =
+                std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
+            // ★ A far field that took frames to build ARRIVES over frames (docs/46 row 115):
+            // the one before it stays bound and the picture goes over from it. One built
+            // whole in a frame (a rig's, or the first) is shown at once, and so is one on
+            // another grid.
+            let same_grid =
+                before.window.is_some() && before.window == self.appearance.globe.window;
+            if b.frames > 1 && same_grid {
+                self.appearance.globe_before = before;
+                self.far_field_arriving = Some(0.0);
+            } else {
+                self.far_field_arriving = None;
+            }
             self.appearance.rebind(&self.device);
             self.appearance_globe_key = Some(day);
+            // What came to cover the body while this was being built is not in it.
+            if (!self.heights_in_far_field
+                && self.heights.as_ref().is_some_and(|h| h.covers_the_body()))
+                || (!self.cover_in_far_field
+                    && self.cover.as_ref().is_some_and(|c| c.covers_the_body()))
+            {
+                self.appearance_globe_key = None;
+            }
             self.appearance_cost.2 = ms;
-            log::info!(
-                "appearance: globe pyramid {w}x{h}, {} levels, built in {ms:.0} ms",
-                p.levels.len()
-            );
+            self.appearance_globe_cost.2 = self
+                .appearance_globe_cost
+                .2
+                .max((crate::clock::now_seconds() - t0) * 1000.0);
+            log::info!("appearance: globe pyramid {w}x{h}, {levels} levels, built in {ms:.0} ms");
         }
 
         /// Hand the ground shader where the eye is and where the pyramids' windows lie.
@@ -10200,7 +12057,14 @@ mod app {
 
         fn write_appear_uniform(&self, eye: glam::DVec3) {
             let g = &self.appearance.globe;
-            let [window, window2, scale] = self.window_uniform();
+            let [window, window2, mut scale] = self.window_uniform();
+            // The window's own word, as the gate reads it back: the far field's arrival is
+            // not the window's.
+            let told = [window, window2, scale];
+            // How far the picture has gone over to a far field just built: 1 when it has.
+            scale[2] = self.far_field_arriving.map_or(1.0, |s| {
+                (s / crate::renderer::SETTINGS.far_field_arrives_s).min(1.0) as f32
+            });
             let u = AppearUniforms {
                 eye: [
                     eye.x as f32,
@@ -10221,16 +12085,16 @@ mod app {
                 window2,
                 scale,
             };
-            self.appear_written.set([window, window2, scale]);
+            self.appear_written.set(told);
             self.queue
-                .write_buffer(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
+                .write_buffer_t(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
         }
 
         /// **Where the last frame's time went**, ms: `[before the surface, tile and height
         /// housekeeping, the mesh, the window build, after it, the slice the build was given,
         /// the patch level shown, and of the time before the surface: the camera against the
-        /// ground, the plants, the sun and sky, asking for the tile patch]` — for rigs (docs/46
-        /// row 104).
+        /// ground, the plants, the sun and sky, asking for the tile patch]`, then from the
+        /// window build to the frame's surface, then recording the frame's draws, then the time inside device calls — for rigs (docs/46 row 104).
         pub fn frame_phases(&self) -> Vec<f64> {
             let mut v = self.frame_phases_ms.to_vec();
             // The level looked at under the eye (docs/46 row 107).
@@ -10265,6 +12129,11 @@ mod app {
                 0.0
             });
             v.push(self.flora_stage_code);
+            // Last: the time the frame spent inside the device: its writes, submits, asks
+            // and read-backs (docs/74 §11).
+            v.push(self.frame_between_ms);
+            v.push(self.frame_record_ms);
+            v.push(self.frame_writes_ms);
             v
         }
 
@@ -10304,6 +12173,34 @@ mod app {
             out
         }
 
+        /// **The ground's parts on the same grid** as
+        /// [`ground_heights_about`](Self::ground_heights_about), five numbers a point: the
+        /// measured level as the rule with generated relief returns it, the measured level
+        /// asked for alone, the generated relief, the height stood on, and 1 where a liquid
+        /// lies. For the gate that holds the slope sum to the generated part.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn ground_parts_about(&self, lat: f64, lon: f64, half_m: f64, n: usize) -> Vec<f64> {
+            let dlat = (half_m / self.planet_radius).to_degrees();
+            let dlon = dlat / lat.to_radians().cos().max(1e-6);
+            let f = |k: usize| (k as f64 + 0.5) / n as f64 * 2.0 - 1.0;
+            let mut out = Vec::with_capacity(5 * n * n);
+            for j in 0..n {
+                for i in 0..n {
+                    let (la, lo) = (lat - f(j) * dlat, lon + f(i) * dlon);
+                    let with = self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M);
+                    let alone = self.surface_at(la, lo, None);
+                    out.extend([
+                        with.elev_m,
+                        alone.elev_m,
+                        with.relief_m,
+                        with.height_m,
+                        f64::from(u8::from(with.is_water)),
+                    ]);
+                }
+            }
+            out
+        }
+
         /// The adapter this scene draws on, as it names itself.
         pub fn adapter_name(&self) -> String {
             self.adapter_name.clone()
@@ -10333,7 +12230,10 @@ mod app {
             let layout_ms = ms(t);
             let t = std::time::Instant::now();
             let on = pass.upload(&self.device, &image);
-            self.queue.submit(std::iter::empty());
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                self.queue.submit(std::iter::empty());
+            }
             let _ = self.device.poll(wgpu::Maintain::Wait);
             let upload_ms = ms(t);
             // The steepest step between neighbouring pixels of any tile, and the greatest
@@ -10383,7 +12283,10 @@ mod app {
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                     pass.record(&mut enc, &run);
-                    self.queue.submit(std::iter::once(enc.finish()));
+                    {
+                        let _in_device = crate::clock::DeviceCall::begin();
+                        self.queue.submit(std::iter::once(enc.finish()));
+                    }
                     let _ = self.device.poll(wgpu::Maintain::Wait);
                     if rep >= 3 {
                         times.push(ms(t));
@@ -10421,6 +12324,150 @@ mod app {
                     dh,
                     dt,
                     presence as f64,
+                ]);
+            }
+            out
+        }
+
+        /// ★ **The rings AT each texel of the window in hand and the slope of their surface
+        /// there, on the device and on the CPU** (docs/74 §10; docs/46 row 115): every level
+        /// is asked of `rings.wgsl`'s `cs_point` in one dispatch, and of
+        /// [`tiles::TileStore::stack_at`](crate::terra::tiles::TileStore) and `stack_slope`
+        /// point by point. Rows of twelve. First `[tiles' steepest pixel step m, greatest
+        /// |height| m, pixels a side of a tile, 0…]`; then for each level `[level, texels,
+        /// CPU µs a texel, ms to place the grid (f64), device ms (median of `reps`), greatest
+        /// |Δ trust|, greatest |Δ weight|, greatest |Δ ln feature size|, texels where one has
+        /// a slope and the other none, greatest |Δ slope|, greatest |Δ slope| as a share of
+        /// `slope_bound` there, texels whose stack is deeper than the device carries or
+        /// whose ring count differs]`.
+        ///
+        /// The slope's bound is [`rings_gpu::point_slope_bound`](crate::terra::rings_gpu),
+        /// derived there.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn point_rings_on_device(&self, reps: usize) -> Vec<f64> {
+            use crate::terra::rings_gpu::{read_point, RingsPass, POINT_FLOATS, POINT_WEIGHTS};
+            use crate::terra::tiles::DEVICE_VOID;
+            let Some(window) = self.patch_window() else {
+                return Vec::new();
+            };
+            let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+            let pass = RingsPass::new(&self.device);
+            let image = self.tiles.device_rings();
+            let on = pass.upload(&self.device, &image);
+            let (mut step, mut high, mut tile_px) = (0.0f64, 0.0f64, 0usize);
+            for cell in image.cells.iter().filter(|c| c[1] >> 31 != 0) {
+                let px = (cell[1] & 0xFFFF) as usize;
+                tile_px = tile_px.max(px);
+                let at = |x: usize, y: usize| image.pixels[cell[0] as usize + y * px + x];
+                for y in 0..px {
+                    for x in 0..px {
+                        let h = at(x, y);
+                        if h == DEVICE_VOID {
+                            continue;
+                        }
+                        high = high.max(f64::from(h.abs()));
+                        for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                            if nx < px && ny < px && at(nx, ny) != DEVICE_VOID {
+                                step = step.max(f64::from((at(nx, ny) - h).abs()));
+                            }
+                        }
+                    }
+                }
+            }
+            let raster_step = self.step_beneath().max(1.0);
+            let mut out = vec![step, high, tile_px as f64];
+            out.resize(12, 0.0);
+            let Some(&finest_zoom) = image.zooms.first() else {
+                return out;
+            };
+            for l in 0..window.levels() {
+                let lw = window.at_level(l);
+                let (w, h) = (lw.w as usize, lw.h as usize);
+                let lats: Vec<f64> = (0..lw.h).map(|y| lw.centre(0, y).0).collect();
+                let lons: Vec<f64> = (0..lw.w).map(|x| lw.centre(x, 0).1).collect();
+                let t = std::time::Instant::now();
+                let point = self.tiles.device_point_axes(&image, &lats, &lons);
+                let axes_ms = ms(t);
+                let run = pass.bind_point(&self.device, &on, &point, lw.w, lw.h, raster_step);
+                let mut times = Vec::with_capacity(reps);
+                for rep in 0..reps + 3 {
+                    let t = std::time::Instant::now();
+                    let mut enc = self
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    pass.record_point(&mut enc, &run);
+                    {
+                        let _in_device = crate::clock::DeviceCall::begin();
+                        self.queue.submit(std::iter::once(enc.finish()));
+                    }
+                    let _ = self.device.poll(wgpu::Maintain::Wait);
+                    if rep >= 3 {
+                        times.push(ms(t));
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                let got = read_point(&self.device, &self.queue, &run);
+                let (mut dt, mut dw, mut dbase, mut ds, mut share) =
+                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let (mut presence, mut other) = (0usize, 0usize);
+                let t = std::time::Instant::now();
+                let mut cpu_s = 0.0;
+                for (y, &la) in lats.iter().enumerate() {
+                    if point.beyond[y] {
+                        continue;
+                    }
+                    let finest_pixel =
+                        crate::terra::tiles::pixel_ground_m(finest_zoom, la, tile_px as u32);
+                    for (x, &lo) in lons.iter().enumerate() {
+                        let t1 = std::time::Instant::now();
+                        let stack = self.tiles.stack_at(la, lo);
+                        let (_, trust, base) = stack.blend(0.0, raster_step);
+                        let (_, slope) = self.tiles.stack_slope(&stack, la, lo, raster_step);
+                        cpu_s += t1.elapsed().as_secs_f64();
+                        let g = &got[(y * w + x) * POINT_FLOATS..][..POINT_FLOATS];
+                        let (datums, n) = stack.datums();
+                        if n > POINT_WEIGHTS || (g[3] as u32).count_ones() as usize != n {
+                            other += 1;
+                            continue;
+                        }
+                        for (k, d) in datums[..n].iter().enumerate() {
+                            dw = dw.max((f64::from(g[4 + k]) - d.1).abs());
+                        }
+                        dt = dt.max((f64::from(g[0]) - trust).abs());
+                        dbase = dbase.max((f64::from(g[1]) / base).ln().abs());
+                        match (g[2] >= 0.0, slope) {
+                            (true, Some(s)) => {
+                                let d = (f64::from(g[2]) - s).abs();
+                                ds = ds.max(d);
+                                let bound = crate::terra::rings_gpu::point_slope_bound(
+                                    base.max(1.0),
+                                    s,
+                                    finest_pixel,
+                                    step,
+                                    high,
+                                    tile_px as f64,
+                                );
+                                share = share.max(d / bound);
+                            }
+                            (false, None) => {}
+                            _ => presence += 1,
+                        }
+                    }
+                }
+                let _ = t;
+                out.extend_from_slice(&[
+                    f64::from(l),
+                    (w * h) as f64,
+                    cpu_s * 1e6 / (w * h) as f64,
+                    axes_ms,
+                    times[times.len() / 2],
+                    dt,
+                    dw,
+                    dbase,
+                    presence as f64,
+                    ds,
+                    share,
+                    other as f64,
                 ]);
             }
             out
@@ -10474,6 +12521,71 @@ mod app {
                 per(&|la, lo| {
                     let s = self.surface_over(la, lo, None, Some(footprint_m));
                     f64::from(by_row(&s, la, lo).0[0]) + s.height_m
+                }),
+                // What a window texel asks since row 115, and its parts.
+                per(&|la, lo| {
+                    self.surface_over(la, lo, Some(footprint_m), Some(footprint_m))
+                        .height_m
+                }),
+                per(&|la, lo| self.tiles.stack_at(la, lo).blend(0.0, 1.0).0),
+                per(&|la, lo| {
+                    self.heights
+                        .as_ref()
+                        .and_then(|h| h.answer_at(la, lo, None))
+                        .map_or(0.0, |a| a.height_m)
+                }),
+                per(&|la, lo| {
+                    let st = self.tiles.stack_at(la, lo);
+                    self.ground_slopes_from(&st, la, lo).0
+                }),
+                // With the rings at the point in hand, as the device hands them: the cost of
+                // making them is taken out by timing it alone (the part before) and both.
+                per(&|la, lo| {
+                    let r = self.rings_at_point_from_store(la, lo);
+                    self.surface_over_with(
+                        la,
+                        lo,
+                        Some(footprint_m),
+                        Some(footprint_m),
+                        Some(&r),
+                        None,
+                        None,
+                    )
+                    .height_m
+                }),
+                per(&|la, lo| self.rings_at_point_from_store(la, lo).trust),
+                per(&|la, lo| self.coarse_slope_at(la, lo)),
+                // With both the point's rings and the footprint's in hand, as the device
+                // hands them: making them is timed alone (the part after) and taken out.
+                per(&|la, lo| {
+                    let r = self.rings_at_point_from_store(la, lo);
+                    let o = self.rings_over_footprint_from_store(la, lo, footprint_m);
+                    self.surface_over_with(
+                        la,
+                        lo,
+                        Some(footprint_m),
+                        Some(footprint_m),
+                        Some(&r),
+                        Some(&o),
+                        None,
+                    )
+                    .height_m
+                }),
+                per(&|la, lo| {
+                    self.rings_at_point_from_store(la, lo).trust
+                        + self
+                            .rings_over_footprint_from_store(la, lo, footprint_m)
+                            .trust
+                }),
+                // The same with no relief asked: what is left of the rule without it.
+                per(&|la, lo| {
+                    let o = self.rings_over_footprint_from_store(la, lo, footprint_m);
+                    self.surface_over_with(la, lo, None, Some(footprint_m), None, Some(&o), None)
+                        .height_m
+                }),
+                per(&|la, lo| {
+                    self.rings_over_footprint_from_store(la, lo, footprint_m)
+                        .trust
                 }),
             ]
         }
@@ -10711,6 +12823,10 @@ mod app {
                         HEIGHTS_WHOLE_TILES,
                     ));
                     self.heights_in_far_field = false;
+                    // A body with no raster has just learned its base feature: its ladder's
+                    // tables are made here, as data arrives, and not in the frame that first
+                    // finds them wanting (33 ms of one, on Robin's Mac mini: docs/74 §11).
+                    self.relief_made = self.relief_on_device();
                     true
                 }
                 Err(e) => {
@@ -11395,6 +13511,7 @@ mod app {
 
         pub fn render(&mut self) -> Result<(), JsValue> {
             self.frame_started_s = crate::clock::now_seconds();
+            let _ = crate::clock::take_device_write_s();
             let r_disp = self.planet_radius * display_scale(); // = 1.0 for Earth
                                                                // docs/43 Phase 4/5 — the fly camera builds the frame (absolute + camera-relative
                                                                // view·projection, the f64 eye, and the tangent frame). The terrain height under the camera
@@ -11674,6 +13791,26 @@ mod app {
                 // 104): written with the mesh, before it, the frame a window was bound drew
                 // its textures at the window before's place — a black frame on the Moon.
                 self.write_appear_uniform(view.eye);
+                // The seconds this picture is shown after the last: the host's word if it
+                // gives one, the wall clock's otherwise.
+                let now = crate::clock::now_seconds();
+                let shown_s = match self.shown_by_host.as_mut() {
+                    Some(s) => std::mem::take(s),
+                    None => (now - self.shown_last_s).max(0.0),
+                };
+                self.shown_last_s = now;
+                if let Some(n) = self.far_field_arriving {
+                    self.far_field_arriving = if n >= crate::renderer::SETTINGS.far_field_arrives_s
+                    {
+                        // Gone over: the far field before is let go.
+                        self.appearance.globe_before =
+                            PyramidGpu::placeholder(&self.device, &self.queue);
+                        self.appearance.rebind(&self.device);
+                        None
+                    } else {
+                        Some(n + shown_s)
+                    };
+                }
                 let t3 = crate::clock::now_seconds();
                 let ms = |a: f64, b: f64| (b - a) * 1000.0;
                 self.frame_phases_ms[..4].copy_from_slice(&[
@@ -11823,11 +13960,23 @@ mod app {
                     );
                 }
             }
-            let output = self
-                .surface
-                .acquire()
-                .map_err(|e| JsValue::from_str(&format!("acquire frame failed: {e}")))?;
-            let view = output.view();
+            // The frame's picture is asked of the device here, and where a display holds
+            // its frames back this is one of the calls that waits (docs/74 §11).
+            // From the window build to here: the matter in flight and the air, ours.
+            if self.frame_after_ms < 0.0 {
+                self.frame_between_ms =
+                    (crate::clock::now_seconds() + self.frame_after_ms).max(0.0) * 1000.0;
+            }
+            let (output, view) = {
+                let _in_device = crate::clock::DeviceCall::begin();
+                let output = self
+                    .surface
+                    .acquire()
+                    .map_err(|e| JsValue::from_str(&format!("acquire frame failed: {e}")))?;
+                let view = output.view();
+                (output, view)
+            };
+            let t_record = crate::clock::now_seconds();
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -12020,7 +14169,12 @@ mod app {
                     ));
                 }
             }
-            self.queue.submit(std::iter::once(encoder.finish()));
+            // Recording the frame's draws: ours, and not a device call's wait.
+            self.frame_record_ms = (crate::clock::now_seconds() - t_record) * 1e3;
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                self.queue.submit(std::iter::once(encoder.finish()));
+            }
             // The map only means anything once the copy has been submitted.
             if let Some(rb) = self.flora_readback.as_ref() {
                 if !self.flora_readback_begun {
@@ -12035,13 +14189,17 @@ mod app {
                     self.flora_readback = None;
                 }
             }
-            output.present();
+            {
+                let _in_device = crate::clock::DeviceCall::begin();
+                output.present();
+            }
             // How long the frame ran after its window build: what the next one leaves room for.
             if self.frame_after_ms < 0.0 {
                 self.frame_after_ms =
                     (crate::clock::now_seconds() + self.frame_after_ms).max(0.0) * 1000.0;
                 self.frame_phases_ms[4] = self.frame_after_ms;
             }
+            self.frame_writes_ms = crate::clock::take_device_write_s() * 1e3;
             Ok(())
         }
 
@@ -12095,6 +14253,32 @@ mod app {
             )
         }
 
+        /// **What lies beneath the rings at a point**: the body's own height field where it
+        /// answers (docs/46 row 101), else the shipped raster, bounded to the liquid's level
+        /// where the mask says sea (docs/46 row 93). What [`ground_elev_from`]
+        /// (Self::ground_elev_from) folds the rings over.
+        #[allow(clippy::too_many_arguments)]
+        fn beneath_the_rings_m(
+            elevation: Option<&crate::terra::raster::Raster>,
+            elev_lo: f64,
+            elev_hi: f64,
+            lat: f64,
+            lon: f64,
+            mask_sea: bool,
+            sea_level_m: f64,
+            field_m: Option<f64>,
+        ) -> f64 {
+            if let Some(h) = field_m {
+                return h;
+            }
+            let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
+            if mask_sea {
+                e_raster.min(sea_level_m)
+            } else {
+                e_raster
+            }
+        }
+
         /// [`ground_elev_m`](Self::ground_elev_m) from the rings' answers already in hand — the
         /// surface rule asks the stack once per point and reads the height, the datums and the
         /// slope's trust from that one answer (docs/46 row 99).
@@ -12113,38 +14297,46 @@ mod app {
             // is then the ground beneath the rings, and the raster and its mask are not asked.
             field_m: Option<f64>,
         ) -> (f64, f64) {
-            if let Some(h) = field_m {
-                let (h, _, base) = stack.blend(h, raster_step_m.max(1e-3));
-                return (h, base);
-            }
-            let e_raster = elevation.map_or(0.0, |r| r.elevation_m_at(lat, lon, elev_lo, elev_hi));
-            // ★ **The mask's one remaining job** (docs/46 row 93). Where the 1:110 m mask says sea,
-            // the raster's texel there is a coastal mean of hills and sea floor (Galway Bay's mouth
-            // reads +34 m) and cannot be the surface — so the ground is bounded to the water's
-            // level. The mask no longer decides where water IS; the ground and the level do.
-            let e_raster = if mask_sea {
-                e_raster.min(sea_level_m)
-            } else {
-                e_raster
-            };
-            // ★ UNCLAMPED, both branches. `.max(0.0)` stood here and drew every sea floor a tile
-            // measured as a plain at exactly sea level, wearing the land-cover class (the Ireland gun
-            // site: tile −20 m, drawn as grass at 0 m, 2026-11-02). The water that covers a floor
-            // is `terra::hydro`'s to place; a shore in a declared dry basin is land below zero.
-            // Down the whole stack of rings (docs/46 row 97): each ring fades to the one beneath
-            // it, and only the coarsest to the raster.
-            let (h, _, base) = stack.blend(e_raster, raster_step_m.max(1e-3));
+            // ★ UNCLAMPED (docs/46 row 93 and the Ireland gun site, 2026-11-02): the water
+            // that covers a floor is `terra::hydro`'s to place. Down the whole stack of rings
+            // (docs/46 row 97): each ring fades to the one beneath it, and only the coarsest
+            // to what lies beneath them all.
+            let beneath = Self::beneath_the_rings_m(
+                elevation,
+                elev_lo,
+                elev_hi,
+                lat,
+                lon,
+                mask_sea,
+                sea_level_m,
+                field_m,
+            );
+            let (h, _, base) = stack.blend(beneath, raster_step_m.max(1e-3));
             (h, base)
         }
 
-        /// The pixel size of the shipped elevation raster on the ground, metres — the coarsest datum.
-        fn raster_step_m(&self) -> f64 {
+        /// The pixel size of the shipped elevation raster on the ground, metres — the coarsest
+        /// datum. `None` for a body with neither a raster nor a height field: nothing is
+        /// measured, so there is no size for relief to be finer than and none is generated
+        /// (docs/74 §12). It stated Earth's 90 m.
+        fn raster_step_m(&self) -> Option<f64> {
             match (self.elevation.as_ref(), self.heights.as_ref()) {
-                (Some(r), _) => 2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64,
+                (Some(r), _) => {
+                    Some(2.0 * std::f64::consts::PI * self.planet_radius / r.w.max(1) as f64)
+                }
                 // A body with no raster: its height field's whole level is the coarsest datum.
-                (None, Some(h)) => h.whole_grid().texel_m(h.whole_grid().h / 2)[1],
-                (None, None) => 90.0,
+                (None, Some(h)) => Some(h.whole_grid().texel_m(h.whole_grid().h / 2)[1]),
+                (None, None) => None,
             }
+        }
+
+        /// [`raster_step_m`](Self::raster_step_m) as the store's blend and the relief law take
+        /// what lies beneath the rings: [`NO_DATUM_M`](crate::terra::tiles::NO_DATUM_M) where
+        /// nothing is measured there. The blend then takes a ring's own pixel where a ring
+        /// answers, and the relief law generates nothing where no size is stated.
+        fn step_beneath(&self) -> f64 {
+            self.raster_step_m()
+                .unwrap_or(crate::terra::tiles::NO_DATUM_M)
         }
 
         /// ★★★ **HOW HIGH IS THE GROUND HERE — THE ONE ANSWER** (docs/46 row 53, docs/67).
@@ -12170,11 +14362,78 @@ mod app {
         ///
         /// An associated function taking its inputs, for the same reason `ground_elev_m` is: the
         /// segment builder holds pieces of `self` across a mutable borrow and must call THE SAME CODE.
+        /// **What the relief law is asked with at a point**: `(μ, critical bank height, rungs,
+        /// slope fraction over the raster's step, slope fraction over the finest ring's)`, or
+        /// `None` where nothing is generated (a liquid, a frictionless material, nothing finer
+        /// to reach). ONE place, because the height ([`Self::ground_relief_m`]) and the slope
+        /// variance of the rungs a texel does not carry ([`Self::ground_relief_slope_var`]) are
+        /// two readings of the same ground and must be asked with the same numbers.
+        #[allow(clippy::too_many_arguments)]
+        /// Octaves of the ladder down to `finest_m`, bounded by what the caller can carry
+        /// and by the budget; `None` where there are none. The same for every material.
+        fn relief_octaves(
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            base_feature_m: f64,
+            finest_m: f64,
+        ) -> Option<f64> {
+            if finest_m <= 0.0 || base_feature_m <= 0.0 {
+                return None;
+            }
+            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
+                .min((base_feature_m / finest_m).max(1.0).log2())
+                .min(octave_budget);
+            (octaves > 0.0).then_some(octaves)
+        }
+
+        fn ground_relief_inputs(
+            mats: &[materials::Material],
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            gravity: f64,
+            material_idx: usize,
+            water_idx: usize,
+            base_feature_m: f64,
+            slope_coarse: f64,
+            slope_fine: f64,
+            finest_m: f64,
+        ) -> Option<(f64, f64, f64, f64, f64)> {
+            // The sea is flat; there is nothing finer than nothing; and where nothing is
+            // measured (`NO_DATUM_M`) there is no size to be finer than.
+            if material_idx == water_idx
+                || finest_m <= 0.0
+                || base_feature_m <= 0.0
+                || !base_feature_m.is_finite()
+            {
+                return None;
+            }
+            let m = &mats[material_idx];
+            let mu = m.friction_coefficient as f64;
+            if mu <= 0.0 {
+                return None;
+            }
+            // The body's own gravity: a bank stands as tall as its strength carries its weight.
+            let h_crit = crate::granular::critical_bank_height(
+                m.fracture_strength,
+                m.density,
+                gravity as f32,
+            ) as f64;
+            let octaves = Self::relief_octaves(detail, octave_budget, base_feature_m, finest_m)?;
+            Some((
+                mu,
+                h_crit,
+                octaves,
+                (slope_coarse / mu).clamp(0.0, 1.0),
+                (slope_fine / mu).clamp(0.0, 1.0),
+            ))
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn ground_relief_m(
             mats: &[materials::Material],
             detail: &crate::resolution::ResolutionController,
             octave_budget: f64,
+            gravity: f64,
             material_idx: usize,
             water_idx: usize,
             planet_radius: f64,
@@ -12195,25 +14454,20 @@ mod app {
             // `surface_detail::micro_relief_stacked_m`).
             datums: &[(f64, f64)],
         ) -> f64 {
-            if material_idx == water_idx || finest_m <= 0.0 || base_feature_m <= 0.0 {
-                return 0.0; // the sea is flat, and there is nothing finer than nothing
-            }
-            let m = &mats[material_idx];
-            let mu = m.friction_coefficient as f64;
-            if mu <= 0.0 {
+            let Some((mu, h_crit, octaves, frac_coarse, frac_fine)) = Self::ground_relief_inputs(
+                mats,
+                detail,
+                octave_budget,
+                gravity,
+                material_idx,
+                water_idx,
+                base_feature_m,
+                slope_coarse,
+                slope_fine,
+                finest_m,
+            ) else {
                 return 0.0;
-            }
-            let h_crit =
-                crate::granular::critical_bank_height(m.fracture_strength, m.density, 9.81) as f64;
-            // Octaves down to `finest_m`, bounded by what the caller can carry and by the budget.
-            let octaves = crate::surface_detail::detail_octaves(detail, finest_m, base_feature_m)
-                .min((base_feature_m / finest_m).max(1.0).log2())
-                .min(octave_budget);
-            if octaves <= 0.0 {
-                return 0.0;
-            }
-            let frac_coarse = (slope_coarse / mu).clamp(0.0, 1.0);
-            let frac_fine = (slope_fine / mu).clamp(0.0, 1.0);
+            };
             let px = lon.to_radians() * planet_radius * lat.to_radians().cos();
             let pz = lat.to_radians() * planet_radius;
             crate::surface_detail::micro_relief_stacked_m(
@@ -12227,6 +14481,669 @@ mod app {
                 frac_fine,
                 datums,
             )
+        }
+
+        /// **The slope variance of the generated rungs a texel `carried_m` across does not
+        /// carry** (docs/73 §8 rule 3; docs/46 row 115): everything the model generates down to
+        /// `GROUND_DETAIL_FLOOR_M`, the ground things stand on, less the rungs down to
+        /// `carried_m`, which the texel's own heights already hold. The same inputs as the
+        /// height beside it, the variance of the same ladder
+        /// (`surface_detail::relief_slope_variance`); never negative.
+        #[allow(clippy::too_many_arguments)]
+        fn ground_relief_slope_var(
+            mats: &[materials::Material],
+            detail: &crate::resolution::ResolutionController,
+            octave_budget: f64,
+            gravity: f64,
+            material_idx: usize,
+            water_idx: usize,
+            base_feature_m: f64,
+            slope_coarse: f64,
+            slope_fine: f64,
+            carried_m: f64,
+            datums: &[(f64, f64)],
+        ) -> f64 {
+            // One material, one pair of slopes: only the rung count differs between the two.
+            let inputs = |finest_m: f64| {
+                Self::ground_relief_inputs(
+                    mats,
+                    detail,
+                    octave_budget,
+                    gravity,
+                    material_idx,
+                    water_idx,
+                    base_feature_m,
+                    slope_coarse,
+                    slope_fine,
+                    finest_m,
+                )
+            };
+            let Some((mu, h_crit, all, fc, ff)) = inputs(GROUND_DETAIL_FLOOR_M) else {
+                return 0.0;
+            };
+            let carried = inputs(carried_m).map_or(0.0, |i| i.2);
+            let [to_floor, to_carried] = crate::surface_detail::relief_slope_variances(
+                base_feature_m,
+                [all, carried],
+                mu,
+                h_crit,
+                fc,
+                ff,
+                datums,
+            );
+            (to_floor - to_carried).max(0.0)
+        }
+
+        /// Draw the window's relief from the rings as the device answers them (the default),
+        /// or from the store alone, which is the reference a gate holds the device to.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_rings_from_device(&mut self, on: bool) {
+            self.rings_from_device = on;
+            let mut feed = RingsFeed::new(&self.device);
+            feed.relief = self.relief_on_device();
+            self.rings_feed = Some(feed);
+        }
+
+        /// A gate's switch: check every ladder answer of the device against the CPU's.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_relief_device_check(&mut self, on: bool) {
+            self.relief_device_checking = on;
+        }
+
+        /// **The device's ladder against the CPU's, and what `f32` allows between them**
+        /// (docs/74 §10, "the derived bound"). `[the most the relief differed (m), the most
+        /// the variance beneath differed, the most the coarse slope differed, points
+        /// checked, the most the relief's difference was OF ITS BOUND at a point, the same
+        /// for the variance, the coarse slope's bound]`. Every bound is from `f32` rounding
+        /// on these inputs, ε = 2⁻²⁴ an operation, and none is measured:
+        ///
+        /// * **the coarse slope.** A height read on the device is a bilinear reading of
+        ///   `f32` heights at an `f32` place: off by the place's rounding times the
+        ///   greatest step between neighbouring samples `G`, and by the rounding of the
+        ///   products and sums times the greatest height `H`. From the raster (a place
+        ///   within 2⁻²³ of a texel, eight rounded operations): `δh = 2⁻²²·G + 2⁻²¹·H`. From
+        ///   a height field (the neighbour's place is worked out on the device, up to
+        ///   eight texels off at a finer level, so within 2⁻²⁰; and up to three levels are
+        ///   blended by a say that is within 2⁻²¹, each over at most `2H`): `δh = 2⁻¹⁹·G +
+        ///   7·2⁻²¹·H`. Two readings over twice the run on each axis, the two axes in
+        ///   quadrature, and three rounded operations on a slope of at most `G / run`:
+        ///   `D = (√2·δh + 2⁻²¹·G) / run`.
+        /// * **the relief.** A rung is `A·F·U·w·(2·noise − 1)`. The slope fraction `F = ff
+        ///   + (1 − U)(fc − ff)` is within `D/μ + 58ε` (the coarse slope over the friction;
+        ///   the unmeasured share `U`, a product of up to eight `1 − trust`, within `48ε`,
+        ///   four of the trusts being a height field's say worked out on the device); the
+        ///   noise within `15ε` (a place in the cell cut to 24 bits, a smoothstep, three
+        ///   interpolations); seven more rounded operations in the product and 25 in the
+        ///   sum. So `|Δrelief| ≤ ΣA·w·U × (D/μ + 168ε)` at a point: the sum over the rungs
+        ///   its ladder adds, at full slope (`surface_detail::relief_ladder_reach`), `μ` the
+        ///   least friction of any material. (Held a point at a time: over every material's
+        ///   whole ladder `ΣA` is kilometres and the bound metres, which holds nothing.)
+        /// * **the variance beneath.** A rung's slope is `P·F·U·w`, `P = 2A/λ`, within `P ×
+        ///   (D/μ + 112ε)`; the variance is `Σ k·p² + 2·cross·p·p'` over two ladders, each
+        ///   term's rounding and the sum's another 30ε of itself. So `|Δvar| ≤ 2 × (2(D/μ +
+        ///   112ε) + 30ε) × (k + 2|cross|) × Σ(P·w·U)²` at a point.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn relief_device_check(&self) -> Vec<f64> {
+            let Some(f) = self.rings_feed.as_ref() else {
+                return vec![0.0; 7];
+            };
+            let mut out = f.relief_check.to_vec();
+            out.push(self.relief_slack().map_or(0.0, |s| s[0]));
+            out
+        }
+
+        /// What the bounds above are made of, for the device's tables and the field as held:
+        /// `[D, D/μ + 168ε, 2 (2 (D/μ + 112ε) + 30ε) (k + 2|cross|)]`: the coarse slope's
+        /// bound, and what a point's reach and its slopes' squares are multiplied by.
+        /// Worked out once for a state of the height field.
+        #[cfg(not(target_arch = "wasm32"))]
+        fn relief_slack(&self) -> Option<[f64; 3]> {
+            let r = self.rings_feed.as_ref()?.relief.as_ref()?;
+            Some(self.relief_slack_of(r))
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn relief_slack_of(&self, r: &crate::terra::rings_gpu::ReliefOnDevice) -> [f64; 3] {
+            let generation = self.heights.as_ref().map(|h| h.generation());
+            if let Some((g, slack)) = self.relief_slack_for.get() {
+                if g == generation {
+                    return slack;
+                }
+            }
+            use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
+            let eps = 2f64.powi(-24);
+            let rungs = crate::surface_detail::MAX_RUNGS;
+            let mu_least = r.fixed[..self.mats.len() * RELIEF_TABLE_FLOATS]
+                .chunks(RELIEF_TABLE_FLOATS)
+                .map(|t| f64::from(t[rungs]))
+                .filter(|&mu| mu > 0.0)
+                .fold(f64::INFINITY, f64::min);
+            let [rw, rh, off] = r.raster.map(|v| v as usize);
+            let slope_bound = if rw > 0 {
+                let h = &r.fixed[off..off + rw * rh];
+                let (mut g, mut top) = (0.0f64, 0.0f64);
+                for y in 0..rh {
+                    for x in 0..rw {
+                        // As the device reads it: floored at zero.
+                        let v = f64::from(h[y * rw + x]).max(0.0);
+                        top = top.max(v);
+                        let east = f64::from(h[y * rw + (x + 1) % rw]).max(0.0);
+                        g = g.max((east - v).abs());
+                        if y + 1 < rh {
+                            g = g.max((f64::from(h[(y + 1) * rw + x]).max(0.0) - v).abs());
+                        }
+                    }
+                }
+                let dh = 2f64.powi(-22) * g + 2f64.powi(-21) * top;
+                (std::f64::consts::SQRT_2 * dh + 2f64.powi(-21) * g) / r.base_m.max(1.0)
+            } else if let Some(store) = self.heights.as_ref() {
+                let step = store.manifest.enc.height_step_m;
+                let span = crate::terra::heights::TILE_SPAN as usize;
+                let (mut g, mut top) = (0i32, 0i32);
+                for (_, codes, _) in store.held() {
+                    for y in 0..span {
+                        for x in 0..span {
+                            let v = i32::from(codes[y * span + x]);
+                            top = top.max(v.abs());
+                            if x + 1 < span {
+                                g = g.max((i32::from(codes[y * span + x + 1]) - v).abs());
+                            }
+                            if y + 1 < span {
+                                g = g.max((i32::from(codes[(y + 1) * span + x]) - v).abs());
+                            }
+                        }
+                    }
+                }
+                let (g, top) = (f64::from(g) * step, f64::from(top) * step);
+                let dh = 2f64.powi(-19) * g + 7.0 * 2f64.powi(-21) * top;
+                (std::f64::consts::SQRT_2 * dh + 2f64.powi(-21) * g)
+                    / store.finest_texel_m().max(1.0)
+            } else {
+                0.0
+            };
+            let of_slope = slope_bound / mu_least;
+            let (k, cross) = r.moments;
+            let slack = [
+                slope_bound,
+                of_slope + 168.0 * eps,
+                2.0 * (2.0 * (of_slope + 112.0 * eps) + 30.0 * eps) * (k + 2.0 * cross.abs()),
+            ];
+            self.relief_slack_for.set(Some((generation, slack)));
+            slack
+        }
+
+        /// **The picture's time moves on by `real_dt` seconds**: the host's word for how
+        /// long the next frame is shown after the last, for what the renderer spreads over
+        /// time. A host that never says is given the wall clock's; one that says once is
+        /// taken at its word from then on (a rig stepping frames at a declared rate). No
+        /// matter reads it.
+        pub fn advance(&mut self, real_dt: f64) {
+            *self.shown_by_host.get_or_insert(0.0) += real_dt.max(0.0);
+        }
+
+        /// A gate's instrument (docs/74 §13): take the device's answers no sooner than
+        /// `frames` after they were asked, as a browser's read-back does.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_rings_answer_delay(&mut self, frames: usize) {
+            if let Some(f) = self.rings_feed.as_mut() {
+                f.answer_delay = frames;
+                f.classify = true;
+            }
+        }
+
+        /// What the feed gate reads (docs/74 §13): the store's pieces; why each was the
+        /// store's (six, `RingsFeed::excuse`); the events that could excuse them (five);
+        /// the most pieces taken in the frames one event reaches; and for pieces whose ask
+        /// was in flight, the store's extra build seconds, the seconds the wait rule set
+        /// against them, how many were taken with a cost unmeasured, and the most one
+        /// piece's extra passed what was set against it.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn rings_feed_gate(&self) -> Vec<f64> {
+            self.rings_feed.as_ref().map_or(vec![0.0; 17], |f| {
+                let mut out = vec![f.pieces[1] as f64];
+                out.extend(f.excuse.iter().map(|&n| n as f64));
+                out.extend(f.events.iter().map(|&n| n as f64));
+                out.push(f.most_in_reach as f64);
+                out.extend(f.in_flight);
+                out
+            })
+        }
+
+        /// One level of the window in hand, four numbers a texel: the mean slope east and
+        /// north, the slope variance, the material.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn appearance_window_level(&self, level: u32) -> Vec<f32> {
+            let Some(l) = self
+                .appearance_build
+                .as_ref()
+                .and_then(|b| b.pyramid.levels.get(level as usize))
+            else {
+                return Vec::new();
+            };
+            (0..l.slope_var.len())
+                .flat_map(|i| {
+                    [
+                        l.mean_slope[i][0],
+                        l.mean_slope[i][1],
+                        l.slope_var[i],
+                        f32::from(l.material[i]),
+                    ]
+                })
+                .collect()
+        }
+
+        /// Pieces of the window sampled with the device's answer, and with the store's own.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn rings_feed_pieces(&self) -> Vec<f64> {
+            self.rings_feed.as_ref().map_or(vec![0.0; 2], |f| {
+                f.pieces.iter().map(|&n| n as f64).collect()
+            })
+        }
+
+        /// Where one piece's grid of points falls in the rings as the device holds them: the
+        /// row north of the piece and its rows, each one column past its east edge, as the
+        /// build samples them.
+        fn piece_point_axes(
+            &self,
+            feed: &RingsFeed,
+            window: crate::terra::pyramid::Window,
+            level: u32,
+            rect: crate::terra::pyramid::Rect,
+        ) -> PieceAsk {
+            let lw = window.at_level(level);
+            let lats: Vec<f64> = (0..=rect.h as i64)
+                .map(|j| lw.centre_i(rect.x as i64, rect.y as i64 - 1 + j).0)
+                .collect();
+            let lons: Vec<f64> = (0..=rect.w as i64)
+                .map(|i| lw.centre_i(rect.x as i64 + i, rect.y as i64).1)
+                .collect();
+            // The footprint the build asks this level over (`pyramid::Build`), in the tile
+            // scheme's metres as `surface_over` hands it to the store.
+            let foot = lw.texel_m(self.planet_radius, 0)[1] * crate::terra::tiles::SCHEME_RADIUS_M
+                / self.planet_radius;
+            // The rows run north to south and the columns west to east.
+            let ground = PieceGround {
+                south: lats[lats.len() - 1],
+                north: lats[0],
+                west: lons[0],
+                east: lons[lons.len() - 1],
+                footprint_m: lw.texel_m(self.planet_radius, 0)[1],
+                footprint_scheme_m: foot,
+            };
+            PieceAsk {
+                axes: self
+                    .tiles
+                    .device_point_axes(feed.sync.layout(), &lats, &lons),
+                foot: self
+                    .tiles
+                    .device_axes(feed.sync.layout(), &lats, &lons, foot),
+                relief: feed.relief.as_ref().map(|r| {
+                    self.relief_ask(
+                        &feed.sync.layout().zooms,
+                        &lats,
+                        &lons,
+                        &ground,
+                        r.field.as_ref(),
+                    )
+                }),
+                ground,
+            }
+        }
+
+        /// **The relief ladder's tables for a device** (docs/74 §10): each material's
+        /// amplitudes and friction, and the raster as metres. `None` for a body with no
+        /// raster: its coarse slope is its height field's, which the device does not hold.
+        fn relief_on_device(&self) -> Option<crate::terra::rings_gpu::ReliefOnDevice> {
+            use crate::terra::rings_gpu::RELIEF_TABLE_FLOATS;
+            use wgpu::util::DeviceExt;
+            // A body with no raster has its coarse slope from its height field, which is
+            // put beside these as it arrives (`ReliefOnDevice::sync_field`, docs/74 §11).
+            let raster = self.elevation.as_ref();
+            // Nothing measured: no ladder, on the device or off it.
+            let base_m = self.raster_step_m()?;
+            let mut tables = vec![0.0_f32; self.mats.len() * RELIEF_TABLE_FLOATS];
+            for (i, m) in self.mats.iter().enumerate() {
+                let mu = m.friction_coefficient as f64;
+                if mu <= 0.0 {
+                    continue;
+                }
+                let h_crit = crate::granular::critical_bank_height(
+                    m.fracture_strength,
+                    m.density,
+                    self.surface_gravity as f32,
+                ) as f64;
+                let t = &mut tables[i * RELIEF_TABLE_FLOATS..][..RELIEF_TABLE_FLOATS];
+                let amps = self.relief_table(i, base_m, mu, h_crit);
+                for (o, a) in t.iter_mut().zip(amps) {
+                    *o = a as f32;
+                }
+                t[crate::surface_detail::MAX_RUNGS] = mu as f32;
+                // How many rungs friction holds (`surface_detail::SlopeSum`, docs/46 row 116).
+                t[crate::surface_detail::MAX_RUNGS + 1] =
+                    crate::surface_detail::SlopeSum::of_amplitudes(&amps, mu, h_crit).held as f32;
+            }
+            let raster_off = tables.len() as u32;
+            if let Some(raster) = raster {
+                tables.extend(raster.elevations_m(self.elev_range[0], self.elev_range[1]));
+            }
+            let bytes = tables.len() as u64 * 4;
+            let limits = self.device.limits();
+            if bytes > u64::from(limits.max_storage_buffer_binding_size) {
+                return None;
+            }
+            Some(crate::terra::rings_gpu::ReliefOnDevice {
+                tables: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("relief-tables"),
+                        contents: bytemuck::cast_slice(if tables.is_empty() {
+                            &[0.0_f32][..]
+                        } else {
+                            &tables[..]
+                        }),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    }),
+                raster: [
+                    raster.map_or(0, |r| r.w as u32),
+                    raster.map_or(0, |r| r.h as u32),
+                    raster_off,
+                ],
+                base_m,
+                moments: crate::surface_detail::value_noise_slope_moments(),
+                fixed: tables,
+                field: None,
+            })
+        }
+
+        /// **What the relief ladder reads of one piece** (docs/74 §10): every decision the
+        /// CPU's ladder makes, made here in `f64` and handed over as integers.
+        fn relief_ask(
+            &self,
+            zooms: &[u32],
+            lats: &[f64],
+            lons: &[f64],
+            ground: &PieceGround,
+            field: Option<&crate::terra::rings_gpu::FieldOnDevice>,
+        ) -> crate::terra::rings_gpu::ReliefAsk {
+            use crate::world::{lattice_coord, lattice_deepest};
+            // Asked only where the ladder is on the device, which it is not with no datum
+            // (`relief_on_device`): rungs of no size measure nothing and are not asked.
+            let base_m = self.step_beneath();
+            let raster = self.elevation.as_ref();
+            let sampler = self.surface_sampler();
+            let water_idx = materials::index_of(&self.mats, "water");
+            let split = |u: Option<i64>| {
+                let u = u.unwrap_or(0) as u64;
+                [u as u32, (u >> 32) as u32]
+            };
+            let place = |f: f64| [f.floor() as f32, (f - f.floor()) as f32];
+            let mut ask = crate::terra::rings_gpu::ReliefAsk {
+                heights_present: self.heights.is_some(),
+                ..Default::default()
+            };
+            // The same baseline `coarse_slope_at` takes: one step of the raster.
+            let run = base_m.max(1.0);
+            let dlat = run / crate::world::metres_per_degree(self.planet_radius);
+            for &lat in lats {
+                let uz = lattice_coord(lat.to_radians() * self.planet_radius, base_m);
+                let [lo, hi] = split(uz);
+                ask.rows.extend([lo, hi, lattice_deepest(uz), 0]);
+                let cos_lat = lat.to_radians().cos().abs().max(1e-6);
+                match raster {
+                    Some(raster) => {
+                        let [nc, nf] = place(raster.coords(lat + dlat, 0.0).1);
+                        let [sc, sf] = place(raster.coords(lat - dlat, 0.0).1);
+                        let [mc, mf] = place(raster.coords(lat, 0.0).1);
+                        ask.raster_rows.push([nc, nf, sc, sf]);
+                        ask.raster_rows.push([
+                            mc,
+                            mf,
+                            (dlat / cos_lat / 360.0 * raster.w as f64) as f32,
+                            0.0,
+                        ]);
+                    }
+                    None => ask.raster_rows.extend([[0.0; 4]; 2]),
+                }
+                let cos = lat.to_radians().cos();
+                for &lon in lons {
+                    let ux = lattice_coord(lon.to_radians() * self.planet_radius * cos, base_m);
+                    let [lo, hi] = split(ux);
+                    let material = sampler.land_material_at(lat, lon) as usize;
+                    let none =
+                        material == water_idx || self.mats[material].friction_coefficient <= 0.0;
+                    ask.points.extend([
+                        lo,
+                        hi,
+                        material as u32 | lattice_deepest(ux) << 16 | u32::from(none) << 24,
+                        0,
+                    ]);
+                }
+            }
+            for &lon in lons {
+                ask.raster_cols
+                    .push(raster.map_or([0.0; 2], |r| place(r.coords(0.0, lon).0)));
+            }
+            // ★ The grid's place in each level of the body's height field (docs/74 §11),
+            // where the device holds the field as it is now and the field answers
+            // everywhere: which cell and where in it, decided here as `Store::cell` decides.
+            let held = self
+                .heights
+                .as_ref()
+                .filter(|h| h.is_whole())
+                .zip(field)
+                .filter(|(h, f)| f.generation == Some(h.generation()));
+            if let Some((h, f)) = held {
+                use crate::terra::heights::{Store, TILE};
+                let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
+                let levels = &h.manifest.levels;
+                // The longest baseline a slope is taken over: the coarsest level's texel.
+                let reach_deg = levels
+                    .iter()
+                    .map(|l| l.grid.texel_m(l.grid.h / 2)[1])
+                    .fold(1.0, f64::max)
+                    / m_per_deg;
+                for l in levels {
+                    for &lon in lons {
+                        let (_, col, _, c, fx, _) = Store::cell(&l.grid, 0.0, lon);
+                        ask.field_cols
+                            .push([(col * TILE) as f32 + c as f32, fx as f32]);
+                    }
+                    for &lat in lats {
+                        let (row, _, r, _, _, fy) = Store::cell(&l.grid, lat, 0.0);
+                        let cos_lat = lat.to_radians().cos().abs().max(1e-6);
+                        // A row whose baseline would leave the grid at a pole is the CPU's.
+                        let inside = lat.abs() + reach_deg + 180.0 / f64::from(l.grid.h) < 90.0;
+                        ask.field_rows.push([
+                            (row * TILE) as f32 + r as f32 - 1.0,
+                            fy as f32,
+                            (1.0 / (m_per_deg * cos_lat * 360.0)) as f32,
+                            if inside {
+                                (1.0 / (m_per_deg * 180.0)) as f32
+                            } else {
+                                -1.0
+                            },
+                        ]);
+                    }
+                }
+                ask.field_generation = f.generation;
+            }
+            let finest_field_m = self
+                .heights
+                .as_ref()
+                .map_or(f64::INFINITY, |h| h.finest_texel_m());
+            for &z in zooms {
+                for &lat in lats {
+                    let pixel = self.tiles.ring_pixel_m(z, lat);
+                    // The rungs this ring measures: the ladder's own test, rung by rung.
+                    let measured = (0..crate::surface_detail::MAX_RUNGS as u32)
+                        .filter(|i| pixel > 0.0 && base_m / (1u64 << (i + 1)) as f64 >= 2.0 * pixel)
+                        .count() as u32;
+                    ask.ring_rows
+                        .push(measured | u32::from(pixel <= finest_field_m) << 8);
+                }
+            }
+            let octaves = [ground.footprint_m, GROUND_DETAIL_FLOOR_M].map(|to_m| {
+                Self::relief_octaves(&self.detail, self.cap_octave_budget, base_m, to_m)
+            });
+            for (j, o) in octaves.into_iter().enumerate() {
+                if let Some(o) = o {
+                    ask.whole[j] = o.floor() as u32;
+                    ask.frac[j] = (o - o.floor()) as f32;
+                    ask.some[j] = true;
+                }
+            }
+            ask
+        }
+
+        /// What the device said of the relief ladder at one of a piece's points; `None`
+        /// where the ladder is the CPU's (it was not asked, or the height field's levels
+        /// may measure a rung there).
+        fn relief_from_device(&self, piece: &PieceRings, index: usize) -> Option<ReliefAtPoint> {
+            use crate::terra::rings_gpu::POINT_FLOATS;
+            // The ladder was asked of the body as it is now: with or without a height
+            // field, and where the field's levels were read on the device, of this copy
+            // of it.
+            let now = self.heights.as_ref().map(|h| h.generation());
+            match piece.ladder {
+                Some((had, field)) if had == now.is_some() && (field.is_none() || field == now) => {
+                }
+                _ => return None,
+            }
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
+            (g[15] != 0.0).then(|| ReliefAtPoint {
+                relief_m: f64::from(g[12]),
+                var_below: f64::from(g[13]),
+                slope_coarse: f64::from(g[14]),
+            })
+        }
+
+        /// What the device said of the rings OVER the footprint of one of a piece's points;
+        /// `None` where that is the store's to answer.
+        fn rings_over_footprint_from_device(
+            &self,
+            piece: &PieceRings,
+            index: usize,
+        ) -> Option<RingsOverFootprint> {
+            use crate::terra::rings_gpu::POINT_FLOATS;
+            let row = index / (piece.rect.w as usize + 1);
+            if piece.beyond[row] {
+                return None;
+            }
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
+            (g[11] != 0.0).then(|| RingsOverFootprint {
+                above_zero_m: f64::from(g[8]),
+                trust: f64::from(g[9]),
+                base_m: f64::from(g[10]),
+            })
+        }
+
+        /// What the device said of one of a piece's points, as the relief law reads it;
+        /// `None` where the point is the store's to answer (a row near the Mercator edge, a
+        /// stack deeper than the device carries).
+        fn rings_at_point_from_device(
+            &self,
+            piece: &PieceRings,
+            index: usize,
+            lat: f64,
+        ) -> Option<RingsAtPoint> {
+            use crate::terra::rings_gpu::{POINT_FLOATS, POINT_WEIGHTS};
+            let row = index / (piece.rect.w as usize + 1);
+            if piece.beyond[row] {
+                return None;
+            }
+            let g = &piece.floats[(piece.off + index) * POINT_FLOATS..][..POINT_FLOATS];
+            let mask = g[3] as u32;
+            if mask.count_ones() as usize > POINT_WEIGHTS {
+                return None;
+            }
+            let mut datums = [(0.0, 0.0); crate::terra::tiles::MAX_RINGS];
+            let mut n = 0;
+            for (i, &z) in piece.zooms.iter().enumerate() {
+                if mask >> i & 1 != 0 {
+                    datums[n] = (self.tiles.ring_pixel_m(z, lat), f64::from(g[4 + n]));
+                    n += 1;
+                }
+            }
+            Some(RingsAtPoint {
+                datums,
+                n,
+                trust: f64::from(g[0]),
+                slope: (g[2] >= 0.0).then(|| f64::from(g[2])),
+            })
+        }
+
+        /// This material's relief ladder (`ReliefTable`), made when first asked for and again
+        /// when the base feature, the gravity or the material's numbers are not the ones it
+        /// was made with.
+        fn relief_table(
+            &self,
+            material: usize,
+            base_feature_m: f64,
+            mu: f64,
+            h_crit: f64,
+        ) -> [f64; crate::surface_detail::MAX_RUNGS] {
+            let mut tables = self.relief_tables.borrow_mut();
+            if tables.len() <= material {
+                tables.resize(material + 1, None);
+            }
+            match tables[material] {
+                Some(t)
+                    if t.base_feature_m == base_feature_m
+                        && t.gravity == self.surface_gravity
+                        && t.mu == mu
+                        && t.h_crit == h_crit =>
+                {
+                    t.amplitudes
+                }
+                _ => {
+                    let amplitudes =
+                        crate::surface_detail::relief_amplitudes(base_feature_m, mu, h_crit);
+                    tables[material] = Some(ReliefTable {
+                        base_feature_m,
+                        gravity: self.surface_gravity,
+                        mu,
+                        h_crit,
+                        amplitudes,
+                    });
+                    amplitudes
+                }
+            }
+        }
+
+        /// The rings over a footprint as [`RingsOverFootprint`] states them, from the store.
+        fn rings_over_footprint_from_store(
+            &self,
+            lat: f64,
+            lon: f64,
+            footprint_m: f64,
+        ) -> RingsOverFootprint {
+            let stack = self.tiles.stack_over(
+                lat,
+                lon,
+                footprint_m * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
+            );
+            let (above_zero_m, trust, base_m) = stack.blend(0.0, self.step_beneath().max(1.0));
+            RingsOverFootprint {
+                above_zero_m,
+                trust,
+                base_m,
+            }
+        }
+
+        /// [`surface_over_with`](Self::surface_over_with): the rings' stack at a point as the
+        /// relief law reads it, and the stack's own slope there.
+        fn rings_at_point_from_store(&self, lat: f64, lon: f64) -> RingsAtPoint {
+            let stack = self.tiles.stack_at(lat, lon);
+            let (datums, n) = stack.datums();
+            let (trust, slope) =
+                self.tiles
+                    .stack_slope(&stack, lat, lon, self.step_beneath().max(1.0));
+            RingsAtPoint {
+                datums,
+                n,
+                trust,
+                slope,
+            }
         }
 
         /// **The finer datums under a point, and how far each is believed there**: `(pixel_m,
@@ -12292,12 +15209,56 @@ mod app {
             lat: f64,
             lon: f64,
         ) -> (f64, f64, f64) {
-            let (lo, hi) = (self.elev_range[0], self.elev_range[1]);
-            let step = self.raster_step_m().max(1.0);
+            let s_raster = self.coarse_slope_at(lat, lon);
+            let step = self.step_beneath().max(1.0);
+            // The measured stack's own surface (docs/46 row 97), differentiated over the feature
+            // size of the datum trusted here — never the raster: a sample the stack does not
+            // measure makes the slope unknown, and the raster's is the only honest answer.
+            match self.tiles.stack_slope(stack, lat, lon, step) {
+                (trust, Some(s_tile)) => (s_raster, s_tile, trust),
+                _ => (s_raster, s_raster, 0.0),
+            }
+        }
+
+        /// The coarsest datum's own slope at a point, over its own step: the raster's, or on a
+        /// body with no raster its height field's over the texel that answers. The first of
+        /// [`ground_slopes_at`](Self::ground_slopes_at)'s three.
+        fn coarse_slope_at(&self, lat: f64, lon: f64) -> f64 {
+            Self::coarse_slope_of(
+                self.elevation.as_ref(),
+                self.elev_range,
+                self.heights.as_ref(),
+                self.planet_radius,
+                lat,
+                lon,
+            )
+        }
+
+        /// [`coarse_slope_at`](Self::coarse_slope_at) of a body given by its parts: its
+        /// raster and the range its codes span, or with no raster its height field, and its
+        /// radius. The baseline is metres ON THIS BODY (`world::metres_per_degree`): with
+        /// Earth's figure written here the Moon's slope was taken over 0.27 of the baseline
+        /// it was then divided by (docs/46 row 115).
+        pub(crate) fn coarse_slope_of(
+            elevation: Option<&crate::terra::raster::Raster>,
+            elev_range: [f64; 2],
+            heights: Option<&crate::terra::heights::Store>,
+            planet_radius: f64,
+            lat: f64,
+            lon: f64,
+        ) -> f64 {
+            let (lo, hi) = (elev_range[0], elev_range[1]);
+            let step = match (elevation, heights) {
+                (Some(r), _) => std::f64::consts::TAU * planet_radius / r.w.max(1) as f64,
+                (None, Some(h)) => h.whole_grid().texel_m(h.whole_grid().h / 2)[1],
+                (None, None) => 90.0,
+            }
+            .max(1.0);
+            let m_per_deg = crate::world::metres_per_degree(planet_radius);
             let cos_lat = lat.to_radians().cos().abs().max(1e-6);
             // Gradient magnitude of `e` over a baseline `run`, or None if `e` cannot answer everywhere.
             let grad = |e: &dyn Fn(f64, f64) -> Option<f64>, run: f64| -> Option<f64> {
-                let dlat = run / 111_320.0;
+                let dlat = run / m_per_deg;
                 let dlon = dlat / cos_lat;
                 let dn = (e(lat + dlat, lon)? - e(lat - dlat, lon)?) / (2.0 * run);
                 let de = (e(lat, lon + dlon)? - e(lat, lon - dlon)?) / (2.0 * run);
@@ -12306,8 +15267,7 @@ mod app {
             // Sea level is the floor for both, as it is for `ground_elev_m`: the ground stands on it.
             let raster = |la: f64, lo_: f64| -> Option<f64> {
                 Some(
-                    self.elevation
-                        .as_ref()
+                    elevation
                         .map_or(0.0, |r| r.elevation_m_at(la, lo_, lo, hi))
                         .max(0.0),
                 )
@@ -12315,8 +15275,8 @@ mod app {
             // A body with no raster: the slope of its height field over the texel that answers
             // here. (Where there IS a raster the coarse slope is still the raster's — docs/46
             // row 101, open.)
-            let field = self.heights.as_ref().filter(|_| self.elevation.is_none());
-            let s_raster = match field.and_then(|h| h.height_at(lat, lon, None)) {
+            let field = heights.filter(|_| elevation.is_none());
+            match field.and_then(|h| h.height_at(lat, lon, None)) {
                 Some((_, texel)) => {
                     let h = field.expect("just answered");
                     grad(
@@ -12326,23 +15286,6 @@ mod app {
                     .unwrap_or(0.0)
                 }
                 None => grad(&raster, step).unwrap_or(0.0),
-            };
-            // The measured stack's own surface (docs/46 row 97), differentiated over the feature
-            // size of the datum trusted here — never the raster: a sample the stack does not
-            // measure makes the slope unknown, and the raster's is the only honest answer.
-            let (_, trust, base) = stack.blend(0.0, step);
-            if trust > 0.0 {
-                let px = base.max(1.0);
-                let tile = |la: f64, lo_: f64| -> Option<f64> {
-                    let (h, t, _) = self.tiles.blend(la, lo_, 0.0, step);
-                    (t > 0.0).then_some(h.max(0.0))
-                };
-                match grad(&tile, px) {
-                    Some(s_tile) => (s_raster, s_tile, trust),
-                    None => (s_raster, s_raster, 0.0),
-                }
-            } else {
-                (s_raster, s_raster, 0.0)
             }
         }
 
@@ -12422,6 +15365,22 @@ mod app {
             finest_m: Option<f64>,
             footprint_m: Option<f64>,
         ) -> SurfaceHere {
+            self.surface_over_with(lat, lon, finest_m, footprint_m, None, None, None)
+        }
+
+        /// [`surface_over`](Self::surface_over) with what the rings say AT the point already
+        /// in hand (docs/74 §10): the picture's window has it from the device for a whole
+        /// piece at once. Physics never passes one; `None` asks the store, and is the truth.
+        fn surface_over_with(
+            &self,
+            lat: f64,
+            lon: f64,
+            finest_m: Option<f64>,
+            footprint_m: Option<f64>,
+            rings_at_point: Option<&RingsAtPoint>,
+            rings_over_footprint: Option<&RingsOverFootprint>,
+            relief_at_point: Option<&ReliefAtPoint>,
+        ) -> SurfaceHere {
             let sampler = self.surface_sampler();
             // The body's own height field where it answers; the shipped raster, bounded by its
             // mask, until it does.
@@ -12440,33 +15399,49 @@ mod app {
             // are all read from the one answer.
             // Over the footprint when one is asked for (docs/46 row 104): the rings answer as
             // the field does, the mean of what lies under the texel, not one pixel of it.
-            let stack = match footprint_m {
-                Some(f) => self.tiles.stack_over(
+            // The footprint's stack in hand from the device (docs/74 §10) is used only
+            // where a footprint was asked for; the store is then not asked over it at all.
+            let over = rings_over_footprint.filter(|_| footprint_m.is_some());
+            let stack = match (over, footprint_m) {
+                (Some(_), _) => None,
+                (None, Some(f)) => Some(self.tiles.stack_over(
                     lat,
                     lon,
                     f * crate::terra::tiles::SCHEME_RADIUS_M / self.planet_radius,
-                ),
-                None => self.tiles.stack_at(lat, lon),
+                )),
+                (None, None) => Some(self.tiles.stack_at(lat, lon)),
             };
-            let (elev_m, base_feature_m) = Self::ground_elev_from(
-                &stack,
+            let beneath_m = Self::beneath_the_rings_m(
                 self.elevation.as_ref(),
                 self.elev_range[0],
                 self.elev_range[1],
-                self.raster_step_m(),
                 lat,
                 lon,
                 mask_sea,
                 self.sea_level_m,
                 field.map(|a| a.height_m),
             );
+            let (elev_m, base_feature_m, stack_trust) = match (over, &stack) {
+                // `Stack::blend` over a beneath `r` is its answer over zero plus
+                // `r (1 − trust)`: the fold is linear in what lies beneath.
+                (Some(o), _) => (
+                    o.above_zero_m + beneath_m * (1.0 - o.trust),
+                    o.base_m,
+                    o.trust,
+                ),
+                (None, Some(stack)) => {
+                    let (h, trust, base) = stack.blend(beneath_m, self.step_beneath().max(1e-3));
+                    (h, base, trust)
+                }
+                (None, None) => unreachable!("a stack where the device gave none"),
+            };
             // The datums the relief law stacks on: the rings', then the field's levels.
             // Room for every ring and every level of the field: seven rings and four levels
             // do not fit the eight this once held (docs/46 row 105).
             let mut datums =
                 [(0.0, 0.0); crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
             let mut n_datums = 0;
-            {
+            if let Some(stack) = &stack {
                 let (rings, n_rings) = stack.datums();
                 let levels = field.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
                 for d in rings[..n_rings].iter().chain(levels) {
@@ -12483,29 +15458,161 @@ mod app {
             let class = sampler.class_at(lat, lon);
             let land_material = sampler.land_material_at(lat, lon) as usize;
             let mut relief_m = 0.0;
+            let mut relief_var_below = 0.0;
+            let mut relief_reach = [0.0; 5];
             let mut slopes = None;
             let (height_m, is_water) = crate::terra::hydro::surface(elev_m, level_m, || {
                 let Some(finest_m) = finest_m else {
                     return 0.0;
                 };
-                let datums = &datums[..n_datums];
-                let (s_coarse, s_fine, s_trust) = self.ground_slopes_from(&stack, lat, lon);
+                // The whole ladder from the device (docs/74 §10): the same rungs from the
+                // same lattice, the raster's own slope, and the variance of what the texel
+                // does not carry.
+                if let (Some(d), Some(r), Some(_)) = (relief_at_point, rings_at_point, footprint_m)
+                {
+                    slopes = Some(match r.slope {
+                        Some(s) => (d.slope_coarse, s, r.trust),
+                        None => (d.slope_coarse, d.slope_coarse, 0.0),
+                    });
+                    relief_var_below = d.var_below;
+                    relief_m = d.relief_m;
+                    return relief_m;
+                }
+                // ★ **THE RELIEF IS ASKED WITH WHAT IS KNOWN AT THE POINT, WHATEVER THE
+                // FOOTPRINT** (docs/46 row 115). Over a footprint the measured height is the
+                // mean under the texel and the datums above are only the levels coarse enough
+                // to answer it; generated with THOSE, a rung a finer level has measured would
+                // be invented in the picture and absent from the ground things stand on. So
+                // the relief's datums and slopes are the point's, as `surface_here` asks them,
+                // and `finest_m` alone says how many rungs this texel carries: the picture is
+                // then the standing ground with its finest rungs left off, and nothing else.
+                let mut at_point = [(0.0, 0.0);
+                    crate::terra::tiles::MAX_RINGS + crate::terra::heights::MAX_DATUMS];
+                let mut n_at_point = 0;
+                // (With the footprint's stack from the device there is no store's stack
+                // over it, so the point's is asked wherever the device did not give that.)
+                let point_stack = footprint_m
+                    .filter(|_| rings_at_point.is_none())
+                    .map(|_| self.tiles.stack_at(lat, lon));
+                let rings_here = match (rings_at_point, &point_stack) {
+                    (Some(r), _) => Some((r.datums, r.n)),
+                    (None, Some(ps)) => Some(ps.datums()),
+                    (None, None) => None,
+                };
+                if let Some((rings, n_rings)) = rings_here {
+                    let known = self
+                        .heights
+                        .as_ref()
+                        .and_then(|h| h.answer_at(lat, lon, None));
+                    let levels = known.as_ref().map_or(&[][..], |a| &a.datums[..a.n_datums]);
+                    for d in rings[..n_rings].iter().chain(levels) {
+                        at_point[n_at_point] = *d;
+                        n_at_point += 1;
+                    }
+                }
+                let datums = match rings_here {
+                    Some(_) => &at_point[..n_at_point],
+                    None => &datums[..n_datums],
+                };
+                let (s_coarse, s_fine, s_trust) = match rings_at_point {
+                    Some(r) => {
+                        let s_coarse = self.coarse_slope_at(lat, lon);
+                        match r.slope {
+                            Some(s) => (s_coarse, s, r.trust),
+                            None => (s_coarse, s_coarse, 0.0),
+                        }
+                    }
+                    None => {
+                        let of = point_stack
+                            .as_ref()
+                            .or(stack.as_ref())
+                            .expect("the point's stack or the footprint's");
+                        self.ground_slopes_from(of, lat, lon)
+                    }
+                };
                 slopes = Some((s_coarse, s_fine, s_trust));
-                relief_m = Self::ground_relief_m(
-                    &self.mats,
-                    &self.detail,
-                    self.cap_octave_budget,
-                    land_material,
-                    water_idx,
-                    self.planet_radius,
-                    lat,
-                    lon,
-                    self.raster_step_m(),
-                    s_coarse,
-                    s_fine,
-                    finest_m,
-                    datums,
-                );
+                // The same law with the same numbers as `ground_relief_m` and
+                // `ground_relief_slope_var` ask it, each rung's amplitude read from this
+                // material's table and not worked out again (docs/46 row 115).
+                let base_feature_m = self.step_beneath();
+                let inputs = |to_m: f64| {
+                    Self::ground_relief_inputs(
+                        &self.mats,
+                        &self.detail,
+                        self.cap_octave_budget,
+                        self.surface_gravity,
+                        land_material,
+                        water_idx,
+                        base_feature_m,
+                        s_coarse,
+                        s_fine,
+                        to_m,
+                    )
+                };
+                let carried = inputs(finest_m);
+                let table =
+                    carried
+                        .or_else(|| inputs(GROUND_DETAIL_FLOOR_M))
+                        .map(|(mu, h_crit, ..)| {
+                            let t = self.relief_table(land_material, base_feature_m, mu, h_crit);
+                            let sum =
+                                crate::surface_detail::SlopeSum::of_amplitudes(&t, mu, h_crit);
+                            (t, sum)
+                        });
+                let read = |i: usize, _: f64| table.map_or(0.0, |t| t.0[i]);
+                let sum = table.map_or(crate::surface_detail::SlopeSum { held: 0, mu: 1.0 }, |t| {
+                    t.1
+                });
+                if let Some((_, _, octaves, fc, ff)) = carried {
+                    let px = lon.to_radians() * self.planet_radius * lat.to_radians().cos();
+                    let pz = lat.to_radians() * self.planet_radius;
+                    relief_m = crate::surface_detail::micro_relief_stacked_from(
+                        px,
+                        pz,
+                        base_feature_m,
+                        octaves,
+                        &read,
+                        sum,
+                        fc,
+                        ff,
+                        datums,
+                    );
+                }
+                if footprint_m.is_some() {
+                    if let Some((_, _, all, fc, ff)) = inputs(GROUND_DETAIL_FLOOR_M) {
+                        let [to_floor, to_carried] =
+                            crate::surface_detail::relief_slope_variances_from(
+                                base_feature_m,
+                                [all, carried.map_or(0.0, |c| c.2)],
+                                &read,
+                                sum,
+                                fc,
+                                ff,
+                                datums,
+                            );
+                        relief_var_below = (to_floor - to_carried).max(0.0);
+                        if self.relief_device_checking {
+                            let reach = |o: f64| {
+                                crate::surface_detail::relief_ladder_reach(
+                                    base_feature_m,
+                                    o,
+                                    &read,
+                                    sum,
+                                    datums,
+                                )
+                            };
+                            let (to_carried, to_floor) =
+                                (reach(carried.map_or(0.0, |c| c.2)), reach(all));
+                            relief_reach = [
+                                to_carried.0,
+                                to_floor.1,
+                                to_carried.2,
+                                to_floor.3,
+                                sum.steepest(base_feature_m, &read, datums),
+                            ];
+                        }
+                    }
+                }
                 relief_m
             });
             SurfaceHere {
@@ -12517,9 +15624,11 @@ mod app {
                 height_m,
                 is_water,
                 slope_var_below: match field {
-                    Some(a) if !is_water => a.slope_var * (1.0 - stack.blend(0.0, 1.0).1),
+                    Some(a) if !is_water => a.slope_var * (1.0 - stack_trust),
                     _ => 0.0,
                 },
+                relief_slope_var_below: if is_water { 0.0 } else { relief_var_below },
+                relief_reach,
                 // Only on a body with no streamed tile set — an OPEN gap, measured twice
                 // (docs/46 rows 102 and 103). The rule for a body with rings is written below
                 // and is the right one on paper: the same blend down the same stack, with the
@@ -12530,10 +15639,14 @@ mod app {
                 // and 30 km. Not attributed; until it is, Earth's ground is lit from the
                 // straight reading.
                 lit_offset_m: match field {
-                    Some(a) if !is_water && self.tiles_url.is_none() => {
-                        stack.blend(a.lit_m, self.raster_step_m().max(1e-3)).0
-                            - stack.blend(a.height_m, self.raster_step_m().max(1e-3)).0
-                    }
+                    Some(a) if !is_water && self.tiles_url.is_none() => match &stack {
+                        Some(stack) => {
+                            stack.blend(a.lit_m, self.step_beneath().max(1e-3)).0
+                                - stack.blend(a.height_m, self.step_beneath().max(1e-3)).0
+                        }
+                        // The fold is linear in what lies beneath the rings.
+                        None => (a.lit_m - a.height_m) * (1.0 - stack_trust),
+                    },
                     _ => 0.0,
                 },
                 material: if is_water { water_idx } else { land_material },
@@ -12626,6 +15739,7 @@ mod app {
             let biome_mix = &self.biome_mix;
             let landcover = self.landcover.as_ref();
             let sited = crate::terra::flora::scatter(
+                crate::world::metres_per_degree(self.planet_radius),
                 lat,
                 lon,
                 reach_m,
@@ -12774,6 +15888,7 @@ mod app {
             let fresh = crate::terra::flora::Built {
                 lat,
                 lon,
+                m_per_deg: crate::world::metres_per_degree(self.planet_radius),
                 ground_m: self.ground_disp_at(lat, lon) / display_scale(),
                 alt_m: alt,
                 turned,
@@ -12810,6 +15925,7 @@ mod app {
                         frames: 0,
                         spent_ms: 0.0,
                         stage: FloraStage::Scatter(crate::terra::flora::Scatter::new(
+                            crate::world::metres_per_degree(self.planet_radius),
                             lat,
                             lon,
                             radius_m,
@@ -13067,13 +16183,13 @@ mod app {
                                 let end = index_bytes.len();
                                 let chunk = &index_bytes[index_done..end];
                                 self.queue
-                                    .write_buffer(&gpu.index_buf, index_done as u64, chunk);
+                                    .write_buffer_t(&gpu.index_buf, index_done as u64, chunk);
                                 indices.add(chunk);
                                 wrote = true;
                                 index_done = end;
                             } else {
                                 let end = bytes.len();
-                                self.queue.write_buffer(
+                                self.queue.write_buffer_t(
                                     &gpu.vertex_buf,
                                     vertex_done as u64,
                                     &bytes[vertex_done..end],
@@ -13145,7 +16261,7 @@ mod app {
                                     mapped_at_creation: false,
                                 })
                             });
-                            self.queue.write_buffer(&buf, 0, place_bytes);
+                            self.queue.write_buffer_t(&buf, 0, place_bytes);
                             self.flora_places = Some(buf);
                             self.flora_device_bytes += place_bytes.len() as u64;
                             // The question the device is asked afterwards is about these.
@@ -13516,7 +16632,7 @@ mod app {
                     self.seg_diag = f.diag;
                     if let Some(gpu) = self.segment_gpu.as_ref() {
                         self.queue
-                            .write_buffer(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
+                            .write_buffer_t(&gpu.vertex_buf, 0, bytemuck::cast_slice(&verts));
                     }
                     self.segment_drawn = Some(built);
                     // Begun before the surface last changed: drawn, and owed again.
@@ -15999,6 +19115,332 @@ first undrawable member at {:?}",
         );
     }
 
+    /// A descent flown natively with the tiles landing as they are asked for, a frame at a
+    /// time: `per_frame` tiles a frame at most. Returns the feed's pieces
+    /// `[the device's, the store's]` at the end.
+    fn fly_a_descent(
+        terra: &mut app::Terra,
+        cache: &str,
+        (lat, lon): (f64, f64),
+        (from_m, to_m): (f64, f64),
+        frames: u32,
+        per_frame: usize,
+    ) -> Vec<f64> {
+        let mut waiting: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+        let mut asked = std::collections::HashSet::new();
+        for i in 0..frames {
+            // The rig's own descent: the altitude falls by a fixed ratio a frame.
+            let t = f64::from(i) / f64::from(frames - 1);
+            let alt = from_m * (to_m / from_m).powf(t);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            terra.render().expect("a frame");
+            for t in tiles_wanted_of(terra) {
+                if asked.insert(t) {
+                    waiting.push_back(t);
+                }
+            }
+            for _ in 0..per_frame {
+                let Some((z, x, y)) = waiting.pop_front() else {
+                    break;
+                };
+                match fetch_terrarium_tile(cache, z, x, y) {
+                    Some((data, px)) => terra.add_tile(z, x, y, &data, px),
+                    None => terra.add_tile(z, x, y, &[0, 0, 0], 1),
+                }
+            }
+        }
+        terra.rings_feed_pieces()
+    }
+
+    /// A probe, not a gate yet (docs/74 §10): a descent over Kamchatka with tiles landing
+    /// mid-build and windows opening mid-build, and what the feed did with its asks.
+    #[test]
+    #[ignore]
+    fn a_descent_feeds_the_window_from_the_device() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.set_draw_flora(false);
+        let slice = std::env::var("DESCENT_SLICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3.0);
+        terra.set_appearance_slice_ms(slice);
+        terra.set_rings_answer_delay(
+            std::env::var("DESCENT_DELAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        );
+        let frames = std::env::var("DESCENT_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1200);
+        let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), frames, 1);
+        println!("a descent of {frames} frames: pieces {pieces:?}");
+    }
+
+    /// ★★★ **THE STORE ANSWERS ONLY WHAT SOMETHING THAT HAPPENED LET IT** (docs/74 §13).
+    ///
+    /// A descent over Kamchatka (2e7 m to 5 m in 1,980 frames, a tile landing each frame,
+    /// windows opening mid-build), fed as the Mac's browser feeds it: answers held two
+    /// frames, 24 ms slices. Three things are held:
+    ///
+    /// 1. every piece the store answered is given a reason, one each;
+    /// 2. each reason that is an event (a window opening, the answering zooms changing, a
+    ///    tile landing, the asking stopped at its share, the store or device forgetting)
+    ///    excuses no more pieces than the events of its kind times the most pieces the
+    ///    build took in the frames one event reaches. Derived, and loose: it is what the
+    ///    events allow, not what they cost;
+    /// 3. no piece whose ask was in flight cost the build more time from the store, over
+    ///    the device's, than the frames of slice the wait rule set against it. (Held a
+    ///    piece at a time: summed, a few long pieces hide under the slack of many short
+    ///    ones, and the gate passed with the rule switched off.)
+    ///
+    /// The pieces with NO reason are printed and not bounded: no derived bound is known
+    /// for them (a price that is a mean, an order that follows the view), and the figure
+    /// goes in the ledger row for the build so a regression is seen in review.
+    #[test]
+    #[ignore]
+    fn the_store_answers_only_what_its_events_allow() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        // ★ At both ends of what the engine can ever give a build (docs/74 §13): its
+        // slice's floor and its frame target. A build fed at the Mac's rate (10 pieces a
+        // frame) lies between them; a slice fitted to that machine would be a tuned number.
+        for slice_ms in [app::APPEARANCE_SLICE_FLOOR_MS, app::FRAME_TARGET_MS] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.set_appearance_slice_ms(slice_ms);
+            terra.set_rings_answer_delay(2);
+            let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
+            let g = terra.rings_feed_gate();
+            let (store, excuse, events, most) = (g[0], &g[1..7], &g[7..12], g[12]);
+            let (extra_s, allowed_s, unmeasured, worst_s) = (g[13], g[14], g[15], g[16]);
+            println!(
+                "the feed gate at a {slice_ms} ms slice: {} pieces the device's, {store} the store's ({:.1} %); reasons \
+                 [window, zooms, tile, share, forgotten, NONE] {excuse:?}; events {events:?}; most \
+                 taken in an event's reach {most}; in flight: {:.1} ms over the device's against \
+                 {:.1} ms of slice, {unmeasured} with a cost unmeasured",
+                pieces[0],
+                100.0 * store / (pieces[0] + store),
+                extra_s * 1e3,
+                allowed_s * 1e3,
+            );
+            assert!(
+                pieces[0] > 100.0 && store > 0.0,
+                "the descent was fed: {pieces:?}"
+            );
+            assert_eq!(
+                excuse.iter().sum::<f64>(),
+                store,
+                "every piece the store answered has one reason"
+            );
+            for (name, (pieces, events)) in
+                ["a window", "the zooms", "a tile", "the share", "forgetting"]
+                    .iter()
+                    .zip(excuse.iter().zip(events))
+            {
+                assert!(
+                    *pieces <= events * most,
+                    "{name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
+                );
+            }
+            assert!(
+                worst_s <= 0.0,
+                "a piece taken from the store with its ask in flight cost {worst_s} s more than \
+                 the wait rule set against it"
+            );
+        }
+    }
+
+    /// ★ **A descent's frames by altitude band, natively** (docs/74 §11): `render()` as the
+    /// page's own descent flies it (2e7 m to 5 m in 3,960 frames, then 1,500 held), the
+    /// frame filled by the build to its own target, tiles or height tiles fed between
+    /// frames. `BODY=moon` flies the Moon over Tycho. For each band: frames, `render()`
+    /// p50, p99 and worst, and the same with the time inside device writes taken off.
+    /// A table, read against Robin's 33.3 ms; every frame over it is printed.
+    #[test]
+    #[ignore]
+    fn a_descent_by_altitude_band() {
+        let moon = std::env::var("BODY").is_ok_and(|b| b == "moon");
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 720)).expect("headless Terra");
+        let (lat, lon) = if moon {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+                .expect("the shipped Moon world");
+            terra
+                .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                .expect("a body with no rasters loads");
+            (-43.3, -11.4)
+        } else {
+            std::fs::create_dir_all(&cache).expect("a tile cache directory");
+            let (json, lm, ev, lc) = shipped_earth();
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            (54.34, 158.23)
+        };
+        terra.set_alt_bounds(0.05, 8.0e10);
+        // As the page runs: natively the mesh and the plants are built whole in a frame
+        // unless told.
+        terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
+        terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+        terra.set_epoch_sun_over_lon(lon + if moon { 60.0 } else { 0.0 });
+        let (top, bottom, down, held) = (2.0e7f64, 5.0f64, 3960u32, 1500u32);
+        let mut waiting: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+        let mut asked = std::collections::HashSet::new();
+        // [altitude, render ms, of it inside device writes]
+        let mut rows: Vec<[f64; 3]> = Vec::new();
+        for i in 0..down + held {
+            let t = (f64::from(i) / f64::from(down - 1)).min(1.0);
+            let alt = top * (bottom / top).powf(t);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            let at = std::time::Instant::now();
+            terra.render().expect("a frame");
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            let phases = terra.frame_phases();
+            let writes = *phases.last().expect("the phases");
+            if ms > 1000.0 / 30.0 && std::env::var_os("BAND_PHASES").is_some() {
+                println!("  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}");
+            }
+            rows.push([alt, ms, writes]);
+            if i == 600 {
+                println!(
+                    "  the far field's last build (ms in all, frames, most in a frame): {:.1?}; \
+                     its relief (RMS mean slope, RMS beneath) {:?}",
+                    terra.appearance_globe_cost(),
+                    terra.far_field_relief()
+                );
+            }
+            // The host's part, between frames as a browser's fetches are.
+            if moon {
+                feed_body_heights_once(&mut terra, &dir);
+            } else {
+                for t in tiles_wanted_of(&terra) {
+                    if asked.insert(t) {
+                        waiting.push_back(t);
+                    }
+                }
+                for _ in 0..2 {
+                    let Some((z, x, y)) = waiting.pop_front() else {
+                        break;
+                    };
+                    match fetch_terrarium_tile(&cache, z, x, y) {
+                        Some((data, px)) => terra.add_tile(z, x, y, &data, px),
+                        None => terra.add_tile(z, x, y, &[0, 0, 0], 1),
+                    }
+                }
+            }
+        }
+        let q = |v: &mut Vec<f64>, p: f64| {
+            v.sort_by(f64::total_cmp);
+            v[((v.len() - 1) as f64 * p).round() as usize]
+        };
+        println!(
+            "{} natively, {top} m to {bottom} m in {down} frames, {held} held",
+            if moon { "the Moon" } else { "Earth" }
+        );
+        println!(
+            "  band (m)             frames  render p50    p99  worst | less writes p99  worst"
+        );
+        let bands = [
+            (1e7, 3e7),
+            (1e6, 1e7),
+            (1e5, 1e6),
+            (3e4, 1e5),
+            (1e4, 3e4),
+            (3e3, 1e4),
+            (1e3, 3e3),
+            (300.0, 1e3),
+            (100.0, 300.0),
+            (30.0, 100.0),
+            (5.0001, 30.0),
+            (0.0, 5.0001),
+        ];
+        for (lo, hi) in bands {
+            let of: Vec<&[f64; 3]> = rows.iter().filter(|r| r[0] >= lo && r[0] < hi).collect();
+            if of.is_empty() {
+                continue;
+            }
+            let mut r: Vec<f64> = of.iter().map(|x| x[1]).collect();
+            let mut l: Vec<f64> = of.iter().map(|x| x[1] - x[2]).collect();
+            println!(
+                "  {lo:>9.0} – {hi:<9.0} {:>6}  {:>10.2} {:>6.1} {:>6.1} | {:>15.1} {:>6.1}",
+                of.len(),
+                q(&mut r, 0.5),
+                q(&mut r, 0.99),
+                q(&mut r, 1.0),
+                q(&mut l, 0.99),
+                q(&mut l, 1.0),
+            );
+        }
+        let over: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r[1] > 1000.0 / 30.0)
+            .map(|(i, r)| {
+                format!(
+                    "frame {i} at {:.0} m: {:.1} ms ({:.1} in writes)",
+                    r[0], r[1], r[2]
+                )
+            })
+            .collect();
+        println!("  frames over 33.3 ms: {} {:?}", over.len(), over);
+    }
+
     fn land_the_tiles_unfinished(terra: &mut app::Terra, cache: &str) -> (usize, usize) {
         let mut landed = 0usize;
         for round in 0..6 {
@@ -16974,6 +20416,7 @@ first undrawable member at {:?}",
         terra.place_camera(gun_lat, gun_lon, 20_000_000.0, 0.0, pitch);
         terra.render().expect("a frame");
         let before = terra.far_field_relief();
+        let law = terra.far_field_against_the_law();
         let raster = terra.surface_probe(gun_lat, gun_lon);
         let high = feed_body_heights(&mut terra, &dir);
         let after = terra.far_field_relief();
@@ -16983,7 +20426,31 @@ first undrawable member at {:?}",
             before.0, after.0, before.1, after.1
         );
         assert_eq!(high, 18, "the coarsest level, whole, and nothing else");
-        assert_eq!(before.1, 0.0, "one raster states nothing beneath its texel");
+        // ★ RESTATED 2026-12-25 (docs/46 row 115; decided 2026-12-23). This read
+        //     assert_eq!(before.1, 0.0, "one raster states nothing beneath its texel");
+        // One raster still MEASURES nothing beneath its texel, and that stays asserted. But
+        // the ground things stand on has generated rungs beneath a far-field texel, and the
+        // texel now carries their slope variance, so the figure is the variance law's and
+        // not zero: held equal to the law asked afresh at every texel, and zero wherever the
+        // law generates nothing (under the liquid; and a body with no measured ground at
+        // all, in `a_body_with_no_measured_ground_is_a_smooth_sphere`).
+        println!(
+            "one raster: RMS slope beneath a texel by the law {:.6}; a texel differs from it \
+             by {:e} at most; {} texels where nothing is generated, the most carried there \
+             {:e}; the most measured beneath a texel {:e}",
+            law[0], law[1], law[2], law[3], law[4]
+        );
+        assert_eq!(law[4], 0.0, "one raster measures nothing beneath its texel");
+        assert_eq!(
+            law[1], 0.0,
+            "every far-field texel carries the variance the law generates beneath it"
+        );
+        assert_eq!(before.1, law[0], "and so the level's figure is the law's");
+        assert!(
+            law[2] > 0.0 && law[3] == 0.0,
+            "where nothing is generated beneath a texel it carries none: {law:?}"
+        );
+        assert!(before.1 > 0.0, "and the law generates something on land");
         assert!(
             after.1 > 0.01,
             "the far field carries the roughness beneath its texels"
@@ -17088,6 +20555,236 @@ first undrawable member at {:?}",
             "{} frames drew one window's textures with another's word: {stale:?}",
             stale.len()
         );
+    }
+
+    /// ★ **THE PICTURE'S GROUND IS THE GROUND THINGS STAND ON, WITH ITS FINEST RUNGS LEFT OFF**
+    /// (docs/46 row 115; the Claude on Robin's Mac under her delegation, 2026-12-23: "the
+    /// relief the picture draws must be the same generated ground that physics stands on, from
+    /// the same function and seed, not a second look-alike", "the body's own gravity"). On the
+    /// Moon about Tycho, 441 points, at seven texel sizes from the model's floor to 1.9 km:
+    ///
+    /// - asked at the floor, a window texel's generated relief IS the standing ground's;
+    /// - at any other size the two differ by no more than the rungs the texel does not carry,
+    ///   each at its largest (derived; `surface_detail::relief_rungs_bound_m`);
+    /// - the bank-height law is asked with the Moon's gravity, GM/R² of its own matter;
+    /// - CONTROL: a look-alike (the same law read 3 m away) breaks the bound at a 1 m texel.
+    ///
+    /// Needs a GPU and the tiles (`MOON_HEIGHTS_DIR`). `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_pictures_ground_is_the_ground_things_stand_on() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.place_camera(lat, lon, 1_000.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        let moon = crate::planet::body("moon");
+        let g = moon.gravity_at(moon.radius());
+        let floor = 0.01;
+        let (mut n, mut with_relief, mut worst, mut control_breaks) = (0, 0, 0f64, 0);
+        for j in 0..21 {
+            for i in 0..21 {
+                let la = lat + (j as f64 - 10.0) * 0.005;
+                let lo = lon + (i as f64 - 10.0) * 0.005;
+                for f in [floor, 1.0, 7.4, 59.2, 237.0, 474.0, 1_900.0] {
+                    let (picture, standing, bound, gravity) = terra
+                        .picture_against_standing_ground(la, lo, f)
+                        .expect("no liquid on the Moon");
+                    assert!(
+                        (gravity - g).abs() <= 1e-12 * g && (gravity - 1.62).abs() < 0.02,
+                        "the relief law is asked with {gravity} m/s², the Moon's is {g}"
+                    );
+                    if f == floor {
+                        assert_eq!(picture, standing, "at the floor they are one ground");
+                        assert_eq!(bound, 0.0);
+                    }
+                    assert!(
+                        (picture - standing).abs() <= bound + 1e-9,
+                        "({la},{lo}) at a {f} m texel: the picture's relief {picture} m, the \
+                         standing ground's {standing} m, bound {bound} m"
+                    );
+                    if bound > 0.0 {
+                        worst = worst.max((picture - standing).abs() / bound);
+                    }
+                    n += 1;
+                    with_relief += (standing != 0.0) as usize;
+                    if f == 1.0 {
+                        // The control: the same law, read 3 m to the north.
+                        let other = terra
+                            .picture_against_standing_ground(la + 3.0 / 30_323.0, lo, f)
+                            .expect("no liquid on the Moon")
+                            .0;
+                        control_breaks += ((other - standing).abs() > bound + 1e-9) as usize;
+                    }
+                }
+            }
+        }
+        println!(
+            "{n} comparisons, {with_relief} with generated relief; nearest to its bound \
+             {worst:.3}; the look-alike 3 m away breaks the bound at {control_breaks} of 441 \
+             points; gravity {g:.4} m/s²"
+        );
+        assert!(
+            with_relief * 2 > n,
+            "only {with_relief} of {n} had any relief to compare"
+        );
+        assert!(
+            control_breaks > 0,
+            "a look-alike ground would pass this gate"
+        );
+    }
+
+    /// ★ **No measured ground, no generated relief** (docs/74 §12). A body with neither a
+    /// raster nor a height field states no coarsest datum, so there is nothing for relief to
+    /// be finer than: its ground is the datum sphere. (It stated Earth's 90 m, and stood on
+    /// relief generated beneath a measurement nobody had made.) The Moon is in this state
+    /// until its height field's manifest lands; with the field fed, its relief is there.
+    #[test]
+    #[ignore]
+    fn a_body_with_no_measured_ground_is_a_smooth_sphere() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon) = (-43.3, -11.4);
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+        let bare = terra.ground_heights_about(lat, lon, 2_000.0, 64);
+        let worst = bare.iter().fold(0.0f64, |m, h| m.max(h.abs()));
+        assert!(
+            bare.iter().all(|h| *h == 0.0),
+            "with nothing measured the ground is the datum sphere, yet it stands up to \
+             {worst} m off it"
+        );
+        // And it states no datum: not Earth's 90 m, not any size.
+        let (_, _, (_, _, base_m, relief_m), _) = terra.ground_relief_inputs_at_eye();
+        assert_eq!(
+            terra.far_field_relief().1,
+            0.0,
+            "nothing is generated beneath a far-field texel of a body with no measured ground"
+        );
+        assert!(
+            !base_m.is_finite() && relief_m == 0.0,
+            "nothing is measured, yet the coarsest datum is stated as {base_m} m \
+             (relief {relief_m} m)"
+        );
+        // It draws, and its window is built, with nothing measured.
+        let mut frames = 0;
+        loop {
+            terra.render().expect("a frame");
+            frames += 1;
+            if (frames > 3 && !terra.appearance_pending()) || frames > 20_000 {
+                break;
+            }
+        }
+        assert!(!terra.appearance_pending(), "the window is built");
+        // The field fed: the measured ground, and relief beneath its finest texel.
+        feed_body_heights(&mut terra, &dir);
+        let fed = terra.ground_heights_about(lat, lon, 2_000.0, 64);
+        let (lo, hi) = fed
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), h| (lo.min(*h), hi.max(*h)));
+        assert!(fed.iter().all(|h| h.is_finite()));
+        let (_, _, (_, _, base_m, _), _) = terra.ground_relief_inputs_at_eye();
+        assert!(
+            base_m.is_finite() && base_m > 0.0,
+            "the field fed, its texel is the datum: {base_m}"
+        );
+        assert!(
+            hi - lo > 10.0,
+            "the Moon's ground over Tycho stands {lo} to {hi} m once its field is fed"
+        );
+        println!("bare: 0 m everywhere; fed: {lo:.1} to {hi:.1} m over 4 km of Tycho");
+    }
+
+    /// A probe (docs/74 §11): the Moon's window over Tycho built in slices with the ladder
+    /// from the device and then from the store alone, and what a texel cost each way. With
+    /// `RELIEF_DEVICE_CHECK` it holds the device's ladder to the CPU's at every sample.
+    #[test]
+    #[ignore]
+    fn the_moons_window_with_the_ladder_from_the_device() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon) = (-43.3, -11.4);
+        // `MOON_COST=1` leaves the check off, which doubles a sample's cost: the costs
+        // printed are then the device's own.
+        let check = std::env::var_os("MOON_COST").is_none();
+        for alt in [60_000.0, 7_000.0, 600.0] {
+            for device in [true, false] {
+                let mut terra =
+                    pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+                terra
+                    .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                    .expect("a body with no rasters loads");
+                terra.set_alt_bounds(0.05, 8.0e10);
+                terra.set_rings_from_device(device);
+                terra.set_relief_device_check(device && check);
+                terra.set_appearance_slice_ms(3.0);
+                terra.place_camera(lat, lon, alt, 0.0, -1.5);
+                feed_body_heights(&mut terra, &dir);
+                let mut frames = 0;
+                while terra.appearance_pending() {
+                    terra.render().expect("a frame");
+                    frames += 1;
+                    assert!(frames < 200_000, "the window never finishes");
+                }
+                if device && check {
+                    assert_the_devices_ladder_is_the_cpus(&terra, "Tycho", alt);
+                }
+                let cost = terra.appearance_cost();
+                let pieces = terra.rings_feed_pieces();
+                println!(
+                    "the Moon at {alt} m, ladder from the {}: {} texels, {:.2} µs a texel; \
+                     pieces the device's and the store's {pieces:?}",
+                    if device { "device" } else { "store" },
+                    cost[1],
+                    cost[0] * 1000.0 / cost[1].max(1.0)
+                );
+            }
+        }
+    }
+
+    /// A probe (docs/74 §11): what a window sample costs on a body whose ground is a height
+    /// field, and what of it is the field's.
+    #[test]
+    #[ignore]
+    fn what_a_sample_costs_on_the_moon() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (-43.3, -11.4);
+        terra.place_camera(lat, lon, 7_000.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        for f in [7.4, 59.2, 237.0, 1_900.0] {
+            let c = terra.surface_cost_us(lat, lon, 0.08, 300, f);
+            println!(
+                "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule {:.2} ·                  with its appearance {:.2} · with relief {:.2} · coarse slope {:.2}",
+                c[0], c[1], c[2], c[3], c[4], c[10]
+            );
+        }
     }
 
     #[test]
@@ -17225,7 +20922,12 @@ first undrawable member at {:?}",
             "the rim stands kilometres over the floor"
         );
         let (land, ..) = terra.ground_relief_inputs_at_eye().2;
-        assert_eq!(land, "basalt", "the ground is the outermost layer");
+        // Was "basalt", the outermost layer: the Moon now declares its ground (docs/46 row
+        // 116, `surface.ground_material`), a regolith over that crust.
+        assert_eq!(
+            land, "lunar_regolith",
+            "the ground is the body's declared ground"
+        );
         let wanted: Vec<serde_json::Value> =
             serde_json::from_str(&terra.data_wanted()).expect("a list");
         assert!(
@@ -17508,6 +21210,9 @@ first undrawable member at {:?}",
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon);
         terra.set_draw_flora(false);
+        // The store's path: "equal, not close" is a statement about one function, and the
+        // device's answers are held to the store's by their own gate (docs/74 §10).
+        terra.set_rings_from_device(false);
         terra.place_camera(lat, lon, 300.0, 0.0, -1.2);
         land_the_tiles(&mut terra, &cache);
         for _ in 0..3 {
@@ -17519,6 +21224,7 @@ first undrawable member at {:?}",
         );
         let (pw, ph, levels, texel_m) = terra.appearance_patch_shape().expect("a patch");
         let px_m = terra.tile_pixel_m().expect("tiles held");
+        let (mut nothing_beneath, mut something_beneath) = (0usize, 0usize);
         println!(
             "patch over Clew Bay: {pw}x{ph} texels, {levels} levels, finest texel {texel_m:.1} m \
              against a {px_m:.1} m tile pixel"
@@ -17532,6 +21238,11 @@ first undrawable member at {:?}",
         let mut l2_mixed = 0usize;
         let (mut l2_fade_checked, mut l2_fade_over) = (0usize, 0usize);
         let mut l2_trusted_checked = 0usize;
+        // Level-2 texels whose centre is under the liquid with no ring there: how many the
+        // grid meets, how many of them have a roughness to compare, how many of those are
+        // out by a factor of two.
+        let (mut l2_sunk, mut l2_sunk_checked, mut l2_sunk_over) = (0usize, 0usize, 0usize);
+        let mut l2_unringed = 0usize;
         // A grid of points across the shore: 1.5 km each way in 100 m steps. Each point names the
         // texel under it, and the integral is asked over THAT texel's footprint at its own centre.
         let m_per_deg_lat = std::f64::consts::PI * crate::planet::earth().radius() / 180.0;
@@ -17559,17 +21270,51 @@ first undrawable member at {:?}",
                     material, d_material,
                     "texel at ({cla:.5}, {clo:.5}) names material {material}, the integral {d_material}"
                 );
+                // ★ RESTATED 2026-12-25 (docs/46 row 115; decided 2026-12-23). This read
+                //     assert_eq!(sigma, 0.0, "at the data's step a texel is one point: no variance");
+                //     assert_eq!(d_sigma, 0.0, "and the direct integral says the same there");
+                // At the data's step a texel is still one point of the MEASURED ground. The
+                // ground things stand on has generated rungs beneath it, and the texel
+                // carries their slope variance: the variance law's value, equal to the law
+                // asked afresh, with the direct integral saying the same; and exactly the
+                // old statement, zero, wherever the law generates nothing beneath the texel.
+                let (law, _, _) = terra.relief_var_law_at(cla, clo, size_m[1]);
                 assert_eq!(
-                    sigma, 0.0,
-                    "at the data's step a texel is one point: no variance"
+                    sigma,
+                    (law as f32).max(0.0).sqrt().atan(),
+                    "at the data's step a texel is one point: it carries what the law \
+                     generates beneath it, at ({cla:.5}, {clo:.5})"
                 );
-                assert_eq!(d_sigma, 0.0, "and the direct integral says the same there");
+                assert_eq!(
+                    d_sigma, sigma,
+                    "and the direct integral says the same there"
+                );
+                if law == 0.0 {
+                    nothing_beneath += 1;
+                    assert_eq!(
+                        sigma, 0.0,
+                        "nothing generated beneath a texel that is one point: no variance"
+                    );
+                } else {
+                    something_beneath += 1;
+                }
                 // Four data steps across: the combination against the direct integral.
                 if let Some((a2, s2, m2, size2, (c2la, c2lo))) =
                     terra.appearance_patch_level_at(2, la, lo)
                 {
                     let (da2, ds2, _) = terra.appearance_integral_at(c2la, c2lo, size2, 16);
                     l2_checked += 1;
+                    // ★ THE CLASS, BY RULE (decided 2026-12-24, docs/46 row 115 (b)): a texel
+                    // whose CENTRE is under the liquid and has no ring. The texel is stated
+                    // as its centre's material (the open item: material over a footprint as
+                    // a fraction), so its roughness is the liquid's, none, while the
+                    // integral over its footprint meets the land beside it, and with no ring
+                    // there the two read different data. Counted and printed, as a ring's
+                    // fade is; every other texel holds the bound.
+                    let ring2 = terra.ground_parts_at(c2la, c2lo).1;
+                    let sunk = ring2.is_none() && terra.relief_var_law_at(c2la, c2lo, size2[1]).2;
+                    l2_unringed += usize::from(ring2.is_none());
+                    l2_sunk += usize::from(sunk);
                     if s2 > 0.0 {
                         l2_rough += 1;
                     }
@@ -17597,11 +21342,18 @@ first undrawable member at {:?}",
                         // and the two lattices, half a texel apart, weigh it differently:
                         // those texels are counted, and printed.
                         let log = (s2 as f64 / ds2 as f64).ln().abs();
-                        let fading = terra
-                            .ground_parts_at(c2la, c2lo)
-                            .1
-                            .is_some_and(|(_, w)| w < 1.0);
-                        if fading {
+                        let fading = ring2.is_some_and(|(_, w)| w < 1.0);
+                        if sunk {
+                            l2_sunk_checked += 1;
+                            if log >= std::f64::consts::LN_2 {
+                                l2_sunk_over += 1;
+                                println!(
+                                    "  under the liquid with no ring, level-2 texel at \
+                                     ({c2la:.5}, {c2lo:.5}): roughness {s2:.4} against the \
+                                     integral's {ds2:.4}"
+                                );
+                            }
+                        } else if fading {
                             l2_fade_checked += 1;
                             if log >= std::f64::consts::LN_2 {
                                 l2_fade_over += 1;
@@ -17614,6 +21366,17 @@ first undrawable member at {:?}",
                             }
                         } else {
                             l2_trusted_checked += 1;
+                            if log >= std::f64::consts::LN_2 {
+                                println!(
+                                    "  trusted in full, level-2 texel at ({c2la:.5}, {c2lo:.5}), \
+                                     {size2:?} m: roughness {s2:.4} against the integral's \
+                                     {ds2:.4}; the law beneath a texel this size {:?}, beneath \
+                                     the data's step {:?}; rings here {:?}",
+                                    terra.relief_var_law_at(c2la, c2lo, size2[1]),
+                                    terra.relief_var_law_at(c2la, c2lo, size2[1] / 4.0),
+                                    terra.ground_parts_at(c2la, c2lo)
+                                );
+                            }
                             l2_worst_log_sigma = l2_worst_log_sigma.max(log);
                         }
                     }
@@ -17629,6 +21392,15 @@ first undrawable member at {:?}",
              {l2_worst_albedo:.4}, worst sigma ratio e^{l2_worst_log_sigma:.3}"
         );
         assert!(checked > 0, "the patch covers the gun site");
+        println!(
+            "level 0: {something_beneath} texels carry the law's variance, {nothing_beneath} \
+             have nothing generated beneath them and carry none"
+        );
+        assert!(
+            nothing_beneath > 0 && something_beneath > 0,
+            "both cases are met: {something_beneath} with generated rungs beneath, \
+             {nothing_beneath} with none"
+        );
         assert!(
             water > 0 && land > 0,
             "a shore holds both sea and land: {water} water, {land} land"
@@ -17672,6 +21444,22 @@ first undrawable member at {:?}",
             "{l2_fade_over} of {l2_fade_checked} level-2 texels in a ring's fade are rougher \
              or smoother than the integral by more than a factor of two"
         );
+        println!(
+            "level 2 under the liquid with no ring: {l2_sunk} texels of {l2_checked} \
+             ({l2_unringed} with no ring at all); {l2_sunk_checked} with a roughness to \
+             compare, {l2_sunk_over} of them out by a factor of two"
+        );
+        // What the scene holds of that class, stated: the grid meets 84 level-2 texels with
+        // no ring at their centre (where it leaves the tiles held about the site) and 43 of
+        // them are under the liquid. A different count is a different scene, different
+        // tiles or a different rule, and none of those passes unseen. The class excuses
+        // those 43 and no texel else.
+        assert_eq!(
+            (l2_unringed, l2_sunk),
+            (84, 43),
+            "level-2 texels with no ring at their centre, and those of them under the liquid"
+        );
+        assert!(l2_sunk_over <= l2_sunk_checked && l2_sunk_checked <= l2_sunk);
         assert!(
             l2_worst_log_sigma < std::f64::consts::LN_2,
             "a level-2 texel's roughness differs from the integral's by a factor e^{l2_worst_log_sigma:.3}"
@@ -18035,6 +21823,59 @@ first undrawable member at {:?}",
         );
     }
 
+    /// **The plants at every declared scene site, counted** — the stand the page resolves 3 m
+    /// above each site. Run before and after a change to where plants stand and compare; it
+    /// asserts nothing. `#[ignore]`: needs a GPU and the tiles.
+    #[test]
+    #[ignore]
+    fn the_plants_at_the_declared_scene_sites_counted() {
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for (name, lat, lon, bearing) in [
+            ("Ireland", 53.868f64, -9.829f64, 205.0f64),
+            ("Chile", -51.0, -75.0, 250.0),
+            ("Mumbai", 19.05, 72.80, 220.0),
+            ("Sydney", -33.80, 151.30, 80.0),
+            ("Kamchatka", 54.34, 158.23, 0.0),
+        ] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.place_camera(lat, lon, 3.0, bearing.to_radians(), -0.1);
+            land_the_tiles(&mut terra, &cache);
+            let mut frames = 0;
+            loop {
+                terra.render().expect("a frame");
+                frames += 1;
+                if (frames > 3 && !terra.flora_pending()) || frames > 5000 {
+                    break;
+                }
+            }
+            println!(
+                "{name}: {} plants, the farthest {:.1} m, of a reach of {:.1} m ({frames} frames)",
+                terra.flora_count(),
+                terra.flora_far_m(),
+                terra.flora_cap_m()
+            );
+        }
+    }
+
     /// **The ground at every declared scene site, written out** — the four gun sites of
     /// `web/yarr.html` in the pose the page takes (3 m above the gun), and the descent rig's
     /// site at 7 km: a grid of heights 12 km on a side, 50 m apart, to the file `SITES_OUT`
@@ -18199,6 +22040,746 @@ first undrawable member at {:?}",
         }
     }
 
+    /// ★ **A far field built over frames ARRIVES over frames** (docs/46 row 115): the Earth
+    /// from orbit in January, then the date set to July with the build in slices. The far
+    /// field for the new season is built while the old one is drawn, and when it is whole
+    /// the picture goes over to it through `renderer::SETTINGS.far_field_arrives_s` of the
+    /// picture's own time: the same seconds whether a frame is shown for a thirtieth of
+    /// one or a hundred-and-forty-fourth, and no picture a larger step than the whole
+    /// change shared among a third as many (a straight mix is an equal share each; the
+    /// light is not linear in it). It was one frame, as the same change built whole still
+    /// is (in the frame the date is set, with the Sun's own move, which is not counted).
+    /// (It was `FAR_FIELD_ARRIVES_FRAMES = 30`, a count of frames, until 2026-12-24.)
+    /// `#[ignore]`: needs a GPU.
+    #[test]
+    #[ignore]
+    fn a_far_field_built_over_frames_arrives_over_frames() {
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        let (json, lm, ev, lc) = shipped_earth();
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        let january = 1_768_500_000.0; // 2026-01-15
+        let july = january + 181.0 * 86_400.0;
+        let differ = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs())
+                .sum()
+        };
+        // The steps of the picture from one season to the other: the change of each frame
+        // from the one before, while the picture is on its way.
+        let mut steps_of = |slice_ms: f64, hz: f64| -> (Vec<f64>, f64) {
+            terra.set_appearance_slice_ms(0.0);
+            terra.set_epoch(january);
+            terra.place_camera(50.0, 20.0, 1.2e7, 0.0, -1.5);
+            for _ in 0..60 {
+                terra.render().expect("a frame");
+            }
+            let before = terra.frame_pixels().expect("a picture");
+            terra.set_appearance_slice_ms(slice_ms);
+            // The same Sun over the same ground half a year on, so the change is the season's.
+            terra.set_epoch(july);
+            let mut last = before.clone();
+            let mut steps = Vec::new();
+            let mut still = 0;
+            // The Sun's own move to the new date is the first frame's and is not the far
+            // field's: the steps are counted from the picture after it.
+            terra.render().expect("a frame");
+            let before = terra.frame_pixels().expect("a picture");
+            let mut last = before.clone();
+            for _ in 0..6000 {
+                terra.advance(1.0 / hz);
+                terra.render().expect("a frame");
+                let now = terra.frame_pixels().expect("a picture");
+                let d = differ(&now, &last);
+                if d > 0.0 {
+                    steps.push(d);
+                    still = 0;
+                } else {
+                    still += 1;
+                    if !steps.is_empty() && still > 100 {
+                        break;
+                    }
+                }
+                last = now;
+            }
+            (steps, differ(&last, &before))
+        };
+        let arrives_s = crate::renderer::SETTINGS.far_field_arrives_s;
+        let (whole, whole_change) = steps_of(0.0, 30.0);
+        println!(
+            "built whole: {} steps of {whole_change:.0} in all",
+            whole.len()
+        );
+        for hz in [30.0f64, 144.0] {
+            let (sliced, change) = steps_of(4.0, hz);
+            let largest = sliced.iter().cloned().fold(0.0, f64::max);
+            let frames = (arrives_s * hz).round();
+            println!(
+                "built in slices, a frame shown 1/{hz} s: {} steps ({:.2} s), the largest \
+                 {largest:.0} of {change:.0} in all ({:.1} %)",
+                sliced.len(),
+                sliced.len() as f64 / hz,
+                100.0 * largest / change
+            );
+            assert!(change > 0.0, "the season changes the picture");
+            // Every frame of the arrival but the first (mix 0) is a step; one more may be
+            // the far field's own last piece.
+            assert!(
+                (sliced.len() as f64 - frames).abs() <= 2.0,
+                "at {hz} Hz the picture went over in {} steps, not {arrives_s} s of them",
+                sliced.len()
+            );
+            assert!(
+                largest <= change / (frames / 3.0),
+                "one frame carried {largest:.0} of a change of {change:.0}"
+            );
+        }
+    }
+
+    /// ★★★ **THE SLOPE SUM CHANGES ONLY WHAT IS GENERATED** (docs/46 row 116, asked by the
+    /// Claude on Robin's Mac under her delegation, 2026-12-24): a measured level comes
+    /// through untouched however steep it is. At Tycho's central peak (measured slopes past
+    /// 35°, where the cap is hardest at work) and on steep ground at an Earth site, the
+    /// measured level the rule returns WITH generated relief is, bit for bit, the measured
+    /// level asked for alone; the height stood on is that level and the generated relief
+    /// and nothing else; and the relief is not nothing (the cap did not simply remove
+    /// it). `#[ignore]`: needs a GPU, the Moon's height tiles and Earth's.
+    #[test]
+    #[ignore]
+    fn the_slope_sum_changes_only_what_is_generated() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let held = |name: &str, parts: &[f64]| {
+            let (mut dry, mut steepest, mut largest) = (0usize, 0.0f64, 0.0f64);
+            for p in parts.chunks_exact(5) {
+                let (with, alone, relief, height, wet) = (p[0], p[1], p[2], p[3], p[4] > 0.0);
+                assert_eq!(
+                    with.to_bits(),
+                    alone.to_bits(),
+                    "{name}: a measured level of {alone} m came back as {with} m"
+                );
+                if !wet {
+                    dry += 1;
+                    assert_eq!(
+                        height.to_bits(),
+                        (with + relief).to_bits(),
+                        "{name}: the height stood on is the measured level and the relief"
+                    );
+                    largest = largest.max(relief.abs());
+                }
+                steepest = steepest.max(with.abs());
+            }
+            println!(
+                "{name}: {} points, {dry} dry; every measured level bit for bit; generated \
+                 relief up to {largest:.3} m",
+                parts.len() / 5
+            );
+            assert!(
+                dry > 0 && largest > 0.0,
+                "{name}: there is generated relief"
+            );
+            let _ = steepest;
+        };
+        // The Moon over Tycho's peak.
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(-43.3, -11.4, 600.0, 0.0, -1.5);
+        feed_body_heights(&mut terra, &dir);
+        held(
+            "Tycho",
+            &terra.ground_parts_about(-43.3, -11.4, 3000.0, 120),
+        );
+        // Earth, where the slope sum moved the ground most (Chile, 20 m within 6 km).
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(-51.0, -75.0, 3.0, 0.0, -0.1);
+        land_the_tiles(&mut terra, &cache);
+        held(
+            "Chile",
+            &terra.ground_parts_about(-51.0, -75.0, 6000.0, 120),
+        );
+    }
+
+    /// ★★★ **THE MOON'S GROUND AGAINST PUBLISHED LUNAR SLOPES** (docs/46 row 116): the
+    /// independent statement. The device gate holds the picture to the model; this holds the
+    /// model to the Moon, by two figures nobody here measured:
+    ///
+    /// 1. **Henriksen et al. (2017, Icarus 283, 122–137)**, 81 highland terrain models from
+    ///    LROC narrow-angle stereo: at a 15 m baseline the highland slope has median 9.1°,
+    ///    mean 11.0°, standard deviation 7.0°. Held: the ground's median slope at 15 m over
+    ///    old far-side highland is within one of their standard deviations of their median.
+    /// 2. **Kreslavsky & Head (2016, Icarus 273, 329–336)**, LOLA at a 25 m baseline:
+    ///    terrain of Early Imbrian age and older is devoid of slopes steeper than about
+    ///    35°. Held: over the same highland, no facet at 25 m is steeper than 35°.
+    ///
+    /// The ground is the model's own (`ground_heights_about`: the measured field and every
+    /// generated rung down to the 1 cm floor), five boxes 3 km on a side across 120 km of
+    /// the Feldspathic Highlands (30° N, 160° W). Both figures are printed for Tycho's
+    /// central peak too, which is young and steep and is NOT held to them. Before the slope
+    /// sum was held (`surface_detail::SlopeSum`) the second failed. `#[ignore]`: needs a
+    /// GPU and the Moon's height tiles.
+    #[test]
+    #[ignore]
+    fn the_moons_ground_against_published_lunar_slopes() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        // Slopes in degrees of the facets of a square grid `step` m apart, sorted.
+        let slopes = |terra: &mut app::Terra, lat: f64, lon: f64, step: f64| -> Vec<f64> {
+            terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+            feed_body_heights(terra, &dir);
+            let n = (3000.0 / step).round() as usize;
+            let h = terra.ground_heights_about(lat, lon, 0.5 * n as f64 * step, n);
+            assert_eq!(h.len(), n * n, "the ground answered");
+            let mut out = Vec::with_capacity(n * n);
+            for y in 0..n - 1 {
+                for x in 0..n - 1 {
+                    let e = (h[y * n + x + 1] - h[y * n + x]) / step;
+                    let s = (h[(y + 1) * n + x] - h[y * n + x]) / step;
+                    out.push(e.hypot(s).atan().to_degrees());
+                }
+            }
+            out.sort_by(|a, b| a.total_cmp(b));
+            out
+        };
+        let report = |name: &str, at15: &[f64], at25: &[f64]| {
+            let q = |v: &[f64], f: f64| v[((v.len() - 1) as f64 * f) as usize];
+            println!(
+                "{name}: 15 m baseline median {:.2} deg, mean {:.2}, p99 {:.2}; 25 m baseline \
+                 median {:.2}, steepest {:.2}, steeper than 35 deg {} of {}",
+                q(at15, 0.5),
+                at15.iter().sum::<f64>() / at15.len() as f64,
+                q(at15, 0.99),
+                q(at25, 0.5),
+                at25[at25.len() - 1],
+                at25.iter().filter(|&&s| s > 35.0).count(),
+                at25.len()
+            );
+        };
+        let (mut all15, mut all25) = (Vec::new(), Vec::new());
+        for k in 0..5 {
+            let (lat, lon) = (30.0 + k as f64, -160.0 - 0.7 * k as f64);
+            all15.extend(slopes(&mut terra, lat, lon, 15.0));
+            all25.extend(slopes(&mut terra, lat, lon, 25.0));
+        }
+        all15.sort_by(|a, b| a.total_cmp(b));
+        all25.sort_by(|a, b| a.total_cmp(b));
+        report("far-side highland, five boxes", &all15, &all25);
+        let (t15, t25) = (
+            slopes(&mut terra, -43.3, -11.4, 15.0),
+            slopes(&mut terra, -43.3, -11.4, 25.0),
+        );
+        report("Tycho's central peak (not held)", &t15, &t25);
+        let median = all15[(all15.len() - 1) / 2];
+        let (published, spread) = (9.1, 7.0);
+        assert!(
+            (median - published).abs() <= spread,
+            "the highland's median slope at 15 m is {median:.2} deg; published {published} \
+             with a standard deviation of {spread}"
+        );
+        let steepest = all25[all25.len() - 1];
+        assert!(
+            steepest <= 35.0,
+            "old highland has a slope of {steepest:.2} deg at 25 m; published: none steeper \
+             than about 35"
+        );
+    }
+
+    /// **The Moon's ground about Tycho's centre, as slopes by baseline** (docs/46 row 116): a
+    /// probe. Prints the Sun's elevation as the descent rig sets it, the relief law's inputs,
+    /// and the two-point slope of the model's ground (`ground_heights_about`, the 1 cm floor)
+    /// north-south and east-west at baselines from 0.1 m to 1 km, with the generated rungs
+    /// and with none (`MOON_NO_RELIEF=1`), to set beside the measured slope of SLDEM2015.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_moons_generated_slopes_about_tycho() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let (lat, lon): (f64, f64) = (-43.3, -11.4);
+        let radius = 1_737_400.0_f64;
+        let stood = |relief: bool| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                .expect("a body with no rasters loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon + 60.0);
+            if !relief {
+                terra.set_octave_budget(0.0);
+            }
+            terra.place_camera(lat, lon, 600.0, 0.0, -1.5);
+            feed_body_heights(&mut terra, &dir);
+            terra
+        };
+        let (mut with, bare) = (stood(true), stood(false));
+        // What the picture has to show it with, down the descent: the window's finest texel
+        // and the mesh's cell.
+        for alt in [12_590.0, 1_258.0, 126.0, 39.7, 12.6, 5.0] {
+            with.place_camera(lat, lon, alt, 0.0, -1.5);
+            feed_body_heights(&mut with, &dir);
+            with.finish_appearance();
+            for _ in 0..40 {
+                with.render().expect("a frame");
+            }
+            let spikes = with.segment_spikes();
+            println!(
+                "at {alt:.1} m: window (w, h, levels, finest texel m) {:?}; mesh cell {:.3} m, \
+                 steepest mesh edge {:.3}, edges over 1 in 1: {} of {}; a pixel under the eye \
+                 {:.4} m",
+                with.appearance_patch_shape(),
+                spikes.4,
+                spikes.1,
+                spikes.2,
+                spikes.0,
+                alt * 2.0 * (0.5f64 * 60f64.to_radians()).tan() / 800.0
+            );
+        }
+        with.place_camera(lat, lon, 600.0, 0.0, -1.5);
+        feed_body_heights(&mut with, &dir);
+        let sun = with.sun_elevation_deg(lat, lon);
+        println!(
+            "Sun {sun:.2} deg above the horizon at the site; relief inputs at the eye {:?}; \
+             value noise slope power and cross power {:?}",
+            with.ground_relief_inputs_at_eye(),
+            (
+                crate::surface_detail::value_noise_slope_power(),
+                crate::surface_detail::value_noise_slope_cross_power()
+            )
+        );
+        // The Sun in the site's east, north, up.
+        let sub = with.sub_solar();
+        let unit = |la: f64, lo: f64| {
+            let (la, lo) = (la.to_radians(), lo.to_radians());
+            [la.cos() * lo.cos(), la.cos() * lo.sin(), la.sin()]
+        };
+        let (s, (la, lo)) = (unit(sub[0], sub[1]), (lat.to_radians(), lon.to_radians()));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let sun_enu = [
+            dot(s, [-lo.sin(), lo.cos(), 0.0]),
+            dot(s, [-la.sin() * lo.cos(), -la.sin() * lo.sin(), la.cos()]),
+            dot(s, unit(lat, lon)),
+        ];
+        println!("the Sun in east, north, up at the site: {sun_enu:?}");
+        // The shape of the unlit patches: how long a run of unlit facets is going north-south
+        // and going east-west, on one grid at the window's texel from 1,258 m (7.4 m).
+        for (name, t) in [("ground", &with), ("measured alone", &bare)] {
+            let (n, base) = (256usize, 7.4);
+            let h = t.ground_heights_about(lat, lon, base * n as f64 / 2.0, n);
+            let m = n - 1;
+            let mask: Vec<bool> = (0..m * m)
+                .map(|q| {
+                    let k = (q / m) * n + q % m;
+                    let ge = (h[k + 1] - h[k]) / base;
+                    let gn = (h[k] - h[k + n]) / base;
+                    -ge * sun_enu[0] - gn * sun_enu[1] + sun_enu[2] < 0.0
+                })
+                .collect();
+            let runs = |along_rows: bool| {
+                let (mut total, mut count, mut len) = (0usize, 0usize, 0usize);
+                for a in 0..m {
+                    for b in 0..m {
+                        let on = if along_rows {
+                            mask[a * m + b]
+                        } else {
+                            mask[b * m + a]
+                        };
+                        if on {
+                            len += 1;
+                        }
+                        if (!on || b + 1 == m) && len > 0 {
+                            total += len;
+                            count += 1;
+                            len = 0;
+                        }
+                    }
+                }
+                total as f64 / count.max(1) as f64
+            };
+            println!(
+                "unlit patches of the {name} at 7.4 m over 1.9 km: {:.4} of facets; mean run \
+                 {:.2} facets east-west, {:.2} north-south",
+                mask.iter().filter(|&&b| b).count() as f64 / mask.len() as f64,
+                runs(true),
+                runs(false)
+            );
+        }
+        // One population at every baseline: a 5.7 km box about the site (96 samples of
+        // SLDEM2015 across), read whole at 59.2 m and in 25 smaller grids spread over it
+        // at the finer baselines.
+        let box_m: f64 = 59.2 * 96.0;
+        println!(
+            " baseline_m what    axis median_deg rms_slope p90_deg p99_deg frac_steeper_than_sun"
+        );
+        for base in [0.1, 1.0, 10.0, 59.2, 118.4, 236.8] {
+            let (n, across) = if base >= 59.0 {
+                ((box_m / base).round() as usize, 1usize)
+            } else {
+                (32usize, 5usize)
+            };
+            // [ground, bare, generated alone] x [N-S, E-W]
+            let mut d: [[Vec<f64>; 2]; 3] = Default::default();
+            // Facets the Sun does not reach by their own tilt: [ground, bare], and how many.
+            let mut unlit = [0usize; 3];
+            for cy in 0..across {
+                for cx in 0..across {
+                    let off = |c: usize| {
+                        if across == 1 {
+                            0.0
+                        } else {
+                            (c as f64 / (across - 1) as f64 - 0.5) * box_m * 0.8
+                        }
+                    };
+                    let la = lat + (off(cy) / radius).to_degrees();
+                    let lo = lon + (off(cx) / (radius * lat.to_radians().cos())).to_degrees();
+                    let half = base * n as f64 / 2.0;
+                    let hw = with.ground_heights_about(la, lo, half, n);
+                    let hb = bare.ground_heights_about(la, lo, half, n);
+                    for j in 0..n {
+                        for i in 0..n {
+                            let k = j * n + i;
+                            if j + 1 < n && i + 1 < n {
+                                // Rows run north to south, columns west to east.
+                                for (w, h) in [(0, &hw), (1, &hb)] {
+                                    let ge = (h[k + 1] - h[k]) / base;
+                                    let gn = (h[k] - h[k + n]) / base;
+                                    if -ge * sun_enu[0] - gn * sun_enu[1] + sun_enu[2] < 0.0 {
+                                        unlit[w] += 1;
+                                    }
+                                }
+                                unlit[2] += 1;
+                            }
+                            for (a, step, ok) in [(0, n, j + 1 < n), (1, 1, i + 1 < n)] {
+                                if ok {
+                                    let (w, b) = (hw[k + step] - hw[k], hb[k + step] - hb[k]);
+                                    d[0][a].push(w / base);
+                                    d[1][a].push(b / base);
+                                    d[2][a].push((w - b) / base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                " {base:9.1} facets the Sun does not reach by their own tilt: ground {:.4}, \
+                 measured alone {:.4}",
+                unlit[0] as f64 / unlit[2] as f64,
+                unlit[1] as f64 / unlit[2] as f64
+            );
+            for (what, name) in ["ground ", "measured", "generated"].iter().enumerate() {
+                for (a, axis) in ["N-S", "E-W"].iter().enumerate() {
+                    let mut v: Vec<f64> = d[what][a].iter().map(|x| x.abs()).collect();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let at = |q: f64| v[((v.len() - 1) as f64 * q) as usize].atan().to_degrees();
+                    let rms = (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
+                    let over = v.iter().filter(|x| x.atan().to_degrees() > sun).count() as f64
+                        / v.len() as f64;
+                    println!(
+                        " {base:9.1} {name:9} {axis} {:9.2} {rms:9.4} {:8.2} {:8.2} {over:8.4}",
+                        at(0.5),
+                        at(0.9),
+                        at(0.99)
+                    );
+                }
+            }
+        }
+    }
+
+    /// The device's ladder against the CPU's at every sample checked, within the bounds
+    /// `Terra::relief_device_check` derives from `f32` rounding (docs/74 §10).
+    fn assert_the_devices_ladder_is_the_cpus(terra: &app::Terra, site: &str, alt: f64) {
+        let c = terra.relief_device_check();
+        // Not vacuous: `f32` does differ from `f64` somewhere, and that was held to a bound.
+        assert!(
+            c[0] > 0.0 && c[4] > 0.0,
+            "nothing was held to a bound: {c:?}"
+        );
+        println!(
+            "  the ladder at {alt:.0} m over {site}, {:.0} points: relief within {:.2e} m, \
+             {:.2e} of its bound at the worst point; variance beneath within {:.2e}, {:.2e} of \
+             its bound; coarse slope within {:.2e} (bound {:.2e})",
+            c[3], c[0], c[4], c[1], c[5], c[2], c[6]
+        );
+        assert!(
+            c[3] > 10_000.0,
+            "the ladder was the device's at {} points only",
+            c[3]
+        );
+        assert!(
+            c[2] <= c[6],
+            "the coarse slope differs by {:e}, bound {:e}",
+            c[2],
+            c[6]
+        );
+        assert!(
+            c[4] <= 1.0,
+            "the relief differs by {:e} m, {} of its bound",
+            c[0],
+            c[4]
+        );
+        assert!(
+            c[5] <= 1.0,
+            "the variance beneath differs by {:e}, {} of its bound",
+            c[1],
+            c[5]
+        );
+    }
+
+    /// **A window built from the device's rings is the window built from the store's**
+    /// (docs/74 §10, docs/46 row 115): the same descent stop over Kamchatka built twice,
+    /// every piece of one from the device's answer and every piece of the other from the
+    /// store, compared texel for texel at every level. Needs a GPU and the network or a tile
+    /// cache. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_window_built_from_the_devices_rings_is_the_stores() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [60_000.0f64, 7_000.0, 600.0] {
+            let built = |device: bool| {
+                let (json, lm, ev, lc) = shipped_earth();
+                let mut terra =
+                    pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+                terra
+                    .load_world(
+                        &json,
+                        &lm.data,
+                        lm.w as u32,
+                        lm.h as u32,
+                        &ev.data,
+                        ev.w as u32,
+                        ev.h as u32,
+                        &lc.data,
+                        lc.w as u32,
+                        lc.h as u32,
+                    )
+                    .expect("the shipped Earth loads");
+                terra.set_alt_bounds(0.05, 8.0e10);
+                terra.set_epoch_sun_over_lon(lon);
+                terra.set_draw_flora(false);
+                terra.set_rings_from_device(device);
+                terra.set_relief_device_check(device);
+                terra.place_camera(lat, lon, alt, 0.0, -1.5);
+                land_the_tiles(&mut terra, &cache);
+                let t = std::time::Instant::now();
+                terra.finish_appearance();
+                let s = t.elapsed().as_secs_f64();
+                if device {
+                    assert_the_devices_ladder_is_the_cpus(&terra, "Kamchatka", alt);
+                }
+                let (_, _, levels, _) = terra.appearance_patch_shape().expect("a window");
+                let all: Vec<Vec<f32>> = (0..levels)
+                    .map(|l| terra.appearance_window_level(l))
+                    .collect();
+                (all, terra.rings_feed_pieces(), s)
+            };
+            let (dev, pieces, s_dev) = built(true);
+            let (cpu, none, s_cpu) = built(false);
+            assert_eq!(none, vec![0.0, 0.0]);
+            println!(
+                "{alt:.0} m over Kamchatka: {} pieces from the device, {} from the store; \
+                 finishing took {s_dev:.2} s with the device, {s_cpu:.2} s without",
+                pieces[0], pieces[1]
+            );
+            assert!(pieces[0] > 0.0, "no piece was the device's");
+            assert_eq!(dev.len(), cpu.len());
+            for (l, (d, c)) in dev.iter().zip(&cpu).enumerate() {
+                assert_eq!(d.len(), c.len());
+                let (mut ds, mut dv, mut dm, mut rel) = (0f32, 0f32, 0usize, 0f32);
+                for (a, b) in d.chunks_exact(4).zip(c.chunks_exact(4)) {
+                    ds = ds.max((a[0] - b[0]).abs()).max((a[1] - b[1]).abs());
+                    dv = dv.max((a[2] - b[2]).abs());
+                    if b[2] > 0.0 {
+                        rel = rel.max((a[2] - b[2]).abs() / b[2]);
+                    }
+                    dm += usize::from(a[3] != b[3]);
+                }
+                println!(
+                    "  level {l}: {} texels · mean slope differs by at most {ds:.3e} · slope \
+                     variance by {dv:.3e} ({rel:.3e} of itself) · material at {dm} texels",
+                    d.len() / 4
+                );
+            }
+        }
+    }
+
+    /// ★ **THE RINGS AT A POINT AND THE SLOPE OF THEIR SURFACE, ON THE DEVICE, ARE THE CPU'S
+    /// TEXEL FOR TEXEL** (docs/74 §10; docs/46 row 115). The window over Kamchatka at three
+    /// altitudes, real tiles, every level: `rings.wgsl`'s `cs_point` against
+    /// `TileStore::stack_at` and `TileStore::stack_slope`, the text the ground things stand on
+    /// reads its slope from.
+    ///
+    /// Asserted, each bound from `f32` arithmetic on these inputs and none measured:
+    ///
+    /// * **which rings are in the stack** agrees at every texel the device carries (a stack
+    ///   deeper than four rings is the CPU's to ask, and is counted);
+    /// * **a weight** within `24 × 2⁻²⁴`, **trust** within seven of those (the bound of the
+    ///   gate above);
+    /// * **the feature size** within `7 × (weight bound) × ln(raster step / 1 m) + 2⁻¹⁶` in
+    ///   its logarithm: a product of powers of the weights, and a device's `pow` is
+    ///   `exp2(y · log2 x)` at 3 and `3 + 2|x|` units in the last place, under 2⁻¹⁶ over the
+    ///   fourteen octaves between a pixel and the raster;
+    /// * **a slope is present or absent** at the same texels: a neighbour's place is the
+    ///   point's, worked out in `f64`, and an offset;
+    /// * **the slope** within `2 × h / run + 2 × (2⁻¹⁶ + 2⁻²²) × G / p + 3 × 2⁻¹⁶ × H / (p × px)
+    ///   + 2⁻¹⁶ × slope`: `h` is the height bound of the gate above (a neighbour's height),
+    ///   two of them over twice the baseline `run` on each axis; the baseline's own `pow`
+    ///   and its offset's rounding move a neighbour by that share of its offset, which over
+    ///   the finest pixel `p` is at most that share of the steepest pixel slope `G / p`, and
+    ///   move its weights by that share of a tile, times 1.5 and the range `2H`; and the
+    ///   division by the baseline.
+    ///
+    /// `#[ignore]`: needs a GPU and the tiles.
+    #[test]
+    #[ignore]
+    fn the_rings_at_a_point_and_their_slope_on_the_device_are_the_cpus() {
+        let (lat, lon) = (54.34f64, 158.23f64);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        for alt in [60_000.0f64, 7_000.0, 600.0] {
+            let (json, lm, ev, lc) = shipped_earth();
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.set_draw_flora(false);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            land_the_tiles(&mut terra, &cache);
+            use crate::terra::rings_gpu::{POINT_POW_BOUND, POINT_WEIGHT_BOUND};
+            let weight_bound = POINT_WEIGHT_BOUND;
+            let trust_bound = 7.0 * weight_bound;
+            let pow_bound = POINT_POW_BOUND;
+            let report = terra.point_rings_on_device(5);
+            assert!(report.len() > 12, "no window in hand at {alt} m");
+            let base_bound = trust_bound * 19_500.0f64.ln() + pow_bound;
+            println!(
+                "{alt:.0} m over Kamchatka on {}: steepest pixel step {:.0} m, greatest height \
+                 {:.0} m, tiles {:.0} pixels a side",
+                terra.adapter_name(),
+                report[0],
+                report[1],
+                report[2],
+            );
+            for row in report[12..].chunks(12) {
+                println!(
+                    "  level {:.0}: {:>8.0} texels · CPU {:.2} µs a texel ({:.0} ms) · placed in \
+                     {:.2} ms · device {:.2} ms · |Δtrust| {:.2e} · |Δweight| {:.2e} · |Δln \
+                     feature| {:.2e} · slope-or-none differs at {:.0} · |Δslope| {:.2e}, {:.3} \
+                     of its bound · not carried {:.0}",
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[2] * row[1] / 1e3,
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    row[7],
+                    row[8],
+                    row[9],
+                    row[10],
+                    row[11],
+                );
+                let level = row[0];
+                assert!(
+                    row[5] <= trust_bound,
+                    "level {level}: trust differs by {:e}",
+                    row[5]
+                );
+                assert!(
+                    row[6] <= weight_bound,
+                    "level {level}: a weight differs by {:e}",
+                    row[6]
+                );
+                assert!(
+                    row[7] <= base_bound,
+                    "level {level}: the feature size differs by {:e} in its logarithm, bound \
+                     {base_bound:e}",
+                    row[7]
+                );
+                assert_eq!(
+                    row[8], 0.0,
+                    "level {level}: a slope on one side and none on the other"
+                );
+                assert!(
+                    row[10] <= 1.0,
+                    "level {level}: a slope is {} of its bound",
+                    row[10]
+                );
+                assert!(
+                    row[11] <= 0.01 * row[1],
+                    "level {level}: {} texels the device does not carry",
+                    row[11]
+                );
+            }
+        }
+    }
+
     /// ★★ **THE PATCH ARRIVES IN SLICES, AND NO FRAME PAYS MORE THAN ONE** (docs/46 row 95). The
     /// patch over 7 km of Kamchatka is built with the engine's own per-frame slice, frame after
     /// frame, every frame's share measured; then the same patch is built unbounded in a second
@@ -18246,6 +22827,22 @@ first undrawable member at {:?}",
             for f in [9.5, 19.1, 76.0, 305.0, 2440.0] {
                 let c = sliced.surface_cost_us(lat, lon, 0.08, 300, f);
                 println!(
+                    "   with relief {:.2} · point stack {:.2} · point field {:.2} · stack+slopes \
+                     {:.2} · rings in hand {:.2} (making them {:.2}) · coarse slope {:.2}",
+                    c[4],
+                    c[5],
+                    c[6],
+                    c[7],
+                    c[8] - c[9],
+                    c[9],
+                    c[10]
+                );
+                println!(
+                    "   both stacks in hand: with relief {:.2} · without {:.2}",
+                    c[11] - c[12],
+                    c[13] - c[14]
+                );
+                println!(
                     "a sample over {f:>6.1} m: field {:.2} µs · rings {:.2} · the surface rule \
                      {:.2} · with its appearance {:.2}",
                     c[0], c[1], c[2], c[3]
@@ -18256,6 +22853,9 @@ first undrawable member at {:?}",
         let mut slices: Vec<(f64, usize)> = Vec::new();
         while sliced.appearance_pending() {
             sliced.render().expect("a frame");
+            if frames % 100 == 0 {
+                sliced.rings_feed_pieces();
+            }
             let (ms, n) = sliced.appearance_last_slice();
             frames += 1;
             max_slice = max_slice.max(ms);
@@ -18327,7 +22927,22 @@ first undrawable member at {:?}",
         );
         assert_reaches_the_data(w, h, texel_m, px_m);
         // Unbounded, in a second engine: the same patch, texel for texel, at every level.
+        // Both from the store alone (docs/74 §10): a sliced build takes a piece from the
+        // store where the device's answer is not back, so which pieces are the device's
+        // depends on timing, and the device is held to the store, within its bound, by
+        // `a_window_built_from_the_devices_rings_is_the_stores`. What slicing may not
+        // change is asserted here on the reference, exactly, as it always was.
+        let mut sliced = open(slice_ms);
+        sliced.set_rings_from_device(false);
+        land_the_tiles_unfinished(&mut sliced, &cache);
+        let mut guard = 0;
+        while sliced.appearance_pending() {
+            sliced.render().expect("a frame");
+            guard += 1;
+            assert!(guard < 100_000, "the store's sliced build never finished");
+        }
         let mut whole = open(0.0);
+        whole.set_rings_from_device(false);
         land_the_tiles(&mut whole, &cache);
         for _ in 0..3 {
             whole.render().expect("a frame");

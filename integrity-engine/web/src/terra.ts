@@ -55,9 +55,12 @@ async function main(): Promise<void> {
 
   try {
     setStatus("Loading engine… (compiling WASM)");
-    await init(
+    const wasm = await init(
       import.meta.env.DEV ? new URL(`./wasm/engine_bg.wasm?v=${__BUILD_ID__}`, import.meta.url) : undefined,
     );
+    // For rigs: the engine's memory, so a page timing frames can say when it grew
+    // (`rig/descent.html`). Read only.
+    (window as unknown as { __wasm_memory?: WebAssembly.Memory }).__wasm_memory = wasm.memory;
 
     setStatus("Fetching world…");
     const worldJson = await fetch(worldUrl).then((r) => {

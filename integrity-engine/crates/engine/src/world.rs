@@ -1148,6 +1148,86 @@ pub(crate) fn value_noise_wide(x: f64, z: f64, freq: f64) -> f64 {
     top + (bot - top) * tz
 }
 
+/// The bits a lattice coordinate keeps below one cell of the base lattice
+/// ([`lattice_coord`]): a position is stated to `base × 2⁻⁴⁴`, a nanometre of a 19.5 km
+/// base, which is finer than an `f64` states a point on a planet.
+pub(crate) const LATTICE_BITS: u32 = 44;
+
+/// The bits of the place inside a cell that the noise reads: what an `f32` holds exactly.
+pub(crate) const LATTICE_FRAC_BITS: u32 = 24;
+
+/// **A position along one axis, on the integers** (docs/74 §10): `round(x / base × 2⁴⁴)`.
+/// Every rung of a ladder over `base` reads its cell and its place in the cell from this one
+/// integer by shifting ([`lattice_cell`]), so a processor with no `f64` reads the same cell
+/// and the same hash as one that has it. `None` where the position is not finite or is
+/// beyond what the integer holds.
+pub(crate) fn lattice_coord(x_m: f64, base_m: f64) -> Option<i64> {
+    let u = x_m / base_m * (1u64 << LATTICE_BITS) as f64;
+    // Inside ±2⁶²: the rounding below is then exact and the shifts cannot overflow.
+    (u.is_finite() && u.abs() < (1u64 << 62) as f64).then(|| u.round() as i64)
+}
+
+/// Rung `halvings`' cell along an axis (the base halved that many times, `1..=LATTICE_BITS`)
+/// and the place inside it in [`LATTICE_FRAC_BITS`] bits, from a [`lattice_coord`]. `None`
+/// where the cell is beyond the lattice's own index (the limit [`value_noise`] has).
+pub(crate) fn lattice_cell(u: i64, halvings: u32) -> Option<(i32, u32)> {
+    let shift = LATTICE_BITS - halvings;
+    let cell = u >> shift;
+    if cell.unsigned_abs() > 2_000_000_000 {
+        return None;
+    }
+    let below = (u & ((1i64 << shift) - 1)) as u64;
+    let frac = if shift >= LATTICE_FRAC_BITS {
+        below >> (shift - LATTICE_FRAC_BITS)
+    } else {
+        below << (LATTICE_FRAC_BITS - shift)
+    };
+    Some((cell as i32, frac as u32))
+}
+
+/// **[`value_noise`] on the SAME lattice, read from integer coordinates** (docs/74 §10): the
+/// noise of the rung `halvings` below the base the coordinates were made over. The cell and
+/// its four hashed corners are integer arithmetic; only the blend between them is floating
+/// point. Beyond the lattice it is the mean, ½, as [`value_noise_wide`] says.
+/// The deepest halving (`1..=25`, the ladder's rungs) at which a lattice coordinate's cell
+/// is still in range ([`lattice_cell`]); 0 where none is, or there is no coordinate. Past
+/// it [`value_noise_lattice`] answers the mean. The cell grows with every halving, so this
+/// is one number.
+pub(crate) fn lattice_deepest(u: Option<i64>) -> u32 {
+    let Some(u) = u else {
+        return 0;
+    };
+    (1..=25)
+        .rev()
+        .find(|&h| lattice_cell(u, h).is_some())
+        .unwrap_or(0)
+}
+
+/// **Metres along the ground in one degree of arc on a body of radius `radius_m`**
+/// (docs/46 row 115): the one conversion between a run in metres and a step in degrees.
+/// Earth's figure written as a number (111,320) is a statement about Earth; on the Moon a
+/// degree is 30,323 m.
+pub fn metres_per_degree(radius_m: f64) -> f64 {
+    radius_m.to_radians()
+}
+
+pub(crate) fn value_noise_lattice(ux: i64, uz: i64, halvings: u32) -> f64 {
+    let (Some((x0, fx)), Some((z0, fz))) = (lattice_cell(ux, halvings), lattice_cell(uz, halvings))
+    else {
+        return 0.5;
+    };
+    let unit = 1.0 / (1u32 << LATTICE_FRAC_BITS) as f64;
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let (tx, tz) = (smooth(fx as f64 * unit), smooth(fz as f64 * unit));
+    let a = hash2(x0, z0) as f64;
+    let b = hash2(x0.wrapping_add(1), z0) as f64;
+    let c = hash2(x0, z0.wrapping_add(1)) as f64;
+    let d = hash2(x0.wrapping_add(1), z0.wrapping_add(1)) as f64;
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    top + (bot - top) * tz
+}
+
 /// Three-octave fractal noise in 0..1 (deterministic; no RNG, stable across runs/clients).
 ///
 /// A broad low-frequency octave carries the large rolling hills and valleys across the map, a mid band
@@ -2514,6 +2594,112 @@ mod one_ground_height_tests {
             "the shared accessor IS the bilinear surface, not a fourth answer"
         );
     }
+    /// **The noise read from integer coordinates is the same hills** (docs/74 §10): against
+    /// the noise read in `f64`, over positions on a planet, bases and rungs, the two differ
+    /// by no more than the rounding of the place inside the cell allows. The noise is
+    /// bilinear in a smoothstep of each place with corners in 0..1, and a smoothstep's slope
+    /// is at most 3/2, so `|Δn| ≤ 3/2 (|Δtx| + |Δtz|)`; a place differs by the 24 bits kept
+    /// (`2⁻²⁴`), half a unit of the integer (`2⁻⁽ˢʰⁱᶠᵗ⁺¹⁾` of a cell), and the `f64`
+    /// rounding of the two ways of forming `x / λ` (`3 |x / λ| 2⁻⁵²`). Derived, not fitted.
+    #[test]
+    fn the_lattice_noise_is_the_same_hills() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut n, mut worst) = (0, 0.0f64);
+        for _ in 0..200_000 {
+            let base = 500.0 + 30_000.0 * rnd();
+            let (x, z) = (4.0e7 * (rnd() - 0.5), 4.0e7 * (rnd() - 0.5));
+            let r = 1 + (25.0 * rnd()) as u32;
+            let lambda = base / (1u64 << r) as f64;
+            let wide = super::value_noise_wide(x, z, 1.0 / lambda);
+            let (ux, uz) = (
+                super::lattice_coord(x, base).unwrap(),
+                super::lattice_coord(z, base).unwrap(),
+            );
+            let got = super::value_noise_lattice(ux, uz, r);
+            if (x / lambda).abs() > 1.9e9 || (z / lambda).abs() > 1.9e9 {
+                continue;
+            }
+            let place = |v: f64| {
+                2f64.powi(-24)
+                    + 2f64.powi(-((super::LATTICE_BITS - r) as i32 + 1))
+                    + 3.0 * (v / lambda).abs() * 2f64.powi(-52)
+            };
+            let bound = 1.5 * (place(x) + place(z));
+            assert!(
+                (got - wide).abs() <= bound,
+                "({x}, {z}) over {base} at rung {r}: {got} against {wide}, bound {bound}"
+            );
+            worst = worst.max((got - wide).abs() / bound);
+            n += 1;
+        }
+        assert!(n > 150_000, "{n} cases inside the lattice");
+        assert!(worst > 0.01, "the bound is not idle: nearest {worst}");
+    }
+
+    /// **The deepest halving in range is one number** (docs/74 §10): every halving up to
+    /// it has a cell, none past it has, so a device told it reads the mean exactly where
+    /// `value_noise_lattice` does.
+    #[test]
+    fn the_deepest_halving_in_range_is_where_the_cells_stop() {
+        use super::{lattice_cell, lattice_coord, lattice_deepest};
+        assert_eq!(lattice_deepest(None), 0);
+        let base = 19_567.9;
+        for x_m in [0.0, 1.0, -3.5, 1.2e5, -4.0e6, 2.0e7, -2.0e7, 6.0e9, 1.0e13] {
+            let u = lattice_coord(x_m, base);
+            let deepest = lattice_deepest(u);
+            let Some(u) = u else {
+                assert_eq!(deepest, 0);
+                continue;
+            };
+            for h in 1..=25 {
+                assert_eq!(
+                    lattice_cell(u, h).is_some(),
+                    h <= deepest,
+                    "{x_m} m at halving {h}, deepest {deepest}"
+                );
+            }
+        }
+        // On Earth's raster the far side of the globe runs out of cells before the ladder
+        // runs out of rungs: that is why the number is handed over and not assumed.
+        assert!(lattice_deepest(lattice_coord(2.0e7, base)) < 25);
+        assert_eq!(lattice_deepest(lattice_coord(100.0, base)), 25);
+    }
+
+    /// On a cell's corner the lattice noise IS the hash, and a rung's cell is the floor of
+    /// the position over its wavelength, below zero as above it.
+    #[test]
+    fn a_lattice_cell_is_the_floor_and_its_corner_the_hash() {
+        for (cx, cz, r) in [
+            (5i64, -3i64, 1u32),
+            (-1_000_001, 77, 9),
+            (123_456_789, -987_654_321, 20),
+        ] {
+            let shift = super::LATTICE_BITS - r;
+            let (ux, uz) = (cx << shift, cz << shift);
+            assert_eq!(super::lattice_cell(ux, r), Some((cx as i32, 0)));
+            assert_eq!(
+                super::value_noise_lattice(ux, uz, r),
+                super::hash2(cx as i32, cz as i32) as f64
+            );
+            // One unit below a corner is the cell before it, at its far edge.
+            let (cell, frac) = super::lattice_cell(ux - 1, r).unwrap();
+            assert_eq!(cell, cx as i32 - 1);
+            assert!(frac >= (1 << super::LATTICE_FRAC_BITS) - (1 << 5));
+        }
+        // Beyond the lattice's index there is no cell, and the noise is its mean.
+        assert_eq!(super::lattice_cell(3_000_000_000i64 << 24, 20), None);
+        assert_eq!(
+            super::value_noise_lattice(3_000_000_000i64 << 24, 0, 20),
+            0.5
+        );
+    }
+
     /// The wide noise is the same lattice: where `f32` states the point exactly, the same value.
     #[test]
     fn the_wide_noise_is_the_same_hills() {

@@ -66,7 +66,7 @@ struct Appear {
     globe  : vec4<f32>,  // x = texels per degree of longitude, y = per degree of latitude, z = levels, w = radius (m)
     window : vec4<f32>,  // x = west edge (deg), y = north edge (deg), z = texels per degree lon, w = per degree lat
     window2: vec4<f32>,  // x = width (texels), y = height, z = levels, w = 1 when a patch is held
-    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read
+    scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read, z = how far the picture has gone over from the far field before (1: all the way)
 };
 @group(1) @binding(0) var<uniform> ap : Appear;
 @group(1) @binding(1) var g_look : texture_2d<f32>;
@@ -86,6 +86,12 @@ struct Appear {
 // `pyramid::Build::floor_for_device`): one texel a block of sixteen patch texels, the level in
 // 1/255ths, read between blocks so two regions built to different levels meet in a blend.
 @group(1) @binding(9) var p_floor : texture_2d<f32>;
+// ★ The far field shown BEFORE this one (docs/46 row 115), on the same grid: a far field built
+// over several frames arrives over frames (`ap.scale.z` from 0 to 1), a straight mix of the two,
+// where it was a change of the whole body's picture in one frame.
+@group(1) @binding(10) var gb_look  : texture_2d<f32>;
+@group(1) @binding(11) var gb_slope : texture_2d<f32>;
+@group(1) @binding(12) var gb_mat   : texture_2d<u32>;
 
 struct VOut {
     @builtin(position) clip : vec4<f32>,
@@ -142,10 +148,10 @@ fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @loc
     return o;
 }
 
-// One texture tile per 8 metres, expressed in DISPLAY units (Terra's positions are scaled so the planet
-// radius is 1). Without the conversion the relief would tile once per 8 planet-radii and be invisible.
-const EARTH_RADIUS_M : f32 = 6371000.0;
-const GLOBE_TEX_SCALE : f32 = EARTH_RADIUS_M / 8.0;
+// One texture tile per 8 metres, expressed in DISPLAY units: the metres in a display unit are the
+// scene's own (`u.air2.w`), so no body's radius is written here. Without the conversion the relief
+// would tile once per 8 display units and be invisible.
+const TEX_TILE_M : f32 = 8.0;
 const DEG : f32 = 0.017453292519943295;
 const HALF_PI : f32 = 1.5707963267948966;
 
@@ -233,9 +239,26 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
         sg = textureSampleLevel(g_look, samp_g, uv_g, lod_g);
         g_slope_here = textureSampleLevel(g_slope, samp_g, uv_g, lod_g).xy;
     }
+    out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
+    if (ap.scale.z < 1.0) {
+        var sb : vec4<f32>;
+        var slope_b : vec2<f32>;
+        if (lod_g_raw < 0.0) {
+            sb = smooth_read(gb_look, samp_g, uv_g, 0.0);
+            slope_b = smooth_read(gb_slope, samp_g, uv_g, 0.0).xy;
+        } else {
+            sb = textureSampleLevel(gb_look, samp_g, uv_g, lod_g);
+            slope_b = textureSampleLevel(gb_slope, samp_g, uv_g, lod_g).xy;
+        }
+        sg = mix(sb, sg, ap.scale.z);
+        g_slope_here = mix(slope_b, g_slope_here, ap.scale.z);
+        // A material is a kind, not a quantity: the one before until half way.
+        if (ap.scale.z < 0.5) {
+            out.mat = material_at(gb_mat, uv_g, i32(round(lod_g)));
+        }
+    }
     out.albedo = sg.rgb;
     out.sigma = sg.a * HALF_PI;
-    out.mat = material_at(g_mat, uv_g, i32(round(lod_g)));
     out.slope = g_slope_here;
     out.texel_m = g_texel_n * exp2(lod_g);
     out.window = 0.0;
@@ -322,7 +345,7 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     // cross-fade); the anchor restores surface-fixed texture coordinates modulo the tile period.
     // `base_n` is the surface's normal at the scale its shape is being stated at: the mesh's for a
     // mesh that carries its shape, the pyramid's for the ground (see `fs_ground`).
-    let n = surface_normal_triplanar(i.wpos + u.emissive.xyz, base_n, mat, GLOBE_TEX_SCALE);
+    let n = surface_normal_triplanar(i.wpos + u.emissive.xyz, base_n, mat, u.air2.w / TEX_TILE_M);
     let l = normalize(u.light_dir.xyz);
     // Positions are camera-relative (eye at the origin), so the direction back to the eye is -wpos.
     let view = normalize(-i.wpos);
@@ -346,7 +369,7 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     // and the texture contributes only its unit-mean GRAIN: the sample divided by that texture's own
     // mean, which is its 1×1 mip. The grain pattern still switches where the material does; that is
     // sub-footprint detail, not colour, and no base is involved.
-    let grain = surface_albedo_triplanar(i.wpos + u.emissive.xyz, n, mat, GLOBE_TEX_SCALE);
+    let grain = surface_albedo_triplanar(i.wpos + u.emissive.xyz, n, mat, u.air2.w / TEX_TILE_M);
     let levels = textureNumLevels(tex);
     let mean = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), mat, f32(levels - 1u)).rgb;
     let detail = grain / max(mean, vec3<f32>(1.0 / 255.0));

@@ -118,6 +118,9 @@ fn cell_unit(x: i64, z: i64, salt: u64) -> f64 {
 /// Returns an empty list when nothing growable is there, which is the correct answer for open water,
 /// bare rock and an ice sheet — and it costs nothing.
 pub fn scatter(
+    // Metres in a degree of latitude ON THE BODY the plants stand on
+    // (`world::metres_per_degree` of its radius): a crown's width is metres of that ground.
+    m_per_deg: f64,
     centre_lat: f64,
     centre_lon: f64,
     radius_m: f64,
@@ -128,7 +131,7 @@ pub fn scatter(
     eye_m: f64,
     budget: usize,
 ) -> Vec<Sited> {
-    let mut walk = Scatter::new(centre_lat, centre_lon, radius_m, eye_m, budget);
+    let mut walk = Scatter::new(m_per_deg, centre_lat, centre_lon, radius_m, eye_m, budget);
     walk.advance(kinds, mats, mixture_at, || true);
     walk.finish()
 }
@@ -139,6 +142,8 @@ pub fn scatter(
 /// order dependence), so where the walk pauses cannot change what it finds: `scatter` IS this, run
 /// without stopping, and a test holds the two equal.
 pub struct Scatter {
+    /// Metres in a degree of latitude on the body.
+    m_per_deg: f64,
     centre_lat: f64,
     centre_lon: f64,
     radius_m: f64,
@@ -151,8 +156,16 @@ pub struct Scatter {
 }
 
 impl Scatter {
-    pub fn new(centre_lat: f64, centre_lon: f64, radius_m: f64, eye_m: f64, budget: usize) -> Self {
+    pub fn new(
+        m_per_deg: f64,
+        centre_lat: f64,
+        centre_lon: f64,
+        radius_m: f64,
+        eye_m: f64,
+        budget: usize,
+    ) -> Self {
         Scatter {
+            m_per_deg,
             centre_lat,
             centre_lon,
             radius_m,
@@ -179,7 +192,7 @@ impl Scatter {
             self.kind = kinds.len();
             return true;
         }
-        let m_per_deg_lat = 111_320.0;
+        let m_per_deg_lat = self.m_per_deg;
 
         for ki in self.kind..kinds.len() {
             let kind = &kinds[ki];
@@ -357,6 +370,9 @@ impl Scatter {
 pub struct Built {
     pub lat: f64,
     pub lon: f64,
+    /// Metres in a degree of latitude on the body the plants stand on: what makes a move in
+    /// degrees a move in metres.
+    pub m_per_deg: f64,
     /// Ground elevation under the anchor (m above sea level) — the number the streamed tiles revise.
     pub ground_m: f64,
     /// The eye height the angular budget was spent at (m). The budget buys SUBTENDED ANGLE, so
@@ -375,8 +391,8 @@ impl Built {
     /// Is a mesh built for `self` still the answer at `fresh`? Tolerances rather than equality:
     /// rebuilding on every float wobble would walk a quarter of a million lattice cells per frame.
     pub fn still_current(&self, fresh: &Built) -> bool {
-        let moved_m =
-            ((self.lat - fresh.lat).powi(2) + (self.lon - fresh.lon).powi(2)).sqrt() * 111_320.0;
+        let moved_m = ((self.lat - fresh.lat).powi(2) + (self.lon - fresh.lon).powi(2)).sqrt()
+            * self.m_per_deg;
         // GROUND: a quarter of a metre is well under the shortest plant the engine draws (a
         // 0.35 m tuft), so any revision large enough to hide one forces a rebuild.
         let ground_moved = (self.ground_m - fresh.ground_m).abs();
@@ -398,10 +414,13 @@ impl Built {
 mod cache_tests {
     use super::*;
 
+    const EARTH_M_PER_DEG: f64 = 6_371_000.0 * std::f64::consts::PI / 180.0;
+
     fn at(lat: f64, lon: f64, ground_m: f64, alt_m: f64) -> Built {
         Built {
             lat,
             lon,
+            m_per_deg: EARTH_M_PER_DEG,
             ground_m,
             alt_m,
             turned: 0.0,
@@ -464,7 +483,7 @@ mod cache_tests {
     #[test]
     fn walking_two_metres_makes_the_mesh_stale() {
         let here = at(53.10, -9.45, 390.0, 1.5);
-        let step = 2.5 / 111_320.0;
+        let step = 2.5 / EARTH_M_PER_DEG;
         assert!(!here.still_current(&at(53.10 + step, -9.45, 390.0, 1.5)));
         assert!(here.still_current(&at(53.10 + step * 0.5, -9.45, 390.0, 1.5)));
     }
@@ -473,6 +492,8 @@ mod cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EARTH_M_PER_DEG: f64 = 6_371_000.0 * std::f64::consts::PI / 180.0;
 
     fn kinds() -> (Vec<Kind>, Vec<Material>) {
         let mats = crate::materials::load();
@@ -530,14 +551,24 @@ mod tests {
                 .map(|k| (crate::materials::index_of(&mats, &k.foliage), 0.3))
                 .collect()
         };
-        let whole = scatter(45.3, -69.0, 60.0, &ks, &mats, mix, 12.0, 400);
+        let whole = scatter(
+            EARTH_M_PER_DEG,
+            45.3,
+            -69.0,
+            60.0,
+            &ks,
+            &mats,
+            mix,
+            12.0,
+            400,
+        );
         assert!(
             whole.len() > 100,
             "{} plants: the case is not empty",
             whole.len()
         );
         for every in [1usize, 3, 17] {
-            let mut walk = Scatter::new(45.3, -69.0, 60.0, 12.0, 400);
+            let mut walk = Scatter::new(EARTH_M_PER_DEG, 45.3, -69.0, 60.0, 12.0, 400);
             let (mut calls, mut stops) = (0usize, 0usize);
             loop {
                 let done = walk.advance(&ks, &mats, mix, || {
@@ -578,8 +609,8 @@ mod tests {
         let (k, mats) = kinds();
         let grass = crate::materials::index_of(&mats, "grass");
         let mix = |_: f64, _: f64| vec![(grass, 0.8f32)];
-        let a = scatter(53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 200);
-        let b = scatter(53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 200);
+        let a = scatter(EARTH_M_PER_DEG, 53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 200);
+        let b = scatter(EARTH_M_PER_DEG, 53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 200);
         assert!(!a.is_empty(), "a pasture grows something");
         assert_eq!(a.len(), b.len(), "the same ground grows the same number");
         for (p, q) in a.iter().zip(&b) {
@@ -595,7 +626,7 @@ mod tests {
         // one. That is the rule working, not failing. What the test was really guarding is that a
         // tighter budget SELECTS from the same meadow rather than re-rolling it — which is the property
         // determinism actually promises, and it still holds.
-        let few = scatter(53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 20);
+        let few = scatter(EARTH_M_PER_DEG, 53.1, -9.45, 6.0, &k, &mats, mix, 1.7, 20);
         // Nearly the budget, not exactly it — see the note in
         // `the_budget_buys_what_can_be_seen_not_what_is_underfoot`. A sub-millimetre change in a
         // clump's crown moves the scan's last cell, and demanding an exact count asserts a precision
@@ -637,7 +668,17 @@ mod tests {
         let grass = crate::materials::index_of(&mats, "grass");
         // Maine's mixed forest: 45% broadleaf, 35% grass — the mixture that produced the crater.
         let mix = move |_: f64, _: f64| vec![(leaf, 0.45f32), (grass, 0.35f32)];
-        let got = scatter(45.3, -69.0, 60.0, &kinds, &mats, mix, 1.7, 1200);
+        let got = scatter(
+            EARTH_M_PER_DEG,
+            45.3,
+            -69.0,
+            60.0,
+            &kinds,
+            &mats,
+            mix,
+            1.7,
+            1200,
+        );
         // ★ NOT an exact 1200. Robin, 2026-08-12, when a 0.07 mm change in the clump's crown moved
         // this to 1198: *"remember there is variance in nature; I think 0.07 mm on a blade of grass may
         // not be enough to get uptight about."* Right — and `scatter` itself varies every clump's
@@ -650,10 +691,38 @@ mod tests {
             got.len()
         );
 
+        // ★ RESTATED 2026-12-24 (docs/74 §12). This read `trees > 20`: more than twenty oaks
+        // in a disc where the rule itself expects twenty, so it passed or failed on the draw
+        // (22 with 111,320 m a degree, 18 with the body's own). What it is FOR is stated
+        // instead: every oak standing in the disc is in the picture, none starved out by
+        // grass; and the number standing is the rule's own, within its own spread.
         let trees = got.iter().filter(|s| s.kind == 0).count();
+        let standing = scatter(
+            EARTH_M_PER_DEG,
+            45.3,
+            -69.0,
+            60.0,
+            &kinds[..1],
+            &mats,
+            mix,
+            1.7,
+            1_000_000,
+        )
+        .len();
+        assert_eq!(
+            trees, standing,
+            "every oak standing in the disc is in the picture, not starved out by grass"
+        );
+        // The rule: a cell of one crown holds an oak with the cover's probability, so a disc
+        // of area πr² expects πr²·cover/crown of them. A jittered lattice thinned by
+        // independent draws varies no more than a Poisson count of that mean (its cells are
+        // counted with less spread than scattered points, and thinning by `p` leaves
+        // `p(1−p)N + p²·Var N ≤ pN`), so three of ITS standard deviations bound the draw.
+        let expected = std::f64::consts::PI * 60.0 * 60.0 * 0.45 / kinds[0].crown_m2;
         assert!(
-            trees > 20,
-            "the oaks are in the picture, not starved out by grass: {trees} of 1200"
+            (standing as f64 - expected).abs() <= 3.0 * expected.sqrt(),
+            "{standing} oaks stand where the rule expects {expected:.1} ± {:.1}",
+            expected.sqrt()
         );
         // ★ AND THE STAND IS NOT A DISC. Under the old rule everything sat within ~3.5 m; the tallest
         // things now reach out to where they still subtend something.
@@ -688,7 +757,19 @@ mod tests {
         let leaf = crate::materials::index_of(&mats, "broadleaf_foliage");
         let grass = crate::materials::index_of(&mats, "grass");
         let all = move |_: f64, _: f64| vec![(leaf, 1.0f32), (grass, 0.6f32)];
-        let here = |lat: f64, lon: f64| scatter(lat, lon, 15.0, &kinds, &mats, all, 1.7, 100_000);
+        let here = |lat: f64, lon: f64| {
+            scatter(
+                EARTH_M_PER_DEG,
+                lat,
+                lon,
+                15.0,
+                &kinds,
+                &mats,
+                all,
+                1.7,
+                100_000,
+            )
+        };
 
         let a = here(10.0, 20.0);
         // Three centres, each offset by more than Terra's 2 m rebuild threshold.
@@ -727,7 +808,17 @@ mod tests {
         let all = move |_: f64, _: f64| vec![(leaf, 1.0f32), (grass, 1.0f32)];
         // 25 m: wide enough that the OAK lattice (16 m spacing, from its 9 m crown) has cells in it at
         // all, which an 8 m disc does not — the two lattices differ by two orders of magnitude.
-        let out = scatter(10.0, 20.0, 25.0, &kinds, &mats, all, 1.7, 100_000);
+        let out = scatter(
+            EARTH_M_PER_DEG,
+            10.0,
+            20.0,
+            25.0,
+            &kinds,
+            &mats,
+            all,
+            1.7,
+            100_000,
+        );
         let by_kind: Vec<usize> = (0..kinds.len())
             .map(|k| out.iter().filter(|s| s.kind == k).count())
             .collect();
@@ -754,7 +845,17 @@ mod tests {
         let sand = crate::materials::index_of(&mats, "sand");
         let granite = crate::materials::index_of(&mats, "granite");
         for mix in [vec![(water, 1.0f32)], vec![(sand, 0.6), (granite, 0.4)]] {
-            let got = scatter(0.0, 0.0, 50.0, &k, &mats, |_, _| mix.clone(), 1.7, 500);
+            let got = scatter(
+                EARTH_M_PER_DEG,
+                0.0,
+                0.0,
+                50.0,
+                &k,
+                &mats,
+                |_, _| mix.clone(),
+                1.7,
+                500,
+            );
             assert!(
                 got.is_empty(),
                 "nothing grows here, got {} plants",
@@ -770,6 +871,7 @@ mod tests {
         let (k, mats) = kinds();
         let grass = crate::materials::index_of(&mats, "grass");
         let got = scatter(
+            EARTH_M_PER_DEG,
             0.0,
             0.0,
             3.0,

@@ -9,6 +9,29 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **The picture shows the ground things stand on, below a body's finest measurement**
+  (`docs/46` row 115, `docs/74` §10–§13): generated relief in the detail window and the
+  far field, each texel lit with the roughness of what it is too coarse to show. The rings,
+  the relief ladder and a body's height field are evaluated on the GPU; physics still reads
+  the CPU's ground only. Both bodies' detail arrives sooner than before on the Mac it was
+  timed on.
+- **The Moon's ground is lunar regolith, and generated slopes keep the slope law**
+  (`docs/46` row 116): a body may declare its ground (`surface.ground_material`); the sum
+  of generated and measured slope is held to the material's friction on every body, which
+  removes the unlit faces from the Moon's generated relief and moves Earth's generated
+  ground near steep measured slopes (not at the scene sites). The Moon draws brighter and
+  neutral grey (albedo 0.12, the midpoint of the published range).
+- **A far field rebuilt during a descent fades in** over one second instead of
+  replacing the body's picture in one frame (`docs/74` §14). The second is a declared
+  renderer setting (`renderer::SETTINGS.far_field_arrives_s`), the same at any frame
+  rate; a host that steps frames says how long each is shown with `Terra::advance`.
+- **A window that opens beside the one before no longer stalls a frame**: the texels the
+  two share are taken over a row at a time inside the frame's slice (`docs/46` row 115).
+- **Shared code takes a body's own radius and day** (`docs/74` §12): plants stand in a
+  different arrangement at every Earth site (same rule, same density). A body with no
+  measured ground is a smooth sphere with no generated relief.
+- **A frame's time inside device calls is counted** (`Terra::frame_phases`, last value)
+  and `web/rig/descent.html` reports frame times with it set aside.
 - **A body can be measured more finely in part** (`docs/46` row 114): a height pyramid may
   hold finer levels over a region, and the engine uses them where they are. `tools/body-heights`
   bakes a regional measurement into an existing pyramid, with one declared, listed repair for

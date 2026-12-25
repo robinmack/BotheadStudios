@@ -3,6 +3,129 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-24 (night) — a 130 ms frame not explained; the window work now records itself (row 115)
+
+**What.** The merge was stopped on one frame: 130 ms of window work at 4.2 km on the
+final build, 2 ms of it in device calls. A permanent recorder went in: every step of a
+frame's window work is noted with its size, the clock and the device time
+(`clock::look`), and a frame past twice its slice writes the record out; the descent
+page prints it with the JS heap and the engine's memory round each frame.
+
+**Why.** Mac-Claude, under Robin's delegation: "Trace first; no merge with an
+unexplained 130 ms frame of window work", and make the trace "a permanent, cheap part
+of the rig… Then every occurrence from now on explains itself", bounded at three hours.
+
+**Verified.** 43 traced fresh Earth descents: one recurrence (70 ms at 137 km; 61 ms
+between naming 20 pieces to ask ahead and the build's first clock look; 1 ms device; no
+window being made ready). Buffer creation for an ask: at most 1 ms (throwaway build
+that made new buffers every time). Not found. Suite 786 passed.
+
+**Merged anyway, by decision.** Mac-Claude changed the "no merge": not this round's
+code, one frame in about 40 first descents beside device-call stalls in every descent
+here, live not known free of it, the recorder ships, reversible; none in six descents
+on the Mac. Classification (ours or the browser's) stays UNKNOWN. **For whoever picks
+this up:** read any `appearance: OVER` line a descent prints (`web/rig/descent.html`
+lists them) and report it; fit no guard. Then, in order: read the repeatable overrun at
+6,940 m once (one hour at most; fix by its own cost estimate with a gate if ours); the
+canopy rework (each plant drawn once, aggregate lit like its crowns, no hard edge;
+PR #199's rules); the next body branch (docs/73 §8.9, with the window's zoom-15 floor).
+
+## 2026-12-24 (late) — measured ground comes through bit for bit; the shared texels are taken over in the slice; the far field arrives in a second (rows 115, 116)
+
+**What.** Four things asked on the second stills. (1) A gate that the slope sum changes
+only what is generated (`the_slope_sum_changes_only_what_is_generated`). (2) The first
+descent's 38–39 ms frame attributed (a same-level window copied the texels it shares
+with the one before in one piece at its opening) and removed: `Filling::adopt_rows`
+takes them over a row at a time inside the slice, `readopt` takes again what the drawn
+window builds meanwhile, and an opening is priced by its own blocks. (3) The far field's
+arrival is one second on the picture's clock (`renderer::SETTINGS.far_field_arrives_s`,
+chosen, not derived; `Terra::advance` for a host that steps frames) in place of thirty
+frames. (4) The window's zoom-15 floor goes to the next body branch.
+
+**Why.** Mac-Claude, under Robin's delegation: "a measured level must come through
+untouched however steep it is"; "slice the shared-texel copy a row at a time inside the
+slice, before merge. Make the opening rule price an opening by what it is about to do";
+"a duration in seconds on the wall clock... The value is a presentation choice, not
+physics". And one consequence she named: this workstation's frame-stepped stills cannot
+judge when detail arrives on this branch, because the port depends on read-back and this
+display delays it; arrival is timed on the Mac.
+
+**Verified.** Measured level bit for bit at 14,400 points over Tycho's peak and 14,400
+at Chile; fails at one part in 10¹². The soft Moon rim at 22 s was a window just opened:
+finished native pictures at that pose are crisp with regolith or basalt, slope sum on or
+off, and the Mac's page at that second is crisp. Row-at-a-time adoption equals the
+one-piece copy natively and fails without `readopt`. Far field: 30 steps at 1/30 s a
+frame, 144 at 1/144, one second both; one-frame swap fails. Browser here, three descents
+a body: Moon worst 28/28/28 ms with device-call time off (live 34–35); Earth 39/31/31
+(live 30–36), every band's p99 under 33.3 on both by that method. Earth's 39 ms frame is
+over live's worst and is not the old one: window work 14 ms past its slice at 3.15 Mm;
+a traced twin had it in the drawn window's sampling. Two such frames in ten fresh
+descents; open in row 115. Open too: late asks, Earth's one slow run in three on the
+Mac, the instrument's share of the Moon's measured slope, the regolith's two stand-ins.
+
+## 2026-12-24 — the Moon's ground is regolith held to its slope law; the slice holds; the far field arrives (rows 115, 116)
+
+**What.** The descent stills showed the Moon's generated relief with pure-black faces.
+Attributed (row 116): the ladder's roughness was right and too many of its slopes were
+past repose, on a crust declared basalt. Three changes, one rule for every body:
+`lunar_regolith` sourced from the Lunar Sourcebook and declared the Moon's ground
+(`surface.ground_material`); the sum of generated and measured slope held to the
+material's slope law (`surface_detail::SlopeSum`, CPU and device from one table); a gate
+that holds the model's ground to published lunar slopes. Six steps that ran past the
+frame's slice in the browser are inside it. A far field built over frames arrives over
+thirty. The feed gate runs at both ends of the slice. The feed's probes and timers are out.
+
+**Why.** Mac-Claude, under Robin's delegation: "yes to all three, together, as one rule
+for every body"; the window build past its slice "is ours and comes first"; a far field
+that takes seconds is acceptable "only if the picture cross-fades as it arrives".
+
+**Verified.** Moon at Tycho: generated RMS slope at 59 m 0.288 → 0.037; unlit facets
+5.8 % → 1.1 %. Far-side highland: median slope 9.12° at 15 m (Henriksen et al. 2017:
+9.1°, s.d. 7.0°), steepest 32.95° at 25 m (Kreslavsky & Head 2016: none over about 35°);
+with the slope sum off the gate fails (202 facets over 35°). Earth's standing ground:
+0 cm at the five sites; within 6 km up to 14.1 m (Ireland), 20.2 m (Chile), 9.4 m
+(Kamchatka). Browser here, three descents a body: p99 26.8–27.4 ms; worst with
+device-call time off 38/32/31 ms (Earth), 39/30/29 ms (Moon); live 30–36 and 34–35.
+Far field's arrival: 30 steps, largest 3.7 % of the change; fails when swapped in one
+frame. Open and recorded: the first descent's one frame over; the window whole later
+than live on this workstation (Earth 16.5 s against 10); the instrument's share of the
+measured slope; the window's finest texel is Earth's zoom 15.
+
+## 2026-12-25 — the picture has the ground physics stands on; the work is the device's (row 115)
+
+**What.** Below a body's finest measurement the picture had no relief while the ground
+things stand on did (row 113 C). A window texel now asks the one surface rule for the
+generated relief its own size carries and for the slope variance of the rungs beneath it;
+the far field's texels and the direct integral by the same rule.
+
+**Why it took a branch.** On the CPU that made a window sample five times dearer and
+Earth's last window three times later: our algorithm, so not shipped that way. The point's
+rings, the footprint's stack, the relief ladder and the body's height field are asked of
+the device a piece at a time; the CPU decides, the device evaluates, physics reads neither.
+A feed asks ahead by measured cost and latency, keeps answers by ground, and waits for an
+answer or asks the store by which is sooner.
+
+**Also in it.** Earth's figures taken out of code meant for any body (metres a degree, the
+tile store's sizes and slope, the plant lattice, the texture tile, the season key); no
+measured ground means no generated relief; two gates restated from "no variance" to
+equality with the variance law, zero still asserted where nothing is generated.
+
+**Verified.**
+- Device against the CPU's ladder at every sample of three windows on each body: relief
+  within 1.7e-4 m. Measured, not yet derived from `f32` rounding.
+- On Robin's Mac mini both bodies' last windows are whole sooner than live (the Moon
+  0.6–0.7 s against 0.9; Earth 2.4–2.7 s against 2.7–2.9), `render()` worst 29–31 ms.
+- On the 5060 Ti every altitude band's `render()` p99 is under 33.3 ms natively and in the
+  browser with the time inside device calls set aside; the 70–680 ms frames here are inside
+  device calls on this display and the Mac shows none (docs/74 §11).
+- Earth's standing ground is byte-identical at the five scene sites across the sweep.
+- Things I got wrong on the way, each found by a measurement: every held tile sent in one
+  frame (a 2 s frame); a gate assertion written as a sum that passed with its rule switched
+  off; a reach compared in two kinds of metres; a look-ahead that was a count and ran short
+  whenever the build changed from fine pieces to coarse ones.
+
+**Open:** docs/46 row 115 lists them.
+
 ## 2026-12-23 — a body measured more finely in part: Tycho at 59 m (row 114)
 
 The Moon's bands (row 113) are in the 64 px/deg LOLA grid, and measured data is not to be

@@ -2009,6 +2009,60 @@
       }
     },
     {
+      "id": "lunar_regolith",
+      "display_name": "Lunar regolith (soil, intercrater areas, top 60 cm)",
+      "category": "granular",
+      "phase": "granular",
+      "parent": null,
+      "assumed_condition": "in situ lunar soil of intercrater areas, averaged over the top 0-60 cm, as recommended in the Lunar Sourcebook (1991) ch. 9; dry, in vacuum",
+      "mechanical": {
+        "density": 1660,
+        "cohesion": 1600.0,
+        "friction_angle": 49,
+        "friction_coefficient": 1.15
+      },
+      "thermal": {
+        "specific_heat": 837.0,
+        "melt_point": 0.0,
+        "latent_fusion": 0.0,
+        "boil_point": 0.0,
+        "latent_vaporization": 0.0,
+        "estimated": "specific_heat is the 350 K end of the measured range and falls with temperature (see notes). Melting, boiling and conductivity are not sourced here and are 0 = not characterized."
+      },
+      "optical": {
+        "albedo": [
+          0.12,
+          0.12,
+          0.12
+        ]
+      },
+      "ranges": {
+        "density": [
+          1610,
+          1710
+        ],
+        "cohesion": [
+          1300.0,
+          1900.0
+        ],
+        "friction_angle": [
+          48,
+          51
+        ],
+        "albedo": [
+          0.057,
+          0.184
+        ]
+      },
+      "notes": "2026-12-24 (docs/46 row 116). Every figure is read from the Lunar Sourcebook (Heiken, Vaniman & French eds., 1991), chapter 9, 'Physical Properties of the Lunar Surface' (Carrier, Olhoeft & Mendell). COHESION and FRICTION ANGLE: Table 9.12 (p. 510), 'Recommended typical values of lunar soil cohesion and friction angle (intercrater areas)': 0-15 cm 0.52 kPa (0.44-0.62), 42 deg (41-43); 0-30 cm 0.90 kPa (0.74-1.1), 46 deg (44-47); 30-60 cm 3.0 kPa (2.4-3.8), 54 deg (52-55); 0-60 cm 1.6 kPa (1.3-1.9), 49 deg (48-51). The text beside it: 'the average friction angle in the top 60 cm is 49 deg, and the average cohesion is 1.6 kPa.' This entry is the 0-60 cm row, the deepest average the table gives. friction_coefficient = tan(49 deg) = 1.150, the Mohr-Coulomb coefficient of that angle, computed and not measured separately. BULK DENSITY: the best estimates after Mitchell et al. (1974), p. 492: 1.50 +/- 0.05 g/cm3 (0-15 cm), 1.58 +/- 0.05 (0-30), 1.74 +/- 0.05 (30-60), 1.66 +/- 0.05 (0-60); the 0-60 cm figure is used. The same page uses a specific gravity of 3.1 for the grains. ALBEDO: the Sourcebook (section 9.3, pp. 560-561) reports Dollfus & Bowell (1971): normal albedo of 67 lunar regions 'ranges from 5.7% to 18.4%'. No single value and no colour is given there; 0.12 is the MIDPOINT OF THAT RANGE, grey, declared as such and not a measurement of any one place. A body-wide albedo map would replace it. SPECIFIC HEAT: Robie, Hemingway & Wilson (1970) measured Apollo 11 soil 10084 and rock 10057 from 90 to 350 K: 'The specific heat of these materials changes smoothly from about 0.06 calorie per gram per degree at 90 degrees Kelvin to about 0.2 calorie per gram per degree at 350 degrees Kelvin' (abstract). 0.2 cal/(g K) = 837 J/(kg K) is the 350 K end; the table holds one number and the engine has no temperature-dependent heat capacity, so on the cold Moon this is too high by up to a factor of 3.3 (251 J/(kg K) at 90 K). ABSENT BECAUSE UNSOURCED HERE: tensile strength, Young's modulus, Poisson ratio, compressive strength, restitution, optical roughness, melting and boiling points and their latent heats, thermal conductivity. (The loader takes cohesion as the strength that holds a bank where no tensile strength is given.) SLOPES, for context and not used as a number: the same chapter (section 9.1.10, pp. 521-522) calculates that a vertical cut stands to about 3 m and a 60 deg excavated slope to about 10 m at a factor of safety of 1.5, that a dumped pile stands 'at an angle of nearly 40 deg', and says 'We really do not know very much about the stability of natural lunar slopes.' The surface this describes is the top 60 cm of soil; the engine uses it for the Moon's whole generated relief, kilometres down to centimetres, which is a declared stand-in for a megaregolith whose strength with depth is not in this table.",
+      "sources": [
+        "Carrier, W.D. III, Olhoeft, G.R. & Mendell, W. (1991), 'Physical Properties of the Lunar Surface', ch. 9 of Heiken, G.H., Vaniman, D.T. & French, B.M. (eds.), Lunar Sourcebook: A User's Guide to the Moon, Cambridge University Press, pp. 475-594. Table 9.12 (p. 510); bulk density best estimates (p. 492); section 9.3 albedo (pp. 560-561). https://www.lpi.usra.edu/publications/books/lunar_sourcebook/pdf/Chapter09.pdf",
+        "Mitchell, J.K., Houston, W.N., Carrier, W.D. III & Costes, N.C. (1974), Apollo soil mechanics experiment S-200, final report, NASA CR-134306 (the source the Sourcebook gives for the density and strength recommendations)",
+        "Dollfus, A. & Bowell, E. (1971), 'Polarimetric properties of the lunar surface and its interpretation. Part I. Telescopic observations', Astronomy & Astrophysics 10, 29-53 (normal albedo of 67 regions, as reported in the Sourcebook)",
+        "Robie, R.A., Hemingway, B.S. & Wilson, W.H. (1970), 'Specific heats of lunar surface materials from 90 to 350 degrees Kelvin', Science 167(3918), 749-750. https://pubs.usgs.gov/publication/70010431"
+      ]
+    },
+    {
       "id": "methane",
       "display_name": "Methane (CH4)",
       "category": "gas",

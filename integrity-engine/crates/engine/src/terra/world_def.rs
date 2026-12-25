@@ -504,6 +504,12 @@ pub struct Surface {
     /// before 2026-12-22 means.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry: bool,
+    /// **What the ground is made of where no cover map says** (docs/46 row 116): a material
+    /// id. Absent, it is the body's outermost layer's material. The Moon's outermost layer
+    /// is its crust, but what lies on the crust and holds the surface's slopes is regolith,
+    /// a soil; a cover is a surface's, a layer is the body's mass.
+    #[serde(default)]
+    pub ground_material: Option<String>,
     /// **Land-cover class → the MIXTURE of materials that stands there**, each with its fraction.
     ///
     /// A mixture rather than one material, because the classes are definitionally mixtures: MODIS

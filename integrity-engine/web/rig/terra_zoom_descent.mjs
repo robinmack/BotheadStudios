@@ -63,7 +63,7 @@ const gapsMeasurable = controlGap <= GAP_MS;
 const p = await b.newPage({ viewport: { width: 1280, height: 800 } });
 const t0 = Date.now();
 const log = [];
-p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 150)]); });
+p.on('console', (m) => { const t = m.text(); if (/appearance:/.test(t)) log.push([(Date.now() - t0) / 1000, t.slice(0, 360)]); });
 p.on('pageerror', (e) => console.log(`  [pageerror] ${String(e).slice(0, 300)}`));
 // Errors and warnings the page prints are part of the run: a WebGPU validation error drops the
 // whole frame (the canvas shows black for it) and says so only here.
@@ -110,6 +110,7 @@ if (process.env.STEPPED) {
     for (let i = 0; i < n + hold; i++) {
       const s = Math.min(1, i / (n - 1));
       t.place_camera(LAT, LON, TOP * Math.pow(BOTTOM / TOP, s), 0.0, -1.5);
+      t.advance(1 / 30); // the picture's time: each frame is shown a thirtieth of a second
       orig(); k++;
       await window.__frame(c.toDataURL('image/jpeg', 0.92).slice(23));
       await new Promise((r) => setTimeout(r, 0)); // let what the frame asked for arrive

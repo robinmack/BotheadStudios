@@ -20,6 +20,7 @@
 
 #![allow(dead_code)] // each scene uses a different subset; wasm-only consumers are invisible natively
 
+use crate::clock::TimedWrites as _;
 use crate::gpu_layout::GpuParticle;
 use crate::mesher::{Mesh, Vertex};
 
@@ -465,7 +466,7 @@ impl StarField {
             ],
             body: [air.radius as f32, air.top() as f32, 0.0, 0.0],
         };
-        queue.write_buffer(&self.uni, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer_t(&self.uni, 0, bytemuck::bytes_of(&u));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
@@ -614,7 +615,7 @@ impl SkyVeil {
             ],
             body: [air.radius as f32, air.top() as f32, 0.0, 0.0],
         };
-        queue.write_buffer(&self.uni, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer_t(&self.uni, 0, bytemuck::bytes_of(&u));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.draw(0..3, 0..1);
@@ -838,7 +839,7 @@ impl MatterField {
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, inst: &[GpuParticle]) {
         let n = inst.len().min(self.capacity as usize);
         if n > 0 {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&inst[..n]));
+            queue.write_buffer_t(&self.instances, 0, bytemuck::cast_slice(&inst[..n]));
         }
         self.count = n as u32;
     }
@@ -866,7 +867,7 @@ impl MatterField {
             view_proj: view_proj.to_cols_array_2d(),
             params: [display_scale, proj.0, proj.1, 2.0 / viewport_h.max(1.0)],
         };
-        queue.write_buffer(&self.uni, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer_t(&self.uni, 0, bytemuck::bytes_of(&u));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));

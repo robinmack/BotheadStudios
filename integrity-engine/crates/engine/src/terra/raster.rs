@@ -29,9 +29,21 @@ impl Raster {
         self.data[(y * self.w + x) * self.chans + ch]
     }
 
+    /// Every texel's elevation in metres, row-major, as `f32`: what
+    /// [`elevation_m_at`](Self::elevation_m_at) interpolates between, for a device.
+    pub fn elevations_m(&self, lo: f64, hi: f64) -> Vec<f32> {
+        (0..self.w * self.h)
+            .map(|i| {
+                let (x, y) = (i % self.w, i / self.w);
+                let v = ((self.at(x, y, 0) as u32) << 8 | self.at(x, y, 1) as u32) as f64;
+                (lo + v / 65535.0 * (hi - lo)) as f32
+            })
+            .collect()
+    }
+
     /// (lat,lon)° → fractional texel coords: fx in [0,w) (lon wrapped), fy in [0,h) (lat clamped).
     #[inline]
-    fn coords(&self, lat: f64, lon: f64) -> (f64, f64) {
+    pub fn coords(&self, lat: f64, lon: f64) -> (f64, f64) {
         let mut u = (lon + 180.0) / 360.0;
         u -= u.floor(); // wrap into [0,1)
         let v = ((90.0 - lat) / 180.0).clamp(0.0, 1.0);
@@ -160,6 +172,31 @@ impl Raster {
 /// sees at runtime, or the measurement is of a different raster than the one that ships.
 #[cfg(test)]
 pub(crate) mod shipped {
+    /// **The raster as metres is what `elevation_m_at` reads at a texel** (docs/74 §10):
+    /// a device interpolating these is interpolating the same numbers.
+    #[test]
+    fn the_raster_as_metres_is_its_own_reading_at_each_texel() {
+        let (w, h) = (4usize, 3usize);
+        let mut data = Vec::new();
+        for i in 0..w * h {
+            let v = (i * 5003 + 77) as u16;
+            data.extend_from_slice(&[(v >> 8) as u8, v as u8, 0, 255]);
+        }
+        let r = super::Raster::new(w, h, 4, data).expect("a raster");
+        let (lo, hi) = (-11_000.0, 9_000.0);
+        let metres = r.elevations_m(lo, hi);
+        assert_eq!(metres.len(), w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let lat = 90.0 - y as f64 / h as f64 * 180.0;
+                let lon = x as f64 / w as f64 * 360.0 - 180.0;
+                assert_eq!(r.coords(lat, lon), (x as f64, y as f64));
+                let read = r.elevation_m_at(lat, lon, lo, hi);
+                assert_eq!(metres[y * w + x], read as f32, "texel {x},{y}");
+            }
+        }
+    }
+
     use super::Raster;
     use std::path::PathBuf;
 

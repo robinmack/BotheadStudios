@@ -217,14 +217,180 @@ pub fn micro_relief_stacked_m(
     slope_fraction_fine: f64,
     datums: &[(f64, f64)],
 ) -> f64 {
+    micro_relief_stacked_from(
+        x_m,
+        z_m,
+        base_feature_m,
+        octaves,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        SlopeSum::of(base_feature_m, mu, h_crit_m),
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )
+}
+
+/// The most rungs a ladder has: [`micro_relief_stacked_m`] stops at the twenty-fifth halving.
+pub const MAX_RUNGS: usize = 25;
+
+/// **The steepest a unit of [`crate::world::value_noise_lattice`] can be**, per lattice cell:
+/// its interpolant is `t²(3 − 2t)` along each axis between values in `0..1`, whose derivative
+/// `6t(1 − t)` is at most `3/2` (at the middle of a cell, between a 0 and a 1 with the same
+/// pair behind them). A rung `2·A·(noise − ½)` at wavelength `λ` is therefore nowhere steeper
+/// than `3A/λ`. Derived; `no_rung_is_steeper_than_the_steepest_the_noise_can_be` measures it.
+pub const VALUE_NOISE_STEEPEST: f64 = 1.5;
+
+/// **Which rungs FRICTION has to hold, and the friction that holds them** (docs/46 row 116).
+///
+/// [`relief_amplitude_m`] holds each rung to the slope law ALONE. But rungs stand on each
+/// other and on the measured ground, and their slopes add: sixteen rungs each at the law's
+/// limit, on a measured slope already near it, is ground no material holds. Measured on the
+/// Moon, where it showed as a fifth of a frame of unlit facets under a Sun 37° up.
+///
+/// The law for the SUM is the same OR ([`crate::granular::face_stable`]): a face stands if
+/// cohesion carries its whole drop, or friction carries its slope.
+///
+/// - Rung `i` and every finer rung together drop at most `Σ_{j≥i} 2·A_j`. Where that is
+///   within the bank cohesion holds (`h_crit`), those rungs stand at any slope: nothing more
+///   is asked of them. They are the rungs from `held` on.
+/// - The rungs before `held` are held by friction, and friction holds a slope, not a rung:
+///   the measured slope `s` and the steepest each of them can be (`3·A/λ`,
+///   [`VALUE_NOISE_STEEPEST`]) may come to `μ` at most. So their slope fraction `f` is at
+///   most `(μ − s) / Σ 3·A·U/λ` over those rungs, `U` the share of each that is not measured
+///   here. The whole ladder is summed whatever is drawn: what a camera asks for changes no
+///   rung (Law IV).
+///
+/// The bound is the worst case: every friction-held rung at its steepest at one point,
+/// facing the same way as the measured slope. That is what "holds at every baseline" means
+/// with no percentile chosen; it makes the generated ground gentler than a ground with the
+/// same guarantee could be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlopeSum {
+    /// Rungs `0..held` are held by friction.
+    pub held: usize,
+    /// The material's friction coefficient.
+    pub mu: f64,
+}
+
+impl SlopeSum {
+    /// For one material on one body under one base feature.
+    pub fn of(base_feature_m: f64, mu: f64, h_crit_m: f64) -> SlopeSum {
+        Self::of_amplitudes(
+            &relief_amplitudes(base_feature_m, mu, h_crit_m),
+            mu,
+            h_crit_m,
+        )
+    }
+
+    /// The same from the ladder's table of amplitudes.
+    pub fn of_amplitudes(amps: &[f64; MAX_RUNGS], mu: f64, h_crit_m: f64) -> SlopeSum {
+        // The drop of rung i and all finer, from the finest up; `held` is where it first
+        // exceeds what cohesion carries.
+        let mut drop = 0.0;
+        let mut held = 0;
+        for i in (0..MAX_RUNGS).rev() {
+            drop += 2.0 * amps[i];
+            if drop > h_crit_m.max(0.0) {
+                held = i + 1;
+                break;
+            }
+        }
+        SlopeSum { held, mu }
+    }
+
+    /// `Σ 3·A·U/λ` over the friction-held rungs: the slope they could add at a slope
+    /// fraction of one.
+    pub fn steepest(
+        &self,
+        base_feature_m: f64,
+        amplitude: &dyn Fn(usize, f64) -> f64,
+        datums: &[(f64, f64)],
+    ) -> f64 {
+        let mut g = 0.0;
+        for i in 0..self.held.min(MAX_RUNGS) {
+            let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+            let mut unmeasured = 1.0;
+            for &(pixel_m, trust) in datums {
+                if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                    unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+                }
+            }
+            if unmeasured > 0.0 {
+                g +=
+                    2.0 * VALUE_NOISE_STEEPEST * amplitude(i, wavelength) * unmeasured / wavelength;
+            }
+        }
+        g
+    }
+
+    /// The most the friction-held rungs' slope fraction may be on a measured slope that is
+    /// `fraction` of `μ`: `(1 − fraction)·μ / steepest`, in `0..1`.
+    pub fn cap(&self, fraction: f64, steepest: f64) -> f64 {
+        if steepest <= 0.0 {
+            return 1.0;
+        }
+        ((1.0 - fraction.clamp(0.0, 1.0)) * self.mu / steepest).clamp(0.0, 1.0)
+    }
+
+    /// The two slope fractions as the friction-held rungs take them.
+    pub fn capped(
+        &self,
+        base_feature_m: f64,
+        amplitude: &dyn Fn(usize, f64) -> f64,
+        fractions: [f64; 2],
+        datums: &[(f64, f64)],
+    ) -> [f64; 2] {
+        let g = self.steepest(base_feature_m, amplitude, datums);
+        fractions.map(|f| f.clamp(0.0, 1.0).min(self.cap(f, g)))
+    }
+}
+
+/// **Every rung's amplitude for one material on one body under one base feature** —
+/// [`relief_amplitude_m`] at each of the ladder's wavelengths, worked out once. A window asks
+/// the ladder a million times with the same three numbers; read from this, each rung is the
+/// same `f64` the law returns (`a_ladder_read_from_its_table_is_the_same_ladder`).
+pub fn relief_amplitudes(base_feature_m: f64, mu: f64, h_crit_m: f64) -> [f64; MAX_RUNGS] {
+    std::array::from_fn(|i| {
+        relief_amplitude_m(base_feature_m / (1u64 << (i + 1)) as f64, mu, h_crit_m)
+    })
+}
+
+/// [`micro_relief_stacked_m`] with each rung's amplitude asked of `amplitude(rung,
+/// wavelength_m)`: the law itself, or [`relief_amplitudes`]' table of it.
+#[allow(clippy::too_many_arguments)]
+pub fn micro_relief_stacked_from(
+    x_m: f64,
+    z_m: f64,
+    base_feature_m: f64,
+    octaves: f64,
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    sum: SlopeSum,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
     if octaves <= 0.0 || base_feature_m <= 0.0 {
         return 0.0;
     }
     if slope_fraction_coarse <= 0.0 && slope_fraction_fine <= 0.0 {
         return 0.0;
     }
+    let capped = sum.capped(
+        base_feature_m,
+        amplitude,
+        [slope_fraction_coarse, slope_fraction_fine],
+        datums,
+    );
     let whole = octaves.floor() as u32;
     let frac = octaves - whole as f64;
+    // ★ The position on the integers, once (docs/74 §10): every rung reads its cell from
+    // these by shifting, as the device does, so the lattice is one lattice on both.
+    let (Some(ux), Some(uz)) = (
+        crate::world::lattice_coord(x_m, base_feature_m),
+        crate::world::lattice_coord(z_m, base_feature_m),
+    ) else {
+        return 0.0;
+    };
     let mut relief = 0.0;
     for i in 0..=whole.min(24) {
         // Strictly sub-raster: the first generated octave is half the measured feature.
@@ -238,23 +404,670 @@ pub fn micro_relief_stacked_m(
             }
         }
         let believed = 1.0 - unmeasured;
-        let slope_fraction = slope_fraction_fine.clamp(0.0, 1.0)
-            + believed
-                * (slope_fraction_coarse.clamp(0.0, 1.0) - slope_fraction_fine.clamp(0.0, 1.0));
-        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        // A rung friction holds takes the fractions the slope sum leaves it (docs/46 row 116).
+        let (coarse, fine) = if (i as usize) < sum.held {
+            (capped[0], capped[1])
+        } else {
+            (
+                slope_fraction_coarse.clamp(0.0, 1.0),
+                slope_fraction_fine.clamp(0.0, 1.0),
+            )
+        };
+        let slope_fraction = fine + believed * (coarse - fine);
+        let weight = if i == whole { frac } else { 1.0 };
+        // A rung with no weight adds exactly nothing, so its lattice is not read (docs/46 row
+        // 115): where a ring is believed in full that is every rung it resolves, most of the
+        // ladder, and the sum is the same number to the last bit.
+        if unmeasured <= 0.0 || weight <= 0.0 || slope_fraction <= 0.0 {
+            continue;
+        }
+        let amp = amplitude(i as usize, wavelength) * slope_fraction;
         // Centred on zero: this is roughness, not a change of elevation. The measured raster stays the
         // truth about height.
         // In full precision: an `f32` of a position on a planet is metres wide (docs/46 row 103).
-        let n = crate::world::value_noise_wide(x_m, z_m, 1.0 / wavelength) - 0.5;
-        let weight = if i == whole { frac } else { 1.0 };
+        let n = crate::world::value_noise_lattice(ux, uz, i + 1) - 0.5;
         relief += n * 2.0 * amp * weight * unmeasured;
     }
     relief
 }
 
+/// **How far a ladder can reach at full slope**, for a bound (docs/74 §10): over the rungs
+/// [`micro_relief_stacked_from`] sums with these datums, `(Σ A·w·U, Σ (2·A·w·U / λ)²)`: the
+/// amplitudes it would add at a slope fraction of one and a noise of ±½, and the squares of
+/// their slopes; then the same two over the friction-held rungs alone ([`SlopeSum`]). What a
+/// difference in the slope fraction or a rounding of the sum is multiplied by.
+pub fn relief_ladder_reach(
+    base_feature_m: f64,
+    octaves: f64,
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    sum: SlopeSum,
+    datums: &[(f64, f64)],
+) -> (f64, f64, f64, f64) {
+    if octaves <= 0.0 || base_feature_m <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let whole = octaves.floor() as u32;
+    let frac = octaves - whole as f64;
+    let (mut reach, mut slopes) = (0.0, 0.0);
+    let (mut reach_held, mut slopes_held) = (0.0, 0.0);
+    for i in 0..=whole.min(24) {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let weight = if i == whole { frac } else { 1.0 };
+        let a = amplitude(i as usize, wavelength) * weight * unmeasured;
+        reach += a;
+        slopes += (2.0 * a / wavelength).powi(2);
+        if (i as usize) < sum.held {
+            reach_held += a;
+            slopes_held += (2.0 * a / wavelength).powi(2);
+        }
+    }
+    (reach, slopes, reach_held, slopes_held)
+}
+
+/// **The mean squared gradient of [`crate::world::value_noise`] at unit frequency**, both axes
+/// summed — a property of that one function, MEASURED from it (central differences over 128×128
+/// lattice cells) and not typed here, so it cannot drift from the lattice it describes. An octave
+/// of relief `2·amp·(noise − ½)` at wavelength `λ` therefore has slope variance
+/// `(2·amp/λ)² ×` this.
+pub fn value_noise_slope_power() -> f64 {
+    value_noise_slope_moments().0
+}
+
+/// **How far one rung's slopes follow the next rung's**: the mean of `∇n(u) · ∇n(2u)`, each
+/// gradient taken in its own argument — measured, like the power beside it. It is NOT zero. The
+/// rungs of the ladder are the same hashed lattice read at doubling frequencies, and adjacent
+/// rungs' gradients correlate at about 7% (found when the plain sum of rung variances fell 7%
+/// short of the generated relief's own slopes at two rungs and 9.5% at three, while one rung
+/// agreed). Rungs two apart add under 1%, inside the measurement, and are not carried.
+pub fn value_noise_slope_cross_power() -> f64 {
+    value_noise_slope_moments().1
+}
+
+pub(crate) fn value_noise_slope_moments() -> (f64, f64) {
+    static K: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        const CELLS: usize = 128;
+        const PER: usize = 8;
+        let h = 1.0 / 64.0_f32;
+        // The gradient of the noise read at `freq`, in its own argument `u = x·freq`.
+        let grad = |x: f32, z: f32, freq: f32| {
+            let n = |x: f32, z: f32| crate::world::value_noise(x, z, freq) as f64;
+            let d = 2.0 * (h * freq) as f64;
+            [
+                (n(x + h, z) - n(x - h, z)) / d,
+                (n(x, z + h) - n(x, z - h)) / d,
+            ]
+        };
+        let (mut own, mut cross) = (0.0, 0.0);
+        for j in 0..CELLS * PER {
+            for i in 0..CELLS * PER {
+                // Off both lattices' lines, where the interpolants' derivatives are continuous.
+                let x = (i as f32 + 0.37) / PER as f32;
+                let z = (j as f32 + 0.61) / PER as f32;
+                let a = grad(x, z, 1.0);
+                let b = grad(x, z, 2.0);
+                own += a[0] * a[0] + a[1] * a[1];
+                cross += a[0] * b[0] + a[1] * b[1];
+            }
+        }
+        let n = (CELLS * PER * CELLS * PER) as f64;
+        (own / n, cross / n)
+    })
+}
+
+/// **The most [`micro_relief_stacked_m`] can differ between `octaves_carried` rungs and
+/// `octaves_all`** (m), at any point: the rungs one has and the other has not, each at its
+/// largest. Derived, not measured: a rung contributes `2·amp·weight·unmeasured·(n − ½)` with
+/// the lattice value `n` in `[0, 1]`, so at most `amp·weight·unmeasured`; the two calls weigh
+/// rung `i` by `w(i)` = 1 below their whole count, the fraction at it, 0 above; the difference
+/// is at most `Σ |w_all(i) − w_carried(i)|·ampᵢ·unmeasuredᵢ`. This is how far a picture that
+/// carries the ground down to its own texel may stand from the ground things stand on, and
+/// it is 0 when the two counts are equal (docs/46 row 115).
+#[allow(clippy::too_many_arguments)]
+pub fn relief_rungs_bound_m(
+    base_feature_m: f64,
+    octaves_carried: f64,
+    octaves_all: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if base_feature_m <= 0.0 {
+        return 0.0;
+    }
+    let weight = |octaves: f64, i: u32| {
+        if octaves <= 0.0 {
+            return 0.0;
+        }
+        let whole = octaves.floor() as u32;
+        match i.cmp(&whole.min(24)) {
+            std::cmp::Ordering::Less => 1.0,
+            std::cmp::Ordering::Equal if whole <= 24 => octaves - whole as f64,
+            _ => 0.0,
+        }
+    };
+    let sum = SlopeSum::of(base_feature_m, mu, h_crit_m);
+    let capped = sum.capped(
+        base_feature_m,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        [slope_fraction_coarse, slope_fraction_fine],
+        datums,
+    );
+    let mut bound = 0.0;
+    for i in 0..=24u32 {
+        let d = (weight(octaves_all, i) - weight(octaves_carried, i)).abs();
+        if d == 0.0 {
+            continue;
+        }
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        // A rung friction holds takes the fractions the slope sum leaves it (docs/46 row 116).
+        let (coarse, fine) = if (i as usize) < sum.held {
+            (capped[0], capped[1])
+        } else {
+            (
+                slope_fraction_coarse.clamp(0.0, 1.0),
+                slope_fraction_fine.clamp(0.0, 1.0),
+            )
+        };
+        let slope_fraction = fine + believed * (coarse - fine);
+        bound += d * relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction * unmeasured;
+    }
+    bound
+}
+
+/// **The slope variance of the relief [`micro_relief_stacked_m`] generates in its first `octaves`
+/// rungs** — the same ladder, the same amplitudes, the same weights, each rung's slope variance
+/// in place of its height (rise over run squared, both axes summed), plus what adjacent rungs
+/// share ([`value_noise_slope_cross_power`]).
+///
+/// This is what a level of detail needs to know about the ground it does NOT carry (docs/73 §8
+/// rule 3): a texel `T` across holds the mean slope of the rungs it resolves, and the rungs below
+/// it are roughness. That roughness is
+/// `relief_slope_variance(all the model's rungs) − relief_slope_variance(the rungs carried)`,
+/// which is the engine's own statement about this material on this slope — no constant of the
+/// renderer's. Pinned to the brute-force gradient of the generated relief itself by
+/// `the_slope_variance_of_generated_relief_is_the_variance_of_its_slopes`.
+#[allow(clippy::too_many_arguments)]
+pub fn relief_slope_variance(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    relief_slope_variances(
+        base_feature_m,
+        [octaves, octaves],
+        mu,
+        h_crit_m,
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )[0]
+}
+
+/// [`relief_slope_variance`] for TWO rung counts of one ladder at once, each rung's amplitude
+/// worked out once: what a window texel asks, the whole ladder and the rungs it carries
+/// (docs/46 row 115). Each sum is accumulated in the same order as the single form, so each
+/// is the same number to the last bit (`both_variances_at_once_are_each_the_single_one`).
+#[allow(clippy::too_many_arguments)]
+pub fn relief_slope_variances(
+    base_feature_m: f64,
+    octaves: [f64; 2],
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> [f64; 2] {
+    relief_slope_variances_from(
+        base_feature_m,
+        octaves,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        SlopeSum::of(base_feature_m, mu, h_crit_m),
+        slope_fraction_coarse,
+        slope_fraction_fine,
+        datums,
+    )
+}
+
+/// [`relief_slope_variances`] with each rung's amplitude asked of `amplitude(rung,
+/// wavelength_m)`, as [`micro_relief_stacked_from`] asks it.
+pub fn relief_slope_variances_from(
+    base_feature_m: f64,
+    octaves: [f64; 2],
+    amplitude: &dyn Fn(usize, f64) -> f64,
+    sum: SlopeSum,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> [f64; 2] {
+    if base_feature_m <= 0.0 {
+        return [0.0; 2];
+    }
+    if slope_fraction_coarse <= 0.0 && slope_fraction_fine <= 0.0 {
+        return [0.0; 2];
+    }
+    let capped = sum.capped(
+        base_feature_m,
+        amplitude,
+        [slope_fraction_coarse, slope_fraction_fine],
+        datums,
+    );
+    let (k, cross) = value_noise_slope_moments();
+    let whole = octaves.map(|o| if o > 0.0 { o.floor() as u32 } else { 0 });
+    let frac = [0, 1].map(|j| octaves[j] - whole[j] as f64);
+    let mut above = [0.0; 2];
+    let mut variance = [0.0; 2];
+    let last = whole[0].max(whole[1]).min(24);
+    for i in 0..=last {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        // A rung friction holds takes the fractions the slope sum leaves it (docs/46 row 116).
+        let (coarse, fine) = if (i as usize) < sum.held {
+            (capped[0], capped[1])
+        } else {
+            (
+                slope_fraction_coarse.clamp(0.0, 1.0),
+                slope_fraction_fine.clamp(0.0, 1.0),
+            )
+        };
+        let slope_fraction = fine + believed * (coarse - fine);
+        let amp = amplitude(i as usize, wavelength) * slope_fraction;
+        for j in 0..2 {
+            if octaves[j] <= 0.0 || i > whole[j].min(24) {
+                continue;
+            }
+            let weight = if i == whole[j] { frac[j] } else { 1.0 };
+            let per_unit = 2.0 * amp * weight * unmeasured / wavelength;
+            variance[j] += per_unit * per_unit * k + 2.0 * above[j] * per_unit * cross;
+            above[j] = per_unit;
+        }
+    }
+    variance
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn relief_slope_variance_single(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    slope_fraction_coarse: f64,
+    slope_fraction_fine: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if octaves <= 0.0 || base_feature_m <= 0.0 {
+        return 0.0;
+    }
+    if slope_fraction_coarse <= 0.0 && slope_fraction_fine <= 0.0 {
+        return 0.0;
+    }
+    let (k, cross) = value_noise_slope_moments();
+    let sum = SlopeSum::of(base_feature_m, mu, h_crit_m);
+    let capped = sum.capped(
+        base_feature_m,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        [slope_fraction_coarse, slope_fraction_fine],
+        datums,
+    );
+    let mut above = 0.0;
+    let whole = octaves.floor() as u32;
+    let frac = octaves - whole as f64;
+    let mut variance = 0.0;
+    for i in 0..=whole.min(24) {
+        let wavelength = base_feature_m / (1u64 << (i + 1)) as f64;
+        let mut unmeasured = 1.0;
+        for &(pixel_m, trust) in datums {
+            if pixel_m > 0.0 && wavelength >= 2.0 * pixel_m {
+                unmeasured *= 1.0 - trust.clamp(0.0, 1.0);
+            }
+        }
+        let believed = 1.0 - unmeasured;
+        // A rung friction holds takes the fractions the slope sum leaves it (docs/46 row 116).
+        let (coarse, fine) = if (i as usize) < sum.held {
+            (capped[0], capped[1])
+        } else {
+            (
+                slope_fraction_coarse.clamp(0.0, 1.0),
+                slope_fraction_fine.clamp(0.0, 1.0),
+            )
+        };
+        let slope_fraction = fine + believed * (coarse - fine);
+        let amp = relief_amplitude_m(wavelength, mu, h_crit_m) * slope_fraction;
+        let weight = if i == whole { frac } else { 1.0 };
+        let per_unit = 2.0 * amp * weight * unmeasured / wavelength;
+        variance += per_unit * per_unit * k + 2.0 * above * per_unit * cross;
+        above = per_unit;
+    }
+    variance
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The steepest the noise can be is derived (`VALUE_NOISE_STEEPEST`); this measures it on
+    /// the lattice itself: nowhere steeper, and somewhere nearly as steep.
+    #[test]
+    fn no_rung_is_steeper_than_the_steepest_the_noise_can_be() {
+        let base = 4096.0;
+        let step = base / 2.0 / 512.0; // 512 samples a cell of the first rung
+        let mut most: f64 = 0.0;
+        for row in 0..400 {
+            let z = 1.0e6 + row as f64 * 37.77;
+            let uz = crate::world::lattice_coord(z, base).expect("on the lattice");
+            let at = |x: f64| {
+                let ux = crate::world::lattice_coord(x, base).expect("on the lattice");
+                crate::world::value_noise_lattice(ux, uz, 1)
+            };
+            for i in 0..4096 {
+                let x = -2.0e6 + i as f64 * step;
+                // Per lattice cell: the cell is base/2 across.
+                let g = (at(x + step) - at(x)) / step * (base / 2.0);
+                most = most.max(g.abs());
+            }
+        }
+        assert!(
+            most <= VALUE_NOISE_STEEPEST * (1.0 + 1e-9),
+            "steeper than derived: {most}"
+        );
+        assert!(
+            most > 0.8 * VALUE_NOISE_STEEPEST,
+            "the bound is loose: {most}"
+        );
+    }
+
+    /// ★★★ **THE GENERATED AND THE MEASURED SLOPE TOGETHER KEEP THE SLOPE LAW** (docs/46 row
+    /// 116). Lunar regolith in lunar gravity under the Moon's base feature: on every measured
+    /// slope, the rungs friction holds are nowhere steeper than what the measured slope
+    /// leaves of `μ`. Brute force: the gradient of the ladder itself along transects, both
+    /// axes. Before the sum was held the same ground was steeper than `μ` with the measured
+    /// slope at half of it.
+    #[test]
+    fn the_generated_and_the_measured_slope_together_keep_the_slope_law() {
+        let (base, mu) = (7580.8, 1.15);
+        let h_crit = 1600.0 / (1660.0 * 1.62);
+        let sum = SlopeSum::of(base, mu, h_crit);
+        assert!(
+            sum.held > 8 && sum.held < MAX_RUNGS,
+            "friction holds the coarse rungs and cohesion the fine: {sum:?}"
+        );
+        // The rungs friction holds, alone: `held` whole octaves.
+        let octaves = sum.held as f64;
+        let finest = base / (1u64 << sum.held) as f64;
+        let step = finest / 16.0;
+        for fraction in [0.05, 0.2, 0.5, 0.8, 0.97] {
+            let measured = fraction * mu;
+            let at = |x: f64, z: f64| {
+                micro_relief_stacked_m(x, z, base, octaves, mu, h_crit, fraction, fraction, &[])
+            };
+            let mut steepest: f64 = 0.0;
+            for t in 0..40 {
+                let (x0, z0) = (-1.3e6 + t as f64 * 9_133.7, 4.0e5 + t as f64 * 7_717.1);
+                for i in 0..4000 {
+                    let (x, z) = (x0 + i as f64 * step, z0);
+                    let gx = (at(x + step, z) - at(x, z)) / step;
+                    let gz = (at(x, z + step) - at(x, z)) / step;
+                    steepest = steepest.max(gx.hypot(gz));
+                }
+            }
+            assert!(
+                measured + steepest <= mu * (1.0 + 1e-9),
+                "measured {measured:.3} + generated {steepest:.3} is over mu {mu}"
+            );
+            assert!(steepest > 0.0, "something is generated at {fraction}");
+        }
+        // The control: with the sum not held (no rung called friction's), the same ground
+        // at half of mu is steeper than mu.
+        let free = SlopeSum { held: 0, mu };
+        let amp = |_: usize, wavelength: f64| relief_amplitude_m(wavelength, mu, h_crit);
+        let at = |x: f64, z: f64| {
+            micro_relief_stacked_from(x, z, base, octaves, &amp, free, 0.5, 0.5, &[])
+        };
+        let mut steepest: f64 = 0.0;
+        for i in 0..40_000 {
+            let (x, z) = (-1.3e6 + i as f64 * step, 4.0e5);
+            steepest = steepest.max(((at(x + step, z) - at(x, z)) / step).abs());
+        }
+        assert!(
+            0.5 * mu + steepest > mu,
+            "the control keeps the law by itself: {steepest}"
+        );
+    }
+
+    /// **Where cohesion carries every rung the ladder is the ladder it was** (docs/46 row
+    /// 116): a rock whose bank stands taller than the whole ladder's drop has no rung for
+    /// friction to hold, and the slope sum changes nothing, to the bit. And a rung the sum
+    /// does hold is never given MORE than its slope fraction.
+    #[test]
+    fn where_cohesion_carries_every_rung_the_ladder_is_unchanged() {
+        let (base, mu, h_crit) = (9_000.0, 0.6, 20_000.0);
+        let sum = SlopeSum::of(base, mu, h_crit);
+        assert_eq!(sum.held, 0);
+        let amp = |_: usize, wavelength: f64| relief_amplitude_m(wavelength, mu, h_crit);
+        assert_eq!(sum.capped(base, &amp, [0.3, 0.7], &[]), [0.3, 0.7]);
+        let soil = SlopeSum::of(base, 0.67, 0.0);
+        assert_eq!(
+            soil.held, MAX_RUNGS,
+            "nothing holds a cohesionless rung but friction"
+        );
+        let amp = |_: usize, wavelength: f64| relief_amplitude_m(wavelength, 0.67, 0.0);
+        let mut last = [1.0; 2];
+        for f in [0.0, 0.1, 0.4, 0.9, 1.0] {
+            let c = soil.capped(base, &amp, [f, f], &[]);
+            assert!(c[0] <= f && c[0] >= 0.0, "{c:?} at {f}");
+            if f >= 0.4 {
+                assert!(
+                    c[0] <= last[0],
+                    "steeper measured ground leaves less: {c:?}"
+                );
+            }
+            last = c;
+        }
+        assert_eq!(soil.capped(base, &amp, [1.0, 1.0], &[]), [0.0, 0.0]);
+    }
+
+    /// **A ladder read from its table of amplitudes is the same ladder, to the last bit**
+    /// (docs/46 row 115): height and both variances, 20,000 cases.
+    #[test]
+    fn a_ladder_read_from_its_table_is_the_same_ladder() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut generated = 0;
+        for _ in 0..20_000 {
+            let base = 500.0 + 30_000.0 * rnd();
+            let (a, b) = (26.0 * rnd() - 1.0, 26.0 * rnd() - 1.0);
+            let (mu, h_crit) = (0.2 + rnd(), 3.0 * rnd());
+            let (fc, ff) = (1.4 * rnd() - 0.2, 1.4 * rnd() - 0.2);
+            let datums = [
+                (5.0 + 30.0 * rnd(), rnd().round()),
+                (300.0 * rnd(), 1.3 * rnd()),
+            ];
+            let n = (3.0 * rnd()) as usize;
+            let (x, z) = (6.0e6 * (rnd() - 0.5), 6.0e6 * (rnd() - 0.5));
+            let table = relief_amplitudes(base, mu, h_crit);
+            let read = |i: usize, _: f64| table[i];
+            let sum = SlopeSum::of_amplitudes(&table, mu, h_crit);
+            let h = micro_relief_stacked_m(x, z, base, a, mu, h_crit, fc, ff, &datums[..n]);
+            let h_t = micro_relief_stacked_from(x, z, base, a, &read, sum, fc, ff, &datums[..n]);
+            assert_eq!(h.to_bits(), h_t.to_bits());
+            let v = relief_slope_variances(base, [a, b], mu, h_crit, fc, ff, &datums[..n]);
+            let v_t = relief_slope_variances_from(base, [a, b], &read, sum, fc, ff, &datums[..n]);
+            assert_eq!(v.map(f64::to_bits), v_t.map(f64::to_bits));
+            generated += usize::from(h != 0.0);
+        }
+        assert!(
+            generated > 5_000,
+            "most cases must generate something: {generated}"
+        );
+    }
+
+    /// **Asked two at a time, each variance is the one asked alone, to the last bit** (docs/46
+    /// row 115): the window asks the whole ladder and the rungs a texel carries in one pass,
+    /// and that is a way of computing, not a second answer.
+    #[test]
+    fn both_variances_at_once_are_each_the_single_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut nonzero = 0;
+        for _ in 0..20_000 {
+            let base = 500.0 + 30_000.0 * rnd();
+            let (a, b) = (26.0 * rnd() - 1.0, 26.0 * rnd() - 1.0);
+            let (mu, h_crit) = (0.2 + rnd(), 3.0 * rnd());
+            let (fc, ff) = (1.4 * rnd() - 0.2, 1.4 * rnd() - 0.2);
+            let datums = [
+                (5.0 + 30.0 * rnd(), rnd().round()),
+                (300.0 * rnd(), 1.3 * rnd()),
+            ];
+            let n = (3.0 * rnd()) as usize;
+            let both = relief_slope_variances(base, [a, b], mu, h_crit, fc, ff, &datums[..n]);
+            let one = |o| relief_slope_variance_single(base, o, mu, h_crit, fc, ff, &datums[..n]);
+            assert_eq!(both[0].to_bits(), one(a).to_bits(), "first of {a}, {b}");
+            assert_eq!(both[1].to_bits(), one(b).to_bits(), "second of {a}, {b}");
+            assert_eq!(
+                relief_slope_variance(base, a, mu, h_crit, fc, ff, &datums[..n]).to_bits(),
+                one(a).to_bits()
+            );
+            nonzero += usize::from(both[0] > 0.0 && both[1] > 0.0);
+        }
+        assert!(
+            nonzero > 5_000,
+            "most cases must generate something: {nonzero}"
+        );
+    }
+
+    /// **A picture that carries fewer rungs stands within the missing rungs of the ground**
+    /// (docs/46 row 115): over 20,000 points, two materials, measured datums present and
+    /// absent, the relief at `carried` rungs differs from the relief at `all` by no more than
+    /// [`relief_rungs_bound_m`], which is 0 when the counts agree; and the bound is not slack
+    /// by more than the lattice allows (somewhere the difference reaches half of it).
+    #[test]
+    fn fewer_rungs_stand_within_the_missing_rungs_of_the_same_ground() {
+        let base = 1900.0;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (mu, h_crit) in [(0.67, 0.0), (0.60, 400.0)] {
+            for datums in [&[][..], &[(59.0, 1.0), (237.0, 0.4)][..]] {
+                let mut nearest: f64 = 0.0;
+                for _ in 0..5_000 {
+                    let (x, z) = (rnd() * 4.0e6 - 2.0e6, rnd() * 4.0e6 - 2.0e6);
+                    let all = 6.0 + rnd() * 10.0;
+                    let carried = rnd() * all;
+                    let (fc, ff) = (rnd(), rnd());
+                    let r =
+                        |o: f64| micro_relief_stacked_m(x, z, base, o, mu, h_crit, fc, ff, datums);
+                    let bound =
+                        relief_rungs_bound_m(base, carried, all, mu, h_crit, fc, ff, datums);
+                    let gap = (r(all) - r(carried)).abs();
+                    assert!(
+                        gap <= bound + 1e-9,
+                        "{carried} of {all} rungs: {gap} m apart, bound {bound} m"
+                    );
+                    if bound > 0.0 {
+                        nearest = nearest.max(gap / bound);
+                    }
+                }
+                assert!(nearest > 0.5, "the bound is slack: nearest {nearest}");
+                assert_eq!(
+                    relief_rungs_bound_m(base, 7.3, 7.3, mu, h_crit, 0.5, 0.5, datums),
+                    0.0
+                );
+            }
+        }
+    }
+
+    /// ★ **THE SLOPE VARIANCE OF GENERATED RELIEF IS THE VARIANCE OF ITS SLOPES** (docs/73 §8 rule
+    /// 3; Law VII: pin the closed form to brute force). Differentiate the generated relief itself
+    /// over a field 64 of its coarsest wavelengths across and compare the mean squared gradient
+    /// with [`relief_slope_variance`], for a friction-held soil and a cohesion-held stone, at a
+    /// whole and a fractional rung count. The field holds 64² independent cells of the coarsest
+    /// rung, whose share of the variance is at most all of it, so the estimate's own standard
+    /// error is under 1/64·√2 ≈ 2.2%; the bound is four of those.
+    #[test]
+    fn the_slope_variance_of_generated_relief_is_the_variance_of_its_slopes() {
+        let base = 1024.0;
+        for (name, mu, h_crit) in [("soil", 0.67, 0.0), ("stone", 0.60, 400.0)] {
+            for octaves in [3.0, 4.5] {
+                let relief = |x: f64, z: f64| {
+                    micro_relief_stacked_m(x, z, base, octaves, mu, h_crit, 0.5, 0.5, &[])
+                };
+                // The finest rung present is base / 2^(floor+2) wide; step a sixteenth of it.
+                let finest = base / (1u64 << (octaves.floor() as u32 + 2)) as f64;
+                let h = finest / 16.0;
+                let span = 64.0 * base / 2.0;
+                let n = 1400usize;
+                let mut sum = 0.0;
+                for j in 0..n {
+                    for i in 0..n {
+                        // An irrational stride, so the samples do not sit on any rung's lattice.
+                        let x = 1000.0 + (i as f64 + 0.37) * span / n as f64;
+                        let z = 2000.0 + (j as f64 + 0.61) * span / n as f64;
+                        let gx = (relief(x + h, z) - relief(x - h, z)) / (2.0 * h);
+                        let gz = (relief(x, z + h) - relief(x, z - h)) / (2.0 * h);
+                        sum += gx * gx + gz * gz;
+                    }
+                }
+                let brute = sum / (n * n) as f64;
+                let law = relief_slope_variance(base, octaves, mu, h_crit, 0.5, 0.5, &[]);
+                println!("{name} at {octaves} rungs: brute {brute:.6}, law {law:.6}");
+                assert!(law > 0.0);
+                assert!(
+                    (brute - law).abs() <= 4.0 * 0.022 * law,
+                    "{name}, {octaves} rungs: the relief's own slopes have variance {brute:.6}, \
+                     the law says {law:.6}"
+                );
+            }
+        }
+        // No rungs, or flat ground: no roughness.
+        assert_eq!(
+            relief_slope_variance(base, 0.0, 0.67, 0.0, 0.5, 0.5, &[]),
+            0.0
+        );
+        assert_eq!(
+            relief_slope_variance(base, 4.0, 0.67, 0.0, 0.0, 0.0, &[]),
+            0.0
+        );
+    }
 
     /// ★★★ **A FADE BAND MUST NOT MOVE THE NOISE LATTICE** (docs/46 row 89). The old blend handed the
     /// relief law a base feature that varied with the fade weight, so the octave wavelengths varied

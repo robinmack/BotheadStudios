@@ -414,3 +414,20 @@ mod tests {
         assert!(Uploaded::of(&bytes).matches(&Uploaded::of(&bytes)));
     }
 }
+
+/// **The renderer's declared settings**: choices of presentation, not physics. Nothing in
+/// the model reads one, and none is derived; each is named here, once, so that it is
+/// changed in one place and never mistaken for a measured quantity (docs/68: the renderer
+/// may choose HOW a picture goes from one true state to the next, never WHAT is true).
+pub struct Settings {
+    /// The seconds over which a far field built in slices takes the place of the one
+    /// before it, on the picture's own clock (the wall clock, or the host's word for how
+    /// long a frame is shown): the same on a 30 Hz and a 144 Hz display. Chosen, by the
+    /// Claude on Robin's Mac under her delegation (2026-12-24); both far fields are the
+    /// model's and the picture between them is a straight mix (docs/74 §14).
+    pub far_field_arrives_s: f64,
+}
+
+pub const SETTINGS: Settings = Settings {
+    far_field_arrives_s: 1.0,
+};
