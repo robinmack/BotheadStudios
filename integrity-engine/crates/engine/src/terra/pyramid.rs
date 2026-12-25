@@ -1274,6 +1274,12 @@ impl Filling {
         self.window
     }
 
+    /// Where the filling stands, for a record of what a frame was doing: the level in hand
+    /// and its next row, then the level and next row of the shared texels being taken over.
+    pub fn at(&self) -> (usize, u32, usize, u32) {
+        (self.l, self.y, self.adopt_l, self.adopt_y)
+    }
+
     /// Ask `unbuilt` at the centres of texels `x0..x1` of row `y` of level `l`.
     fn ask(
         &mut self,

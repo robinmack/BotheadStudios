@@ -887,6 +887,26 @@ slice; open in row 115. **The branch's window is whole later than live's on this
 against 3.7 (Earth) and 3.8–4.1 against 2.0 (Moon). The slope sum and the row-at-a-time
 storage together added about 0.7 µs a texel on Earth (5.2 → 5.9, 14.5 s → 16.5 s).
 
+### A frame's window work explains itself
+
+One Earth first descent on 5a081bc had a frame of 130 ms at 4.2 km that was neither a
+device call (2 ms) nor any step then named. So the window work keeps a record
+(`clock::looks_begin`, `clock::look`, `clock::looks_line`): each step it passes notes its
+name, a number that sizes it, the clock and the time inside device calls so far, and a
+frame whose window work passes twice the slice the frame gave writes the whole record
+as one `appearance: OVER …` line. `web/rig/descent.html` prints those lines, and round
+every frame the JS heap and the engine's memory (`window.__wasm_memory`), so a frame
+that coincides with a collection or a growth says so. A look is a clock read and a push;
+the record is begun again each frame.
+
+What it has shown, in 43 fresh Earth descents on this workstation: every stall of
+100–600 ms is inside a named device call; the long frame recurred once (70 ms at 137 km),
+with 61 ms between naming 20 pieces to ask ahead and the build's first clock look, no
+piece taken and no window being made ready; making the ask's buffers costs at most 1 ms.
+The cause is not found. Collections and memory growth occur in ordinary frames at no
+cost. A repeatable 10 ms overrun at 6,940 m (window work 32–34 ms on 23–24) is not read
+yet.
+
 ### The frames inside device calls on this workstation
 
 Frames of 100–500 ms inside device calls are in every branch descent here and in none of

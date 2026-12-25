@@ -896,7 +896,11 @@ impl RingsPass {
         let buffers = match pool.iter().position(fits) {
             Some(i) => pool.swap_remove(i),
             None => {
+                // Making buffers is the device's work too, and is counted as such (it was
+                // the one device call here that was not: docs/46 row 115).
+                let _in_device = crate::clock::DeviceCall::begin();
                 let room = need.map(|n| n.max(1).next_power_of_two());
+                crate::clock::look("ask buffers made, points of room", room[4] as f64);
                 let make = |label: &str, size: u64, usage: wgpu::BufferUsages| {
                     device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(label),
@@ -1026,6 +1030,7 @@ impl RingsPass {
             offsets.push(points);
             points += w as usize * h as usize;
         }
+        crate::clock::look("asks packed, points", points as f64);
         queue.write_buffer_t(&buffers.params, 0, &params);
         queue.write_buffer_t(&buffers.cols, 0, &cols);
         queue.write_buffer_t(&buffers.rows, 0, &rows);
@@ -1089,6 +1094,7 @@ impl RingsPass {
                 }
             });
         drop(in_device);
+        crate::clock::look("asks sent, pieces", grids.len() as f64);
         PointBatch {
             buffers,
             done,

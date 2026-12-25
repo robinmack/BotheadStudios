@@ -38,6 +38,7 @@ const say = (t) => { out.textContent += t + '\n'; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const q = (a, x) => (a.length ? a.slice().sort((m, n) => m - n)[Math.min(a.length - 1, Math.floor(a.length * x))] : NaN);
 const pad = (v, n) => String(v).padStart(n);
+const mb = (b) => (isNaN(b) ? '?' : (b >= 0 ? '+' : '') + (b / 1048576).toFixed(1) + ' MB');
 
 async function run(k) {
   status.textContent = `run ${k} of ${RUNS}: loading the scene…`;
@@ -64,7 +65,7 @@ async function run(k) {
   status.textContent = `run ${k} of ${RUNS}: descending (${SECS} s, then 25 s held)…`;
   const f = []; // [t_s, alt_m, render_ms, worst animation-frame gap since the last paced frame]
   const orig = t.render.bind(t);
-  let last = 0, lastRaf = w.performance.now(), worstGap = 0;
+  let last = 0, lastRaf = w.performance.now(), worstGap = 0, lastHeap = NaN;
   const start = w.performance.now();
   const tick = () => { const n = w.performance.now(); worstGap = Math.max(worstGap, n - lastRaf); lastRaf = n; w.requestAnimationFrame(tick); };
   w.requestAnimationFrame(tick);
@@ -75,11 +76,19 @@ async function run(k) {
     const s = Math.min(1, (now - start) / (SECS * 1000));
     const alt = TOP * Math.pow(BOTTOM / TOP, s);
     t.place_camera(LAT, LON, alt, 0.0, -1.5);
+    // The page's own memory round the frame (docs/46 row 115): a frame in which the browser
+    // collected garbage shows its JS heap fall, and one in which the engine's memory grew shows
+    // that; neither is a step of the engine's window work, and both can stop a frame.
+    const heap0 = w.performance.memory ? w.performance.memory.usedJSHeapSize : NaN;
+    const mem0 = w.__wasm_memory ? w.__wasm_memory.buffer.byteLength : NaN;
     const a = w.performance.now(); orig(); const ms = w.performance.now() - a;
+    const dHeap = (w.performance.memory ? w.performance.memory.usedJSHeapSize : NaN) - heap0;
+    const dMem = (w.__wasm_memory ? w.__wasm_memory.buffer.byteLength : NaN) - mem0;
     // Last of the engine's frame phases: the time this frame spent inside device calls (writes, submits, asks, read-backs).
     const ph = t.frame_phases ? t.frame_phases() : null;
     const wr = ph && ph.length >= 14 ? ph[ph.length - 1] : NaN;
-    f.push([(now - start) / 1000, alt, ms, worstGap, wr, ms - (wr || 0) > FRAME_MS && ph ? Array.from(ph).map((v) => +v.toFixed(1)).join(' ') : '']);
+    f.push([(now - start) / 1000, alt, ms, worstGap, wr, ms - (wr || 0) > FRAME_MS && ph ? Array.from(ph).map((v) => +v.toFixed(1)).join(' ') : '', dHeap, dMem, heap0 - lastHeap]);
+    lastHeap = heap0 + dHeap;
     worstGap = 0;
   };
   await sleep((SECS + 25) * 1000);
@@ -102,11 +111,19 @@ async function run(k) {
     const m = /pyramid (\S+) \((\d+) levels, sub (\d+)\) built in (\d+) ms over (\d+) frames · (\d+) texels · ([\d.]+) µs\/texel · ([\d.]+) s after it opened(?: · rings so far: (.*))?/.exec(t);
     say(m ? `    +${at.toFixed(1)} s  ${m[1]} sub ${m[3]}: ${m[7]} µs/texel, whole ${m[8]} s after it opened (${m[6]} texels over ${m[5]} frames)${m[9] ? `\n             rings: ${m[9]}` : ''}` : `    +${at.toFixed(1)} s  ${t}`);
   }
+  // ★ What the engine recorded of any frame whose window work ran past twice its slice
+  // (docs/46 row 115): every step it passed, sized and timed, so an overrun explains itself.
+  const overs = log.filter(([, t]) => /appearance: OVER/.test(t));
+  say(`  window work past twice its slice: ${overs.length} frame(s)` + (overs.length ? '\n' + overs.slice(0, 30).map(([at, t]) => `    +${at.toFixed(1)} s  ${t.replace(/^.*appearance: /, '')}`).join('\n') : ''));
   const lastBuilt = built.length ? /([\d.]+) µs\/texel · ([\d.]+) s after/.exec(built[built.length - 1][1]) : null;
   const allR = f.map((x) => x[2]);
   const allL = f.map((x) => x[2] - (x[4] || 0));
   const over = f.filter((x) => x[2] > FRAME_MS);
-  say(`  frames over ${FRAME_MS.toFixed(1)} ms: ${over.length} of ${f.length}; with the time inside device calls taken off: ${allL.filter((x) => x > FRAME_MS).length}` + (over.length ? '\n' + over.slice(0, 40).map((x) => `    ${x[1].toFixed(0)} m: ${x[2].toFixed(0)} ms, ${isNaN(x[4]) ? '?' : x[4].toFixed(0)} in device calls${x[5] ? '; phases [' + x[5] + ']' : ''}`).join('\n') : ''));
+  say(`  frames over ${FRAME_MS.toFixed(1)} ms: ${over.length} of ${f.length}; with the time inside device calls taken off: ${allL.filter((x) => x > FRAME_MS).length}` + (over.length ? '\n' + over.slice(0, 40).map((x) => `    ${x[1].toFixed(0)} m: ${x[2].toFixed(0)} ms, ${isNaN(x[4]) ? '?' : x[4].toFixed(0)} in device calls${x[5] ? '; phases [' + x[5] + ']' : ''}; JS heap ${mb(x[6])} in it (${mb(x[8])} since the frame before), engine memory ${mb(x[7])}`).join('\n') : ''));
+  const grew = f.filter((x) => x[7] > 0);
+  say(`  engine memory grew in ${grew.length} frame(s)` + (grew.length ? ': ' + grew.slice(0, 30).map((x) => `${mb(x[7])} at ${x[1].toFixed(0)} m (${x[2].toFixed(0)} ms)`).join(', ') : ''));
+  const fell = f.filter((x) => x[6] < -1e6 || x[8] < -1e6);
+  say(`  JS heap fell by over 1 MB (garbage collected) in or just before ${fell.length} frame(s); the slowest of them: ` + fell.sort((p, q) => q[2] - p[2]).slice(0, 8).map((x) => `${x[2].toFixed(0)} ms at ${x[1].toFixed(0)} m (${mb(Math.min(x[6], x[8]))})`).join(', '));
   return { us: lastBuilt ? +lastBuilt[1] : NaN, s: lastBuilt ? +lastBuilt[2] : NaN, p99: q(allR, 0.99), max: Math.max(...allR), maxLess: Math.max(...allL) };
 }
 

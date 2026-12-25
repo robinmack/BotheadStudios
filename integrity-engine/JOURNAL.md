@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-24 (night) — a 130 ms frame not explained; the window work now records itself (row 115)
+
+**What.** The merge was stopped on one frame: 130 ms of window work at 4.2 km on the
+final build, 2 ms of it in device calls. A permanent recorder went in: every step of a
+frame's window work is noted with its size, the clock and the device time
+(`clock::look`), and a frame past twice its slice writes the record out; the descent
+page prints it with the JS heap and the engine's memory round each frame.
+
+**Why.** Mac-Claude, under Robin's delegation: "Trace first; no merge with an
+unexplained 130 ms frame of window work", and make the trace "a permanent, cheap part
+of the rig… Then every occurrence from now on explains itself", bounded at three hours.
+
+**Verified.** 43 traced fresh Earth descents: one recurrence (70 ms at 137 km; 61 ms
+between naming 20 pieces to ask ahead and the build's first clock look; 1 ms device; no
+window being made ready). Buffer creation for an ask: at most 1 ms (throwaway build
+that made new buffers every time). Not found. Suite 786 passed.
+
 ## 2026-12-24 (late) — measured ground comes through bit for bit; the shared texels are taken over in the slice; the far field arrives in a second (rows 115, 116)
 
 **What.** Four things asked on the second stills. (1) A gate that the slope sum changes

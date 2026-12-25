@@ -10535,9 +10535,11 @@ mod app {
             // took no work until it opened: a camera that kept moving ended over ground
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
+            crate::clock::looks_begin();
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
+            crate::clock::look("tiles queued", 0.0);
             let t_queued = crate::clock::now_seconds();
             // ★ The slice is the frame's measured headroom (docs/46 row 104): what is left
             // under the target after what this frame has already spent and what the last one
@@ -10551,6 +10553,8 @@ mod app {
                 None => self.appearance_slice_ms,
             };
             self.frame_phases_ms[5] = slice;
+            // The slice as the frame gave it, before the far field took its share.
+            let slice_given = slice;
             // ★ **The far field is built in the frame's slice too** (docs/46 row 115). It was
             // built whole in whichever frame found it stale: 2.4 s for Earth's and 4.1 s for
             // the Moon's, natively. The first of all, with nothing to show yet, still is:
@@ -10580,6 +10584,7 @@ mod app {
                     slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
                 }
             }
+            crate::clock::look("far field, ms left for the window", slice);
             let mut build_ms = Some(slice);
             if key != self.appearance_build_key {
                 match window {
@@ -10620,23 +10625,47 @@ mod app {
                     }
                 }
             }
+            crate::clock::look("made ready, ms left for the build", build_ms.unwrap_or(0.0));
             let t_filled = crate::clock::now_seconds();
             self.appearance_trace = [0.0; 4];
             if let (true, Some(ms)) = (self.appearance_build.is_some(), build_ms) {
                 self.advance_appearance_patch(ms);
             }
-            // A frame whose window work ran far past its slice says where (docs/46 row 104).
+            // ★ A frame whose window work ran past twice its slice says what it was doing
+            // (docs/46 rows 104, 115): every step it passed, sized and timed
+            // (`clock::look`), so an overrun explains itself wherever it is met. The page a
+            // descent is timed on prints the line (`web/rig/descent.html`).
             let t_out = crate::clock::now_seconds();
             let total = (t_out - t_in) * 1000.0;
-            if slice > 0.0 && total > 2.0 * slice + 10.0 {
+            if slice_given > 0.0 && total > 2.0 * slice_given {
                 let [opening, sampling, passing, upload] = self.appearance_trace;
                 log::info!(
-                    "appearance: SLOW {total:.0} ms on a {slice:.1} ms slice: queue {:.0}, make \
-                     ready {:.0}, build {:.0} (opening {opening:.0}, sampling {sampling:.0}, \
-                     passing on {passing:.0}, upload {upload:.0})",
+                    "appearance: OVER {total:.0} ms of window work on a {slice_given:.1} ms \
+                     slice at {:.0} m: queue {:.0}, far field and make ready {:.0}, build {:.0} \
+                     (opening {opening:.0}, sampling {sampling:.0}, passing on {passing:.0}, \
+                     upload {upload:.0}); drawn {}; making ready {}; steps{}",
+                    self.altitude_m(),
                     (t_queued - t_in) * 1000.0,
                     (t_filled - t_queued) * 1000.0,
                     (t_out - t_filled) * 1000.0,
+                    self.appearance_build.as_ref().map_or("none".into(), |b| {
+                        let w = b.pyramid.window;
+                        format!(
+                            "sub {} {}x{} shown {} pending {}",
+                            w.sub,
+                            w.w,
+                            w.h,
+                            b.shown(),
+                            b.pending()
+                        )
+                    }),
+                    self.appearance_filling
+                        .as_ref()
+                        .map_or("none".into(), |(f, _)| {
+                            let w = f.window();
+                            format!("sub {} {}x{} at {:?}", w.sub, w.w, w.h, f.at())
+                        }),
+                    crate::clock::looks_line(),
                 );
             }
         }
@@ -10710,6 +10739,7 @@ mod app {
             // ★ The texels shared with the window drawn are taken over here, a row at a time
             // inside the slice (docs/46 row 115): in one piece at the opening it was 7 to
             // 15 ms of a frame in the browser, and the 38–39 ms frame of a first descent.
+            crate::clock::look("window made ready to row", f64::from(filling.at().1));
             let whole = whole
                 && match (self.appearance_build.as_ref(), same_day) {
                     (Some(b), true) if slice_ms > 0.0 => {
@@ -10724,6 +10754,7 @@ mod app {
             // blocks at what a block was measured to cost at the last; otherwise the window,
             // whole, opens first thing in the next, once. Before any opening is measured
             // (the first) it is taken not to fit.
+            crate::clock::look("shared texels taken to row", f64::from(filling.at().3));
             let blocks = f64::from(
                 window.w.div_ceil(crate::terra::pyramid::FLOOR_BLOCK)
                     * window.h.div_ceil(crate::terra::pyramid::FLOOR_BLOCK),
@@ -10753,6 +10784,7 @@ mod app {
                 self.appearance_open_ms = ((crate::clock::now_seconds() - t_open) * 1000.0
                     / blocks)
                     .max(f64::MIN_POSITIVE);
+                crate::clock::look("window opened, blocks", blocks);
                 Some(window)
             } else {
                 self.appearance_filling = Some((filling, day));
@@ -10784,6 +10816,7 @@ mod app {
                 for (l, r) in touched {
                     filling.readopt(drawn, *l, *r);
                 }
+                crate::clock::look("built pieces taken again", touched.len() as f64);
             }
             if let (true, true, Some(far)) =
                 (same_day, other_grid, self.appearance_globe_look.as_ref())
@@ -10818,6 +10851,7 @@ mod app {
                     );
                 }
             }
+            crate::clock::look("built pieces passed on", built.len() as f64);
             self.appearance_filling = Some((filling, day));
         }
 
@@ -11137,6 +11171,7 @@ mod app {
                         opening.todo.front().map_or(0, |(l, _)| l + 1);
                 }
                 self.appearance_trace[0] = (crate::clock::now_seconds() - t0) * 1000.0;
+                crate::clock::look("opening's pieces left to upload", opening.todo.len() as f64);
                 if !opening.todo.is_empty() {
                     self.appearance_opening = Some(opening);
                 }
@@ -11213,10 +11248,12 @@ mod app {
                                 .count() as u32
                         });
                     }
+                    crate::clock::look("height field synced", 0.0);
                     let budget = if slice_ms > 0.0 { 1 } else { usize::MAX };
                     let synced = f
                         .sync
                         .sync(&self.device, &self.queue, &mut self.tiles, budget);
+                    crate::clock::look("tiles synced to the device", f64::from(u8::from(synced)));
                     let store = self.tiles.surface_epoch();
                     f.frame += 1;
                     f.behind += usize::from(!synced);
@@ -11252,6 +11289,7 @@ mod app {
                             f64::INFINITY
                         },
                     );
+                    crate::clock::look("answers collected, ready", f.ready.len() as f64);
                     if synced {
                         f.device_epoch = Some(store);
                     }
@@ -11318,6 +11356,10 @@ mod app {
                             }
                             if !f.has(level, rect) {
                                 let ask = self.piece_point_axes(&f, window, level, rect);
+                                crate::clock::look(
+                                    "a piece's axes, points",
+                                    f64::from((rect.w + 1) * (rect.h + 1)),
+                                );
                                 if behind.iter().any(|&t| ask.ground.reached_by(t, 0.0)) {
                                     continue;
                                 }
@@ -11337,6 +11379,7 @@ mod app {
                             }
                         }
                         f.asked_ahead = asked_to;
+                        crate::clock::look("pieces named to ask ahead", pieces.len() as f64);
                         if !pieces.is_empty() {
                             f.asked_n += pieces.len();
                             let grids: Vec<_> = axes
@@ -11378,10 +11421,12 @@ mod app {
                     *CHECK.get_or_init(|| std::env::var_os("RELIEF_DEVICE_CHECK").is_some())
                         || self.relief_device_checking
                 };
+                crate::clock::look("feed ready", 0.0);
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
                 let costs = &self.appearance_sample_costs;
                 let looked_at = std::cell::Cell::new(f64::NAN);
+                crate::clock::look("rows' season ready", 0.0);
                 let done = build.advance_pieces_timed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
@@ -11485,6 +11530,8 @@ mod app {
                         }
                     },
                     |level, rect| {
+                        crate::clock::look("piece taken, level", f64::from(level));
+                        crate::clock::look("its texels", f64::from(rect.w * rect.h));
                         taken.set(taken.get() + 1);
                         let Some(f) = feed.as_ref() else {
                             return Some(1);
@@ -11635,6 +11682,7 @@ mod app {
                         Some(kind)
                     },
                     |look| {
+                        crate::clock::look("samples since the last look", look.since as f64);
                         // The clock, looked at by what samples have been measured to cost.
                         let now = crate::clock::now_seconds();
                         let mut c = costs.get();
@@ -11645,6 +11693,7 @@ mod app {
                             deadline - now,
                         );
                         costs.set(c);
+                        crate::clock::look("samples planned to the next", chunk as f64);
                         looked_at.set(now);
                         if now >= deadline {
                             stopped_at = now;
@@ -11662,6 +11711,7 @@ mod app {
             } else {
                 0
             };
+            crate::clock::look("sampled", 0.0);
             let t_sampled = crate::clock::now_seconds();
             let touched = build.take_touched();
             // A native diagnostic: `PATCH_SLICE_TRACE=1` prints every slice that overran by more
@@ -11679,6 +11729,7 @@ mod app {
             let sampled = build.take_sampled();
             self.pass_built_to_filling(&build.pyramid, &sampled, &touched);
             let t_passed = crate::clock::now_seconds();
+            crate::clock::look("touched regions", touched.len() as f64);
             if !self
                 .appearance_opening
                 .as_ref()
@@ -11711,6 +11762,7 @@ mod app {
                         slice_ms > 0.0 && crate::clock::now_seconds() >= until
                     });
             }
+            crate::clock::look("uploaded", 0.0);
             let end = crate::clock::now_seconds();
             let ms = (end - t0) * 1000.0;
             self.appearance_trace[1] = (t_sampled - t0) * 1000.0;
