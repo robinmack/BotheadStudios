@@ -3,6 +3,7 @@
 //! scene struct itself lives in `mod app` (lib.rs) so it can reuse that module's render helpers directly.
 
 pub mod appearance;
+pub mod canopy; // plants too small to draw, as the share of the ground they hide and how they are lit
 pub mod cover; // what covers the surface, as a pyramid of fractions (docs/73 §8.8)
 pub mod flora; // what is growing here — a land-cover class resolved into plants
 pub mod fly_camera;

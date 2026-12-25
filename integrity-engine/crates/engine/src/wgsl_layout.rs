@@ -27,12 +27,23 @@ pub(crate) fn wgsl_typed(src: &str, name: &str) -> Vec<(String, &'static str)> {
         .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n")
+        // An array's own comma (`array<vec4<f32>, 4>`) is not a field's: kept out of the split.
+        .replace("array<vec4<f32>, ", "array<vec4<f32>; ")
         .split(',')
         .filter_map(|chunk| {
             let (field, ty) = chunk.split_once(':')?;
             let field = field.trim();
             let t = ty.trim();
-            let ty = if t.starts_with("mat4x4") {
+            let ty = if let Some(rest) = t.strip_prefix("array<vec4<f32>; ") {
+                // An array of vec4: as many in a row. Named by its count, which a test-only
+                // parser may keep for the life of the run.
+                let n: usize = rest
+                    .trim_end_matches('>')
+                    .trim()
+                    .parse()
+                    .unwrap_or_else(|_| panic!("an array's count in `{t}`"));
+                Box::leak(format!("vec4x{n}").into_boxed_str())
+            } else if t.starts_with("mat4x4") {
                 "mat4x4"
             } else if t.starts_with("vec4") {
                 "vec4"
@@ -56,6 +67,7 @@ pub(crate) fn wgsl_offsets(fields: &[(String, &'static str)]) -> Vec<(String, us
             // A column-major 4×4 of f32: four vec4 columns, so 64 bytes at vec4 alignment.
             "mat4x4" => (64, 16),
             "vec4" => (16, 16),
+            t if t.starts_with("vec4x") => (16 * t[5..].parse::<usize>().expect("a count"), 16),
             "vec3" => (12, 16),
             _ => (4, 4),
         };

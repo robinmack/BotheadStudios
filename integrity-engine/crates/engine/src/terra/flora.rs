@@ -98,7 +98,7 @@ impl Kind {
 /// This is what makes an unwatched meadow keep its tufts. It is a hash, not a random number generator:
 /// no seed, no state, no order dependence, so the answer cannot depend on when or whether anything
 /// looked.
-fn cell_unit(x: i64, z: i64, salt: u64) -> f64 {
+pub(crate) fn cell_unit(x: i64, z: i64, salt: u64) -> f64 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
         ^ salt.wrapping_mul(0x1656_67B1_9E37_79F9);
@@ -222,15 +222,27 @@ pub fn cut_for_budget(stands: &[Stand], eye_m: f64, floor: f64, budget: f64) -> 
 /// part is cut into, finest first. Rung 0 is the mesh every plant had.
 pub const RUNG_SECTORS: [usize; 4] = [20, 10, 5, 4];
 
-/// A rung's `(rings, sectors)` for a sphere and its sides for a tube: rings three fifths of
-/// the sectors (as the finest's 12 to 20), no tube finer than the six sides it always had
-/// nor coarser than a triangle.
+/// A rung's `(rings, sectors)` for a sphere and its sides for a tube.
+///
+/// Rings are three fifths of the sectors (as the finest's 12 to 20) to the nearest even number
+/// and never under four. Even, so that one ring is the equator and the sphere's outline is as
+/// wide as the sphere (with three rings the widest was at 60° of latitude: 0.87 of the radius,
+/// three quarters of the area). Four at least, because a normal is interpolated across a band
+/// of latitude and is at most half a band from the true one: light goes by its cosine, so a
+/// rung is lit to within `1 − cos(π / 2·rings)` of the sphere ([`rung_light_bound`]); with two
+/// rings that is 29%, and 26% was measured at a high Sun. A tube has the sectors' number of
+/// sides, no more than the six it always had.
 pub fn rung_cut(rung: usize) -> ((usize, usize), usize) {
     let sectors = RUNG_SECTORS[rung.min(RUNG_SECTORS.len() - 1)];
-    (
-        ((sectors * 3).div_ceil(5).max(2), sectors),
-        sectors.clamp(3, 6),
-    )
+    let rings = (((sectors * 3) as f64 / 10.0).round() as usize * 2).max(4);
+    ((rings, sectors), sectors.clamp(3, 6))
+}
+
+/// How far a rung's light may be from the round part's own, as a share of it: the cosine of
+/// half its widest band of latitude short of one.
+pub fn rung_light_bound(rung: usize) -> f64 {
+    let ((rings, _), _) = rung_cut(rung);
+    1.0 - (std::f64::consts::PI / (2.0 * rings as f64)).cos()
 }
 
 /// **The coarsest rung a plant `px_tall` pixels tall can be drawn with**: the one whose

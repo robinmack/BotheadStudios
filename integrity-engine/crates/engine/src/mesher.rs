@@ -248,7 +248,9 @@ pub fn build_tube(
     color: [f32; 3],
 ) -> Mesh {
     use std::f32::consts::TAU;
-    let n = segments.max(6);
+    // No fewer sides than make a solid (every caller asked for six or more until a plant a
+    // few pixels across asked for fewer, docs/46 row 118).
+    let n = segments.max(3);
     let (hl, ri) = (length * 0.5, r_bore.max(0.0).min(r_outer));
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();

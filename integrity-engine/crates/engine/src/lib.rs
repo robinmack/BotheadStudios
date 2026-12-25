@@ -971,6 +971,66 @@ mod app {
     /// **What the ground shader needs to read the appearance pyramid** (docs/73 §2a) — the Rust
     /// mirror of `Appear` in `globe.wgsl`, pinned to it field for field by
     /// `appear_layout_tests::the_appearance_uniform_matches_its_shader`.
+    /// How many kinds of plant and classes of land cover the ground's shader holds a table for.
+    const CANOPY_KINDS: usize = 3;
+    const CANOPY_CLASSES: usize = 32;
+
+    /// **`Canopy` in `globe.wgsl`** (`Terra::write_canopy_uniform`), pinned to it field for
+    /// field by `the_canopy_uniform_matches_its_shader`.
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CanopyUniforms {
+        /// x = kinds of plant (0 until their looks are counted), y = the land cover's width
+        /// (samples), z = its height, w = the material that is a liquid's surface, by its
+        /// index plus one.
+        dims: [f32; 4],
+        /// Each kind's height (m).
+        height: [f32; 4],
+        /// xyz = up at the eye (the frame's own axes), w = the widest angle from straight
+        /// down the looks are counted to (`canopy::widest_zenith`).
+        up: [f32; 4],
+        /// xyz = along the ground toward the Sun (unit), w unused.
+        sunward: [f32; 4],
+        /// Each kind's foliage colour this season (rgb) and its crown's area (m²).
+        foliage: [[f32; 4]; 4],
+        /// By land-cover class: each kind's cover fraction (three kinds), and 1 where the
+        /// class is land (has a mixture at all).
+        share: [[f32; 4]; CANOPY_CLASSES],
+        /// By kind, angle from straight down, bearing from the Sun and cover fraction
+        /// (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`): rgb = the
+        /// seen surface's colour × `max(n·sun, 0)`, a = the ground hidden over the ground
+        /// stood on; then for each band xyz = its colour × normal, w = its colour.
+        look: [[f32; 4]; CANOPY_LOOKS],
+    }
+
+    /// How many `vec4`s the looks take (`CanopyUniforms::look`), and how many bytes of the
+    /// uniform come before them: those are written every frame, the looks when they change.
+    const CANOPY_LOOKS: usize = CANOPY_KINDS
+        * crate::terra::canopy::ZENITHS
+        * crate::terra::canopy::AZIMUTHS
+        * crate::terra::canopy::SHARES.len()
+        * 4;
+    const CANOPY_HEAD_BYTES: usize = 16 * (4 + 4 + CANOPY_CLASSES);
+
+    /// **The plants' looks being counted** (`Terra::write_canopy_uniform`): every kind, along
+    /// every line of sight of the table, a slice a frame.
+    struct CanopyJob {
+        key: (i32, i32, usize),
+        /// Each kind's mesh and lattice spacing.
+        kinds: Vec<(crate::mesher::Mesh, f64)>,
+        /// Toward the Sun, in the stand's Sun axes.
+        sun: glam::DVec3,
+        /// Looks counted so far, by kind, angle and bearing.
+        table: Vec<[crate::terra::canopy::Look; crate::terra::canopy::SHARES.len()]>,
+        counting: Option<crate::terra::canopy::Counting>,
+    }
+
+    impl Default for CanopyUniforms {
+        fn default() -> Self {
+            bytemuck::Zeroable::zeroed()
+        }
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
     struct AppearUniforms {
@@ -1695,10 +1755,73 @@ mod app {
         /// (`Terra::far_field_arriving`); a placeholder otherwise.
         globe_before: PyramidGpu,
         patch: PyramidGpu,
+        /// The land cover's class at each of its samples, and the plants' tables
+        /// (`CanopyUniforms`): what the ground reads its plants' shares from.
+        cover: wgpu::TextureView,
+        canopy: wgpu::Buffer,
         bind: wgpu::BindGroup,
     }
 
     impl AppearanceGpu {
+        /// The land cover's classes as a texture of whole numbers, one a sample; with no land
+        /// cover, one sample of class 0.
+        fn cover_texture(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            cover: Option<&crate::terra::raster::Raster>,
+        ) -> wgpu::TextureView {
+            let (w, h, classes): (u32, u32, Vec<u8>) = match cover {
+                Some(r) => (
+                    r.w as u32,
+                    r.h as u32,
+                    r.data.chunks_exact(r.chans).map(|t| t[0]).collect(),
+                ),
+                None => (1, 1, vec![0]),
+            };
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("appearance-cover-classes"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &classes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w),
+                    rows_per_image: Some(h),
+                },
+                size,
+            );
+            tex.create_view(&wgpu::TextureViewDescriptor::default())
+        }
+
+        /// Take a body's land cover (or none).
+        fn set_cover(
+            &mut self,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            cover: Option<&crate::terra::raster::Raster>,
+        ) {
+            self.cover = Self::cover_texture(device, queue, cover);
+            self.rebind(device);
+        }
+
         fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> AppearanceGpu {
             let tex =
                 |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
@@ -1742,6 +1865,17 @@ mod app {
                     tex(10, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(11, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(12, wgpu::TextureSampleType::Uint),
+                    tex(13, wgpu::TextureSampleType::Uint),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 14,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1777,6 +1911,14 @@ mod app {
             let globe = PyramidGpu::placeholder(device, queue);
             let globe_before = PyramidGpu::placeholder(device, queue);
             let patch = PyramidGpu::placeholder(device, queue);
+            let cover = Self::cover_texture(device, queue, None);
+            let canopy = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("appearance-canopy"),
+                size: std::mem::size_of::<CanopyUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&canopy, 0, bytemuck::bytes_of(&CanopyUniforms::default()));
             let bind = Self::make_bind(
                 device,
                 &layout,
@@ -1786,6 +1928,8 @@ mod app {
                 &patch,
                 &samp_globe,
                 &samp_patch,
+                &cover,
+                &canopy,
             );
             AppearanceGpu {
                 layout,
@@ -1795,6 +1939,8 @@ mod app {
                 globe,
                 globe_before,
                 patch,
+                cover,
+                canopy,
                 bind,
             }
         }
@@ -1808,6 +1954,8 @@ mod app {
             patch: &PyramidGpu,
             samp_globe: &wgpu::Sampler,
             samp_patch: &wgpu::Sampler,
+            cover: &wgpu::TextureView,
+            canopy: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("appearance-bind"),
@@ -1865,6 +2013,14 @@ mod app {
                         binding: 12,
                         resource: wgpu::BindingResource::TextureView(&globe_before.mat),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(cover),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: canopy.as_entire_binding(),
+                    },
                 ],
             })
         }
@@ -1880,6 +2036,8 @@ mod app {
                 &self.patch,
                 &self.samp_globe,
                 &self.samp_patch,
+                &self.cover,
+                &self.canopy,
             );
         }
     }
@@ -1955,6 +2113,29 @@ mod app {
                 "AppearUniforms has drifted from globe.wgsl's `Appear`"
             );
             assert_eq!(std::mem::size_of::<AppearUniforms>(), 80);
+        }
+
+        #[test]
+        fn the_canopy_uniform_matches_its_shader() {
+            let rust = offsets!(
+                super::CanopyUniforms,
+                dims,
+                height,
+                up,
+                sunward,
+                foliage,
+                share,
+                look
+            );
+            let shader = wgsl_offsets(&wgsl_typed(SHADER, "Canopy"));
+            assert_eq!(
+                rust, shader,
+                "CanopyUniforms has drifted from globe.wgsl's `Canopy`"
+            );
+            assert_eq!(
+                std::mem::size_of::<super::CanopyUniforms>(),
+                super::CANOPY_HEAD_BYTES + 16 * super::CANOPY_LOOKS
+            );
         }
     }
 
@@ -8639,6 +8820,11 @@ mod app {
         device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, u32)>>>,
         /// Where the eye was last frame (display units), and how far it has come (m) in how
         /// long (s) since the last set of plants was begun.
+        /// What the plants' looks now on the device were counted for (the Sun's height, the
+        /// season, how many kinds), and the count under way for what they should be
+        /// (`write_canopy_uniform`).
+        canopy_for: Option<(i32, i32, usize)>,
+        canopy_job: Option<CanopyJob>,
         flora_last_eye: Option<glam::DVec3>,
         flora_path: (f64, f64),
         /// Plants a second the last set was made at, first frame to last.
@@ -9745,6 +9931,8 @@ mod app {
                 device_frame_ms: Default::default(),
                 device_probe: None,
                 device_probe_state: Default::default(),
+                canopy_for: None,
+                canopy_job: None,
                 flora_last_eye: None,
                 flora_path: (0.0, 0.0),
                 flora_made_a_s: None,
@@ -9919,6 +10107,10 @@ mod app {
             self.landmask = mk(landmask, lm_w, lm_h);
             self.elevation = mk(elevation, ev_w, ev_h);
             self.landcover = mk(landcover, lc_w, lc_h);
+            self.appearance
+                .set_cover(&self.device, &self.queue, self.landcover.as_ref());
+            self.canopy_for = None;
+            self.canopy_job = None;
 
             // Biome index → material index. `biomes` maps a string index → material id in data/materials.json.
             self.biome_mix.clear();
@@ -16423,6 +16615,197 @@ mod app {
             stands
         }
 
+        /// A kind's mesh at a rung of the ladder (`flora::rung_cut`), in this season's colours.
+        ///
+        /// ★★★ THE PLANTS KNOW WHAT MONTH IT IS (docs/46 row 58). The ground has answered for
+        /// the season since the phenology work; plants were drawn in their summer colours on
+        /// every date, because `mesh` had no clock in its signature.
+        fn flora_kind_mesh(
+            kind: &crate::terra::flora::Kind,
+            mats: &[materials::Material],
+            rung: usize,
+            turned: f64,
+        ) -> crate::mesher::Mesh {
+            let txt = match kind.assembly_id.as_str() {
+                "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                _ => crate::assembly::compiled::GRASS_TUFT,
+            };
+            let (round, sides) = crate::terra::flora::rung_cut(rung);
+            // The finest rung is the plant as it always was; every other keeps its outline.
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            crate::assembly::compiled::parse(txt).mesh_resolved(
+                mats,
+                sides,
+                round,
+                (sides0, sectors0),
+                None,
+                turned,
+            )
+        }
+
+        /// ★★ **THE PLANTS TOO SMALL TO DRAW, AS THE GROUND SHOWS THEM** (docs/73 §2b rung 3,
+        /// docs/46 row 118): what `fs_ground` needs to give each kind its share of a pixel and
+        /// light it as its crowns are lit. Per land-cover class, each kind's cover fraction
+        /// (the scatter's own table); each kind's height and foliage colour this season; and
+        /// each kind's look (`terra::canopy`): how much ground a stand hides and what the
+        /// seen surface of it sends, counted over a patch of the kind's own lattice, at five
+        /// cover fractions along a table of lines of sight, so that every pixel reads its own.
+        ///
+        /// ★ A look is counted for the Sun's height and the season and for nothing else: not
+        /// for where the camera is or looks (the table holds every line of sight), nor for
+        /// the sky's light (the look holds the seen surface's mean colour and colour × normal,
+        /// which is all a sky that is a straight-line function of the normal can ask). Measured
+        /// before this, with one look for the frame's centre: a spruce stand under a Sun 2.2°
+        /// up sent 8 times the direct light 11° off straight down that it sent straight down,
+        /// and the gate's frame was 4% out; and a count took 4.5–9 ms, at every 2° the camera
+        /// turned.
+        ///
+        /// The count is a slice a frame where frames are sliced (an eighth of the mesh's
+        /// budget, the floor every sliced job is left), whole where they are not. Until the
+        /// first is done the ground is told of no plants; a later one replaces the looks when
+        /// it is done. ★ DECLARED: the kind's coarsest mesh, which is the one a plant at the
+        /// hand-over is drawn with; the Sun's height to half a degree.
+        fn write_canopy_uniform(
+            &mut self,
+            view: &crate::terra::fly_camera::View,
+            sun: glam::DVec3,
+        ) {
+            use crate::terra::canopy::{self, AZIMUTHS, SHARES, ZENITHS};
+            let kinds = self.flora_kinds.len().min(CANOPY_KINDS);
+            let turned = self.plant_season_pin.unwrap_or_else(|| {
+                crate::solar::senescence_fraction(self.fly.lat, self.celestial_epoch_s())
+            });
+            let up = view.eye.normalize_or(glam::DVec3::Y);
+            let height = sun.dot(up).clamp(-1.0, 1.0).asin();
+            let sunward = (sun - up * sun.dot(up))
+                .try_normalize()
+                .unwrap_or_else(|| up.any_orthonormal_vector());
+            let key = (
+                (height.to_degrees() * 2.0).round() as i32,
+                (turned * 100.0).round() as i32,
+                kinds,
+            );
+            if kinds == 0 {
+                self.canopy_job = None;
+            } else if self.canopy_for != Some(key)
+                && self.canopy_job.as_ref().map(|j| j.key) != Some(key)
+            {
+                let rung = crate::terra::flora::RUNG_SECTORS.len() - 1;
+                self.canopy_job = Some(CanopyJob {
+                    key,
+                    kinds: self.flora_kinds[..kinds]
+                        .iter()
+                        .map(|k| {
+                            (
+                                Self::flora_kind_mesh(k, &self.mats, rung, turned),
+                                k.crown_m2.max(1e-12).sqrt(),
+                            )
+                        })
+                        .collect(),
+                    sun: glam::DVec3::new(height.cos(), height.sin(), 0.0),
+                    table: Vec::new(),
+                    counting: None,
+                });
+            }
+            if let Some(job) = self.canopy_job.as_mut() {
+                let until = (self.mesh_slice_ms > 0.0)
+                    .then(|| crate::clock::now_seconds() + MESH_SLICE_MS / 8.0 / 1000.0);
+                let total = job.kinds.len() * ZENITHS * AZIMUTHS;
+                while job.table.len() < total {
+                    let at = job.table.len();
+                    let (k, zi, ai) = (
+                        at / (ZENITHS * AZIMUTHS),
+                        at / AZIMUTHS % ZENITHS,
+                        at % AZIMUTHS,
+                    );
+                    if zi == 0 && ai > 0 {
+                        // Straight down is one line of sight whatever its bearing.
+                        let down = job.table[at - ai];
+                        job.table.push(down);
+                        continue;
+                    }
+                    let (mesh, cell_m) = &job.kinds[k];
+                    let count = job.counting.get_or_insert_with(|| {
+                        canopy::Counting::new(canopy::table_toward(zi, ai), *cell_m, job.sun)
+                    });
+                    // A row of the patch at a time.
+                    if !count.advance(mesh, 12) {
+                        job.table.push(count.looks());
+                        job.counting = None;
+                    }
+                    if until.is_some_and(|t| crate::clock::now_seconds() >= t) {
+                        break;
+                    }
+                }
+                if job.table.len() == total {
+                    let job = self.canopy_job.take().expect("the job in hand");
+                    let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS];
+                    for (at, looks) in job.table.iter().enumerate() {
+                        for (si, l) in looks.iter().enumerate() {
+                            let b = (at * SHARES.len() + si) * 4;
+                            look[b] = [
+                                l.direct[0] as f32,
+                                l.direct[1] as f32,
+                                l.direct[2] as f32,
+                                l.hidden_per_share as f32,
+                            ];
+                            for band in 0..3 {
+                                look[b + 1 + band] = [
+                                    l.colour_normal[band][0] as f32,
+                                    l.colour_normal[band][1] as f32,
+                                    l.colour_normal[band][2] as f32,
+                                    l.colour[band] as f32,
+                                ];
+                            }
+                        }
+                    }
+                    self.queue.write_buffer(
+                        &self.appearance.canopy,
+                        CANOPY_HEAD_BYTES as u64,
+                        bytemuck::cast_slice(&look),
+                    );
+                    self.canopy_for = Some(job.key);
+                }
+            }
+            let ready = self.canopy_for.is_some_and(|k| k.2 == kinds);
+            let mut u = CanopyUniforms {
+                dims: [
+                    if ready { kinds as f32 } else { 0.0 },
+                    self.landcover.as_ref().map_or(0.0, |r| r.w as f32),
+                    self.landcover.as_ref().map_or(0.0, |r| r.h as f32),
+                    // The liquid's material, by its index plus one: nothing grows under it.
+                    (materials::index_of(&self.mats, "water") + 1) as f32,
+                ],
+                up: [
+                    up.x as f32,
+                    up.y as f32,
+                    up.z as f32,
+                    canopy::widest_zenith() as f32,
+                ],
+                sunward: [sunward.x as f32, sunward.y as f32, sunward.z as f32, 0.0],
+                ..Default::default()
+            };
+            for (k, kind) in self.flora_kinds[..kinds].iter().enumerate() {
+                let fol = materials::index_of(&self.mats, &kind.foliage);
+                u.height[k] = kind.height_m as f32;
+                let a = self.mats[fol].albedo_when_turned(turned);
+                u.foliage[k] = [a[0], a[1], a[2], kind.crown_m2 as f32];
+                for (class, mix) in self.biome_mix.iter().take(CANOPY_CLASSES).enumerate() {
+                    u.share[class][3] = if mix.is_empty() { 0.0 } else { 1.0 };
+                    u.share[class][k] = mix
+                        .iter()
+                        .find(|&&(m, _)| m == fol)
+                        .map_or(0.0, |&(_, f)| f);
+                }
+            }
+            self.queue.write_buffer(
+                &self.appearance.canopy,
+                0,
+                &bytemuck::bytes_of(&u)[..CANOPY_HEAD_BYTES],
+            );
+        }
+
         /// How many plants this frame draws as geometry.
         fn flora_drawn_count(&self) -> u32 {
             if !self.draw_flora {
@@ -16432,12 +16815,17 @@ mod app {
         }
 
         /// ★ **The plants' hand-over, as `globe.wgsl` reads it** (`U::plants`, `U::plants_from`;
-        /// docs/46 row 118): `[cut shown (rad), 0, 1 when every plant of the set is drawn
-        /// whole, 1 when a set is drawn]` and `[where the set's eye stood, from this frame's
+        /// docs/46 row 118): `[cut shown (rad), 1 when plants are not shown at all, 1 when
+        /// every plant of the set is drawn whole, 1 when a set is drawn]` and `[where the set's eye stood, from this frame's
         /// eye (display units) ×3, the set's own cut (rad)]`. The instances and the ground
         /// read the same eight numbers, which is what makes the two one plant.
         fn plants_uniform(&self, eye: glam::DVec3) -> [f32; 8] {
-            let Some(b) = self.flora_at.filter(|b| b.n > 0 && self.draw_flora) else {
+            // No plants at all (a gate's control): the ground is its texel's mean, lit flat.
+            if !self.draw_flora {
+                return [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            }
+            // No set drawn: every plant is its share of the ground.
+            let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0; 8];
             };
             let from = self.flora_built_eye - eye;
@@ -16817,25 +17205,7 @@ mod app {
                             .flora_kinds
                             .iter()
                             .flat_map(|k| (0..rungs).map(move |rung| (k, rung)))
-                            .map(|(k, rung)| {
-                                let txt = match k.assembly_id.as_str() {
-                                    "broadleaf-tree-oak" => {
-                                        crate::assembly::compiled::BROADLEAF_TREE_OAK
-                                    }
-                                    "conifer-tree-spruce" => {
-                                        crate::assembly::compiled::CONIFER_TREE_SPRUCE
-                                    }
-                                    _ => crate::assembly::compiled::GRASS_TUFT,
-                                };
-                                // ★★★ THE PLANTS NOW KNOW WHAT MONTH IT IS (docs/46 row 58). The ground has
-                                // answered for the season since the phenology work; this drew every plant in its
-                                // summer colours on every date, because `mesh` had no clock in its signature.
-                                // `solar::senescence_fraction` and `Material::albedo_when_turned` both existed,
-                                // both tested, and reached nothing — only the wire between them was missing.
-                                let (round, sides) = crate::terra::flora::rung_cut(rung);
-                                crate::assembly::compiled::parse(txt)
-                                    .mesh_resolved(mats, sides, round, None, turned)
-                            })
+                            .map(|(k, rung)| Self::flora_kind_mesh(k, mats, rung, turned))
                             .collect();
                         FloraStage::Instance {
                             sited,
@@ -17568,6 +17938,7 @@ mod app {
                     );
                 }
             }
+            self.write_canopy_uniform(&view, sun_light.as_dvec3().normalize_or(glam::DVec3::Y));
             if let Some(uni) = self.segment_uni.as_ref() {
                 let model = glam::DMat4::from_translation(built.anchor - view.eye).as_mat4();
                 write_space_uniform(
@@ -19695,6 +20066,12 @@ first undrawable member at {:?}",
         terra.set_epoch_sun_over_lon(lon);
         terra.pin_plant_season(Some(0.0));
         terra.set_flora_slice_ms(slice_ms);
+        // ★ RESTATED 2026-12-27 (docs/46 row 118). How many plants a set holds is now a
+        // measurement of the device where a build is sliced, and unbounded where it is not, so
+        // the two ways of building would be asked for different sets. The subject here is the
+        // slicing: both are given the same number (the first set's), and a set that arrives
+        // over a second (a sliced one does) is photographed once it has arrived.
+        terra.set_flora_budget(1200);
         for (i, (alt, pitch)) in [
             (300.0, -1.2),
             (40.0, -0.6),
@@ -19722,6 +20099,15 @@ first undrawable member at {:?}",
                 waited += 1;
                 assert!(waited < 100_000, "the plant build never finished");
             }
+            let mut arriving = 0;
+            while {
+                let cut = terra.flora_cut();
+                cut[0] != cut[1]
+            } {
+                terra.render().expect("a frame");
+                arriving += 1;
+                assert!(arriving < 1_000_000, "the plants never finished arriving");
+            }
             terra.finish_appearance();
             terra.render().expect("a frame");
             let with = fnv(&terra.frame_pixels().expect("pixels"));
@@ -19735,6 +20121,156 @@ first undrawable member at {:?}",
             println!("plant build {i}: {:.1} ms native", terra.flora_built_ms());
         }
         (digests, built_in)
+    }
+
+    /// ★★ **THE MEAN IS THE INTEGRAL OF THE PLANTS IT STANDS FOR** (docs/73 §8 rule 3, docs/46
+    /// row 118; Mac-Claude's gate 1, 2026-12-27). A stand of trees seen from straight above,
+    /// each a few pixels across, drawn twice: every plant as its own geometry with the ground
+    /// between giving up their share (`set_flora_fade(false)`), and no plant as geometry, the
+    /// ground carrying all of them as its mean. The two frames' mean colour is compared over
+    /// the middle of the picture, at three heights of the Sun.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_stand_as_plants_and_as_its_mean_are_one_brightness() {
+        // A small picture, so that from 3,500 m a tree is about a pixel.
+        const W: usize = 320;
+        const H: usize = 200;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(W as u32, H as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.pin_plant_season(Some(0.0));
+        let settle = |terra: &mut app::Terra| {
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            let mut waited = 0;
+            while terra.flora_pending() {
+                terra.render().expect("a frame");
+                waited += 1;
+                assert!(waited < 100_000, "the plant build never finished");
+            }
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            terra.frame_pixels().expect("pixels")
+        };
+        // The mean of the middle half of the picture, each channel, as the light that reached
+        // the eye: the display's encoding undone (sRGB), then the display law
+        // (`tonemap.wgsl`: luminance `l` shown as `l / (1 + l)`, colour kept). A pixel holding
+        // many plants is the mean of their LIGHT, shown once; so that is what is compared.
+        let mean = |px: &[u8]| {
+            let (w, h) = (W, H);
+            let decode = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let (mut sum, mut n) = ([0.0f64; 3], 0.0);
+            for y in h / 4..3 * h / 4 {
+                for x in w / 4..3 * w / 4 {
+                    let m = [0, 1, 2].map(|c| decode(px[(y * w + x) * 4 + c]));
+                    let shown = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+                    for c in 0..3 {
+                        sum[c] += m[c] / (1.0 - shown).max(1.0 / 255.0);
+                    }
+                    n += 1.0;
+                }
+            }
+            sum.map(|s| s / n)
+        };
+        let mut lowest = f64::INFINITY;
+        for (lat, lon) in [(-10.0, -60.0), (54.34, 158.23), (61.0, 100.0), (51.5, -1.2)] {
+            for sun_east in [0.0, 30.0, 55.0] {
+                terra.set_epoch_sun_over_lon(lon + sun_east);
+                terra.place_camera(lat, lon, 3_500.0, 0.0, -std::f64::consts::FRAC_PI_2);
+                terra.set_draw_flora(true);
+                // Every plant its own geometry.
+                terra.set_flora_budget(0);
+                terra.set_flora_fade(false);
+                let plants_px = settle(&mut terra);
+                let plants = mean(&plants_px);
+                let n = terra.flora_count();
+                let cut = terra.flora_cut();
+                let px_tall = 20.0 / 3_500.0 / cut[2];
+                // Half of them their own geometry, by the shared weight: each plant once,
+                // whichever way it is drawn (Mac-Claude's gate 2).
+                terra.set_flora_fade(true);
+                terra.set_flora_budget((n as usize / 2).max(2));
+                let half = mean(&settle(&mut terra));
+                let (half_held, half_cut) = (terra.flora_count(), terra.flora_cut());
+                // No plant its own geometry: one is held, at no share of its own.
+                terra.set_flora_budget(1);
+                let as_mean = mean(&settle(&mut terra));
+                let held = terra.flora_count();
+                // And the ground as it was: the texel's mean lit flat.
+                terra.set_draw_flora(false);
+                let flat = mean(&settle(&mut terra));
+                let up = terra.sun_elevation_deg(lat, lon);
+                let off = (0..3)
+                    .map(|c| (as_mean[c] / plants[c] - 1.0).abs())
+                    .fold(0.0f64, f64::max);
+                let gone = (0..3)
+                    .map(|c| (flat[c] / plants[c] - 1.0).abs())
+                    .fold(0.0f64, f64::max);
+                println!(
+                    "stand @ {lat:>6.2},{lon:>7.2} Sun {up:>5.1} deg up, a 20 m plant {px_tall:.2} px: {n} plants {plants:.3?} | as the mean ({held} held) {as_mean:.3?} off {off:.4} | flat {flat:.3?} off {gone:.4}"
+                );
+                if up <= 0.0 {
+                    // Below the horizon the meshes are still lit by a Sun the planet hides
+                    // (recorded open, docs/46 row 118): not this gate's question.
+                    continue;
+                }
+                lowest = lowest.min(up);
+                let bound = crate::terra::canopy::patch_to_patch();
+                let twice = (0..3)
+                    .map(|c| (half[c] / plants[c] - 1.0).abs())
+                    .fold(0.0f64, f64::max);
+                println!(
+                    "   half as plants: {half_held} held, cut {:.2} px shown {:.2} px: {half:.3?} off {twice:.4}",
+                    half_cut[1] / half_cut[2],
+                    half_cut[0] / half_cut[2]
+                );
+                assert!(
+                    half_held > 1 && half_held < n,
+                    "the half-way frame is not half-way: {half_held} of {n} plants"
+                );
+                assert!(
+                    twice < bound,
+                    "with half its plants drawn the stand is {twice:.4} from itself at {lat}, {lon}, Sun {up:.1} deg up (bound {bound:.4})"
+                );
+                assert!(
+                    off < bound,
+                    "the mean is {off:.4} from its plants at {lat}, {lon}, Sun {up:.1} deg up (bound {bound:.4})"
+                );
+                // The control: without the mean the ground is not its plants, so the gate
+                // can fail.
+                assert!(
+                    gone > bound,
+                    "the flat ground already passes at {lat}, {lon}: {gone:.4}"
+                );
+            }
+        }
+        assert!(
+            lowest < 15.0,
+            "no low Sun was tried: lowest {lowest:.1} deg"
+        );
     }
 
     /// **Plants drawn as instances are the plants drawn as one placed mesh** (docs/73 step 4,
