@@ -1130,6 +1130,22 @@ pub struct Filling {
     shared: Option<Rect>,
 }
 
+/// **How many rows of a built piece can be given inside what is left of a slice** (docs/46
+/// row 115): as many whole rows of `piece` as `left_ms` covers at `ms_per_texel`, the cost
+/// measured of a drawn texel given. None when no time is left. Before any cost is measured
+/// (`ms_per_texel` not positive) one row, which is how the cost comes to be measured: a row
+/// is the least that can be given.
+pub fn rows_that_fit(left_ms: f64, ms_per_texel: f64, piece: Rect) -> u32 {
+    if left_ms <= 0.0 || piece.w == 0 {
+        return 0;
+    }
+    if ms_per_texel <= 0.0 {
+        return piece.h.min(1);
+    }
+    let rows = (left_ms / (ms_per_texel * f64::from(piece.w))).floor();
+    (rows.min(f64::from(piece.h))) as u32
+}
+
 /// Where level `l` of window `old` lies over the same level of window `new` on its grid: the
 /// old window's offset `(dx, dy)` from the new and the new window's texels both hold,
 /// `x0..x1` by `y0..y1`. `None` when they share none.
@@ -4443,6 +4459,91 @@ mod tests {
         assert_eq!(r.pyramid.levels.len(), whole.levels.len());
         for (l, (a, b)) in r.pyramid.levels.iter().zip(&whole.levels).enumerate() {
             assert!(a == b, "level {l} differs");
+        }
+    }
+
+    /// **A built piece given a strip of rows at a time is the piece given at once**, and
+    /// the strips are sized to what is left of the slice (docs/46 row 115): given in one go
+    /// after the slice was spent, one piece was 6 ms of a frame at 6,940 m.
+    #[test]
+    fn a_piece_given_in_strips_inside_the_slice_is_the_piece_given_at_once() {
+        let piece = Rect {
+            x: 3,
+            y: 5,
+            w: 70,
+            h: 42,
+        };
+        // No time, no rows; unmeasured, one row; measured, the whole rows the time covers
+        // and never a row more; never more than the piece has.
+        assert_eq!(rows_that_fit(0.0, 0.002, piece), 0);
+        assert_eq!(rows_that_fit(-1.0, 0.0, piece), 0);
+        assert_eq!(rows_that_fit(5.0, 0.0, piece), 1);
+        for (left, cost) in [
+            (0.1, 0.002),
+            (0.14, 0.002),
+            (1.0, 0.002),
+            (3.3, 0.0007),
+            (50.0, 0.002),
+        ] {
+            let rows = rows_that_fit(left, cost, piece);
+            assert!(rows <= piece.h);
+            assert!(
+                f64::from(rows * piece.w) * cost <= left,
+                "{rows} rows at {cost} ms a texel pass {left} ms"
+            );
+            assert!(
+                rows == piece.h || f64::from((rows + 1) * piece.w) * cost > left,
+                "{rows} rows where another fits in {left} ms"
+            );
+        }
+        assert_eq!(
+            rows_that_fit(0.1, 0.002, piece),
+            0,
+            "a row that does not fit waits"
+        );
+
+        let w = data_step_window(-106.004, -105.996);
+        let (s, n) = (w.centre(0, w.h * 5 / 8).0, w.centre(0, w.h * 3 / 8).0);
+        let (wl, el) = (w.centre(w.w * 3 / 8, 0).1, w.centre(w.w * 5 / 8, 0).1);
+        let inside = move |la: f64, lo: f64| la > s && la < n && lo > wl && lo < el;
+        let early = |_: f64, lo: f64, _: f64| Unbuilt {
+            albedo: [(lo + 106.1) as f32; 3],
+            material: 1,
+            mean_slope: [0.0; 2],
+            slope_var: 0.0,
+        };
+        let late = |la: f64, lo: f64, d: f64| {
+            if inside(la, lo) {
+                Unbuilt {
+                    albedo: [9.0; 3],
+                    material: 2,
+                    mean_slope: [1.0; 2],
+                    slope_var: 3.0,
+                }
+            } else {
+                early(la, lo, d)
+            }
+        };
+        let mut at_once = Filling::new(w, R);
+        assert!(at_once.advance(early, || false));
+        at_once.reread(s, n, wl, el, 0.0, late);
+        let at_once = at_once.finish().pyramid;
+        let mut strips = Filling::new(w, R);
+        assert!(strips.advance(early, || false));
+        let step = (n - s) / 7.0;
+        for k in 0..7 {
+            strips.reread(
+                n - (k + 1) as f64 * step,
+                n - k as f64 * step,
+                wl,
+                el,
+                0.0,
+                late,
+            );
+        }
+        let strips = strips.finish().pyramid;
+        for l in 0..w.levels() as usize {
+            assert!(strips.levels[l] == at_once.levels[l], "level {l} differs");
         }
     }
 }

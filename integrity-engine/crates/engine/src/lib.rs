@@ -8775,6 +8775,12 @@ mod app {
         /// What the last window took to open, ms (`fill_appearance_patch`).
         /// What a block of the map of levels cost at the last opening, ms.
         appearance_open_ms: f64,
+        /// What the window drawn has built that the window being made ready has not been
+        /// given yet (level and texels of the drawn window), and what giving one drawn texel
+        /// was measured to cost, ms; 0 before any is measured for this window (docs/46 row
+        /// 115).
+        appearance_owed: Vec<(u32, crate::terra::pyramid::Rect)>,
+        appearance_pass_ms: f64,
         /// A window made ready whose opening was put off to this frame: it opens now.
         appearance_open_put_off: bool,
         /// Frames since a far field built over several frames was bound, while the picture
@@ -9559,6 +9565,8 @@ mod app {
                 frame_writes_ms: 0.0,
                 frame_record_ms: 0.0,
                 appearance_open_ms: 0.0,
+                appearance_owed: Vec::new(),
+                appearance_pass_ms: 0.0,
                 appearance_open_put_off: false,
                 far_field_arriving: None,
                 shown_last_s: crate::clock::now_seconds(),
@@ -10706,6 +10714,8 @@ mod app {
                 Some((f, d)) if d == day => f,
                 _ => {
                     self.appearance_fill_began = (crate::clock::now_seconds(), 0);
+                    self.appearance_owed.clear();
+                    self.appearance_pass_ms = 0.0;
                     Filling::new(wanted, self.planet_radius)
                 }
             };
@@ -10721,6 +10731,76 @@ mod app {
             // The slice began before the window's storage was made (2–20 ms for a new
             // window, natively): that is this frame's work too (docs/46 row 115).
             let until = tt0 + slice_ms / 1000.0;
+            // ★ What the window drawn built is given to this one HERE, first, inside the slice
+            // and at its measured cost (docs/46 row 115): given in one go where it was built,
+            // one piece of 2,940 texels was 6 ms after the frame's slice was spent (the
+            // repeatable 31 ms of window work on 24 at 6,940 m). A piece is given a strip of
+            // its rows at a time, as many as what is left of the slice covers. Rows this
+            // window has not reached are asked when it reaches them, of the drawn window as it
+            // is then, so giving before advancing loses nothing.
+            let mut owed = std::mem::take(&mut self.appearance_owed);
+            if before.is_none() {
+                owed.clear();
+            }
+            let mut given = 0u32;
+            while let (Some(drawn), Some(&(l, r))) = (before, owed.last()) {
+                let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
+                let rows = if slice_ms > 0.0 {
+                    crate::terra::pyramid::rows_that_fit(left_ms, self.appearance_pass_ms, r)
+                } else {
+                    r.h
+                };
+                if rows == 0 {
+                    break;
+                }
+                let lw = drawn.window.at_level(l);
+                let dpt = lw.deg_per_texel();
+                let north = lw.north_deg() - r.y as f64 * dpt[1];
+                let west = lw.west_deg() + r.x as f64 * dpt[0];
+                // `Pyramid::read` answers a texel from the drawn level at least as wide as
+                // it: a level of the new window narrower than half this pass's texel reads
+                // levels this pass did not change.
+                let changed_above = if l == 0 { 0.0 } else { dpt[1] * 0.5 };
+                let t0 = crate::clock::now_seconds();
+                filling.reread(
+                    north - rows as f64 * dpt[1],
+                    north,
+                    west,
+                    west + r.w as f64 * dpt[0],
+                    changed_above,
+                    |la, lo, deg| {
+                        drawn.read(la, lo, deg).unwrap_or_else(|| {
+                            let (albedo, material) = far.at(la, lo);
+                            let (mean_slope, slope_var) = far.shape_at(la, lo);
+                            Unbuilt {
+                                albedo,
+                                material,
+                                mean_slope,
+                                slope_var,
+                            }
+                        })
+                    },
+                );
+                self.appearance_pass_ms = ((crate::clock::now_seconds() - t0) * 1000.0
+                    / f64::from(rows * r.w))
+                .max(f64::MIN_POSITIVE);
+                given += rows * r.w;
+                owed.pop();
+                if rows < r.h {
+                    owed.push((
+                        l,
+                        crate::terra::pyramid::Rect {
+                            y: r.y + rows,
+                            h: r.h - rows,
+                            ..r
+                        },
+                    ));
+                }
+            }
+            crate::clock::look("built texels given", f64::from(given));
+            crate::clock::look("pieces still owed", owed.len() as f64);
+            let none_owed = owed.is_empty();
+            self.appearance_owed = owed;
             let whole = filling.advance(
                 |la, lo, deg| {
                     before.and_then(|p| p.read(la, lo, deg)).unwrap_or_else(|| {
@@ -10740,7 +10820,11 @@ mod app {
             // inside the slice (docs/46 row 115): in one piece at the opening it was 7 to
             // 15 ms of a frame in the browser, and the 38–39 ms frame of a first descent.
             crate::clock::look("window made ready to row", f64::from(filling.at().1));
+            // A window opens only when nothing the drawn one built is still owed to it. That
+            // cannot wait for ever: the drawn window is not replaced until this one opens, a
+            // window has so many pieces to build and no more, and each is owed once.
             let whole = whole
+                && none_owed
                 && match (self.appearance_build.as_ref(), same_day) {
                     (Some(b), true) if slice_ms > 0.0 => {
                         filling.adopt_rows(&b.pyramid, || crate::clock::now_seconds() >= until)
@@ -10803,7 +10887,6 @@ mod app {
             built: &[(u32, crate::terra::pyramid::Rect)],
             touched: &[(u32, crate::terra::pyramid::Rect)],
         ) {
-            use crate::terra::pyramid::Unbuilt;
             let Some((mut filling, day)) = self.appearance_filling.take() else {
                 return;
             };
@@ -10818,40 +10901,14 @@ mod app {
                 }
                 crate::clock::look("built pieces taken again", touched.len() as f64);
             }
-            if let (true, true, Some(far)) =
-                (same_day, other_grid, self.appearance_globe_look.as_ref())
-            {
-                for (l, r) in built {
-                    let lw = drawn.window.at_level(*l);
-                    let dpt = lw.deg_per_texel();
-                    let north = lw.north_deg() - r.y as f64 * dpt[1];
-                    let west = lw.west_deg() + r.x as f64 * dpt[0];
-                    // `Pyramid::read` answers a texel from the drawn level at least as wide
-                    // as it: a level of the new window narrower than half this pass's texel
-                    // reads levels this pass did not change.
-                    let changed_above = if *l == 0 { 0.0 } else { dpt[1] * 0.5 };
-                    filling.reread(
-                        north - r.h as f64 * dpt[1],
-                        north,
-                        west,
-                        west + r.w as f64 * dpt[0],
-                        changed_above,
-                        |la, lo, deg| {
-                            drawn.read(la, lo, deg).unwrap_or_else(|| {
-                                let (albedo, material) = far.at(la, lo);
-                                let (mean_slope, slope_var) = far.shape_at(la, lo);
-                                Unbuilt {
-                                    albedo,
-                                    material,
-                                    mean_slope,
-                                    slope_var,
-                                }
-                            })
-                        },
-                    );
-                }
+            if same_day && other_grid && self.appearance_globe_look.is_some() {
+                // On another grid: held, and given inside the next slices at the measured
+                // cost (`fill_appearance_patch`; docs/46 row 115). The latest built is given
+                // last-in first-out; the order does not matter, every piece is asked of the
+                // drawn window as it stands when it is given.
+                self.appearance_owed.extend_from_slice(built);
             }
-            crate::clock::look("built pieces passed on", built.len() as f64);
+            crate::clock::look("built pieces held to pass on", built.len() as f64);
             self.appearance_filling = Some((filling, day));
         }
 

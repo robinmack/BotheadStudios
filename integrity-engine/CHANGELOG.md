@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** a repeatable frame of 33–36 ms near 7 km on an Earth descent. What the drawn detail window builds is now handed to the next window inside the frame's time slice instead of after it (docs/46 row 115).
+
 - **The picture shows the ground things stand on, below a body's finest measurement**
   (`docs/46` row 115, `docs/74` §10–§13): generated relief in the detail window and the
   far field, each texel lit with the roughness of what it is too coarse to show. The rings,
