@@ -268,6 +268,34 @@ one tile, the 10° × 10° about Tycho, as three finer levels of the same pyrami
 
 Lesson: I had the blobs down as "maybe stripes". One switch (the sun's side) settled it in
 two renders; I should have run it before describing them at all.
+## 2026-12-23 — the crowns beyond the instanced plants (row 118)
+
+**What.** The ground's texture draws plant crowns from the lattice the instances stand on
+(`flora::crown_share`, `Terra::crowns_over`): under a crown the foliage's colour, between
+crowns what keeps the footprint's mean. Footprints of two lattice cells and wider are
+unchanged.
+
+**Why.** The 1,200 instanced plants ended at a rim on plain ground.
+
+**Verified.**
+- A point is under a crown exactly where a scattered plant's disc holds it: 4,000 points
+  against every sited plant; fails with the wrong size draw.
+- Cost, one switch a run: asking whether each plant's place is water for every texel made
+  a texel 16.9 µs (3.75 live). Remembered by plant: 5.17. With out-of-reach rows, cells
+  and kinds skipped: 4.7–4.8, the last window whole 12.2–12.6 s after it opened (10.0 live).
+- Three descents a body inside the bound: Earth p99 at most 28.9 ms, Moon 29.5 ms.
+
+- The liquid test without the relief where the relief cannot matter: equal to the full
+  rule at 14,641 points of the Clew Bay shore; fails with no margin. 3.78 µs a texel
+  native at 7 km (6.17 before), largest frame share 4.41 ms (8.2).
+- The integral gate restated (old meaning in its comment and in row 118): finest texels
+  within a derived bound of the integral under hard-edged crowns, worst 0.0138 against
+  0.0331 for one crown; fails with crowns 1.3 times too wide.
+- 32 of 32 GPU gates. As shipped: 4.64–4.68 µs a texel, whole in 11.9 s; Earth p99 at
+  most 30.0 ms, Moon 29.5 ms.
+
+**Not done.** Option A's averaged rendering of the assembly (brightness by sun angle).
+The lattice still reads the class map while the colour reads measured cover.
 
 ## 2026-12-23 — what moved at Sydney, and the Moon's bands (row 113; measurements only)
 

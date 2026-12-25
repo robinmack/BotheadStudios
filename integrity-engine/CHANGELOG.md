@@ -46,6 +46,10 @@ because **we are our own first customers** and pin exact engine versions in our 
   hold finer levels over a region, and the engine uses them where they are. `tools/body-heights`
   bakes a regional measurement into an existing pyramid, with one declared, listed repair for
   lone samples no ground could be. Built for the Moon about Tycho (59 m in place of 474 m).
+- **Plants no longer end at a rim** (`docs/46` row 118): beyond the plants drawn as
+  bodies, the ground shows each further plant's crown in its own place, from the same
+  rule that places the bodies. Near the ground, detail takes about a quarter longer to
+  sharpen (11.9 s against 10.0 s for the last step of a descent).
 - **Detail arrives as soon with measured cover as without** (`docs/46` row 112): colouring
   the land from measured cover had made each texel of a detail window cost 1.8 times as
   much, so the ground sharpened later on a descent. A material's colour in season is now
