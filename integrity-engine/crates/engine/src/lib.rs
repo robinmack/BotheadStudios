@@ -1263,6 +1263,13 @@ mod app {
             index_done: usize,
             vertex_done: usize,
             indices: crate::renderer::Uploaded,
+            /// The whole plants' matrices in one run, kind after kind, as the device takes
+            /// them: copied and summed a slice a frame (39 MB of them below 300 m was a
+            /// 65 ms frame of copying and summing, docs/46 row 118). `copied` = the kind and
+            /// the plant of it to copy next; `summed` = bytes of the run summed so far.
+            flat: Vec<[f32; 16]>,
+            copied: (usize, usize),
+            summed: (usize, crate::renderer::Uploaded),
         },
     }
 
@@ -8752,6 +8759,9 @@ mod app {
         /// The mesh drawn is a cache of an answer that has changed (a plant was damaged, the
         /// season was pinned): build again even though the eye has not moved.
         flora_stale: bool,
+        /// The largest set of plants handed to the device so far and the milliseconds the
+        /// write took (`flora_budget`).
+        flora_handed: Option<(usize, f64)>,
         flora_slice_ms: f64,
         /// The plant build's stage as the last frame's slice began ×10 + as it ended
         /// (1 siting, 2 placing, 3 handing to the device, 0 none): for rigs.
@@ -9935,6 +9945,7 @@ mod app {
                 device_frame_ms: Default::default(),
                 device_probe: None,
                 device_probe_state: Default::default(),
+                flora_handed: None,
                 canopy_for: None,
                 canopy_seen: Vec::new(),
                 canopy_job: None,
@@ -16715,8 +16726,10 @@ mod app {
                 });
             }
             if let Some(job) = self.canopy_job.as_mut() {
-                let until = (self.mesh_slice_ms > 0.0)
-                    .then(|| crate::clock::now_seconds() + MESH_SLICE_MS / 8.0 / 1000.0);
+                let began = crate::clock::now_seconds();
+                let began_at = job.seen.len();
+                let until =
+                    (self.mesh_slice_ms > 0.0).then(|| began + MESH_SLICE_MS / 8.0 / 1000.0);
                 let total = job.kinds.len() * ZENITHS;
                 while job.seen.len() < total {
                     let (k, zi) = (job.seen.len() / ZENITHS, job.seen.len() % ZENITHS);
@@ -16733,6 +16746,16 @@ mod app {
                     if until.is_some_and(|t| crate::clock::now_seconds() >= t) {
                         break;
                     }
+                }
+                // A count that overran its slice says so, with where it was (the recorder's
+                // rule, docs/46 row 104: a long frame names its step).
+                let spent_ms = (crate::clock::now_seconds() - began) * 1000.0;
+                if until.is_some() && spent_ms > 2.0 * MESH_SLICE_MS / 8.0 {
+                    log::info!(
+                        "canopy: OVER {spent_ms:.1} ms of counting on a {:.1} ms slice, from count {began_at} to {} of {total}",
+                        MESH_SLICE_MS / 8.0,
+                        job.seen.len()
+                    );
                 }
                 if job.seen.len() == total {
                     let job = self.canopy_job.take().expect("the job in hand");
@@ -16910,6 +16933,8 @@ mod app {
         /// - where the plants are built whole in the frame that asks (off the web, unless a
         ///   rig slices them), nothing is measured and nothing binds;
         /// - before any set has been drawn and measured, the first set is `first` plants;
+        /// - a set is no larger than can be made while it is still the answer, nor than can be
+        ///   handed to the device in the plants' slice of a frame (both below);
         /// - a set is at most four times the largest measured so far: one octave of angular
         ///   size. A cost read from a small set is extrapolated no further than that, and a
         ///   cost too small to read (the difference under the device's own scatter) stands
@@ -16954,7 +16979,24 @@ mod app {
                 }
                 _ => f64::INFINITY,
             };
-            drawable.min(makeable.max(first as f64))
+            // ★ AND NO MORE THAN CAN BE HANDED TO THE DEVICE IN THE PLANTS' SLICE OF A FRAME.
+            // A set's matrices go over in one write (a write in pieces was measured far worse,
+            // docs/46 row 99), and the write is paid in one frame: measured in the browser
+            // below 300 m, 12–29 MB took 27–72 ms. So the set is no larger than the plants'
+            // own slice pays for, at the cost measured on the largest set handed over so far.
+            // The slice is the plants' share of the frame's building when the ground mesh is
+            // building too (`build_flora`): half. Whether it will be, in the frame the set is
+            // handed over, is not known when the set is sized; and sized by which it is now,
+            // the budget went back and forth with the mesh (measured standing at 5 m: sets of
+            // 104,307 and 52,153 plants made in turn, without end).
+            let slice_ms = self.flora_slice_ms * 0.5;
+            let handable = match self.flora_handed {
+                Some((n, ms)) if ms > 0.0 && n > 0 => slice_ms * n as f64 / ms,
+                _ => f64::INFINITY,
+            };
+            drawable
+                .min(makeable.max(first as f64))
+                .min(handable.max(first as f64))
         }
 
         /// **Resolve the plants standing near the eye into geometry** — the near half of Law IV.
@@ -17175,13 +17217,17 @@ mod app {
                             let theta = |s: &crate::terra::flora::Sited| {
                                 s.height_m / (s.dist_m * s.dist_m + eye_m * eye_m).sqrt()
                             };
-                            sited.sort_by(|a, b| theta(b).total_cmp(&theta(a)));
+                            // The angle of the last plant the budget keeps: found by
+                            // selection, not by sorting them all (a sort of 700,000 plants
+                            // was a frame of 100–270 ms, measured in descents below 300 m).
                             let keep = (f.budget.max(0.0) as usize).min(sited.len());
-                            let least = keep.checked_sub(1).map(|i| theta(&sited[i]));
+                            let mut angles: Vec<f64> = sited.iter().map(theta).collect();
+                            let least = keep.checked_sub(1).map(|i| {
+                                *angles.select_nth_unstable_by(i, |a, b| b.total_cmp(a)).1
+                            });
                             match least {
                                 Some(least) => {
-                                    let n = sited.partition_point(|s| theta(s) >= least);
-                                    sited.truncate(n);
+                                    sited.retain(|s| theta(s) >= least);
                                     let cut = least * crate::terra::flora::HELD_BEYOND;
                                     if cut > fresh.theta_cut {
                                         fresh.rim_m *= fresh.theta_cut / cut;
@@ -17344,6 +17390,9 @@ mod app {
                             index_done: 0,
                             vertex_done: 0,
                             indices: Default::default(),
+                            flat: Vec::new(),
+                            copied: (0, 0),
+                            summed: (0, Default::default()),
                         }
                     }
                     FloraStage::Upload {
@@ -17356,7 +17405,60 @@ mod app {
                         mut index_done,
                         mut vertex_done,
                         mut indices,
+                        mut flat,
+                        mut copied,
+                        mut summed,
                     } => {
+                        // The whole plants' matrices into one run and its sum, a megabyte at
+                        // a time between looks at the clock.
+                        const PIECE: usize = 1 << 14;
+                        if flat.capacity() == 0 {
+                            flat.reserve_exact(places.iter().map(Vec::len).sum());
+                        }
+                        let mut waiting = false;
+                        while copied.0 < places.len() {
+                            let of_kind = &places[copied.0];
+                            if copied.1 >= of_kind.len() {
+                                copied = (copied.0 + 1, 0);
+                                continue;
+                            }
+                            if (copied.1 > 0 || copied.0 > 0) && !more() {
+                                waiting = true;
+                                break;
+                            }
+                            let end = (copied.1 + PIECE).min(of_kind.len());
+                            flat.extend_from_slice(&of_kind[copied.1..end]);
+                            copied.1 = end;
+                        }
+                        if !waiting {
+                            let all: &[u8] = bytemuck::cast_slice(&flat);
+                            while summed.0 < all.len() {
+                                if summed.0 > 0 && !more() {
+                                    waiting = true;
+                                    break;
+                                }
+                                let end = (summed.0 + PIECE * 64).min(all.len());
+                                summed.1.add(&all[summed.0..end]);
+                                summed.0 = end;
+                            }
+                        }
+                        if waiting {
+                            f.stage = FloraStage::Upload {
+                                sited,
+                                anchor_m,
+                                combined,
+                                meshes,
+                                places,
+                                gpu,
+                                index_done,
+                                vertex_done,
+                                indices,
+                                flat,
+                                copied,
+                                summed,
+                            };
+                            return Some(f);
+                        }
                         let bytes: &[u8] = bytemuck::cast_slice(&combined.vertices);
                         let index_bytes: &[u8] = bytemuck::cast_slice(&combined.indices);
                         // One WHOLE buffer a frame when the build is in pieces: the indices,
@@ -17401,6 +17503,9 @@ mod app {
                                 index_done,
                                 vertex_done,
                                 indices,
+                                flat,
+                                copied,
+                                summed,
                             };
                             return Some(f);
                         }
@@ -17408,13 +17513,13 @@ mod app {
                         self.flora_device_bytes = (bytes.len() + index_bytes.len()) as u64;
                         // The whole plants: one matrix each, by kind, in one small write —
                         // and each kind's mesh once a season, not once a plant a build.
-                        let mut flat: Vec<[f32; 16]> = Vec::new();
+                        let mut first = 0u32;
                         self.flora_places_of = places
                             .iter()
                             .map(|of_kind| {
-                                let first = flat.len() as u32;
-                                flat.extend_from_slice(of_kind);
-                                (first, of_kind.len() as u32)
+                                let from = first;
+                                first += of_kind.len() as u32;
+                                (from, of_kind.len() as u32)
                             })
                             .collect();
                         if !flat.is_empty() {
@@ -17453,11 +17558,19 @@ mod app {
                                     mapped_at_creation: false,
                                 })
                             });
+                            // What handing a set over costs, for the budget: as measured on
+                            // the largest set handed over so far, since a small write is
+                            // mostly the call itself and is over inside the clock's own step.
+                            let handing = crate::clock::now_seconds();
                             self.queue.write_buffer_t(&buf, 0, place_bytes);
+                            let ms = (crate::clock::now_seconds() - handing) * 1000.0;
+                            if self.flora_handed.is_none_or(|(n, _)| flat.len() >= n) {
+                                self.flora_handed = Some((flat.len(), ms));
+                            }
                             self.flora_places = Some(buf);
                             self.flora_device_bytes += place_bytes.len() as u64;
                             // The question the device is asked afterwards is about these.
-                            indices = crate::renderer::Uploaded::of(place_bytes);
+                            indices = summed.1;
                         }
                         self.flora_indices = indices;
                         self.flora_readback = None;

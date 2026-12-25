@@ -573,8 +573,11 @@ impl Scatter {
         // The slant includes the EYE HEIGHT, or a tuft directly below the camera would subtend infinity.
         let (mut out, eye_m, budget, by_angle) =
             (self.out, self.eye_m, self.budget, self.theta_min.is_some());
-        out.sort_by(|a, b| subtended(b, eye_m).total_cmp(&subtended(a, eye_m)));
+        // A set cut by angle keeps every plant it found, so it has no order to be put in (a
+        // sort of the hundreds of thousands found below 300 m was most of a 100–270 ms
+        // frame, docs/46 row 118); a set cut by number keeps its largest in the view.
         if !by_angle {
+            out.sort_by(|a, b| subtended(b, eye_m).total_cmp(&subtended(a, eye_m)));
             out.truncate(budget);
         }
         out
