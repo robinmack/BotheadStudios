@@ -21,6 +21,11 @@ frame gap in the first 15 s 3.1–3.3 s before, 0.36–0.44 s after; own grid wh
 8.5–8.8 s (about 3.2 s before). Stills in the gallery (`publish20-…`). **Open:** sliced
 sampling takes 6.3 s where the whole build takes 3.1 s; not read. The Moon's first
 seconds are unchanged (two-texel far field until its height field covers the body).
+**The long frame was placed.** One descent on this branch had a 105 ms frame at
+3.2 Mm and the recorder named the step: 81 ms in `RingsSync::sync` with no tile written,
+75 of them outside timed device calls. The step makes the device's whole tile buffer
+anew at twice the size when the store outgrows it, untimed until now; it is timed and
+noted in parts now. Not confirmed which part: the next record will say.
 **Next:** canopy rework, then the next body branch (docs/73 §8.9).
 
 ## 2026-12-25 (later) — what the drawn window builds is passed on inside the slice (row 115)
