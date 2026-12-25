@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (later) — what the drawn window builds is passed on inside the slice (row 115)
+
+**What.** Pieces the drawn window builds are held and given to the window being made
+ready inside its next slices, a strip of rows at a time at a measured cost per texel
+(`pyramid::rows_that_fit`); the window opens when none is owed.
+
+**Why.** The repeatable 31 ms of window work on a 24 ms slice at 6,940 m was one piece
+given in one go after the slice was spent. Mac-Claude: "It is the same rule the rest of
+the build already follows… so it is the architecture, not a patch."
+
+**Verified.** Gate `a_piece_given_in_strips_inside_the_slice_is_the_piece_given_at_once`
+(fails with the row count rounded up). Browser here, three descents a body, worst frame
+with device-call time off: Earth 28/27/28 ms (31/34/32 before), Moon 29/30/28. Last
+window whole: Earth 17.6–17.7 s (16.3–17.2 before), Moon 6.0–6.8 s. Also measured: the
+FIRST far field is one step of about 3 s here (0.8 s on the Mac) on the old live build
+too; recorded open in row 115 as its own item. **Owed next:** slice that first build
+(show what is drawn until it is whole), then the canopy rework, then the next body
+branch (docs/73 §8.9).
+
 ## 2026-12-25 — merged and deployed (b6ae56d); the 6,940 m overrun read: ours (row 115)
 
 **What.** PR #202 merged and deployed with the long frame recorded unexplained. The
