@@ -3,6 +3,24 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 — merged and deployed (b6ae56d); the 6,940 m overrun read: ours (row 115)
+
+**What.** PR #202 merged and deployed with the long frame recorded unexplained. The
+repeatable overrun at 6,940 m was then read once, as asked: one built piece (2,940
+texels) passed on to a window being made ready on another grid costs 6 ms after the
+frame's slice is spent (`pass_built_to_filling` → `Filling::reread`, unbudgeted).
+
+**Why.** Mac-Claude: "Read it once after deploy… If it is our step running long, fix
+it by its own cost estimate, with a gate… One hour at most."
+
+**Verified.** Final commit before merge: 49 of 49 device gates, suite 786, CI 4 of 4;
+three descents a body here, worst frame with device-call time off Earth 31/34/32 ms,
+Moon 29/29/29 ms. Live checked by picture (build b6ae56d, standing on lunar_regolith).
+The overrun: two of three descents, the same record (12 + 12 + 6 + 1 ms on a 24 ms
+slice). **Owed:** the fix (hold the pieces owed and pass them on inside the slice at a
+measured cost a re-read texel; the window opens when none is owed; a native gate that
+a pass cannot run past the slice), then the canopy rework, then the next body branch.
+
 ## 2026-12-24 (night) — a 130 ms frame not explained; the window work now records itself (row 115)
 
 **What.** The merge was stopped on one frame: 130 ms of window work at 4.2 km on the
