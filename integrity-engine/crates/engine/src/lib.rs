@@ -996,32 +996,30 @@ mod app {
         /// By land-cover class: each kind's cover fraction (three kinds), and 1 where the
         /// class is land (has a mixture at all).
         share: [[f32; 4]; CANOPY_CLASSES],
-        /// By kind, angle from straight down, bearing from the Sun and cover fraction
-        /// (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`): rgb = the
-        /// seen surface's colour × `max(n·sun, 0)`, a = the ground hidden over the ground
-        /// stood on; then for each band xyz = its colour × normal, w = its colour.
-        look: [[f32; 4]; CANOPY_LOOKS],
+        // The looks follow in the buffer (`CANOPY_LOOKS` of them, four `f32` each), written
+        // when they change: by kind, angle from straight down, bearing from the Sun and cover
+        // fraction (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`):
+        // rgb = the seen surface's colour × `max(n·sun, 0)`, a = the ground hidden over the
+        // ground stood on; then for each band xyz = its colour × normal, w = its colour.
     }
 
-    /// How many `vec4`s the looks take (`CanopyUniforms::look`), and how many bytes of the
-    /// uniform come before them: those are written every frame, the looks when they change.
+    /// How many `vec4`s the looks take after `CanopyUniforms` in its buffer, and how many
+    /// bytes come before them: those are written every frame, the looks when they change.
     const CANOPY_LOOKS: usize = CANOPY_KINDS
         * crate::terra::canopy::ZENITHS
         * crate::terra::canopy::AZIMUTHS
         * crate::terra::canopy::SHARES.len()
         * 4;
-    const CANOPY_HEAD_BYTES: usize = 16 * (4 + 4 + CANOPY_CLASSES);
+    const CANOPY_HEAD_BYTES: usize = std::mem::size_of::<CanopyUniforms>();
 
-    /// **The plants' looks being counted** (`Terra::write_canopy_uniform`): every kind, along
-    /// every line of sight of the table, a slice a frame.
+    /// **The plants being counted** (`Terra::write_canopy_uniform`): every kind, along each
+    /// angle from straight down the table holds, a slice a frame.
     struct CanopyJob {
-        key: (i32, i32, usize),
+        key: (i32, usize),
         /// Each kind's mesh and lattice spacing.
         kinds: Vec<(crate::mesher::Mesh, f64)>,
-        /// Toward the Sun, in the stand's Sun axes.
-        sun: glam::DVec3,
-        /// Looks counted so far, by kind, angle and bearing.
-        table: Vec<[crate::terra::canopy::Look; crate::terra::canopy::SHARES.len()]>,
+        /// What is seen so far, by kind and angle.
+        seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         counting: Option<crate::terra::canopy::Counting>,
     }
 
@@ -1914,7 +1912,7 @@ mod app {
             let cover = Self::cover_texture(device, queue, None);
             let canopy = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("appearance-canopy"),
-                size: std::mem::size_of::<CanopyUniforms>() as u64,
+                size: (CANOPY_HEAD_BYTES + 16 * CANOPY_LOOKS) as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2124,17 +2122,20 @@ mod app {
                 up,
                 sunward,
                 foliage,
-                share,
-                look
+                share
             );
+            let mut rust = rust;
+            rust.push(("look".to_string(), super::CANOPY_HEAD_BYTES));
             let shader = wgsl_offsets(&wgsl_typed(SHADER, "Canopy"));
             assert_eq!(
                 rust, shader,
                 "CanopyUniforms has drifted from globe.wgsl's `Canopy`"
             );
-            assert_eq!(
-                std::mem::size_of::<super::CanopyUniforms>(),
-                super::CANOPY_HEAD_BYTES + 16 * super::CANOPY_LOOKS
+            assert_eq!(super::CANOPY_HEAD_BYTES, 16 * (4 + 4 + 32));
+            assert!(
+                SHADER.contains(&format!("array<vec4<f32>, {}>", super::CANOPY_LOOKS)),
+                "the shader's looks are not {} long",
+                super::CANOPY_LOOKS
             );
         }
     }
@@ -8820,11 +8821,14 @@ mod app {
         device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, u32)>>>,
         /// Where the eye was last frame (display units), and how far it has come (m) in how
         /// long (s) since the last set of plants was begun.
-        /// What the plants' looks now on the device were counted for (the Sun's height, the
-        /// season, how many kinds), and the count under way for what they should be
+        /// What of the plants is seen, by kind and angle from straight down, and what it was
+        /// counted for (the season, how many kinds); the count under way for what it should
+        /// be; and the Sun's height the looks now on the device were lit for
         /// (`write_canopy_uniform`).
-        canopy_for: Option<(i32, i32, usize)>,
+        canopy_for: Option<(i32, usize)>,
+        canopy_seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         canopy_job: Option<CanopyJob>,
+        canopy_lit_for: Option<i32>,
         flora_last_eye: Option<glam::DVec3>,
         flora_path: (f64, f64),
         /// Plants a second the last set was made at, first frame to last.
@@ -9932,7 +9936,9 @@ mod app {
                 device_probe: None,
                 device_probe_state: Default::default(),
                 canopy_for: None,
+                canopy_seen: Vec::new(),
                 canopy_job: None,
+                canopy_lit_for: None,
                 flora_last_eye: None,
                 flora_path: (0.0, 0.0),
                 flora_made_a_s: None,
@@ -10111,6 +10117,7 @@ mod app {
                 .set_cover(&self.device, &self.queue, self.landcover.as_ref());
             self.canopy_for = None;
             self.canopy_job = None;
+            self.canopy_lit_for = None;
 
             // Biome index → material index. `biomes` maps a string index → material id in data/materials.json.
             self.biome_mix.clear();
@@ -16652,20 +16659,24 @@ mod app {
         /// seen surface of it sends, counted over a patch of the kind's own lattice, at five
         /// cover fractions along a table of lines of sight, so that every pixel reads its own.
         ///
-        /// ★ A look is counted for the Sun's height and the season and for nothing else: not
-        /// for where the camera is or looks (the table holds every line of sight), nor for
-        /// the sky's light (the look holds the seen surface's mean colour and colour × normal,
-        /// which is all a sky that is a straight-line function of the normal can ask). Measured
-        /// before this, with one look for the frame's centre: a spruce stand under a Sun 2.2°
-        /// up sent 8 times the direct light 11° off straight down that it sent straight down,
-        /// and the gate's frame was 4% out; and a count took 4.5–9 ms, at every 2° the camera
-        /// turned.
+        /// ★ THE COUNT IS MADE FOR THE SEASON AND FOR NOTHING ELSE. Not for where the camera
+        /// is or looks: the table holds every line of sight (a stand's plants are turned at
+        /// random, so one count an angle from straight down serves every bearing). Not for
+        /// the Sun: the seen surface is kept by which way it faces (`canopy::Seen`) and lit
+        /// here when the Sun's height has moved a tenth of a degree, which is arithmetic over
+        /// the table. Not for the sky: a look holds the seen surface's mean colour and
+        /// colour × normal, which is all a sky that is a straight-line function of the normal
+        /// can ask. Measured before this, with one look for the frame's centre: a spruce
+        /// stand under a Sun 2.2° up sent 8 times the direct light 11° off straight down that
+        /// it sent straight down, and the gate's frame was 4% out; a count took 4.5–9 ms at
+        /// every 2° the camera turned; and counted for every bearing and Sun it was 4.9 s of
+        /// work at every half degree of the Sun.
         ///
         /// The count is a slice a frame where frames are sliced (an eighth of the mesh's
         /// budget, the floor every sliced job is left), whole where they are not. Until the
         /// first is done the ground is told of no plants; a later one replaces the looks when
         /// it is done. ★ DECLARED: the kind's coarsest mesh, which is the one a plant at the
-        /// hand-over is drawn with; the Sun's height to half a degree.
+        /// hand-over is drawn with.
         fn write_canopy_uniform(
             &mut self,
             view: &crate::terra::fly_camera::View,
@@ -16681,11 +16692,7 @@ mod app {
             let sunward = (sun - up * sun.dot(up))
                 .try_normalize()
                 .unwrap_or_else(|| up.any_orthonormal_vector());
-            let key = (
-                (height.to_degrees() * 2.0).round() as i32,
-                (turned * 100.0).round() as i32,
-                kinds,
-            );
+            let key = ((turned * 100.0).round() as i32, kinds);
             if kinds == 0 {
                 self.canopy_job = None;
             } else if self.canopy_for != Some(key)
@@ -16703,47 +16710,49 @@ mod app {
                             )
                         })
                         .collect(),
-                    sun: glam::DVec3::new(height.cos(), height.sin(), 0.0),
-                    table: Vec::new(),
+                    seen: Vec::new(),
                     counting: None,
                 });
             }
             if let Some(job) = self.canopy_job.as_mut() {
                 let until = (self.mesh_slice_ms > 0.0)
                     .then(|| crate::clock::now_seconds() + MESH_SLICE_MS / 8.0 / 1000.0);
-                let total = job.kinds.len() * ZENITHS * AZIMUTHS;
-                while job.table.len() < total {
-                    let at = job.table.len();
-                    let (k, zi, ai) = (
-                        at / (ZENITHS * AZIMUTHS),
-                        at / AZIMUTHS % ZENITHS,
-                        at % AZIMUTHS,
-                    );
-                    if zi == 0 && ai > 0 {
-                        // Straight down is one line of sight whatever its bearing.
-                        let down = job.table[at - ai];
-                        job.table.push(down);
-                        continue;
-                    }
+                let total = job.kinds.len() * ZENITHS;
+                while job.seen.len() < total {
+                    let (k, zi) = (job.seen.len() / ZENITHS, job.seen.len() % ZENITHS);
                     let (mesh, cell_m) = &job.kinds[k];
                     let count = job.counting.get_or_insert_with(|| {
-                        canopy::Counting::new(canopy::table_toward(zi, ai), *cell_m, job.sun)
+                        canopy::Counting::new(canopy::count_toward(zi), *cell_m, glam::DVec3::Y)
                     });
-                    // A row of the patch at a time.
-                    if !count.advance(mesh, 12) {
-                        job.table.push(count.looks());
+                    // A few steps at a time (a triangle or a sample each, about a
+                    // microsecond), so the clock is asked often enough to keep the slice.
+                    if !count.advance(mesh, 64) {
+                        job.seen.push(count.seen());
                         job.counting = None;
                     }
                     if until.is_some_and(|t| crate::clock::now_seconds() >= t) {
                         break;
                     }
                 }
-                if job.table.len() == total {
+                if job.seen.len() == total {
                     let job = self.canopy_job.take().expect("the job in hand");
-                    let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS];
-                    for (at, looks) in job.table.iter().enumerate() {
-                        for (si, l) in looks.iter().enumerate() {
-                            let b = (at * SHARES.len() + si) * 4;
+                    self.canopy_seen = job.seen;
+                    self.canopy_for = Some(job.key);
+                    self.canopy_lit_for = None;
+                }
+            }
+            let ready = self.canopy_for.is_some_and(|k| k.1 == kinds) && kinds > 0;
+            // The looks under this Sun: every kind, angle, bearing and cover fraction.
+            let lit_for = (height.to_degrees() * 10.0).round() as i32;
+            if ready && self.canopy_lit_for != Some(lit_for) {
+                self.canopy_lit_for = Some(lit_for);
+                let sun_l = glam::DVec3::new(height.cos(), height.sin(), 0.0);
+                let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS];
+                for (at, seen) in self.canopy_seen.iter().enumerate() {
+                    for ai in 0..AZIMUTHS {
+                        for (si, seen) in seen.iter().enumerate() {
+                            let l = seen.look(sun_l, canopy::table_bearing(ai));
+                            let b = ((at * AZIMUTHS + ai) * SHARES.len() + si) * 4;
                             look[b] = [
                                 l.direct[0] as f32,
                                 l.direct[1] as f32,
@@ -16760,15 +16769,14 @@ mod app {
                             }
                         }
                     }
-                    self.queue.write_buffer(
-                        &self.appearance.canopy,
-                        CANOPY_HEAD_BYTES as u64,
-                        bytemuck::cast_slice(&look),
-                    );
-                    self.canopy_for = Some(job.key);
                 }
+                self.queue.write_buffer(
+                    &self.appearance.canopy,
+                    CANOPY_HEAD_BYTES as u64,
+                    bytemuck::cast_slice(&look),
+                );
             }
-            let ready = self.canopy_for.is_some_and(|k| k.2 == kinds);
+
             let mut u = CanopyUniforms {
                 dims: [
                     if ready { kinds as f32 } else { 0.0 },
@@ -16799,11 +16807,8 @@ mod app {
                         .map_or(0.0, |&(_, f)| f);
                 }
             }
-            self.queue.write_buffer(
-                &self.appearance.canopy,
-                0,
-                &bytemuck::bytes_of(&u)[..CANOPY_HEAD_BYTES],
-            );
+            self.queue
+                .write_buffer(&self.appearance.canopy, 0, bytemuck::bytes_of(&u));
         }
 
         /// How many plants this frame draws as geometry.

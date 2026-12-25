@@ -51,6 +51,26 @@ pub fn table_toward(zi: usize, ai: usize) -> DVec3 {
     DVec3::new(z.sin() * a.cos(), -z.cos(), z.sin() * a.sin())
 }
 
+/// The bearing a kind is counted along, from the lattice's rows: half-way between a row and
+/// a diagonal ([`Seen::look`]).
+pub const COUNT_BEARING: f64 = std::f64::consts::FRAC_PI_8;
+
+/// The line of sight a kind is counted along for the table's `zi`-th angle from straight
+/// down ([`Seen::look`] turns it to any bearing).
+pub fn count_toward(zi: usize) -> DVec3 {
+    let z = widest_zenith() * zi as f64 / (ZENITHS - 1) as f64;
+    DVec3::new(
+        z.sin() * COUNT_BEARING.cos(),
+        -z.cos(),
+        z.sin() * COUNT_BEARING.sin(),
+    )
+}
+
+/// The table's bearing `ai` from the Sun's, radians.
+pub fn table_bearing(ai: usize) -> f64 {
+    std::f64::consts::PI * ai as f64 / (AZIMUTHS - 1) as f64
+}
+
 /// What a patch of one kind shows at one cover fraction, along one line of sight, under a
 /// Sun at one height. Everything about the light that can change from frame to frame (how
 /// bright the Sun is, what the sky sends) is left out of it and multiplied in when it is
@@ -115,8 +135,111 @@ pub struct Counting {
     sun: DVec3,
     cell_m: f64,
     first: (i64, i64),
+    /// The plant being counted and the triangle of it to count next.
     next: i64,
+    next_tri: usize,
     over: Vec<Vec<Shown>>,
+    /// Samples summed so far, and the sums at each of [`SHARES`]: hidden, direct, colour,
+    /// colour × normal.
+    summed: usize,
+    sums: [Sums; SHARES.len()],
+}
+
+#[derive(Clone, Copy)]
+struct Sums {
+    hidden: f64,
+    direct: [f64; 3],
+    colour: [f64; 3],
+    cn: [[f64; 3]; 3],
+    facing: [Facing; FACINGS],
+}
+
+impl Default for Sums {
+    fn default() -> Self {
+        Self {
+            hidden: 0.0,
+            direct: [0.0; 3],
+            colour: [0.0; 3],
+            cn: [[0.0; 3]; 3],
+            facing: [Facing::default(); FACINGS],
+        }
+    }
+}
+
+/// The seen surface is also kept by which way it faces, so that a Sun anywhere can light it
+/// later ([`Seen::look`]) without a recount: [`FACING_RINGS`] bands of the angle from up by
+/// [`FACING_SECTORS`] of bearing.
+pub const FACING_RINGS: usize = 8;
+pub const FACING_SECTORS: usize = 16;
+pub const FACINGS: usize = FACING_RINGS * FACING_SECTORS;
+
+/// The seen surface that faces one way: its colour summed, and its normals summed by how
+/// much colour each carries (so the band's own mean normal lights it, not its middle).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Facing {
+    pub colour: [f64; 3],
+    pub normal: DVec3,
+}
+
+/// How far the light on a band of facings may be from the light on its surfaces one by one,
+/// as a share of the brightest: the cosine of half a band's diagonal short of one.
+pub fn facing_light_bound() -> f64 {
+    let half = std::f64::consts::PI / FACING_RINGS as f64 / 2.0;
+    1.0 - (half * std::f64::consts::SQRT_2).cos()
+}
+
+fn facing_of(n: DVec3) -> usize {
+    let ring = ((n.y.clamp(-1.0, 1.0).acos() / std::f64::consts::PI * FACING_RINGS as f64)
+        as usize)
+        .min(FACING_RINGS - 1);
+    let sector =
+        (((n.z.atan2(n.x) / std::f64::consts::TAU).rem_euclid(1.0) * FACING_SECTORS as f64)
+            as usize)
+            .min(FACING_SECTORS - 1);
+    ring * FACING_SECTORS + sector
+}
+
+/// **What a patch of one kind shows at one cover fraction along one line of sight, under no
+/// light yet**: the count's own axes (`y` up; the eye looks toward the ground along the
+/// count's `toward_ground`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub hidden_per_share: f64,
+    /// The mean colour of the seen surface, and of its colour × normal (by band, by axis).
+    pub colour: [f64; 3],
+    pub colour_normal: [[f64; 3]; 3],
+    /// The same surface by which way it faces; the colours sum to `colour`.
+    pub facing: Vec<Facing>,
+}
+
+impl Seen {
+    /// The [`Look`] from bearing `bearing` under a Sun toward `sun`, both in the axes the
+    /// look is read in (`y` up; the bearing is the angle from `x` to the way the eye looks
+    /// along the ground). The count was made looking along [`COUNT_BEARING`]; a stand's
+    /// plants are turned at random, so from any other bearing it shows the same surface
+    /// turned with the eye. ★ DECLARED: the lattice the plants stand on is not turned at
+    /// random; what it hides from a slant differs by bearing by a few parts in a hundred
+    /// (measured: a grass tuft 31° off straight down, 2.5% between along a row and 30° off
+    /// it). The count is made half-way between a row and a diagonal.
+    pub fn look(&self, sun: DVec3, bearing: f64) -> Look {
+        let (sin, cos) = (bearing - COUNT_BEARING).sin_cos();
+        let turn = |v: [f64; 3]| [v[0] * cos - v[2] * sin, v[1], v[0] * sin + v[2] * cos];
+        // The Sun in the count's axes: turned back.
+        let sun = DVec3::new(sun.x * cos + sun.z * sin, sun.y, -sun.x * sin + sun.z * cos);
+        let mut direct = [0.0; 3];
+        for f in &self.facing {
+            let lit = f.normal.normalize_or_zero().dot(sun).max(0.0);
+            for b in 0..3 {
+                direct[b] += f.colour[b] * lit;
+            }
+        }
+        Look {
+            hidden_per_share: self.hidden_per_share,
+            direct,
+            colour: self.colour,
+            colour_normal: self.colour_normal.map(turn),
+        }
+    }
 }
 
 impl Counting {
@@ -143,18 +266,23 @@ impl Counting {
             cell_m,
             first,
             next: 0,
+            next_tri: 0,
             over: vec![Vec::new(); side * side],
+            summed: 0,
+            sums: [Sums::default(); SHARES.len()],
         }
     }
 
-    /// Whether plants are still to be counted.
+    /// Whether there is counting or summing still to do.
     pub fn pending(&self) -> bool {
-        self.next < CELLS * CELLS
+        self.next < CELLS * CELLS || self.summed < self.over.len()
     }
 
-    /// Count up to `plants` more of the patch's plants, each `mesh` (the kind's mesh about
-    /// its foot) where the scatter stands it. Answers whether any are left.
-    pub fn advance(&mut self, mesh: &Mesh, plants: usize) -> bool {
+    /// Do up to `steps` more of the count: a step is one triangle of one plant of the patch
+    /// (`mesh` is the kind's mesh about its foot, stood where the scatter stands it), or,
+    /// once every plant is counted, one sample of the ground summed. Answers whether any is
+    /// left.
+    pub fn advance(&mut self, mesh: &Mesh, steps: usize) -> bool {
         let (v, cell_m, first) = (self.v, self.cell_m, self.first);
         let side = CELLS as usize * SAMPLES_A_CELL;
         let per_m = SAMPLES_A_CELL as f64 / cell_m;
@@ -163,13 +291,16 @@ impl Counting {
             let t = p.y / -v.y;
             ((p.x + v.x * t) * per_m, (p.z + v.z * t) * per_m)
         };
-        for _ in 0..plants {
-            if !self.pending() {
-                break;
+        let tris = mesh.indices.len() / 3;
+        let mut left = steps;
+        while left > 0 && self.next < CELLS * CELLS {
+            if self.next_tri >= tris {
+                self.next += 1;
+                self.next_tri = 0;
+                continue;
             }
             let (cx, cz) = (first.0 + self.next % CELLS, first.1 + self.next / CELLS);
-            self.next += 1;
-            let plant = self.next as u32;
+            let plant = self.next as u32 + 1;
             // The scatter's own rule for where a cell's plant stands, how big and which way
             // (`flora::Scatter::advance_where`).
             let at = DVec3::new(
@@ -182,7 +313,10 @@ impl Counting {
             let place = |p: [f32; 3]| {
                 at + turn * (DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) * size)
             };
-            for tri in mesh.indices.chunks_exact(3) {
+            while left > 0 && self.next_tri < tris {
+                left -= 1;
+                let tri = &mesh.indices[self.next_tri * 3..self.next_tri * 3 + 3];
+                self.next_tri += 1;
                 let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
                 let ps = vs.map(|vx| place(vx.pos));
                 let ns = vs.map(|vx| {
@@ -194,17 +328,32 @@ impl Counting {
                 if area.abs() < 1e-12 {
                     continue;
                 }
-                let (x0, x1) = (
-                    gs.iter().map(|g| g.0).fold(f64::INFINITY, f64::min),
-                    gs.iter().map(|g| g.0).fold(f64::NEG_INFINITY, f64::max),
-                );
                 let (z0, z1) = (
                     gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min),
                     gs.iter().map(|g| g.1).fold(f64::NEG_INFINITY, f64::max),
                 );
                 for iz in (z0 - 0.5).ceil() as i64..=(z1 - 0.5).floor() as i64 {
-                    for ix in (x0 - 0.5).ceil() as i64..=(x1 - 0.5).floor() as i64 {
-                        let (px, pz) = (ix as f64 + 0.5, iz as f64 + 0.5);
+                    let pz = iz as f64 + 0.5;
+                    // The row's own span of the triangle: where its edges cross the row. (The
+                    // triangle's whole box was walked before; a grass blade seen from a slant
+                    // is a long thin diagonal, nearly all of whose box is empty, and a row of
+                    // tufts took 200 ms.)
+                    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for e in 0..3 {
+                        let (a, b) = (gs[e], gs[(e + 1) % 3]);
+                        if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
+                            let x = a.0 + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                        }
+                    }
+                    if x0 > x1 {
+                        continue;
+                    }
+                    // A sample either side of the span, so that rounding at an edge is the
+                    // edge test's to settle, as it was.
+                    for ix in (x0 - 0.5).ceil() as i64 - 1..=(x1 - 0.5).floor() as i64 + 1 {
+                        let px = ix as f64 + 0.5;
                         let edge = |a: (f64, f64), b: (f64, f64)| {
                             (b.0 - a.0) * (pz - a.1) - (px - a.0) * (b.1 - a.1)
                         };
@@ -220,7 +369,12 @@ impl Counting {
                         let near = p.dot(v);
                         let here = &mut self.over[iz.rem_euclid(side as i64) as usize * side
                             + ix.rem_euclid(side as i64) as usize];
-                        let known = here.iter().position(|s| s.plant == plant);
+                        // Plants are counted one after another, so this plant's entry, if
+                        // it has one, is the last.
+                        let known = here
+                            .last()
+                            .is_some_and(|s| s.plant == plant)
+                            .then(|| here.len() - 1);
                         if known.is_some_and(|i| here[i].near <= near) {
                             continue;
                         }
@@ -247,47 +401,83 @@ impl Counting {
                 }
             }
         }
-        self.pending()
-    }
-
-    /// The look at each of [`SHARES`], of the plants counted so far (all of them, once
-    /// nothing is [`pending`](Self::pending)).
-    pub fn looks(&mut self) -> [Look; SHARES.len()] {
-        for here in self.over.iter_mut() {
+        // Every plant counted: sum the samples, the chance each is hidden at each cover
+        // fraction and what it then shows.
+        while left > 0 && self.next >= CELLS * CELLS && self.summed < self.over.len() {
+            left -= 1;
+            let here = &mut self.over[self.summed];
+            self.summed += 1;
             here.sort_by(|nearer, farther| nearer.near.total_cmp(&farther.near));
-        }
-        let samples = self.over.len() as f64;
-        SHARES.map(|s| {
-            // Summed over the samples: the chance each is hidden, and what it then shows.
-            let mut hidden = 0.0;
-            let (mut direct, mut colour, mut cn) = ([0.0; 3], [0.0; 3], [[0.0; 3]; 3]);
-            for here in self.over.iter() {
+            for (sums, s) in self.sums.iter_mut().zip(SHARES) {
                 let mut open = 1.0;
-                for shown in here {
+                for shown in here.iter() {
                     // The chance this plant is the one seen: it stands, and none nearer does.
                     // As the cover goes to nothing every plant is alone, and each counts.
                     let seen = if s > 0.0 { s * open } else { 1.0 };
                     let n = shown.normal.to_array();
                     for b in 0..3 {
-                        direct[b] += seen * shown.direct[b];
-                        colour[b] += seen * shown.colour[b];
+                        sums.direct[b] += seen * shown.direct[b];
+                        sums.colour[b] += seen * shown.colour[b];
                         for a in 0..3 {
-                            cn[b][a] += seen * shown.colour[b] * n[a];
+                            sums.cn[b][a] += seen * shown.colour[b] * n[a];
                         }
                     }
-                    hidden += seen;
+                    let lum = shown.colour[0] + shown.colour[1] + shown.colour[2];
+                    let f = &mut sums.facing[facing_of(shown.normal)];
+                    for b in 0..3 {
+                        f.colour[b] += seen * shown.colour[b];
+                    }
+                    f.normal += shown.normal * (seen * lum);
+                    sums.hidden += seen;
                     open *= 1.0 - s;
                 }
             }
+        }
+        self.pending()
+    }
+
+    /// What is seen at each of [`SHARES`], under no light yet, once nothing is
+    /// [`pending`](Self::pending).
+    pub fn seen(&self) -> [Seen; SHARES.len()] {
+        let samples = self.over.len() as f64;
+        let mut at = 0;
+        SHARES.map(|s| {
+            let sums = &self.sums[at];
+            at += 1;
+            let stood_on = if s > 0.0 { s * samples } else { samples };
+            let over = sums.hidden.max(1e-300);
+            Seen {
+                hidden_per_share: sums.hidden / stood_on,
+                colour: sums.colour.map(|l| l / over),
+                colour_normal: sums.cn.map(|band| band.map(|l| l / over)),
+                facing: sums
+                    .facing
+                    .iter()
+                    .map(|f| Facing {
+                        colour: f.colour.map(|l| l / over),
+                        normal: f.normal,
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    /// The look at each of [`SHARES`], once nothing is [`pending`](Self::pending).
+    pub fn looks(&self) -> [Look; SHARES.len()] {
+        let samples = self.over.len() as f64;
+        let mut at = 0;
+        SHARES.map(|s| {
+            let sums = &self.sums[at];
+            at += 1;
             // The ground the crowns stand on is `s` of it (one crown's area a cell); with no
             // cover, one crown each for the plants counted alone.
             let stood_on = if s > 0.0 { s * samples } else { samples };
-            let over = hidden.max(1e-300);
+            let over = sums.hidden.max(1e-300);
             Look {
-                hidden_per_share: hidden / stood_on,
-                direct: direct.map(|l| l / over),
-                colour: colour.map(|l| l / over),
-                colour_normal: cn.map(|band| band.map(|l| l / over)),
+                hidden_per_share: sums.hidden / stood_on,
+                direct: sums.direct.map(|l| l / over),
+                colour: sums.colour.map(|l| l / over),
+                colour_normal: sums.cn.map(|band| band.map(|l| l / over)),
             }
         })
     }
@@ -307,7 +497,7 @@ fn looks_from(
     first: (i64, i64),
 ) -> [Look; SHARES.len()] {
     let mut count = Counting::from(toward_ground, cell_m, sun, first);
-    while count.advance(mesh, CELLS as usize) {}
+    while count.advance(mesh, 4096) {}
     count.looks()
 }
 
@@ -442,6 +632,79 @@ mod tests {
                         light.abs() < crate::terra::flora::rung_light_bound(rung),
                         "{name} rung {rung} is lit {light:+.4}"
                     );
+                }
+            }
+        }
+    }
+
+    /// ★ **THE SEEN SURFACE KEPT BY WHICH WAY IT FACES IS LIT AS THE SURFACE ITSELF IS**, to
+    /// the cosine of half a band (`facing_light_bound`), under any Sun: one count, lit
+    /// afterwards (`Seen::look`), against the same count lit as it was made. What it hides
+    /// and its colour are the same sums, exactly. And looking from another bearing is the
+    /// same surface turned with the eye: turn the Sun with it and the light is the same
+    /// number, and the colour × normal turns as a vector does.
+    #[test]
+    fn a_count_lit_afterwards_is_the_count_lit_as_it_was_made() {
+        let mats = crate::materials::load();
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                "spruce",
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let turned = |v: DVec3, by: f64| {
+                DVec3::new(
+                    v.x * by.cos() - v.z * by.sin(),
+                    v.y,
+                    v.x * by.sin() + v.z * by.cos(),
+                )
+            };
+            for zi in [0, 2, 5] {
+                let mut count = Counting::new(count_toward(zi), cell, DVec3::Y);
+                while count.advance(&mesh, 4096) {}
+                let seen = count.seen();
+                for up in [2.0f64, 20.0, 70.0] {
+                    for around in [0.0f64, 1.0, 2.5, 4.0] {
+                        let sun = turned(
+                            DVec3::new(up.to_radians().cos(), up.to_radians().sin(), 0.0),
+                            around,
+                        );
+                        let made = looks(&mesh, cell, count_toward(zi), sun)[2];
+                        let later = seen[2].look(sun, COUNT_BEARING);
+                        assert_eq!(later.hidden_per_share, made.hidden_per_share);
+                        for b in 0..3 {
+                            assert!((later.colour[b] - made.colour[b]).abs() < 1e-12);
+                            // Against the brightest a surface of this colour could be.
+                            let off = (later.direct[b] - made.direct[b]).abs() / made.colour[b];
+                            assert!(
+                                off < facing_light_bound(),
+                                "{name} z{zi} Sun {up} up, {around} rad round: lit afterwards {:.5}, as made {:.5} of {:.5}",
+                                later.direct[b],
+                                made.direct[b],
+                                made.colour[b]
+                            );
+                        }
+                        // From another bearing, with the Sun turned as far.
+                        let by = 1.3;
+                        let other = seen[2].look(turned(sun, by), COUNT_BEARING + by);
+                        for b in 0..3 {
+                            assert!((other.direct[b] - later.direct[b]).abs() < 1e-12);
+                            let was = DVec3::from_array(later.colour_normal[b]);
+                            let is = DVec3::from_array(other.colour_normal[b]);
+                            assert!((turned(was, by) - is).length() < 1e-12);
+                        }
+                    }
                 }
             }
         }
