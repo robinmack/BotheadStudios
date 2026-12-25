@@ -9045,8 +9045,10 @@ mod app {
         /// Whether the patch still has texels to build — queued, or owed: tiles held that it has
         /// not integrated because the stream has not settled yet (docs/46 row 98).
         pub fn appearance_pending(&self) -> bool {
-            // A window still being made ready is work in hand, whatever the one before holds.
-            if self.appearance_filling.is_some() {
+            // A window still being made ready is work in hand, whatever the one before holds;
+            // and so is the body's first far field on its own grid, which every window waits
+            // for (docs/46 row 115).
+            if self.appearance_filling.is_some() || self.appearance_globe_coarse {
                 return true;
             }
             self.appearance_build.as_ref().is_some_and(|b| {
@@ -19403,6 +19405,11 @@ first undrawable member at {:?}",
             terra.set_alt_bounds(0.05, 8.0e10);
             terra.set_epoch_sun_over_lon(lon);
             terra.set_draw_flora(false);
+            // The descent begins with the body's far field whole, as a descent does: at the
+            // floor slice the first far field alone is thousands of frames, and no window
+            // begins before it (docs/46 row 115). The gate is the feed's.
+            terra.set_appearance_slice_ms(0.0);
+            terra.render().expect("a frame");
             terra.set_appearance_slice_ms(slice_ms);
             terra.set_rings_answer_delay(2);
             let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
