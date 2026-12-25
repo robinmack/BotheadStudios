@@ -25,11 +25,14 @@ struct U {
     emissive  : vec4<f32>,  // xyz = triplanar anchor (the eye mod the 8 m texture tile, display units)
     atm       : vec4<f32>,  // xyz = Rayleigh optical depth per band (docs/26), w = sun gain
     glow      : vec4<f32>,  // rgb = Planck colour of the surface's own temperature, w = its radiance gain
-    // KEPT AS PADDING, deliberately: these two carried the crater the vertex shader used to apply
-    // (docs/46 row 54), and `SKYLIGHT_UNIFORM_OFFSET` names a byte offset PAST them. Removing them
-    // would silently move every field below and nothing would say so.
-    _was_crater  : vec4<f32>,
-    _was_crater2 : vec4<f32>,
+    // ★ THE PLANTS' HAND-OVER (docs/46 row 118), in the two slots a crater once used (docs/46 row
+    // 54; `SKYLIGHT_UNIFORM_OFFSET` names a byte offset PAST them, so they stay where they are).
+    // plants: x = the angular size (rad) at which a plant stops being geometry, as shown this
+    // frame; z = 1 when every plant of the set is drawn whole (a gate's control); w = 1 when a set
+    // of plants is drawn at all. plants_from: xyz = where the eye stood when the set was
+    // scattered, from this frame's eye (display units); w = the set's own cut (rad).
+    plants       : vec4<f32>,
+    plants_from  : vec4<f32>,
     // ★ WHERE THE EYE STANDS IN THIS BODY'S AIR (docs/66): xyz = its local zenith from the body's
     // centre (unit), w = its altitude above SEA LEVEL in metres. Formed in f64 on the CPU — a camera at
     // head height is 3e-7 of Earth's radius, and reconstructing that from two f32 radii returns noise.
@@ -103,6 +106,8 @@ struct VOut {
     // (docs/63). Interpolated, not flat: roughness varies continuously across the ground, and a flat
     // value would draw the mesh's own cell boundaries as shading facets.
     @location(4) rough      : f32,
+    // How much of this mesh is drawn (1 for everything but a plant near its hand-over).
+    @location(5) fade       : f32,
 };
 
 @vertex
@@ -121,7 +126,32 @@ fn vs_main(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location
     o.col = col;
     o.mat = mat;
     o.rough = rough;
+    o.fade = 1.0;
     return o;
+}
+
+// ★★ **HOW MUCH OF A PLANT IS ITS OWN GEOMETRY** (docs/73 §2b, docs/46 row 118;
+// `flora::instance_weight` is the same arithmetic). `height_m` is the KIND's height and `at` where
+// the plant stands, from the eye (display units): a function of the kind and the place alone, so
+// an instance and the ground beneath it get the same number, and the plant is drawn once —
+// this much as geometry, the rest as its share of the ground's mean.
+//
+// Two factors. The first is the hand-over itself: 0 where the plant subtends the cut or less, 1
+// at twice that, even in the logarithm between. The second says whether the set of plants that
+// was scattered HOLDS this one: the set was made from another eye, down to half an octave under
+// its cut, and this goes from 1 a quarter octave inside that edge to 0 at it. While the eye is
+// within a quarter octave of where the set was made (`flora::Built::still_current`) every plant
+// the first factor asks for has the second at 1; when a set is late, its edge fades instead of
+// leaving plants out that the ground has already given up.
+fn plant_weight(height_m : f32, at : vec3<f32>) -> f32 {
+    if (u.plants.w < 0.5) { return 0.0; }
+    if (u.plants.z > 0.5) { return 1.0; }
+    let m_per_unit = u.air2.w;
+    let theta = height_m / max(length(at) * m_per_unit, 1.0e-6);
+    let handed = clamp(log2(theta / max(u.plants.x, 1.0e-12)), 0.0, 1.0);
+    let theta_then = height_m / max(length(at - u.plants_from.xyz) * m_per_unit, 1.0e-6);
+    let held = clamp(4.0 * log2(theta_then * 1.4142135623730951 / max(u.plants_from.w, 1.0e-12)), 0.0, 1.0);
+    return handed * held;
 }
 
 // **A plant as an instance of its kind's mesh** (docs/73 step 4): the instance carries the
@@ -134,7 +164,10 @@ fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @loc
                 @location(5) m0 : vec4<f32>, @location(6) m1 : vec4<f32>,
                 @location(7) m2 : vec4<f32>, @location(8) m3 : vec4<f32>) -> VOut {
     var o : VOut;
-    let place = mat4x4<f32>(m0, m1, m2, m3);
+    // The matrix's last row is (0, 0, 0, 1) for any placement; its first slot carries the kind's
+    // height instead (metres), which the hand-over needs.
+    let place = mat4x4<f32>(vec4<f32>(m0.xyz, 0.0), m1, m2, m3);
+    o.fade = plant_weight(m0.w, (u.model * vec4<f32>(m3.xyz, 1.0)).xyz);
     let placed = (place * vec4<f32>(pos, 1.0)).xyz;
     let n = (place * vec4<f32>(nrm, 0.0)).xyz;
     let len = length(n);
@@ -429,6 +462,14 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
 // A mesh that carries its own appearance per vertex: the plants, the gun, the space band's bodies.
 @fragment
 fn fs_main(i : VOut) -> @location(0) vec4<f32> {
+    // A plant near its hand-over is drawn on that share of its pixels (docs/46 row 118): which
+    // ones is a number of the pixel alone, even over the screen, so a patch of such plants
+    // averages to the share. HOW the share is shown is the renderer's; the share is the rule's.
+    if (i.fade < 1.0) {
+        let p = floor(i.clip.xy);
+        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+        if (even >= i.fade) { discard; }
+    }
     return shade(i, i.col, i.mat, i.rough, normalize(i.normal));
 }
 

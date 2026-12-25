@@ -108,6 +108,72 @@ fn cell_unit(x: i64, z: i64, salt: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// ★★ **HOW MUCH OF A PLANT IS DRAWN AS ITS OWN GEOMETRY** (docs/73 §2b, docs/46 row 118): 0
+/// where it subtends `theta_cut` or less, 1 at twice that, even in the logarithm between — one
+/// octave of angular size, as every other hand-over between two statements of one thing in
+/// this renderer is an octave (`fs_ground`'s normal, the window's levels). The rest of the
+/// plant, `1 − weight`, is its share of the ground's mean. `theta` is the KIND's own height
+/// over the slant distance from the eye to where the plant stands: a function of the kind
+/// and the place, so the instance and the ground beneath it compute the same number.
+/// `shaders/globe.wgsl` holds the same arithmetic (`plant_weight`).
+pub fn instance_weight(theta: f64, theta_cut: f64) -> f64 {
+    if theta_cut <= 0.0 {
+        return 1.0;
+    }
+    if theta <= 0.0 {
+        return 0.0;
+    }
+    (theta / theta_cut).log2().clamp(0.0, 1.0)
+}
+
+/// How far out a hand-over reaches beyond its cut, as a ratio of angular size: half an
+/// octave. A set of plants scattered for one pose holds every plant that subtends
+/// `theta_cut / HELD_BEYOND` from there, so a pose within a quarter octave of it
+/// ([`Built::still_current`]) asks for no plant the set lacks, and another quarter octave is
+/// left for the next set to be made in.
+pub const HELD_BEYOND: f64 = std::f64::consts::SQRT_2;
+
+/// **How many plants subtend more than `theta` from an eye `eye_m` above the ground**, by the
+/// kinds' own densities here: for each `(height m, plants per m²)`, the disc of ground within
+/// the slant distance `height / theta`. Density is taken as uniform (the cover under the
+/// eye), which is what makes this a size for the work and not a count of it.
+pub fn plants_subtending(kinds: &[(f64, f64)], eye_m: f64, theta: f64) -> f64 {
+    if theta <= 0.0 {
+        return f64::INFINITY;
+    }
+    kinds
+        .iter()
+        .map(|&(height_m, per_m2)| {
+            let slant = height_m / theta;
+            std::f64::consts::PI * (slant * slant - eye_m * eye_m).max(0.0) * per_m2.max(0.0)
+        })
+        .sum()
+}
+
+/// **The angular size down to which `budget` plants reach**: the `theta` at which
+/// [`plants_subtending`] is `budget`, by bisection in its logarithm; never under `floor`
+/// (one pixel: no plant smaller than that is ever geometry).
+pub fn cut_for_budget(kinds: &[(f64, f64)], eye_m: f64, floor: f64, budget: f64) -> f64 {
+    if !(budget.is_finite()) || plants_subtending(kinds, eye_m, floor) <= budget {
+        return floor;
+    }
+    // Above the largest angle any kind can subtend from here, nothing does.
+    let top = kinds
+        .iter()
+        .map(|&(h, _)| h / eye_m.max(1e-9))
+        .fold(floor, f64::max);
+    let (mut lo, mut hi) = (floor.ln(), top.ln());
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if plants_subtending(kinds, eye_m, mid.exp()) > budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi.exp()
+}
+
 /// **Resolve the plants standing within `radius_m` of a coordinate.**
 ///
 /// `mixture_at` answers what a point's land cover is made of — the same mixture the ground's albedo
@@ -149,6 +215,9 @@ pub struct Scatter {
     radius_m: f64,
     eye_m: f64,
     budget: usize,
+    /// Every plant that subtends this or more from the eye, and no budget
+    /// ([`Scatter::down_to`]).
+    theta_min: Option<f64>,
     /// The kind being walked, and the row of its lattice to resume at (`None`: from its first).
     kind: usize,
     row: Option<i64>,
@@ -171,6 +240,33 @@ impl Scatter {
             radius_m,
             eye_m,
             budget,
+            theta_min: None,
+            kind: 0,
+            row: None,
+            out: Vec::new(),
+        }
+    }
+
+    /// ★ **Every plant that subtends `theta_min` or more from an eye `eye_m` above the point**
+    /// (docs/46 row 118): the kind's own height over the slant distance to where it stands.
+    /// No budget and no radius: what bounds the walk is the angle, and a caller with a cost
+    /// to hold chooses the angle ([`cut_for_budget`]). Nothing is cut afterwards, so the set
+    /// has no edge that the angle did not make.
+    pub fn down_to(
+        m_per_deg: f64,
+        centre_lat: f64,
+        centre_lon: f64,
+        eye_m: f64,
+        theta_min: f64,
+    ) -> Self {
+        Scatter {
+            m_per_deg,
+            centre_lat,
+            centre_lon,
+            radius_m: f64::INFINITY,
+            eye_m,
+            budget: usize::MAX,
+            theta_min: Some(theta_min.max(1e-12)),
             kind: 0,
             row: None,
             out: Vec::new(),
@@ -252,9 +348,19 @@ impl Scatter {
             // ~460 m (2.6k cells), against 285k cells for one 32 m disc that still would not have held the
             // oaks. The angular sort then decides which of them actually get drawn.
             let density = (frac_here / kind.crown_m2).max(1e-12);
-            let reach_m = (budget as f64 / (std::f64::consts::PI * density))
-                .sqrt()
-                .min(radius_m);
+            let reach_m = match self.theta_min {
+                // By angle: the ground within the slant distance at which this kind subtends it.
+                Some(theta) => {
+                    let slant = kind.height_m / theta;
+                    (slant * slant - self.eye_m * self.eye_m).max(0.0).sqrt()
+                }
+                None => (budget as f64 / (std::f64::consts::PI * density))
+                    .sqrt()
+                    .min(radius_m),
+            };
+            if reach_m <= 0.0 {
+                continue;
+            }
             let lat_span = reach_m / m_per_deg_lat;
             // ★ Each KIND gets its own lattice, and they are meant to overlap — grass grows under an oak,
             // and their spacings differ by two orders of magnitude. What must never overlap is IDENTITY,
@@ -341,9 +447,12 @@ impl Scatter {
         // wins underfoot because it is underfoot; a 15 m oak wins at 100 m because it is 15 m tall.
         //
         // The slant includes the EYE HEIGHT, or a tuft directly below the camera would subtend infinity.
-        let (mut out, eye_m, budget) = (self.out, self.eye_m, self.budget);
+        let (mut out, eye_m, budget, by_angle) =
+            (self.out, self.eye_m, self.budget, self.theta_min.is_some());
         out.sort_by(|a, b| subtended(b, eye_m).total_cmp(&subtended(a, eye_m)));
-        out.truncate(budget);
+        if !by_angle {
+            out.truncate(budget);
+        }
         out
     }
 }
@@ -383,6 +492,17 @@ pub struct Built {
     /// December even if nobody has moved, and until this was in the key nothing invalidated it when
     /// the epoch changed (docs/46 row 58).
     pub turned: f64,
+    /// The angular size (rad) at which a plant of this set stops being geometry
+    /// ([`instance_weight`]'s cut): the set holds every plant down to [`HELD_BEYOND`] under it.
+    pub theta_cut: f64,
+    /// The cut that was asked for when the set was begun, by the cover under the eye
+    /// ([`cut_for_budget`]); `theta_cut` is this, or higher where the ground around grew more
+    /// plants than that foresaw. What a fresh asking is compared with.
+    pub theta_asked: f64,
+    /// The shortest slant distance (m) at which any kind growing here is at that cut, and no
+    /// shorter than the eye's height: how far away the plants are whose hand-over a move of
+    /// the eye could change.
+    pub rim_m: f64,
     /// How many plants this mesh holds.
     pub n: usize,
 }
@@ -399,13 +519,21 @@ impl Built {
         // ALTITUDE: the budget spends on angle, which goes as 1/slant, so equal RATIOS are equal
         // changes — a rule that behaves the same at 4 km and at 1.5 m, which no absolute
         // threshold does.
-        let alt_ratio = fresh.alt_m.max(1e-3) / self.alt_m.max(1e-3);
         // SEASON: the senescent endmembers differ by ~30% in red across the whole 0..1, so a hundredth
         // of the way through autumn is under a pixel level and not worth a rebuild.
         let season_moved = (self.turned - fresh.turned).abs();
-        moved_m < 2.0
+        // ★ POSE, in octaves of angular size (docs/46 row 118): the set holds every plant half
+        // an octave past its cut ([`HELD_BEYOND`]), and it is still the answer while no slant
+        // distance that matters has changed by more than a quarter. The plants a move can
+        // matter to are those near the cut, `rim_m` away or more, and a move of the eye
+        // changes a slant by at most its own length.
+        let quarter = 2f64.powf(0.25);
+        let eye_moved = (moved_m * moved_m + (fresh.alt_m - self.alt_m).powi(2)).sqrt();
+        eye_moved < (quarter - 1.0) * self.rim_m.max(1e-3)
             && ground_moved < 0.25
-            && (0.8..1.25).contains(&alt_ratio)
+            // And the cut the frame's cost asks for has not moved by as much either way.
+            && (1.0 / quarter..quarter)
+                .contains(&(fresh.theta_asked.max(1e-12) / self.theta_asked.max(1e-12)))
             && season_moved < 0.01
     }
 }
@@ -424,6 +552,10 @@ mod cache_tests {
             ground_m,
             alt_m,
             turned: 0.0,
+            theta_cut: 0.0,
+            theta_asked: 0.0,
+            // The nearest any plant can be: the eye's own height.
+            rim_m: alt_m,
             n: 1200,
         }
     }
@@ -479,13 +611,24 @@ mod cache_tests {
         assert!(!low.still_current(&at(53.10, -9.45, 390.0, 3.0)));
     }
 
-    /// Walking still invalidates it, which is the rule that was already there and still holds.
+    /// ★ RESTATED 2026-12-27 (docs/46 row 118). This said: walking 2.5 m makes the set stale
+    /// and 1.25 m does not, at any height, a number of metres nobody derived. What decides it
+    /// now is how far away the plants near the hand-over are (`rim_m`): a move under
+    /// `2^¼ − 1` (0.189) of that changes no angular size by a quarter octave.
     #[test]
-    fn walking_two_metres_makes_the_mesh_stale() {
+    fn a_move_makes_the_set_stale_by_how_far_its_rim_is() {
+        let step = |m: f64| m / EARTH_M_PER_DEG;
+        // Nothing nearer than the eye's own 1.5 m: 0.2 m holds, 0.4 m does not.
         let here = at(53.10, -9.45, 390.0, 1.5);
-        let step = 2.5 / EARTH_M_PER_DEG;
-        assert!(!here.still_current(&at(53.10 + step, -9.45, 390.0, 1.5)));
-        assert!(here.still_current(&at(53.10 + step * 0.5, -9.45, 390.0, 1.5)));
+        assert!(here.still_current(&at(53.10 + step(0.2), -9.45, 390.0, 1.5)));
+        assert!(!here.still_current(&at(53.10 + step(0.4), -9.45, 390.0, 1.5)));
+        // The hand-over 20 m off: the old 2.5 m holds, 5 m does not.
+        let far = Built {
+            rim_m: 20.0,
+            ..here
+        };
+        assert!(far.still_current(&at(53.10 + step(2.5), -9.45, 390.0, 1.5)));
+        assert!(!far.still_current(&at(53.10 + step(5.0), -9.45, 390.0, 1.5)));
     }
 }
 
