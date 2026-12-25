@@ -8759,8 +8759,8 @@ mod app {
         /// The mesh drawn is a cache of an answer that has changed (a plant was damaged, the
         /// season was pinned): build again even though the eye has not moved.
         flora_stale: bool,
-        /// The largest set of plants handed to the device so far and the milliseconds the
-        /// write took (`flora_budget`).
+        /// The last set of plants handed to the device and the milliseconds the write took
+        /// (`flora_budget`).
         flora_handed: Option<(usize, f64)>,
         flora_slice_ms: f64,
         /// The plant build's stage as the last frame's slice began ×10 + as it ended
@@ -16933,8 +16933,7 @@ mod app {
         /// - where the plants are built whole in the frame that asks (off the web, unless a
         ///   rig slices them), nothing is measured and nothing binds;
         /// - before any set has been drawn and measured, the first set is `first` plants;
-        /// - a set is no larger than can be made while it is still the answer, nor than can be
-        ///   handed to the device in the plants' slice of a frame (both below);
+        /// - a set is no larger than can be made while it is still the answer (below);
         /// - a set is at most four times the largest measured so far: one octave of angular
         ///   size. A cost read from a small set is extrapolated no further than that, and a
         ///   cost too small to read (the difference under the device's own scatter) stands
@@ -16979,24 +16978,15 @@ mod app {
                 }
                 _ => f64::INFINITY,
             };
-            // ★ AND NO MORE THAN CAN BE HANDED TO THE DEVICE IN THE PLANTS' SLICE OF A FRAME.
-            // A set's matrices go over in one write (a write in pieces was measured far worse,
-            // docs/46 row 99), and the write is paid in one frame: measured in the browser
-            // below 300 m, 12–29 MB took 27–72 ms. So the set is no larger than the plants'
-            // own slice pays for, at the cost measured on the largest set handed over so far.
-            // The slice is the plants' share of the frame's building when the ground mesh is
-            // building too (`build_flora`): half. Whether it will be, in the frame the set is
-            // handed over, is not known when the set is sized; and sized by which it is now,
-            // the budget went back and forth with the mesh (measured standing at 5 m: sets of
-            // 104,307 and 52,153 plants made in turn, without end).
-            let slice_ms = self.flora_slice_ms * 0.5;
-            let handable = match self.flora_handed {
-                Some((n, ms)) if ms > 0.0 && n > 0 => slice_ms * n as f64 / ms,
-                _ => f64::INFINITY,
-            };
-            drawable
-                .min(makeable.max(first as f64))
-                .min(handable.max(first as f64))
+            // ★ NOT BOUND BY WHAT HANDING THE SET TO THE DEVICE COSTS, and that is a decision
+            // (docs/46 row 118). A set's matrices go over in one write (a write in pieces was
+            // measured far worse, docs/46 row 99), paid in one frame: in the browser, below
+            // 300 m, 12–29 MB took 27–72 ms, about 2.4 ms a megabyte, which is the browser's
+            // copy and not the device's. Bound by it (tried: no more plants than the plants'
+            // half slice pays for) the set fell from some 600,000 plants to 55,000 and the
+            // cut rose to 7 px, so trees 12 px across stood in their hand-over octave. The
+            // cost is recorded with each set (`flora_handed`) and the frame is named.
+            drawable.min(makeable.max(first as f64))
         }
 
         /// **Resolve the plants standing near the eye into geometry** — the near half of Law IV.
@@ -17558,15 +17548,12 @@ mod app {
                                     mapped_at_creation: false,
                                 })
                             });
-                            // What handing a set over costs, for the budget: as measured on
-                            // the largest set handed over so far, since a small write is
-                            // mostly the call itself and is over inside the clock's own step.
+                            // What handing the set over cost, for the record
+                            // (`flora_budget` says why it does not bind).
                             let handing = crate::clock::now_seconds();
                             self.queue.write_buffer_t(&buf, 0, place_bytes);
                             let ms = (crate::clock::now_seconds() - handing) * 1000.0;
-                            if self.flora_handed.is_none_or(|(n, _)| flat.len() >= n) {
-                                self.flora_handed = Some((flat.len(), ms));
-                            }
+                            self.flora_handed = Some((flat.len(), ms));
                             self.flora_places = Some(buf);
                             self.flora_device_bytes += place_bytes.len() as u64;
                             // The question the device is asked afterwards is about these.
@@ -17594,6 +17581,12 @@ mod app {
                             self.device_ms_a_plant
                                 .map_or("unmeasured".into(), |v| format!("{v:.6}")),
                         );
+                        if let Some((n, ms)) = self.flora_handed {
+                            log::info!(
+                                "flora: handed {n} plants to the device ({:.1} MB) in {ms:.1} ms, one write in one frame",
+                                n as f64 * 64.0 / 1.0e6
+                            );
+                        }
                         if f.frames > 1 {
                             log::info!("flora: built across {} frames", f.frames);
                         }
