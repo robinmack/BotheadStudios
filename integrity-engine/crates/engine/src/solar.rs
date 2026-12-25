@@ -464,20 +464,87 @@ pub fn senescence_fraction(lat_deg: f64, unix_s: f64) -> f64 {
 /// stated as a test at all: **the seasonal signal must VANISH when the tilt does.** A function that
 /// looks the tilt up for itself leaves the counterfactual nowhere to enter — which is exactly how an
 /// upright Earth went unnoticed for twenty days while every seasonal test passed.
+///
+/// ★★★ **THE DRIVER IS THE SUN'S GEOMETRY, CONTINUOUS IN LATITUDE (2026-12-26, docs/46 row 117).**
+/// It is **the share of this latitude's own peak daily insolation that is missing today**:
+/// `(Q_peak − Q_today) / Q_peak`, with `Q` the day's insolation ([`daily_insolation`]) at the
+/// Sun's declination today and `Q_peak` the most it reaches at this latitude as the
+/// declination runs between the tilt's two extremes ([`peak_daily_insolation`]). It reads
+/// the body's tilt and the date and nothing else: no north or south, so the two sides of the
+/// equator meet (0.083 and 0.082 a hundredth of a degree either side at a December
+/// solstice); no tilt, no season anywhere; a pole in its night is 1.
+///
+/// Until then it was how far the day length had fallen from its annual maximum toward its
+/// annual minimum AT THIS LATITUDE, the summer and winter taken from the latitude's sign:
+/// a fraction of the local range, which is five minutes at the equator. In late December
+/// it answered 1 (midwinter) a hundredth of a degree north of the equator and 0 a hundredth
+/// south, and the Earth was drawn with a hard arc across Africa, senesced grass to the
+/// north of it and green to the south.
+///
+/// **What changed in value (a recorded change of the model, not a loosened test).** At a
+/// December solstice: 60° N 1.000 → 0.952; 53.3° N 1.000 → 0.875; 45° N 1.000 → 0.767;
+/// 20° N 1.000 → 0.393; 5° N 1.000 → 0.145; the equator 1.000 / 0.000 → 0.083; 20° S
+/// 0.000 → 0.000. Midsummer is 0 outside the tropics as before. A mid-latitude midwinter
+/// is no longer "fully turned": how a canopy RESPONDS to the driver is the plant's
+/// (a measured property this engine does not hold), and no curve is put here to stand for it.
 pub fn senescence_fraction_at_obliquity(lat_deg: f64, unix_s: f64, obliquity_rad: f64) -> f64 {
     let (dec_now, _) = crate::orbit::solar_declination_ra_at_obliquity(unix_s, obliquity_rad);
-    // The extremes of the local day length are set by the extremes of the declination — the axial
-    // tilt itself. ★ This comment used to claim it "keeps ONE source for the obliquity" while
-    // hardcoding a second one; now it actually does, at the epoch being asked about.
-    let tilt = obliquity_rad;
-    let summer = day_length_hours(lat_deg, if lat_deg >= 0.0 { tilt } else { -tilt });
-    let winter = day_length_hours(lat_deg, if lat_deg >= 0.0 { -tilt } else { tilt });
-    let now = day_length_hours(lat_deg, dec_now);
-    let span = summer - winter;
-    if span.abs() < 1e-9 {
-        return 0.0; // the equator: no season to be part-way through
+    let peak = peak_daily_insolation(lat_deg, obliquity_rad);
+    if peak <= 0.0 {
+        return 0.0;
     }
-    ((summer - now) / span).clamp(0.0, 1.0)
+    ((peak - daily_insolation(lat_deg, dec_now)) / peak).clamp(0.0, 1.0)
+}
+
+/// **The most a day's insolation reaches at a latitude** as the Sun's declination runs
+/// between `−tilt` and `+tilt` ([`daily_insolation`]'s own units). Poleward of the tilt it
+/// is the summer solstice's; within the tropics the Sun passes overhead and the peak falls
+/// between (and on a body tilted far over there are two candidates, see below), where `dQ/dδ = h₀ sin φ cos δ − cos φ sin δ sin h₀` is zero (found by bisection;
+/// pinned to a dense search by `the_peak_is_the_dense_search`).
+pub fn peak_daily_insolation(lat_deg: f64, tilt_rad: f64) -> f64 {
+    // `Q(−φ, −δ) = Q(φ, δ)`: the northern case answers both.
+    let lat = lat_deg.abs();
+    let tilt = tilt_rad.abs();
+    let phi = lat.to_radians();
+    let slope = |dec: f64| {
+        let c = -phi.tan() * dec.tan();
+        let h0 = if c <= -1.0 {
+            PI
+        } else if c >= 1.0 {
+            0.0
+        } else {
+            c.acos()
+        };
+        h0 * phi.sin() * dec.cos() - phi.cos() * dec.sin() * h0.sin()
+    };
+    // The day's insolation climbs with the declination from the equinox. It may turn down
+    // once the Sun has passed overhead (within the tropics of this tilt), and on a body
+    // tilted far enough for this latitude to have a midnight Sun it climbs AGAIN from just
+    // before the Sun stops setting, and goes on climbing to the solstice. So the peak is
+    // the solstice's, or the first turning-down's, whichever is more.
+    let solstice = daily_insolation(lat, tilt);
+    let turned_down_by = if slope(tilt) < 0.0 {
+        Some(tilt)
+    } else {
+        // Sought on a ladder of sixteenths of the tilt: the stretch over which it falls is
+        // tens of degrees wide where it exists (pinned by the dense search).
+        (1..16)
+            .map(|k| tilt * f64::from(k) / 16.0)
+            .find(|d| slope(*d) < 0.0)
+    };
+    let Some(mut hi) = turned_down_by else {
+        return solstice;
+    };
+    let mut lo = 0.0;
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if slope(mid) >= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    solstice.max(daily_insolation(lat, 0.5 * (lo + hi)))
 }
 
 #[cfg(test)]
@@ -496,9 +563,14 @@ mod phenology_tests {
                 "at {lat}° the height of summer should be ~0, got {:.3}",
                 senescence_fraction(lat, summer)
             );
+            // Midwinter is the share of the place's peak insolation that is missing: 0.875
+            // at 53.3° N and 0.716 at 41.3° S. (It was "> 0.98" at both while the driver was
+            // the day length as a fraction of its local range: a recorded change of the
+            // model, docs/46 row 117.)
+            let expected = if lat > 0.0 { 0.875 } else { 0.716 };
             assert!(
-                senescence_fraction(lat, winter) > 0.98,
-                "at {lat}° midwinter should be ~1, got {:.3}",
+                (senescence_fraction(lat, winter) - expected).abs() < 0.01,
+                "at {lat}° midwinter should be {expected}, got {:.3}",
                 senescence_fraction(lat, winter)
             );
             let equinox = senescence_fraction(lat, MAR);
@@ -534,12 +606,14 @@ mod phenology_tests {
             tromso > dublin,
             "and inside the Arctic circle it is larger still: {tromso:.2} h"
         );
-        // The model REPORTS its own weakness rather than hiding it: full phase, no range.
+        // The driver is small where the range is: half a degree north of the equator at a
+        // December solstice a twelfth of the peak is missing. (It was "phase > 0.9", a full
+        // midwinter as a fraction of five minutes, which every consumer then drew: docs/46
+        // row 117.)
         let (phase, range) = senescence_phase(0.5, DEC);
         assert!(
-            phase > 0.9 && range < 0.3,
-            "at the equator the phase runs ({phase:.2}) while the range does not ({range:.2} h) — a \
-             consumer must weigh one by the other, which is why both are returned"
+            phase < 0.1 && range < 0.3,
+            "at the equator the season is slight ({phase:.3}) as its range is ({range:.2} h)"
         );
     }
 
@@ -556,5 +630,49 @@ mod phenology_tests {
             tromso > nice,
             "Tromsø {tromso:.3} should be further through autumn than Nice {nice:.3}"
         );
+    }
+
+    /// **The two sides of the equator meet**, at every date, and the season grows away from
+    /// it without a step: no row of latitude differs from the next by more than its
+    /// neighbours do (docs/46 row 117). The driver took summer and winter from the
+    /// latitude's sign and stepped from 1 to 0 across the equator in December.
+    #[test]
+    fn the_season_is_continuous_across_the_equator() {
+        for t in [JUN, DEC, MAR, 1_727_000_000.0] {
+            let step = |lat: f64| {
+                (senescence_fraction(lat + 0.05, t) - senescence_fraction(lat - 0.05, t)).abs()
+            };
+            let at_equator = step(0.0);
+            let elsewhere = (1..=140)
+                .flat_map(|k| [f64::from(k) * 0.5, -f64::from(k) * 0.5])
+                .map(step)
+                .fold(0.0, f64::max);
+            assert!(
+                at_equator <= elsewhere,
+                "a tenth of a degree across the equator changes the season by {at_equator:.5}, \
+                 more than the most anywhere else ({elsewhere:.5})"
+            );
+            assert!(at_equator < 0.01, "{at_equator}");
+        }
+    }
+
+    /// **The peak found by bisection is the peak a dense search finds**, at every latitude
+    /// and at tilts from none to a body on its side.
+    #[test]
+    fn the_peak_is_the_dense_search() {
+        for tilt_deg in [0.0, 3.0, 23.44, 30.0, 45.0, 60.0, 75.0, 82.0, 89.0, 90.0] {
+            let tilt = f64::to_radians(tilt_deg);
+            for k in -180..=180 {
+                let lat = f64::from(k) * 0.5;
+                let dense = (0..=4_000)
+                    .map(|i| daily_insolation(lat, -tilt + 2.0 * tilt * f64::from(i) / 4_000.0))
+                    .fold(0.0, f64::max);
+                let peak = peak_daily_insolation(lat, tilt);
+                assert!(
+                    (peak - dense).abs() <= 1e-6 * dense.max(1.0),
+                    "tilt {tilt_deg}°, latitude {lat}°: {peak} against {dense}"
+                );
+            }
+        }
     }
 }
