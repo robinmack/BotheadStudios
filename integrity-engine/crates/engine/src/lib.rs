@@ -8878,7 +8878,13 @@ mod app {
         flora_places_spare: Option<wgpu::Buffer>,
         /// Milliseconds a megabyte, as the last piece of a set's places took to hand to the
         /// device; and the longest any one piece took (ms), for the record.
-        flora_handed_ms_a_mb: Option<f64>,
+        flora_handed_ms_a_mb: Option<(f64, usize)>,
+        /// How many plants the last build sited, before its budget: the room the next asks for.
+        flora_sited_last: usize,
+        /// How many builds of the plants have been carried to their end and drawn.
+        flora_builds_done: usize,
+        /// The ground (`flora_ground_stamp`) the set of plants now drawn was built on.
+        flora_built_on: Option<(u64, u64)>,
         /// How many pieces the set now drawn was handed to the device in.
         flora_handed_pieces: usize,
         /// Whether what the device read back of the plants is what was sent.
@@ -9997,6 +10003,9 @@ mod app {
                 flora_slope_light: true,
                 flora_places_spare: None,
                 flora_handed_ms_a_mb: None,
+                flora_sited_last: 0,
+                flora_builds_done: 0,
+                flora_built_on: None,
                 flora_handed_pieces: 0,
                 flora_held_as_sent: false,
                 flora_last_eye: None,
@@ -17224,7 +17233,8 @@ mod app {
                                     .iter()
                                     .map(|st| st.within(st.reach_m(alt.max(0.05), held)) <= 0.0)
                                     .collect(),
-                            ),
+                            )
+                            .expecting(self.flora_sited_last),
                         ),
                     }
                 }
@@ -17253,6 +17263,16 @@ mod app {
             self.flora_filling = self.advance_flora(filling, until);
             self.flora_stage_code = began * 10.0 + code(self.flora_filling.as_ref());
             self.flora_spent_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            // A build's frame that ran past twice its slice names its step (docs/46 row 118).
+            if until.is_finite() && self.flora_spent_ms > 2.0 * (until - t0) * 1000.0 + 2.0 {
+                log::warn!(
+                    "flora: OVER {:.1} ms of building on a {:.1} ms slice, step {} (1 siting, 2 placing, 3 handing over) to {}",
+                    self.flora_spent_ms,
+                    (until - t0) * 1000.0,
+                    began,
+                    code(self.flora_filling.as_ref()),
+                );
+            }
             match self.flora_filling.as_mut() {
                 Some(f) => f.spent_ms += self.flora_spent_ms,
                 None => self.flora_built_ms += self.flora_spent_ms,
@@ -17297,6 +17317,7 @@ mod app {
                         // on screen and its cut becomes the angle half an octave above the
                         // smallest kept, so the smallest go to the ground's mean by the same
                         // weight as ever and the set still has no edge the angle did not make.
+                        self.flora_sited_last = sited.len();
                         if (sited.len() as f64) > f.budget {
                             let eye_m = fresh.alt_m.max(0.05);
                             let theta = |s: &crate::terra::flora::Sited| {
@@ -17593,11 +17614,19 @@ mod app {
                                     }
                                     let ms_left =
                                         (until - crate::clock::now_seconds()).max(0.0) * 1000.0;
-                                    let pays = self
-                                        .flora_handed_ms_a_mb
-                                        .filter(|&c| c > 0.0)
-                                        .map_or(0.0, |c| ms_left / c * 1.0e6);
-                                    ((pays as usize) / one * one).clamp(PIECE * one, left.max(one))
+                                    // With no cost measured yet, one small piece to
+                                    // measure by; after that, what the slice pays for.
+                                    match self.flora_handed_ms_a_mb {
+                                        // No more than four times the largest piece
+                                        // timed: the cost a megabyte is not the same at
+                                        // every size, so a piece is sized by one of its
+                                        // own order (the plant budget grows the same way).
+                                        Some((c, of)) => {
+                                            let pays = (ms_left / c * 1.0e6) as usize;
+                                            (pays.min(4 * of) / one * one).max(one).min(left)
+                                        }
+                                        None => (PIECE * one).min(left),
+                                    }
                                 } else {
                                     left
                                 };
@@ -17611,9 +17640,18 @@ mod app {
                                 let ms = (crate::clock::now_seconds() - t0) * 1000.0;
                                 // The clock steps by a tenth of a millisecond or more in a
                                 // browser: a piece too short to time says nothing.
-                                if ms > 0.0 {
-                                    self.flora_handed_ms_a_mb =
-                                        Some(ms / ((end - handed.0) as f64 / 1.0e6));
+                                // And a small piece says little: timed at 0.4 MB the cost a
+                                // megabyte read under half what a 10 MB piece then took, and
+                                // that piece was sized by it (26 ms on a 16 ms slice, measured
+                                // in descents). So the cost stands by the largest piece
+                                // timed, or by a dearer one: it errs toward smaller pieces.
+                                let size = end - handed.0;
+                                let cost = ms / (size as f64 / 1.0e6);
+                                let replaces = self
+                                    .flora_handed_ms_a_mb
+                                    .is_none_or(|(c, of)| size >= of || cost > c);
+                                if ms > 0.0 && replaces {
+                                    self.flora_handed_ms_a_mb = Some((cost, size));
                                 }
                                 handed = (end, handed.1.max(ms), handed.2 + 1);
                                 if until.is_finite() {
@@ -17778,6 +17816,8 @@ mod app {
                         if f.frames > 1 && took_s > 0.0 {
                             self.flora_made_a_s = Some(sited.len() as f64 / took_s);
                         }
+                        self.flora_builds_done += 1;
+                        self.flora_built_on = Some(f.stamp);
                         // Made of one ground, or made again.
                         if f.stamp != self.flora_ground_stamp() {
                             self.flora_stale = true;
@@ -17835,12 +17875,16 @@ mod app {
             self.flora_fade = on;
         }
 
-        /// How many pieces the set of plants now drawn was handed to the device in, and
-        /// whether the device has answered that it holds what was sent. Native only.
+        /// How many pieces the set of plants now drawn was handed to the device in, how many
+        /// builds have been carried to their end, whether the set drawn was built on the ground
+        /// as it now is (1), and whether the device has answered that it holds what was
+        /// sent (1). Native only.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_handed_in(&self) -> Vec<usize> {
             vec![
                 self.flora_handed_pieces,
+                self.flora_builds_done,
+                usize::from(self.flora_built_on == Some(self.flora_ground_stamp())),
                 usize::from(self.flora_verified && self.flora_held_as_sent),
             ]
         }
@@ -20408,7 +20452,7 @@ first undrawable member at {:?}",
                     terra.frame_pixels().expect("pixels"),
                     terra.flora_count(),
                     terra.flora_handed_in()[0],
-                    terra.flora_handed_in()[1] == 1,
+                    terra.flora_handed_in()[3] == 1,
                 ));
             }
             pictures
@@ -20434,6 +20478,125 @@ first undrawable member at {:?}",
                 "set {i}: the picture depends on how the set was handed over"
             );
         }
+    }
+
+    /// ★ **Ground that changes while the plants are being built is the ground they end on,
+    /// by one more build** (docs/46 row 118, item (a)). A build is carried to its end on the
+    /// ground it began on. Here the ground under the eye is raised by measured tiles while a
+    /// sliced build is under way: that build ends and is drawn, exactly one more is made, and
+    /// the picture is then the one a body given the same tiles before any build shows.
+    #[test]
+    #[ignore = "needs a GPU adapter (two headless Terras)"]
+    fn ground_that_lands_during_a_build_is_under_the_plants_after_one_more() {
+        let (lat, lon) = (51.5, -1.2);
+        let (json, lm, ev, lc) = shipped_earth();
+        // One texel of the terrarium encoding: 500 m everywhere a tile covers.
+        let raised = {
+            let v = 500.0f64 + 32768.0;
+            [(v / 256.0) as u8, (v % 256.0) as u8, 0u8]
+        };
+        let mut shot = |during: bool| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.pin_plant_season(Some(0.0));
+            terra.set_flora_budget(100_000);
+            terra.set_draw_flora(true);
+            terra.place_camera(lat, lon, 300.0, 0.0, -1.2);
+            terra.set_flora_slice_ms(if during { 0.25 } else { 0.0 });
+            let land = |terra: &mut app::Terra| {
+                for _ in 0..4 {
+                    for (z, x, y) in tiles_wanted_of(terra) {
+                        terra.add_tile(z, x, y, &raised, 1);
+                    }
+                    terra.render().expect("a frame");
+                }
+            };
+            if !during {
+                land(&mut terra);
+            }
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            let mut carried = 0;
+            let mut stale_when_carried = false;
+            if during {
+                assert!(
+                    terra.flora_pending(),
+                    "no build is under way to land ground during"
+                );
+                carried = terra.flora_handed_in()[1];
+                land(&mut terra);
+                assert!(
+                    terra.flora_pending() && terra.flora_handed_in()[1] == carried,
+                    "the build ended before the ground landed: nothing is tested"
+                );
+                // The build under way is carried to its end, on the ground it began on.
+                let mut waited = 0;
+                while terra.flora_handed_in()[1] == carried {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 2_000_000, "the build under way never ended");
+                }
+                stale_when_carried = terra.flora_handed_in()[2] == 0;
+            }
+            let mut quiet = 0;
+            let mut waited = 0;
+            // Until nothing has been building for a second of frames.
+            while quiet < 30 {
+                terra.render().expect("a frame");
+                let cut = terra.flora_cut();
+                quiet = if terra.flora_pending() || cut[0] != cut[1] {
+                    0
+                } else {
+                    quiet + 1
+                };
+                waited += 1;
+                assert!(waited < 2_000_000, "the plants never came to rest");
+            }
+            let said = terra.flora_handed_in();
+            (
+                said[1] - carried,
+                terra.flora_count(),
+                said[2] == 1,
+                stale_when_carried,
+            )
+        };
+        let before = shot(false);
+        let during = shot(true);
+        println!(
+            "ground landed before any build: {} plants; landed during one: {} plants after {} builds; \
+             the build carried to its end was of the old ground: {}; the set at rest is of the ground as it is: {}",
+            before.1, during.1, during.0, during.3, during.2
+        );
+        assert!(
+            during.3,
+            "the build under way did not end on the ground it began on: nothing is tested"
+        );
+        assert_eq!(
+            during.0, 2,
+            "the build under way is carried to its end and one more is made, no more and no fewer"
+        );
+        assert!(
+            before.2 && during.2,
+            "the plants at rest are not on the ground as it is"
+        );
+        assert_eq!(before.1, during.1, "the same plants on the same ground");
     }
 
     /// The frame with plants and the frame without, hashed, at a run of poses; and how many

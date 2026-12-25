@@ -365,6 +365,15 @@ impl Scatter {
         }
     }
 
+    /// Room for `plants` before the walk begins: what the caller's last walk found. A hint
+    /// and no limit. Without it the list grows by doubling, and one row's push copies every
+    /// plant sited so far: at half a million plants that was 32 MB copied in one frame
+    /// (measured 34–40 ms in the siting step at 5 m in a browser, docs/46 row 118).
+    pub fn expecting(mut self, plants: usize) -> Self {
+        self.out.reserve_exact(plants);
+        self
+    }
+
     /// Leave out the kinds marked `true`: those the caller knows stand nowhere within reach
     /// (their [`Stand`] holds none), whose lattices would be walked cell by cell for nothing.
     pub fn without(mut self, absent: Vec<bool>) -> Self {

@@ -802,24 +802,35 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // once, at every `w`: nothing for a blend band to hide.
     //
     // Kinds are taken in the order they are listed, tallest first: a later kind shows only where
-    // the earlier ones leave the ground open (grass under trees). The far field is left as it
-    // was (`g.window`), which is recorded open.
+    // the earlier ones leave the ground open (grass under trees).
+    //
+    // ★ The far field keeps its texel's mean colour (what a stand looks like from a place whose
+    // season is not the eye's is recorded open), but the Sun's light on its plants' share is
+    // the window's: level ground's, times the same factor from the same slope (`slope_beam`).
+    // A mountain's forest is then shaded by its slope alike on both sides of the window's edge;
+    // lit as a tilted sheet, a far slope facing a low Sun was brighter than the same slope a
+    // texel inside the window.
     var reflected = flat;
     let kinds = i32(canopy.dims.x);
     // Nothing grows under a liquid (`Terra::plant_mixture_at`).
     let dry = f32(g.mat) + 1.0 != canopy.dims.w;
-    if (g.window > 0.0 && kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && dry) {
+    if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && dry) {
         let shares = cover_shares(g.lat, g.lon);
         var open = 1.0;         // the ground no kind hides
         var stood = 0.0;        // the ground crowns stand on
         var drawn = 0.0;        // hidden by plants that are geometry
         var crowns = vec3<f32>(0.0);
+        var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
+        var beamed = 0.0;
         let toward = normalize(i.wpos);
         for (var k = 0; k < kinds; k++) {
             let share = shares[k];
             if (share <= 0.0) { continue; }
-            let look = stand_look(k, share, toward, slope_beam(k, share, g.slope, i.wpos));
+            let beam = slope_beam(k, share, g.slope, i.wpos);
+            let look = stand_look(k, share, toward, beam);
             let hides = clamp(share * look.a, 0.0, 1.0) * open;
+            hidden += hides;
+            beamed += hides * beam;
             let w = plant_weight(canopy.height[k], i.wpos);
             drawn += hides * w;
             crowns += hides * (1.0 - w) * look.rgb * u.tint.rgb;
@@ -836,7 +847,10 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
                 bare = between_plants.rgb;
             }
             let between = (open * bare * light + crowns) / max(1.0 - drawn, 1.0e-3);
-            reflected = mix(flat, between, g.window);
+            // Beyond the window: the texel's colour, its plants' share lit as plants on a slope.
+            let on_plants = lit_through(i, g.mat, g.sigma, up, beamed / max(hidden, 1.0e-6));
+            let far = g.albedo * mix(light, on_plants, hidden);
+            reflected = mix(far, between, g.window);
         }
     }
     return seen(i, reflected);
