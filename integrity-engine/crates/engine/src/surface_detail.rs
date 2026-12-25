@@ -590,6 +590,41 @@ pub fn relief_rungs_bound_m(
     bound
 }
 
+/// **The most [`micro_relief_stacked_m`] can be, either way, at any point on any slope**
+/// (m), with `octaves` rungs. The relief is not largest on the steepest measured slope: the
+/// slope sum (docs/46 row 116) leaves a friction-held rung the lesser of the measured slope
+/// fraction `f` and `(1 − f)·μ/g`, `g` the steepest the held rungs could add, and that is
+/// largest where the two meet, `f* = c/(1 + c)` with `c = μ/g` (1 where `g` is 0). A rung
+/// cohesion holds takes `f` itself, at most 1. So the bound is every held rung at `f*` and
+/// every other at 1: [`relief_rungs_bound_m`] against no rungs carried at `f*`, plus the
+/// share `1 − f*` of the same at 1, where the held rungs are 0. This is how far above a
+/// liquid's level ground must stand for its relief never to bring it under (docs/46 row 118).
+pub fn relief_bound_at_any_slope_m(
+    base_feature_m: f64,
+    octaves: f64,
+    mu: f64,
+    h_crit_m: f64,
+    datums: &[(f64, f64)],
+) -> f64 {
+    if base_feature_m <= 0.0 || octaves <= 0.0 {
+        return 0.0;
+    }
+    let sum = SlopeSum::of(base_feature_m, mu, h_crit_m);
+    let g = sum.steepest(
+        base_feature_m,
+        &|_, wavelength| relief_amplitude_m(wavelength, mu, h_crit_m),
+        datums,
+    );
+    let meet = if g > 0.0 {
+        (mu / g) / (1.0 + mu / g)
+    } else {
+        1.0
+    };
+    let at =
+        |f: f64| relief_rungs_bound_m(base_feature_m, 0.0, octaves, mu, h_crit_m, f, f, datums);
+    at(meet) + (1.0 - meet) * at(1.0)
+}
+
 /// **The slope variance of the relief [`micro_relief_stacked_m`] generates in its first `octaves`
 /// rungs** — the same ladder, the same amplitudes, the same weights, each rung's slope variance
 /// in place of its height (rise over run squared, both axes summed), plus what adjacent rungs
@@ -1012,6 +1047,44 @@ mod tests {
                     relief_rungs_bound_m(base, 7.3, 7.3, mu, h_crit, 0.5, 0.5, datums),
                     0.0
                 );
+            }
+        }
+    }
+
+    /// **The relief at any slope stands within [`relief_bound_at_any_slope_m`]** (docs/46
+    /// row 118; the bound at a whole slope fraction is 0 for friction-held rungs, and was
+    /// this test's first, failing, form): what lets a caller that has not asked for
+    /// the slopes say that ground this far above a liquid's level cannot be brought under
+    /// it by its relief. 20,000 points, two materials, datums present and absent.
+    #[test]
+    fn the_relief_at_any_slope_is_within_its_bound() {
+        let base = 1900.0;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (mu, h_crit) in [(0.67, 0.0), (0.60, 400.0)] {
+            for datums in [&[][..], &[(59.0, 1.0), (237.0, 0.4)][..]] {
+                let mut nearest: f64 = 0.0;
+                for _ in 0..5_000 {
+                    let (x, z) = (rnd() * 4.0e6 - 2.0e6, rnd() * 4.0e6 - 2.0e6);
+                    let all = rnd() * 16.0;
+                    let (fc, ff) = (rnd(), rnd());
+                    let r = micro_relief_stacked_m(x, z, base, all, mu, h_crit, fc, ff, datums);
+                    let bound = relief_bound_at_any_slope_m(base, all, mu, h_crit, datums);
+                    assert!(
+                        r.abs() <= bound + 1e-9,
+                        "{all} rungs at slope fractions {fc}, {ff}: relief {r} m, bound {bound} m"
+                    );
+                    if bound > 0.0 {
+                        nearest = nearest.max(r.abs() / bound);
+                    }
+                }
+                // Not slack beyond what the lattice allows: somewhere it is half reached.
+                assert!(nearest > 0.5, "the bound is slack: nearest {nearest}");
             }
         }
     }

@@ -9261,8 +9261,19 @@ mod app {
             if a.mix.is_empty() {
                 // One point: what it carries is what lies beneath a texel of this size, the
                 // same call the window makes for it (a texel's footprint is its north side).
-                let (albedo, m) = self.appearance_point(lat, lon, epoch);
+                //
+                // ★ Its colour is of THAT ground too (docs/46 row 118): the ground with the
+                // rungs a texel this size carries, which a few millimetres above a liquid's
+                // level is under it where the measured ground alone is not. (Asked of the
+                // measured ground, this reference called two texels of Clew Bay's shore
+                // land that the window and the surface rule both call liquid; the 0.08 the
+                // gate then allowed a level-2 texel hid it.) The cover and the mixture are
+                // the point's, and no crowns: a caller lays those on.
                 let s = self.surface_over(lat, lon, Some(size_m[1]), Some(size_m[1]));
+                let mut at_point = s.clone();
+                at_point.footprint_m = None;
+                let water_idx = materials::index_of(&self.mats, "water");
+                let (albedo, m) = self.appearance_of(&at_point, lat, lon, epoch, water_idx);
                 let var = (s.slope_var_below + s.relief_slope_var_below) as f32;
                 (albedo, var.max(0.0).sqrt().atan(), m as u32)
             } else {
@@ -10608,7 +10619,7 @@ mod app {
                     // corners of the reach meet every one of them.
                     let reach_m =
                         (kind.crown_m2 / std::f64::consts::PI).sqrt() * 1.25 + footprint_m * 0.5;
-                    let dlat = reach_m / 111_320.0;
+                    let dlat = reach_m / crate::world::metres_per_degree(self.planet_radius);
                     let dlon = dlat / lat.to_radians().cos().abs().max(1e-6);
                     let any = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
                         .iter()
@@ -10678,7 +10689,9 @@ mod app {
             before: [f32; 3],
             rows: usize,
         ) -> ([f32; 3], Vec<(usize, f64, f32)>) {
-            let s = self.surface_over(lat, lon, None, Some(footprint_m));
+            // The ground a window's texel this size shows, rungs and all: under a liquid
+            // there, nothing is laid on it (as the window lays nothing).
+            let s = self.surface_over(lat, lon, Some(footprint_m), Some(footprint_m));
             if s.is_water || self.biome_mix.is_empty() || self.kinds.is_empty() {
                 return (before, Vec::new());
             }
@@ -10821,13 +10834,12 @@ mod app {
 
         /// The most the generated relief can be at a surface already asked, either way, at
         /// the model's floor: the surface rule's own material, gravity, ladder and datums
-        /// (`ground_relief_inputs`), at a whole slope fraction, every rung at its largest
-        /// ([`relief_rungs_bound_m`](crate::surface_detail::relief_rungs_bound_m) against
-        /// no rungs carried).
+        /// (`ground_relief_inputs`), on whatever slope
+        /// ([`relief_bound_at_any_slope_m`](crate::surface_detail::relief_bound_at_any_slope_m)).
         fn ground_relief_bound_m(&self, s: &SurfaceHere) -> f64 {
             let water_idx = materials::index_of(&self.mats, "water");
-            // A slope past any material's friction: the whole slope fraction.
-            let Some((mu, h_crit, all, fc, ff)) = Self::ground_relief_inputs(
+            // The slopes do not enter: the bound holds on any.
+            let Some((mu, h_crit, all, _, _)) = Self::ground_relief_inputs(
                 &self.mats,
                 &self.detail,
                 self.cap_octave_budget,
@@ -10835,20 +10847,17 @@ mod app {
                 s.material,
                 water_idx,
                 self.step_beneath(),
-                f64::INFINITY,
-                f64::INFINITY,
+                0.0,
+                0.0,
                 GROUND_DETAIL_FLOOR_M,
             ) else {
                 return 0.0;
             };
-            crate::surface_detail::relief_rungs_bound_m(
+            crate::surface_detail::relief_bound_at_any_slope_m(
                 self.step_beneath(),
-                0.0,
                 all,
                 mu,
                 h_crit,
-                fc,
-                ff,
                 &s.datums[..s.n_datums],
             )
         }
