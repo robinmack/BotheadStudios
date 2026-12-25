@@ -8875,6 +8875,12 @@ mod app {
         /// The last far field's build: ms in all, frames it was spread over, and the most
         /// any one of them spent on it.
         appearance_globe_cost: (f64, u32, f64),
+        /// The far field shown is a first, coarser one (`first_far_field`): the one on the
+        /// body's own grid is still being built, and no detail window begins until it is whole.
+        appearance_globe_coarse: bool,
+        /// The next coarser grid of the first far field still to build (halvings of the
+        /// body's own grid) and what the last one cost, ms: `first_far_field`.
+        appearance_coarse_next: Option<(u32, f64)>,
         /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
         appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
@@ -9601,6 +9607,8 @@ mod app {
                 appearance_globe_key: None,
                 appearance_globe_build: None,
                 appearance_globe_cost: (0.0, 0, 0.0),
+                appearance_globe_coarse: false,
+                appearance_coarse_next: None,
                 appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
@@ -10565,14 +10573,16 @@ mod app {
             let slice_given = slice;
             // ★ **The far field is built in the frame's slice too** (docs/46 row 115). It was
             // built whole in whichever frame found it stale: 2.4 s for Earth's and 4.1 s for
-            // the Moon's, natively. The first of all, with nothing to show yet, still is:
-            // that frame is loading. Every later one (a height field or a cover map that has
+            // the Moon's, natively. The first of all, with nothing to show yet, was still
+            // built whole until 2026-12-25 (0.8 s of one frame on Robin's Mac mini, 3 s on
+            // the workstation, two seconds after the scene opened); it is built in slices
+            // behind a coarser one of itself (`first_far_field`). Every later one (a height field or a cover map that has
             // come to cover the body, a new day's season) is sampled a slice a frame while
             // the far field drawn stays drawn: the whole slice while the window has no work,
             // half while it has.
             let mut slice = slice;
             if self.appearance_globe_key != Some(day) {
-                let whole = self.appearance_globe_look.is_none() || slice <= 0.0;
+                let whole = slice <= 0.0;
                 let window_has_work = key != self.appearance_build_key
                     || self.appearance_filling.is_some()
                     || self.appearance_build.as_ref().is_some_and(|b| b.pending());
@@ -10586,7 +10596,13 @@ mod app {
                     slice
                 };
                 let t0 = crate::clock::now_seconds();
-                self.build_appearance_globe(day, (!whole).then_some(share));
+                let first = !whole
+                    && (self.appearance_globe_look.is_none()
+                        || (self.appearance_globe_coarse && self.appearance_coarse_next.is_some()));
+                if !(first && self.first_far_field(day, slice)) {
+                    let grid = self.appearance_grid().unwrap_or((2, 1));
+                    self.build_appearance_globe(day, (!whole).then_some(share), grid);
+                }
                 if slice > 0.0 {
                     let spent = (crate::clock::now_seconds() - t0) * 1000.0;
                     slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
@@ -10602,6 +10618,11 @@ mod app {
                             .appearance_opening
                             .as_ref()
                             .is_some_and(|o| o.gpu.is_some()) => {}
+                    // No window begins before the body's first far field on its own grid is
+                    // whole (docs/46 row 115): a window is made ready from the far field.
+                    Some(_)
+                        if self.appearance_globe_coarse || self.appearance_globe_look.is_none() => {
+                    }
                     // A new window is not BEGUN on a frame that is already slow: laying out
                     // its levels is 19 ms in the browser, in one piece (measured 2026-12-22,
                     // on a frame that had already spent 34).
@@ -10698,16 +10719,11 @@ mod app {
         ) -> Option<crate::terra::pyramid::Window> {
             use crate::terra::pyramid::{Build, Filling, Unbuilt};
             let same_day = self.appearance_build_key.is_some_and(|(_, d)| d == day);
+            // A window is made ready from the far field and by no other way: with none yet
+            // it waits (the caller does not begin one). There was a second way here, the
+            // window built whole in this frame from point samples; nothing calls for it now.
             let Some(far) = self.appearance_globe_look.as_ref() else {
-                let epoch = self.celestial_epoch_s();
-                let build = Build::new(
-                    wanted,
-                    self.planet_radius,
-                    self.appearance_point_by_row(epoch),
-                );
-                self.appearance_filling = None;
-                self.open_appearance_patch(build, same_day);
-                return Some(wanted);
+                return None;
             };
             let tt0 = crate::clock::now_seconds();
             let mut filling = match self.appearance_filling.take() {
@@ -11939,13 +11955,87 @@ mod app {
             }
         }
 
+        /// **The first far field of all, with nothing drawn yet** (docs/46 row 115): the far
+        /// field itself on coarser grids of its own, by the one surface rule at each grid's
+        /// own texel, the coarsest first and each whole. The coarsest is built in the first
+        /// frame whatever it costs (two texels at the least), so what is shown from the
+        /// first frame is the body as the engine answers it and never the single black texel
+        /// bound before any far field exists. Each finer one (four times the texels, so
+        /// four times what the last was measured to cost) is built in a frame whose slice
+        /// covers it, and the ladder ends at the first that a frame with time to give does
+        /// not cover. The one on the body's own grid is built in slices meanwhile and after,
+        /// like every later one, and shown when whole.
+        ///
+        /// Whether this frame's far-field work was a step of the ladder; when not, the
+        /// caller goes on with the body's own grid.
+        fn first_far_field(&mut self, day: i64, slice_ms: f64) -> bool {
+            let full = self.appearance_grid().unwrap_or((2, 1));
+            let until = crate::clock::now_seconds() + slice_ms / 1000.0;
+            let (mut halvings, mut last_ms) = self
+                .appearance_coarse_next
+                .take()
+                .unwrap_or((full.0.min(full.1).max(1).ilog2(), 0.0));
+            if halvings == 0 {
+                // A grid that cannot be halved is its own coarsest: the caller builds it.
+                return false;
+            }
+            let mut built = false;
+            loop {
+                let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
+                if last_ms > 0.0 && left_ms < 4.0 * last_ms {
+                    // It waits for a frame with the time, unless this frame had time to
+                    // give and still does not cover it: then the ladder ends here.
+                    if built || slice_ms <= APPEARANCE_SLICE_FLOOR_MS {
+                        self.appearance_coarse_next = Some((halvings, last_ms));
+                    }
+                    break;
+                }
+                let grid = (full.0 >> halvings, full.1 >> halvings);
+                let t0 = crate::clock::now_seconds();
+                // The body's own grid's build in hand is kept.
+                let held = self.appearance_globe_build.take();
+                self.build_appearance_globe(day, None, grid);
+                self.appearance_globe_build = held;
+                last_ms = ((crate::clock::now_seconds() - t0) * 1000.0).max(f64::MIN_POSITIVE);
+                crate::clock::look("first far field, rows of a coarser grid", f64::from(grid.1));
+                built = true;
+                halvings -= 1;
+                if halvings == 0 {
+                    break;
+                }
+            }
+            if built {
+                // The body's own grid is still owed.
+                self.appearance_globe_key = None;
+                self.appearance_globe_coarse = true;
+            }
+            built
+        }
+
+        /// The far field shown, for a gate: its grid's width and height, then every texel's
+        /// colour, material and slopes as bits. Empty when there is none.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_field_shown(&self) -> Vec<u32> {
+            let Some(g) = self.appearance_globe_look.as_ref() else {
+                return Vec::new();
+            };
+            let mut bits = vec![g.w as u32, g.h as u32];
+            for i in 0..g.albedo.len() {
+                bits.extend(g.albedo[i].iter().map(|v| v.to_bits()));
+                bits.push(u32::from(g.material[i]));
+                bits.extend(g.mean_slope[i].iter().map(|v| v.to_bits()));
+                bits.push(g.slope_var[i].to_bits());
+            }
+            bits
+        }
+
         /// **Build the globe pyramid**: the land-cover raster's own grid, one point per texel by the
         /// one surface rule — water where the level is above the raster's ground, otherwise the
         /// class's mixture in the season at that latitude — and every coarser level by combination.
         /// The season and each class's colour in it are computed once per row, since both depend on
         /// the latitude alone.
-        fn build_appearance_globe(&mut self, day: i64, within_ms: Option<f64>) {
-            let (w, h) = self.appearance_grid().unwrap_or((2, 1));
+        fn build_appearance_globe(&mut self, day: i64, within_ms: Option<f64>, grid: (u32, u32)) {
+            let (w, h) = grid;
             let window = crate::terra::pyramid::Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
@@ -12040,6 +12130,13 @@ mod app {
             self.cover_in_far_field = b.cover;
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
+            log::info!(
+                "appearance: far field {}x{} whole, {:.0} ms over {} frame(s)",
+                b.grid.0,
+                b.grid.1,
+                b.spent_ms,
+                b.frames
+            );
             // The finest level is HANDED to the engine's own copy, not copied (it is on the
             // device already): the copy was most of 50 ms of the frame that finished a
             // far field, in the browser.
@@ -12069,6 +12166,7 @@ mod app {
             }
             self.appearance.rebind(&self.device);
             self.appearance_globe_key = Some(day);
+            self.appearance_globe_coarse = false;
             // What came to cover the body while this was being built is not in it.
             if (!self.heights_in_far_field
                 && self.heights.as_ref().is_some_and(|h| h.covers_the_body()))
@@ -22095,6 +22193,103 @@ first undrawable member at {:?}",
                  of placing on the CPU"
             );
         }
+    }
+
+    /// ★ **The first far field built in slices is the far field built whole, bit for bit**
+    /// (docs/46 row 115), and from the first frame something true is drawn: the far field
+    /// on a coarser grid of its own, not the black texel bound before any exists. Built
+    /// whole in the frame that found none it was 0.8 s of one frame on Robin's Mac mini and
+    /// 3 s on the workstation. No detail window begins until it is whole.
+    /// `#[ignore]`: needs a GPU.
+    #[test]
+    #[ignore]
+    fn the_first_far_field_built_in_slices_is_the_one_built_whole() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let load = || {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_draw_flora(false);
+            terra.set_epoch(1_768_500_000.0);
+            terra.place_camera(20.0, 0.0, 8.0e6, 0.0, -1.5);
+            terra
+        };
+        let mut whole = load();
+        whole.set_appearance_slice_ms(0.0);
+        whole.render().expect("a frame");
+        let whole_look = whole.far_field_shown();
+        assert!(whole_look.len() > 2, "built whole in its first frame");
+        let (w, h) = (whole_look[0], whole_look[1]);
+
+        let mut sliced = load();
+        sliced.set_appearance_slice_ms(8.0);
+        sliced.render().expect("a frame");
+        let first = sliced.far_field_shown();
+        assert!(first.len() > 2, "something is drawn from the first frame");
+        assert!(
+            first[0] < w && first[1] < h && first[0] * h == first[1] * w,
+            "the first frame shows a coarser grid of the same shape: {}x{} of {w}x{h}",
+            first[0],
+            first[1]
+        );
+        // Not the black texel: its texels have a colour.
+        assert!(first[2..].chunks(7).any(|t| f32::from_bits(t[0]) > 0.0));
+        let (fw, fh) = (first[0], first[1]);
+        let lit = |px: &[u8]| {
+            px.chunks(4)
+                .filter(|p| p[0].max(p[1]).max(p[2]) > 40)
+                .count()
+        };
+        let first_lit = lit(&sliced.frame_pixels().expect("a picture"));
+        let mut frames = 1;
+        let mut windows_before_whole = 0;
+        while sliced.far_field_shown()[0] != w {
+            if sliced.appearance_patch_shape().is_some() {
+                windows_before_whole += 1;
+            }
+            sliced.render().expect("a frame");
+            frames += 1;
+            assert!(frames < 100_000, "the far field never became whole");
+        }
+        // And a window does begin once it is whole.
+        let mut after = 0;
+        while sliced.appearance_patch_shape().is_none() {
+            sliced.render().expect("a frame");
+            after += 1;
+            assert!(after < 100_000, "no window after the far field was whole");
+        }
+        eprintln!(
+            "first far field: {fw}x{fh} in the first frame, {w}x{h} whole after {frames} frames of \
+             8 ms slices; {first_lit} lit pixels in the first frame"
+        );
+        assert!(frames > 2, "built over frames");
+        assert_eq!(
+            windows_before_whole, 0,
+            "no window before the far field is whole"
+        );
+        assert!(
+            sliced.far_field_shown() == whole_look,
+            "not the far field built whole"
+        );
+        let whole_lit = lit(&whole.frame_pixels().expect("a picture"));
+        assert!(
+            first_lit * 10 > whole_lit * 9 && first_lit * 9 < whole_lit * 10,
+            "the first frame lights {first_lit} pixels, the whole far field {whole_lit}"
+        );
     }
 
     /// ★ **A far field built over frames ARRIVES over frames** (docs/46 row 115): the Earth

@@ -3,6 +3,26 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (evening) — the first far field is built in slices behind a coarser one of itself (row 115)
+
+**What.** The first far field no longer stops the page for 3 s (0.8 s on Robin's Mac
+mini). The first frame builds it on a two-texel grid, the next frames on finer grids
+while each fits a slice (64x32 within half a second here), and the body's own grid is
+built in slices and shown when whole. No detail window begins before that; the
+unsliced way to build a window with no far field is removed.
+
+**Why.** Mac-Claude's recorder showed the freeze on every page load. Her rule for what
+is shown meanwhile: "it must not show anything untrue". What was bound was one black
+texel, so the answer is the far field itself, coarse, by the same surface rule.
+
+**Verified.** Gate `the_first_far_field_built_in_slices_is_the_one_built_whole`, bit
+for bit, and it fails when a window may begin early. Browser here, Earth: longest
+frame gap in the first 15 s 3.1–3.3 s before, 0.36–0.44 s after; own grid whole after
+8.5–8.8 s (about 3.2 s before). Stills in the gallery (`publish20-…`). **Open:** sliced
+sampling takes 6.3 s where the whole build takes 3.1 s; not read. The Moon's first
+seconds are unchanged (two-texel far field until its height field covers the body).
+**Next:** canopy rework, then the next body branch (docs/73 §8.9).
+
 ## 2026-12-25 (later) — what the drawn window builds is passed on inside the slice (row 115)
 
 **What.** Pieces the drawn window builds are held and given to the window being made
