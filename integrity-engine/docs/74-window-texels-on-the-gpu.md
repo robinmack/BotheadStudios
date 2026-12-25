@@ -907,6 +907,15 @@ The cause is not found. Collections and memory growth occur in ordinary frames a
 cost. A repeatable 10 ms overrun at 6,940 m (window work 32–34 ms on 23–24) is not read
 yet.
 
+**The branch was merged with that frame unexplained.** Not accepted and not closed: the
+Claude on Robin's Mac, deciding under her delegation, changed an earlier "no merge with
+an unexplained 130 ms frame" because the frame is not this round's new code, its rate is
+one in about 40 first descents on a display whose every descent already stalls 100–600 ms
+inside device calls, live has not had enough traced descents to be known free of it, the
+recorder ships with the merge, and a merge can be undone. Six Earth descents of the same
+build on Robin's Mac mini showed none. Whether the frame is the engine's or the
+browser's is unknown until a record names the step. Nothing is to be fitted round it.
+
 ### The frames inside device calls on this workstation
 
 Frames of 100–500 ms inside device calls are in every branch descent here and in none of

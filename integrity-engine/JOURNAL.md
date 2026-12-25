@@ -20,6 +20,16 @@ between naming 20 pieces to ask ahead and the build's first clock look; 1 ms dev
 window being made ready). Buffer creation for an ask: at most 1 ms (throwaway build
 that made new buffers every time). Not found. Suite 786 passed.
 
+**Merged anyway, by decision.** Mac-Claude changed the "no merge": not this round's
+code, one frame in about 40 first descents beside device-call stalls in every descent
+here, live not known free of it, the recorder ships, reversible; none in six descents
+on the Mac. Classification (ours or the browser's) stays UNKNOWN. **For whoever picks
+this up:** read any `appearance: OVER` line a descent prints (`web/rig/descent.html`
+lists them) and report it; fit no guard. Then, in order: read the repeatable overrun at
+6,940 m once (one hour at most; fix by its own cost estimate with a gate if ours); the
+canopy rework (each plant drawn once, aggregate lit like its crowns, no hard edge;
+PR #199's rules); the next body branch (docs/73 §8.9, with the window's zoom-15 floor).
+
 ## 2026-12-24 (late) — measured ground comes through bit for bit; the shared texels are taken over in the slice; the far field arrives in a second (rows 115, 116)
 
 **What.** Four things asked on the second stills. (1) A gate that the slope sum changes
