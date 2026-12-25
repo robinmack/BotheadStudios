@@ -516,6 +516,18 @@ fn lit(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>) -> vec3<f32> {
 // on (`slope_beam`; 1 for anything that is not a plant on a slope). The sky's light is not
 // changed by it.
 fn lit_through(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>, beam : f32) -> vec3<f32> {
+    let parts = lit_parts(i, mat, rough, base_n);
+    return parts.sun * beam + parts.sky;
+}
+
+// The Sun's part and the sky's part of `lit`, apart: for a caller that learns the beam only
+// inside a branch, where a texture may not be sampled.
+struct LitParts {
+    sun : vec3<f32>,
+    sky : vec3<f32>,
+}
+
+fn lit_parts(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>) -> LitParts {
     // Relief from the material's own sub-resolution surface statistic (the shared chunk). `i.wpos` is
     // camera-relative (globe AND cap; one convention, so the relief cannot mismatch across the
     // cross-fade); the anchor restores surface-fixed texture coordinates modulo the tile period.
@@ -550,7 +562,8 @@ fn lit_through(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>, beam : f32)
     let mean = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), mat, f32(levels - 1u)).rgb;
     let detail = grain / max(mean, vec3<f32>(1.0 / 255.0));
     let albedo = detail * u.tint.rgb;
-    var radiance = albedo * (ndl * SUN_GAIN * beam);
+    var parts : LitParts;
+    parts.sun = albedo * (ndl * SUN_GAIN);
     // ★★★ **AND THE SKY LIGHTS IT TOO** (docs/46 row 56). Every surface here received direct sunlight
     // and nothing else, which a horizontal ground hides and a vertical one exposes: a grass blade
     // standing up under a high sun has `ndl` ≈ 0 and rendered BLACK beside ground of the same
@@ -562,8 +575,8 @@ fn lit_through(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>, beam : f32)
         max(0.0, u.sky_ambient.y + dot(u.sky_grad_g.xyz, n)),
         max(0.0, u.sky_ambient.z + dot(u.sky_grad_b.xyz, n)),
     );
-    radiance += albedo * sky_e;
-    return radiance;
+    parts.sky = albedo * sky_e;
+    return parts;
 }
 
 fn seen(i : VOut, reflected : vec3<f32>) -> vec4<f32> {
@@ -647,13 +660,9 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
         if (even >= i.fade) { discard; }
     }
-    var beam = 1.0;
-    if (canopy.dims.x > 0.5 && canopy.sunward.w < 0.5) {
-        let g = ground_look_at(i.foot.xyz, fp);
-        let kind = i32(i.foot.w);
-        let share = cover_shares(g.lat, g.lon)[kind];
-        beam = slope_beam(kind, share, g.slope, i.foot.xyz);
-    }
+    let g = ground_look_at(i.foot.xyz, fp);
+    let kind = i32(i.foot.w);
+    let beam = slope_beam(kind, cover_shares(g.lat, g.lon)[kind], g.slope, i.foot.xyz);
     return seen(i, i.col * lit_through(i, i.mat, i.rough, normalize(i.normal), beam));
 }
 
@@ -700,9 +709,19 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // at the height the slope sees over its response at the height level ground sees. One factor,
 // read from the same slope by the instance and by the ground between, so the two agree on a
 // slope as on the level. `slope` is the pyramid's mean gradient (east, north) at `wpos`.
+//
+// ★ And the body hides the Sun: where the Sun is below the level horizon at `wpos` no direct
+// light reaches a plant there, whatever its slope. (A plant's side faces a Sun ten degrees
+// under the horizon as well as one ten degrees over it, and by its normals alone a forest
+// was lit through the night side of its own planet: seen in a still at 40 km, 2026-12-25.)
+// The Sun is a point here, as it is for the ground's own light; a stand's light therefore
+// ends in a line where the Sun's centre sets, where the ground's fades to nothing. What
+// would end it gradually is the plants' shadows on one another at a low Sun, which the
+// count does not hold: recorded open (docs/46 row 118).
 fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f32 {
-    if (canopy.dims.x < 0.5 || canopy.sunward.w > 0.5) { return 1.0; }
     let up = normalize(wpos + ap.eye.xyz);
+    if (dot(up, normalize(u.light_dir.xyz)) <= 0.0) { return 0.0; }
+    if (canopy.dims.x < 0.5 || canopy.sunward.w > 0.5) { return 1.0; }
     let east = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), up));
     let north = cross(up, east);
     let sl = slope * ap.scale.x;
@@ -789,6 +808,8 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     let t = clamp(log2(max(g.window_texel_m, 1.0e-6) / cell_m), 0.0, 1.0) * g.window;
     let base_n = normalize(mix(n_pyr, n_mesh, t));
     let light = lit(i, g.mat, g.sigma, base_n);
+    // Level ground's light here, for the far field's plants (below).
+    let level = lit_parts(i, g.mat, g.sigma, up);
     let flat = g.albedo * light;
     // ★★ **EACH PLANT ONCE, AND THE REST LIT LIKE ITS CROWNS** (docs/73 §2b, docs/46 row 118).
     // The texel's colour is the mean of everything on it, plants included, lit as flat ground.
@@ -848,7 +869,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             }
             let between = (open * bare * light + crowns) / max(1.0 - drawn, 1.0e-3);
             // Beyond the window: the texel's colour, its plants' share lit as plants on a slope.
-            let on_plants = lit_through(i, g.mat, g.sigma, up, beamed / max(hidden, 1.0e-6));
+            let on_plants = level.sun * (beamed / max(hidden, 1.0e-6)) + level.sky;
             let far = g.albedo * mix(light, on_plants, hidden);
             reflected = mix(far, between, g.window);
         }

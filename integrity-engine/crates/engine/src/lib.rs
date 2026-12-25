@@ -20484,7 +20484,12 @@ first undrawable member at {:?}",
     /// by one more build** (docs/46 row 118, item (a)). A build is carried to its end on the
     /// ground it began on. Here the ground under the eye is raised by measured tiles while a
     /// sliced build is under way: that build ends and is drawn, exactly one more is made, and
-    /// the picture is then the one a body given the same tiles before any build shows.
+    /// the set at rest is of the ground as it now is, asked of the engine.
+    ///
+    /// Made to fail 2026-12-25: three things each make the one more build here (the tile's
+    /// landing marks the plants stale; the build's ground stamp differs when it ends; the
+    /// ground under the eye moved by a quarter of a metre or more). With any one of them the
+    /// gate passes; with all three off it fails (one build, the set of the old ground).
     #[test]
     #[ignore = "needs a GPU adapter (two headless Terras)"]
     fn ground_that_lands_during_a_build_is_under_the_plants_after_one_more() {
