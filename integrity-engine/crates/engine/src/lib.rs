@@ -8352,6 +8352,8 @@ mod app {
         spent_ms: f64,
         frames: u32,
         worst_ms: f64,
+        /// Sampling, the coarser levels and the writes to the device, ms in all.
+        parts_ms: [f64; 3],
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -9048,7 +9050,11 @@ mod app {
             // A window still being made ready is work in hand, whatever the one before holds;
             // and so is the body's first far field on its own grid, which every window waits
             // for (docs/46 row 115).
-            if self.appearance_filling.is_some() || self.appearance_globe_coarse {
+            if self.appearance_filling.is_some()
+                || self.appearance_globe_coarse
+                || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
+                    && self.body_data_owed())
+            {
                 return true;
             }
             self.appearance_build.as_ref().is_some_and(|b| {
@@ -10583,11 +10589,26 @@ mod app {
             // the far field drawn stays drawn: the whole slice while the window has no work,
             // half while it has.
             let mut slice = slice;
+            // The body's own grid is not begun, nor gone on with, while what the body
+            // declares is still on its way (`body_data_owed`): a coarser far field is what
+            // is shown, and the windows wait for the one made of the body's data.
+            let owed = slice > 0.0 && self.body_data_owed();
+            if owed && self.appearance_globe_look.is_some() {
+                self.appearance_globe_build = None;
+                self.appearance_globe_coarse = true;
+            }
             if self.appearance_globe_key != Some(day) {
                 let whole = slice <= 0.0;
-                let window_has_work = key != self.appearance_build_key
-                    || self.appearance_filling.is_some()
-                    || self.appearance_build.as_ref().is_some_and(|b| b.pending());
+                // A window that waits for this far field has no work to share the slice
+                // with (docs/46 row 115): given half, the body's first far field took twice
+                // the frames for the same work (588 frames of 8 ms slices, natively, for
+                // 2.4 s of work).
+                let windows_wait =
+                    self.appearance_globe_coarse || self.appearance_globe_look.is_none();
+                let window_has_work = !windows_wait
+                    && (key != self.appearance_build_key
+                        || self.appearance_filling.is_some()
+                        || self.appearance_build.as_ref().is_some_and(|b| b.pending()));
                 // The floor alone in the frame a window's opening was put off to: the opening
                 // is one piece (21 ms in the browser) and is this frame's work.
                 let share = if self.appearance_open_put_off {
@@ -10601,7 +10622,8 @@ mod app {
                 let first = !whole
                     && (self.appearance_globe_look.is_none()
                         || (self.appearance_globe_coarse && self.appearance_coarse_next.is_some()));
-                if !(first && self.first_far_field(day, slice)) {
+                let ladder = first && self.first_far_field(day, slice);
+                if !ladder && !(owed && self.appearance_globe_look.is_some()) {
                     let grid = self.appearance_grid().unwrap_or((2, 1));
                     self.build_appearance_globe(day, (!whole).then_some(share), grid);
                 }
@@ -10609,6 +10631,11 @@ mod app {
                     let spent = (crate::clock::now_seconds() - t0) * 1000.0;
                     slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
                 }
+            }
+            // Nothing more is on its way and the far field shown is this day's: it is the
+            // body's own, as far as the body has one (a fetch refused leaves it so).
+            if self.appearance_globe_coarse && !owed && self.appearance_globe_key == Some(day) {
+                self.appearance_globe_coarse = false;
             }
             crate::clock::look("far field, ms left for the window", slice);
             let mut build_ms = Some(slice);
@@ -11957,6 +11984,28 @@ mod app {
             }
         }
 
+        /// **The body declares measured ground or cover that has not come to cover it yet and
+        /// still may** (docs/46 row 115): its address is declared and its manifest is not
+        /// answered, or its store is open, does not cover the body, and no fetch for it has
+        /// been refused. While this holds, a far field on the body's own grid would be built
+        /// without what the body says it has, and built again when that lands (on Earth, in
+        /// the browser: 5 s of sampling thrown away, and the far field made of its data whole
+        /// 18 s after the page opened); and a window would open over a far field that is not
+        /// the body's (the Moon's window of craters set in a smooth sphere).
+        fn body_data_owed(&self) -> bool {
+            let heights = self.heights_url.is_some()
+                && match self.heights.as_ref() {
+                    None => !self.heights_manifest_answered,
+                    Some(h) => !h.covers_the_body() && self.heights_refused.is_empty(),
+                };
+            let cover = self.cover_url.is_some()
+                && match self.cover.as_ref() {
+                    None => !self.cover_manifest_answered,
+                    Some(c) => !c.covers_the_body() && self.cover_refused.is_empty(),
+                };
+            heights || cover
+        }
+
         /// **The first far field of all, with nothing drawn yet** (docs/46 row 115): the far
         /// field itself on coarser grids of its own, by the one surface rule at each grid's
         /// own texel, the coarsest first and each whole. The coarsest is built in the first
@@ -12057,6 +12106,7 @@ mod app {
                     spent_ms: 0.0,
                     frames: 0,
                     worst_ms: 0.0,
+                    parts_ms: [0.0; 3],
                 },
             };
             let until = within_ms.map(|ms| t0 + ms / 1000.0);
@@ -12091,8 +12141,10 @@ mod app {
                 }
             }
             // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
+            let t_sampled = crate::clock::now_seconds();
             let mut whole = false;
             let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
+            let t_raised = crate::clock::now_seconds();
             if raised {
                 let p = &b.raising.pyramid;
                 let gpu = b.gpu.get_or_insert_with(|| {
@@ -12119,7 +12171,11 @@ mod app {
                     b.write_at = (b.write_at.0 + 1, 0);
                 }
             }
-            let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            let t_end = crate::clock::now_seconds();
+            let frame_ms = (t_end - t0) * 1000.0;
+            b.parts_ms[0] += (t_sampled - t0) * 1000.0;
+            b.parts_ms[1] += (t_raised - t_sampled) * 1000.0;
+            b.parts_ms[2] += (t_end - t_raised) * 1000.0;
             b.spent_ms += frame_ms;
             b.frames += 1;
             b.worst_ms = b.worst_ms.max(frame_ms);
@@ -12133,11 +12189,20 @@ mod app {
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
             log::info!(
-                "appearance: far field {}x{} whole, {:.0} ms over {} frame(s)",
+                "appearance: far field {}x{} whole, {:.0} ms over {} frame(s): sampling {:.0}, \
+                 coarser levels {:.0}, to the device {:.0}; begun with the body's height field {}, \
+                 its cover {}; they cover it now {}, {}",
                 b.grid.0,
                 b.grid.1,
                 b.spent_ms,
-                b.frames
+                b.frames,
+                b.parts_ms[0],
+                b.parts_ms[1],
+                b.parts_ms[2],
+                b.heights,
+                b.cover,
+                self.heights.as_ref().is_some_and(|h| h.covers_the_body()),
+                self.cover.as_ref().is_some_and(|c| c.covers_the_body()),
             );
             // The finest level is HANDED to the engine's own copy, not copied (it is on the
             // device already): the copy was most of 50 ms of the frame that finished a
@@ -20213,6 +20278,29 @@ first undrawable member at {:?}",
     /// As [`feed_body_heights`], and the body's cover from a folder written by
     /// `tools/body-cover` too, until the scene asks for no more of either. Returns how many
     /// cover tiles it took.
+    /// A host with none of the body's data: every item of the body's own (its height field,
+    /// its cover) asked for is answered as not there, until none is asked. How many.
+    fn answer_no_body_data(terra: &mut app::Terra) -> usize {
+        let mut answered = 0;
+        loop {
+            let wanted: Vec<serde_json::Value> =
+                serde_json::from_str(&terra.data_wanted()).expect("a list of items");
+            let ids: Vec<String> = wanted
+                .iter()
+                .filter_map(|i| i["id"].as_str())
+                .filter(|id| id.starts_with("height/") || id.starts_with("cover/"))
+                .map(String::from)
+                .collect();
+            if ids.is_empty() {
+                return answered;
+            }
+            for id in ids {
+                terra.add_data(&id, &[], 0);
+                answered += 1;
+            }
+        }
+    }
+
     fn feed_body_data(terra: &mut app::Terra, heights_dir: &str, cover_dir: &str) -> usize {
         let mut fed = 0;
         loop {
@@ -20843,16 +20931,16 @@ first undrawable member at {:?}",
             "nothing is measured, yet the coarsest datum is stated as {base_m} m \
              (relief {relief_m} m)"
         );
-        // It draws, and its window is built, with nothing measured.
-        let mut frames = 0;
-        loop {
+        // It draws; and while the ground it declares is still on its way no window begins
+        // over the smooth sphere (docs/46 row 115: the Moon's patch of craters set in a
+        // featureless sphere): the work is in hand, not done.
+        for _ in 0..200 {
             terra.render().expect("a frame");
-            frames += 1;
-            if (frames > 3 && !terra.appearance_pending()) || frames > 20_000 {
-                break;
-            }
         }
-        assert!(!terra.appearance_pending(), "the window is built");
+        assert!(
+            terra.appearance_pending() && terra.appearance_patch_shape().is_none(),
+            "a window began before the body's declared ground had come"
+        );
         // The field fed: the measured ground, and relief beneath its finest texel.
         feed_body_heights(&mut terra, &dir);
         let fed = terra.ground_heights_about(lat, lon, 2_000.0, 64);
@@ -21369,6 +21457,7 @@ first undrawable member at {:?}",
                 lc.h as u32,
             )
             .expect("the shipped Earth loads");
+        answer_no_body_data(&mut terra);
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon);
         terra.set_draw_flora(false);
@@ -22262,7 +22351,30 @@ first undrawable member at {:?}",
                 .count()
         };
         let first_lit = lit(&sliced.frame_pixels().expect("a picture"));
+        // While what the body declares is on its way, the far field on its own grid is not
+        // begun and no window is: the coarser one stays shown, and work is in hand.
+        // (Longer than the whole build takes in these slices, so a build begun would be whole.)
         let mut frames = 1;
+        for _ in 0..600 {
+            sliced.render().expect("a frame");
+            frames += 1;
+            let shown = sliced.far_field_shown();
+            assert!(
+                shown[0] < w,
+                "the body's own grid built before its data answered"
+            );
+            assert!(
+                sliced.appearance_patch_shape().is_none(),
+                "a window before the data"
+            );
+            assert!(
+                sliced.appearance_pending(),
+                "work is in hand while the data is owed"
+            );
+        }
+        // The host answers that it has none: the body's own grid is built from what there is.
+        let refused = answer_no_body_data(&mut sliced);
+        assert!(refused > 0, "the shipped Earth declares its data");
         let mut windows_before_whole = 0;
         while sliced.far_field_shown()[0] != w {
             if sliced.appearance_patch_shape().is_some() {
@@ -22329,6 +22441,8 @@ first undrawable member at {:?}",
                 lc.h as u32,
             )
             .expect("the shipped Earth loads");
+        // A host with none of the body's own data: the far field is the shipped rasters'.
+        answer_no_body_data(&mut terra);
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_draw_flora(false);
         let january = 1_768_500_000.0; // 2026-01-15
@@ -23077,6 +23191,7 @@ first undrawable member at {:?}",
             terra.set_draw_flora(false);
             terra.set_appearance_slice_ms(slice);
             terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            answer_no_body_data(&mut terra);
             terra
         };
         let mut sliced = open(slice_ms);

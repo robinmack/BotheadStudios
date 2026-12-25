@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-26 — no far field or window before the body's declared data; the long frame's two suspects refuted (row 115)
+
+**What.** While a body's declared height field or cover is still on its way, its own
+far field is not begun and no window is; the coarser far field is shown. The far field
+that windows wait for has the whole slice. The log says what each far field cost by
+part and what data it began with.
+
+**Why.** Mac-Claude's items 1–3: force the long frame; make the Moon's windows wait as
+Earth's do ("when a body declares measured ground, windows wait until the far field
+built from it is whole"); find why slicing doubled the far field's cost.
+
+**Verified.** Forced: seven tile-buffer growths in a descent under 0.05 ms each; a
+tile's preparation at most 1 ms over about 430 tiles: both refuted, the frame stays
+open (and one misreading of its record corrected in the row). Slicing: the same work
+natively (2,489 against 2,394 ms); the waste was half-slices while the window waited
+(588 → 288 frames) and a first build begun before the data landed and thrown away.
+Browser here: Earth's far field of its data whole at 9.4–9.5 s (about 18 s before);
+the Moon's at 11.5–11.8 s, its window edge at two seconds gone. Open: the mesh's own
+tile-arrival edge on the Moon in the first seconds. **Next:** the season boundary
+across Africa (Mac-Claude's item 4), then the canopy rework.
+
 ## 2026-12-25 (evening) — the first far field is built in slices behind a coarser one of itself (row 115)
 
 **What.** The first far field no longer stops the page for 3 s (0.8 s on Robin's Mac
