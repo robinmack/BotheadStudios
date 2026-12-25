@@ -1168,6 +1168,8 @@ mod app {
         fresh: crate::terra::flora::Built,
         /// How many plants the set may hold (`Terra::flora_budget` when it began).
         budget: f64,
+        /// When it began (s on `clock`).
+        began_s: f64,
         radius_m: f64,
         /// What the ground was when it began (`flora_ground_stamp`): a build that would otherwise
         /// mix two grounds is thrown away and begun again.
@@ -8634,14 +8636,19 @@ mod app {
         flora_fade: bool,
         /// Milliseconds the device took over a frame, as it last said
         /// (`on_submitted_work_done`), in bits; 0 until it has.
-        device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, u32)>>>,
+        device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, u32)>>>,
+        /// Where the eye was last frame (display units), and how far it has come (m) in how
+        /// long (s) since the last set of plants was begun.
+        flora_last_eye: Option<glam::DVec3>,
+        flora_path: (f64, f64),
+        /// Plants a second the last set was made at, first frame to last.
+        flora_made_a_s: Option<f64>,
         /// The device's two times about a frame's pass, where they are resolved and where
         /// they are read (none on a device with no clock of its own); and the asking's state: 0 none out, 1 asked, 2 answered (to be unmapped).
         device_probe: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
         device_probe_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
         /// The mean of those frames with no plant drawn, and with the set now drawn:
         /// `(sum ms, frames)`.
-        device_bare: (f64, f64),
         device_with: (f64, f64),
         /// A finer set of plants arriving: the cut the picture showed when it came, and the
         /// seconds since.
@@ -9738,7 +9745,9 @@ mod app {
                 device_frame_ms: Default::default(),
                 device_probe: None,
                 device_probe_state: Default::default(),
-                device_bare: (0.0, 0.0),
+                flora_last_eye: None,
+                flora_path: (0.0, 0.0),
+                flora_made_a_s: None,
                 device_with: (0.0, 0.0),
                 flora_arriving: None,
                 device_bare_ms: None,
@@ -10573,7 +10582,8 @@ mod app {
         /// that walk a row can remember it.
         ///
         /// ★ OPEN, same row: the MATERIAL index is still the nearest sample's (an index cannot be
-        /// mixed), and so is the mixture the plants are scattered from.
+        /// mixed). The mixture the plants are scattered from is interpolated as this is
+        /// (`cover_mixture`, docs/46 row 118).
         fn land_albedo(
             &self,
             lat: f64,
@@ -14132,29 +14142,39 @@ mod app {
                         self.flora_arriving = Some((from, s));
                     }
                 }
-                // What the device has said its frames took, since last asked: the frames
-                // with no plant in them, and those with the set now drawn.
-                let said: Vec<(f64, u32)> = self
+                // What the device has said its frames took, since last asked: everything
+                // but the plants, and the plants, of the frames that drew the set now drawn.
+                let said: Vec<(f64, f64, u32)> = self
                     .device_frame_ms
                     .lock()
                     .map(|mut v| std::mem::take(&mut *v))
                     .unwrap_or_default();
                 let drawn_now = self.flora_drawn_count();
-                for (ms, plants) in said {
-                    if plants == 0 {
-                        self.device_bare = (self.device_bare.0 + ms, self.device_bare.1 + 1.0);
-                    } else if plants == drawn_now {
+                if !said.is_empty() {
+                    self.device_bare_ms = Some(
+                        said.iter()
+                            .map(|&(all, plants, _)| all - plants)
+                            .sum::<f64>()
+                            / said.len() as f64,
+                    );
+                }
+                for (_, ms, plants) in said {
+                    if plants > 0 && plants == drawn_now {
                         self.device_with = (self.device_with.0 + ms, self.device_with.1 + 1.0);
                     }
                 }
-                if self.device_bare.1 > 0.0 {
-                    let bare = self.device_bare.0 / self.device_bare.1;
-                    self.device_bare_ms = Some(bare);
-                    if self.device_with.1 > 0.0 && drawn_now > 0 {
-                        let with = self.device_with.0 / self.device_with.1;
-                        self.device_ms_a_plant = Some((with - bare) / drawn_now as f64);
-                    }
+                if self.device_with.1 > 0.0 && drawn_now > 0 {
+                    self.device_ms_a_plant =
+                        Some(self.device_with.0 / self.device_with.1 / drawn_now as f64);
                 }
+                // How far the eye has come since the set now in the making, or the last made,
+                // was begun (`flora_budget`).
+                let eye_now = view.eye;
+                if let Some(last) = self.flora_last_eye {
+                    self.flora_path.0 += (eye_now - last).length() / display_scale();
+                    self.flora_path.1 += shown_s;
+                }
+                self.flora_last_eye = Some(eye_now);
                 if let Some(n) = self.far_field_arriving {
                     self.far_field_arriving = if n >= crate::renderer::SETTINGS.far_field_arrives_s
                     {
@@ -14359,7 +14379,7 @@ mod app {
                 let buffer = |label, usage| {
                     self.device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(label),
-                        size: 16,
+                        size: 32,
                         usage,
                         mapped_at_creation: false,
                     })
@@ -14368,7 +14388,7 @@ mod app {
                     self.device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some("terra-device-clock"),
                         ty: wgpu::QueryType::Timestamp,
-                        count: 2,
+                        count: 4,
                     }),
                     buffer(
                         "terra-device-clock-resolved",
@@ -14413,7 +14433,7 @@ mod app {
                         |(queries, _, _)| wgpu::RenderPassTimestampWrites {
                             query_set: queries,
                             beginning_of_pass_write_index: Some(0),
-                            end_of_pass_write_index: Some(1),
+                            end_of_pass_write_index: None,
                         },
                     ),
                     occlusion_query_set: None,
@@ -14492,43 +14512,101 @@ mod app {
                             draw(&mut pass, uni, gpu);
                         }
                     }
-                    // **The plants standing near the eye.** Same surface pipeline the ground and the
-                    // gun use — a tree is matter with a shape, not a special kind of thing.
-                    if let (Some(gpu), Some(uni)) =
-                        (self.flora_gpu.as_ref(), self.flora_uni.as_ref())
-                    {
-                        if self.draw_flora && self.flora_at.is_some_and(|b| b.n > 0) {
-                            // Every whole plant: its kind's mesh, once for each place one stands.
-                            if let Some(places) = self.flora_places.as_ref() {
-                                pass.set_pipeline(&self.flora_pipeline);
-                                pass.set_bind_group(0, &uni.bind, &[]);
-                                pass.set_vertex_buffer(1, places.slice(..));
-                                for (kind, &(first, n)) in
-                                    self.flora_kind_gpu.iter().zip(&self.flora_places_of)
-                                {
-                                    if n > 0 {
-                                        pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
-                                        pass.set_index_buffer(
-                                            kind.index_buf.slice(..),
-                                            wgpu::IndexFormat::Uint32,
-                                        );
-                                        pass.draw_indexed(0..kind.index_count, 0, first..first + n);
-                                    }
-                                }
-                            }
-                            // And the plants with vertices of their own.
-                            if gpu.index_count > 0 {
-                                pass.set_pipeline(&self.globe_pipeline);
-                                draw(&mut pass, uni, gpu);
-                            }
-                        }
-                    }
                 } else {
                     pass.set_pipeline(&self.pipeline);
                     for uni in self.shell_unis.iter() {
                         draw(&mut pass, uni, &self.sphere_gpu);
                     }
                 }
+                // ★ THE PLANTS IN A PASS OF THEIR OWN (docs/46 row 118): the same picture, the
+                // same order, the same depth; what the split buys is the device's own two times
+                // about the plants and nothing else, which is the cost their number is derived
+                // from (`flora_budget`). A device's clock speaks only at a pass's ends.
+                drop(pass);
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("terra-plants"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: self.device_probe.as_ref().filter(|_| probing).map(
+                        |(queries, _, _)| wgpu::RenderPassTimestampWrites {
+                            query_set: queries,
+                            beginning_of_pass_write_index: Some(1),
+                            end_of_pass_write_index: Some(2),
+                        },
+                    ),
+                    occlusion_query_set: None,
+                });
+                // **The plants standing near the eye.** Same surface pipeline the ground and the
+                // gun use — a tree is matter with a shape, not a special kind of thing.
+                if let (Some(gpu), Some(uni)) = (self.flora_gpu.as_ref(), self.flora_uni.as_ref()) {
+                    if self.draw_flora && self.flora_at.is_some_and(|b| b.n > 0) {
+                        // Every whole plant: its kind's mesh, once for each place one stands.
+                        if let Some(places) = self.flora_places.as_ref() {
+                            pass.set_pipeline(&self.flora_pipeline);
+                            pass.set_bind_group(0, &uni.bind, &[]);
+                            pass.set_vertex_buffer(1, places.slice(..));
+                            for (kind, &(first, n)) in
+                                self.flora_kind_gpu.iter().zip(&self.flora_places_of)
+                            {
+                                if n > 0 {
+                                    pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
+                                    pass.set_index_buffer(
+                                        kind.index_buf.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    pass.draw_indexed(0..kind.index_count, 0, first..first + n);
+                                }
+                            }
+                        }
+                        // And the plants with vertices of their own.
+                        if gpu.index_count > 0 {
+                            pass.set_pipeline(&self.globe_pipeline);
+                            draw(&mut pass, uni, gpu);
+                        }
+                    }
+                }
+                drop(pass);
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("terra-after"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: self.device_probe.as_ref().filter(|_| probing).map(
+                        |(queries, _, _)| wgpu::RenderPassTimestampWrites {
+                            query_set: queries,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(3),
+                        },
+                    ),
+                    occlusion_query_set: None,
+                });
                 // The engine's matter, last: it is emissive and additive, so it brightens whatever it is
                 // in front of. The projection scales come from the field of view THIS FRAME was built with
                 // (`View::fov_y`) — not a second copy of it, which is how a "one pixel" floor stops being
@@ -14578,11 +14656,11 @@ mod app {
                     ));
                 }
             }
-            // The pass's two times, resolved and copied to where they are read (below).
+            // The passes' four times, resolved and copied to where they are read (below).
             if probing {
                 if let Some((queries, resolved, read)) = self.device_probe.as_ref() {
-                    encoder.resolve_query_set(queries, 0..2, resolved, 0);
-                    encoder.copy_buffer_to_buffer(resolved, 0, read, 0, 16);
+                    encoder.resolve_query_set(queries, 0..4, resolved, 0);
+                    encoder.copy_buffer_to_buffer(resolved, 0, read, 0, 32);
                 }
             }
             // Recording the frame's draws: ours, and not a device call's wait.
@@ -14615,12 +14693,11 @@ mod app {
                                     .map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])))
                                     .collect()
                             };
-                            if let (Some(&a), Some(&b), Ok(mut v)) =
-                                (ticks.first(), ticks.get(1), said.lock())
-                            {
+                            if let (&[t0, t1, t2, t3], Ok(mut v)) = (&ticks[..], said.lock()) {
                                 // No more than a few seconds' worth waits to be read.
-                                if b > a && v.len() < 256 {
-                                    v.push(((b - a) as f64 * period_ns * 1e-6, plants));
+                                if t0 <= t1 && t1 <= t2 && t2 <= t3 && t3 > t0 && v.len() < 256 {
+                                    let ms = |a: u64, b: u64| (b - a) as f64 * period_ns * 1e-6;
+                                    v.push((ms(t0, t3), ms(t1, t2), plants));
                                 }
                             }
                         }
@@ -16198,10 +16275,7 @@ mod app {
                 reach_m,
                 &self.flora_kinds,
                 &self.mats,
-                |la, lo| {
-                    let class = landcover.map_or(0, |r| r.biome_at(la, lo) as usize);
-                    biome_mix.get(class).cloned().unwrap_or_default()
-                },
+                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
                 0.05,
                 4_000,
             );
@@ -16284,6 +16358,71 @@ mod app {
             self.flora_filling = None;
         }
 
+        /// ★ **How thickly each kind stands around a point** (`flora::Stand`; docs/46 row 118):
+        /// the cover the scatter reads (`plant_mixture_at`), asked at eight bearings on rings
+        /// an octave apart, from the closest any kind stands to its neighbour out to where
+        /// the tallest kind is under `floor` rad. Bearings are the compass's, not the camera's, so turning the
+        /// head changes nothing. A stand narrower than the spacing of the bearings at its
+        /// distance can be missed: this sizes the work, and the scatter's own count is what
+        /// the budget is held to.
+        fn stands_around(&self, lat: f64, lon: f64, floor: f64) -> Vec<crate::terra::flora::Stand> {
+            let fols: Vec<usize> = self
+                .flora_kinds
+                .iter()
+                .map(|k| materials::index_of(&self.mats, &k.foliage))
+                .collect();
+            let tallest = self
+                .flora_kinds
+                .iter()
+                .map(|k| k.height_m)
+                .fold(0.0, f64::max);
+            let far = tallest * crate::terra::flora::HELD_BEYOND / floor.max(1e-12);
+            let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
+            let m_per_deg_lon = m_per_deg * lat.to_radians().cos().abs().max(1e-6);
+            let per_m2 = |mix: &[(usize, f32)], k: usize| {
+                mix.iter()
+                    .find(|&&(m, _)| m == fols[k])
+                    .map_or(0.0, |&(_, f)| f as f64)
+                    / self.flora_kinds[k].crown_m2.max(1e-12)
+            };
+            // Nearer than one plant's own spacing, the cover is the cover under the point.
+            let nearest = self
+                .flora_kinds
+                .iter()
+                .map(|k| k.crown_m2.max(1e-12).sqrt())
+                .fold(f64::INFINITY, f64::min)
+                .min(far);
+            let here = self.plant_mixture_at(lat, lon);
+            let mut stands: Vec<crate::terra::flora::Stand> = (0..fols.len())
+                .map(|k| crate::terra::flora::Stand {
+                    height_m: self.flora_kinds[k].height_m,
+                    rings: vec![(nearest, per_m2(&here, k))],
+                })
+                .collect();
+            let mut inner = nearest;
+            while inner < far {
+                let outer = inner * 2.0;
+                // Asked at the radius that halves the ring's area.
+                let at = ((inner * inner + outer * outer) * 0.5).sqrt();
+                let mut sum = vec![0.0; fols.len()];
+                for b in 0..8 {
+                    let bearing = b as f64 * std::f64::consts::FRAC_PI_4;
+                    let mix = self.plant_mixture_at(
+                        lat + at * bearing.cos() / m_per_deg,
+                        lon + at * bearing.sin() / m_per_deg_lon,
+                    );
+                    for (k, s) in sum.iter_mut().enumerate() {
+                        *s += per_m2(&mix, k) / 8.0;
+                    }
+                }
+                for (k, st) in stands.iter_mut().enumerate() {
+                    st.rings.push((outer, sum[k]));
+                }
+                inner = outer;
+            }
+            stands
+        }
+
         /// How many plants this frame draws as geometry.
         fn flora_drawn_count(&self) -> u32 {
             if !self.draw_flora {
@@ -16321,11 +16460,54 @@ mod app {
             if self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water {
                 return Vec::new();
             }
-            let class = self
-                .landcover
-                .as_ref()
-                .map_or(0, |r| r.biome_at(lat, lon) as usize);
-            self.biome_mix.get(class).cloned().unwrap_or_default()
+            self.cover_mixture_at(lat, lon)
+        }
+
+        /// The land cover's mixture at a point, whatever lies over it (`Self::cover_mixture`).
+        fn cover_mixture_at(&self, lat: f64, lon: f64) -> Vec<(usize, f32)> {
+            Self::cover_mixture(self.landcover.as_ref(), &self.biome_mix, lat, lon)
+        }
+
+        /// ★ **THE COVER FRACTIONS AT A POINT, as the plants stand by them** (docs/46 row 118;
+        /// docs/73 §8 rule 4): each material's share of the ground, interpolated between the
+        /// four land-cover samples around the point by the same weights, over the same land
+        /// samples, as the ground's colour is (`land_albedo`). So where the ground's colour
+        /// goes over from one class to the next, the plants thin and thicken with it, and no
+        /// sample's square edge is drawn in trees. At a sample's centre it is that sample's
+        /// class alone. With no land sample around, nothing grows.
+        ///
+        /// One function: the plants drawn and the plants an impact meets are scattered from
+        /// it, and the ground's share of each kind is read from it.
+        fn cover_mixture(
+            landcover: Option<&crate::terra::raster::Raster>,
+            biome_mix: &[Vec<(usize, f32)>],
+            lat: f64,
+            lon: f64,
+        ) -> Vec<(usize, f32)> {
+            let Some(cover) = landcover else {
+                return biome_mix.first().cloned().unwrap_or_default();
+            };
+            let mut out: Vec<(usize, f32)> = Vec::new();
+            let mut total = 0.0f32;
+            for (class, w) in cover.samples_around(lat, lon, 0) {
+                let (w, mix) = (w as f32, biome_mix.get(class as usize));
+                let Some(mix) = mix.filter(|m| w > 0.0 && !m.is_empty()) else {
+                    continue;
+                };
+                total += w;
+                for &(mat, frac) in mix {
+                    match out.iter_mut().find(|(m, _)| *m == mat) {
+                        Some(o) => o.1 += frac * w,
+                        None => out.push((mat, frac * w)),
+                    }
+                }
+            }
+            if total > 0.0 {
+                for o in out.iter_mut() {
+                    o.1 /= total;
+                }
+            }
+            out
         }
 
         /// ★ **How many plants the device can draw inside the frame**, from what it has been
@@ -16355,14 +16537,31 @@ mod app {
                 return first as f64;
             }
             let grown = 4.0 * (drawn.max(first)) as f64;
-            match (self.device_bare_ms, self.device_ms_a_plant) {
-                (Some(bare), Some(each)) if each > 0.0 => {
-                    (((FRAME_TARGET_MS - bare).max(0.0)) / each).min(grown)
+            let drawable = match (self.device_bare_ms, self.device_ms_a_plant) {
+                (Some(rest), Some(each)) if each > 0.0 => {
+                    (((FRAME_TARGET_MS - rest).max(0.0)) / each).min(grown)
                 }
                 // Not yet read of this set: no larger than it is.
                 (_, None) => drawn.max(first) as f64,
                 _ => grown,
-            }
+            };
+            // ★ AND NO MORE THAN CAN BE MADE WHILE THEY ARE STILL THE ANSWER. A set is the
+            // answer until the eye has moved `2^¼ − 1` of the way to its hand-over
+            // (`flora::Built::stale_because`); at the eye's speed since the last set was
+            // begun that is so many seconds, and at the rate the last set was made, so many
+            // plants. An eye standing still has all the time there is, and the device binds.
+            let makeable = match (self.flora_made_a_s, self.flora_at) {
+                (Some(a_second), Some(built)) if self.flora_path.1 > 0.0 => {
+                    let speed = self.flora_path.0 / self.flora_path.1;
+                    if speed > 0.0 {
+                        a_second * (2f64.powf(0.25) - 1.0) * built.rim_m / speed
+                    } else {
+                        f64::INFINITY
+                    }
+                }
+                _ => f64::INFINITY,
+            };
+            drawable.min(makeable.max(first as f64))
         }
 
         /// **Resolve the plants standing near the eye into geometry** — the near half of Law IV.
@@ -16424,26 +16623,18 @@ mod app {
             // cost of drawing a plant says fewer fit the frame (`flora_budget`); then the cut
             // is the angle down to which that many reach, by the kinds' own densities here.
             // The smallest on screen go to the ground's mean first, whichever kind they are.
-            let here = self.plant_mixture_at(lat, lon);
-            let kinds_here: Vec<(f64, f64)> = self
-                .flora_kinds
-                .iter()
-                .map(|k| {
-                    let fol = materials::index_of(&self.mats, &k.foliage);
-                    let frac = here
-                        .iter()
-                        .find(|&&(m, _)| m == fol)
-                        .map_or(0.0, |&(_, f)| f as f64);
-                    (k.height_m, frac / k.crown_m2.max(1e-12))
-                })
-                .collect();
+            let floor = fidelity.angular_resolution;
+            let stands = self.stands_around(lat, lon, floor);
             let budget = self.flora_budget(fidelity.instance_budget);
-            let theta_cut = crate::terra::flora::cut_for_budget(
-                &kinds_here,
+            // The budget is of the plants the set HOLDS, which reach half an octave past the
+            // cut (`flora::HELD_BEYOND`): the cut is that much above the angle they reach to.
+            let held = crate::terra::flora::cut_for_budget(
+                &stands,
                 alt.max(0.05),
-                fidelity.angular_resolution,
+                floor / crate::terra::flora::HELD_BEYOND,
                 budget,
             );
+            let theta_cut = held * crate::terra::flora::HELD_BEYOND;
             let fresh = crate::terra::flora::Built {
                 lat,
                 lon,
@@ -16453,52 +16644,68 @@ mod app {
                 turned,
                 theta_cut,
                 theta_asked: theta_cut,
-                rim_m: kinds_here
+                // The nearest any kind that stands within reach is at the cut.
+                rim_m: stands
                     .iter()
-                    .filter(|&&(_, per_m2)| per_m2 > 0.0)
-                    .map(|&(h, _)| (h / theta_cut).max(alt))
+                    .filter(|st| st.within(st.reach_m(alt.max(0.05), held)) > 0.0)
+                    .map(|st| (st.height_m / theta_cut).max(alt))
                     .fold(f64::INFINITY, f64::min)
                     .clamp(alt, alt.max(1.0e12)),
                 n: 0,
             };
             self.flora_spent_ms = 0.0;
             self.flora_stage_code = 0.0;
-            // A build under way is FOR the pose it began at, and reads the ground many times: if
-            // the ground has changed since, what it has so far belongs to no one ground.
+            // ★ A build under way is FOR the pose it began at, and reads the ground many
+            // times. It used to be thrown away the moment a tile landed, so that no set mixed
+            // two grounds; measured 2026-12-27 standing at 13 km, tiles went on landing for
+            // 40 s and 39 builds in a row were thrown away between 1 and 18 frames in: no
+            // plant was drawn at all. A build is now carried to its end, and one that a tile
+            // landed during is made again at once (`advance_flora`), so the picture holds
+            // plants seated on the ground as it was read, for one build's length at most, and
+            // the set that stays is of one ground.
             let stamp = self.flora_ground_stamp();
-            if self
-                .flora_filling
-                .as_ref()
-                .is_some_and(|f| f.stamp != stamp)
-            {
-                self.flora_filling = None;
-            }
             let mut filling = match self.flora_filling.take() {
                 Some(f) => f,
                 None => {
-                    if !self.flora_stale
-                        && self
-                            .flora_at
-                            .is_some_and(|built| built.still_current(&fresh))
-                    {
+                    let why = match self.flora_at {
+                        _ if self.flora_stale => Some("asked for"),
+                        Some(built) => built.stale_because(&fresh),
+                        None => Some("none drawn"),
+                    };
+                    let Some(why) = why else {
                         return;
-                    }
+                    };
+                    log::info!(
+                        "flora: a build begins ({why}): cut {:.2} px for {:.0} plants",
+                        theta_cut / floor,
+                        budget
+                    );
                     self.flora_stale = false;
+                    self.flora_path = (0.0, 0.0);
                     let radius_m = fidelity.resolve_out_to(tallest);
                     FloraFilling {
                         fresh,
                         budget,
+                        began_s: crate::clock::now_seconds(),
                         radius_m,
                         stamp,
                         frames: 0,
                         spent_ms: 0.0,
-                        stage: FloraStage::Scatter(crate::terra::flora::Scatter::down_to(
-                            crate::world::metres_per_degree(self.planet_radius),
-                            lat,
-                            lon,
-                            alt.max(0.05),
-                            theta_cut / crate::terra::flora::HELD_BEYOND,
-                        )),
+                        stage: FloraStage::Scatter(
+                            crate::terra::flora::Scatter::down_to(
+                                crate::world::metres_per_degree(self.planet_radius),
+                                lat,
+                                lon,
+                                alt.max(0.05),
+                                held,
+                            )
+                            .without(
+                                stands
+                                    .iter()
+                                    .map(|st| st.within(st.reach_m(alt.max(0.05), held)) <= 0.0)
+                                    .collect(),
+                            ),
+                        ),
                     }
                 }
             };
@@ -16552,10 +16759,11 @@ mod app {
                 f.stage = match f.stage {
                     FloraStage::Scatter(mut walk) => {
                         let mats = &self.mats;
-                        let done = walk.advance(
+                        let done = walk.advance_where(
                             &self.flora_kinds,
                             mats,
-                            |la, lo| self.plant_mixture_at(la, lo),
+                            |la, lo| self.cover_mixture_at(la, lo),
+                            |la, lo| self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water,
                             more,
                         );
                         if !done {
@@ -16601,10 +16809,15 @@ mod app {
                         let anchor_ground = self.ground_disp_at(lat, lon);
                         let anchor_m = crate::geo::dir_from_lat_lon(lat, lon)
                             * (self.planet_radius + anchor_ground / ds);
+                        // ★ One mesh a kind a RUNG (docs/73 §2b rung 2, docs/46 row 118):
+                        // `meshes[kind * rungs + rung]`, the same assembly cut into fewer
+                        // facets for a plant a few pixels tall (`flora::rung_for`).
+                        let rungs = crate::terra::flora::RUNG_SECTORS.len();
                         let meshes: Vec<crate::mesher::Mesh> = self
                             .flora_kinds
                             .iter()
-                            .map(|k| {
+                            .flat_map(|k| (0..rungs).map(move |rung| (k, rung)))
+                            .map(|(k, rung)| {
                                 let txt = match k.assembly_id.as_str() {
                                     "broadleaf-tree-oak" => {
                                         crate::assembly::compiled::BROADLEAF_TREE_OAK
@@ -16619,8 +16832,9 @@ mod app {
                                 // summer colours on every date, because `mesh` had no clock in its signature.
                                 // `solar::senescence_fraction` and `Material::albedo_when_turned` both existed,
                                 // both tested, and reached nothing — only the wire between them was missing.
+                                let (round, sides) = crate::terra::flora::rung_cut(rung);
                                 crate::assembly::compiled::parse(txt)
-                                    .mesh_in_season(mats, 6, turned)
+                                    .mesh_resolved(mats, sides, round, None, turned)
                             })
                             .collect();
                         FloraStage::Instance {
@@ -16664,11 +16878,22 @@ mod app {
                                 continue; // remembered as GONE
                             }
                             let integrity = damage.flatten().map(|i| &i.damage.part_integrity);
+                            // The rung for how tall it can come to look before the set is
+                            // made again: its own size, half an octave nearer (the set's own
+                            // margin, `flora::HELD_BEYOND`).
+                            let px_tall = s.height_m * s.scale * crate::terra::flora::HELD_BEYOND
+                                / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
+                                    .sqrt()
+                                    .max(1e-6)
+                                / (crate::terra::fly_camera::DEFAULT_FOV_Y
+                                    / self.config.height as f64);
+                            let of = s.kind * crate::terra::flora::RUNG_SECTORS.len()
+                                + crate::terra::flora::rung_for(px_tall);
                             // A damaged plant gets its own mesh — only the ones something happened to pay for it.
                             let damaged;
                             let m =
                                 match integrity {
-                                    None => &meshes[s.kind],
+                                    None => &meshes[of],
                                     Some(v) => {
                                         let txt =
                                             match self.flora_kinds[s.kind].assembly_id.as_str() {
@@ -16703,7 +16928,7 @@ mod app {
                                 // this plant: its kind's own height, metres (`vs_instanced`).
                                 let mut place = model.to_cols_array();
                                 place[3] = self.flora_kinds[s.kind].height_m as f32;
-                                places[s.kind].push(place);
+                                places[of].push(place);
                                 continue;
                             }
                             let base = combined.vertices.len() as u32;
@@ -16886,6 +17111,14 @@ mod app {
                         }
                         self.flora_built_frames = f.frames;
                         self.flora_built_ms = f.spent_ms;
+                        let took_s = crate::clock::now_seconds() - f.began_s;
+                        if f.frames > 1 && took_s > 0.0 {
+                            self.flora_made_a_s = Some(sited.len() as f64 / took_s);
+                        }
+                        // Made of one ground, or made again.
+                        if f.stamp != self.flora_ground_stamp() {
+                            self.flora_stale = true;
+                        }
                         // The mesh drawn until now becomes the buffers the next is written into.
                         self.flora_spare = self.flora_gpu.replace(gpu);
                         self.flora_anchor = anchor_m * ds;

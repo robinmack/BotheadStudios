@@ -168,6 +168,16 @@ fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @loc
     // height instead (metres), which the hand-over needs.
     let place = mat4x4<f32>(vec4<f32>(m0.xyz, 0.0), m1, m2, m3);
     o.fade = plant_weight(m0.w, (u.model * vec4<f32>(m3.xyz, 1.0)).xyz);
+    // A plant with no share of its own is not drawn: every vertex at one point, no triangle.
+    if (o.fade <= 0.0) {
+        o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        o.wpos = vec3<f32>(0.0);
+        o.normal = vec3<f32>(0.0, 1.0, 0.0);
+        o.col = col;
+        o.mat = mat;
+        o.rough = rough;
+        return o;
+    }
     let placed = (place * vec4<f32>(pos, 1.0)).xyz;
     let n = (place * vec4<f32>(nrm, 0.0)).xyz;
     let len = length(n);

@@ -1191,6 +1191,21 @@ impl Assembly {
         integrity: Option<&[f64]>,
         turned: f64,
     ) -> crate::mesher::Mesh {
+        self.mesh_resolved(mats, segments, (12, 20), integrity, turned)
+    }
+
+    /// [`mesh_seasoned`](Self::mesh_seasoned) with how finely a round part is cut named too:
+    /// `round` is a sphere's `(rings, sectors)`, as `segments` is a tube's sides. The same
+    /// parts in the same places and colours; a renderer that draws a thing a few pixels
+    /// across asks for no more facets than those pixels can show (docs/73 §2b rung 2).
+    pub fn mesh_resolved(
+        &self,
+        mats: &[Material],
+        segments: usize,
+        round: (usize, usize),
+        integrity: Option<&[f64]>,
+        turned: f64,
+    ) -> crate::mesher::Mesh {
         let mut out = crate::mesher::Mesh {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -1204,12 +1219,14 @@ impl Assembly {
             };
             let (col, mat) = (mats[mi].albedo_when_turned(turned), mi as u32);
             let part = match p.shape {
-                Shape::Sphere { r } => crate::mesher::build_uv_sphere(r as f32, mat, col, 12, 20),
+                Shape::Sphere { r } => {
+                    crate::mesher::build_uv_sphere(r as f32, mat, col, round.0, round.1)
+                }
                 // A shell is drawn as its OUTER surface: from outside, a planet's crust is what you
                 // see, and the interior is only visible to something that has cut it open. When that
                 // exists it is the same mesh with the inner surface added, not a different rule.
                 Shape::Shell { r_outer, .. } => {
-                    crate::mesher::build_uv_sphere(r_outer as f32, mat, col, 12, 20)
+                    crate::mesher::build_uv_sphere(r_outer as f32, mat, col, round.0, round.1)
                 }
                 Shape::Cylinder { r, length } => {
                     crate::mesher::build_tube(r as f32, 0.0, length as f32, segments, mat, col)

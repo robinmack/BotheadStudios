@@ -133,45 +133,121 @@ pub fn instance_weight(theta: f64, theta_cut: f64) -> f64 {
 /// left for the next set to be made in.
 pub const HELD_BEYOND: f64 = std::f64::consts::SQRT_2;
 
+/// **How thickly one kind stands around a point**, as the cut is sized from it: the kind's
+/// height, and its plants per m² in rings about the point, `(outer radius m, per m²)` from
+/// the innermost out (the first ring starts at the point; the last one's density carries on
+/// beyond it). The rings are a quadrature of the cover the scatter itself reads: a size
+/// for the work, not a count of it, and what the scatter finds is what is held to the budget.
+#[derive(Clone, Debug)]
+pub struct Stand {
+    pub height_m: f64,
+    pub rings: Vec<(f64, f64)>,
+}
+
+impl Stand {
+    /// The same density everywhere.
+    pub fn uniform(height_m: f64, per_m2: f64) -> Self {
+        Stand {
+            height_m,
+            rings: vec![(f64::INFINITY, per_m2)],
+        }
+    }
+
+    /// How many of the kind stand within `reach_m` of the point, along the ground.
+    pub fn within(&self, reach_m: f64) -> f64 {
+        let (mut n, mut inner) = (0.0, 0.0f64);
+        for (i, &(outer, per_m2)) in self.rings.iter().enumerate() {
+            let outer = if i + 1 == self.rings.len() {
+                f64::INFINITY
+            } else {
+                outer
+            };
+            let to = reach_m.min(outer);
+            if to > inner {
+                n += std::f64::consts::PI * (to * to - inner * inner) * per_m2.max(0.0);
+            }
+            inner = outer;
+            if reach_m <= outer {
+                break;
+            }
+        }
+        n
+    }
+
+    /// How far along the ground the kind subtends `theta` from an eye `eye_m` up.
+    pub fn reach_m(&self, eye_m: f64, theta: f64) -> f64 {
+        let slant = self.height_m / theta.max(1e-12);
+        (slant * slant - eye_m * eye_m).max(0.0).sqrt()
+    }
+}
+
 /// **How many plants subtend more than `theta` from an eye `eye_m` above the ground**, by the
-/// kinds' own densities here: for each `(height m, plants per m²)`, the disc of ground within
-/// the slant distance `height / theta`. Density is taken as uniform (the cover under the
-/// eye), which is what makes this a size for the work and not a count of it.
-pub fn plants_subtending(kinds: &[(f64, f64)], eye_m: f64, theta: f64) -> f64 {
+/// kinds' own densities around it ([`Stand`]): for each, the ground within the slant
+/// distance `height / theta`.
+pub fn plants_subtending(stands: &[Stand], eye_m: f64, theta: f64) -> f64 {
     if theta <= 0.0 {
         return f64::INFINITY;
     }
-    kinds
+    stands
         .iter()
-        .map(|&(height_m, per_m2)| {
-            let slant = height_m / theta;
-            std::f64::consts::PI * (slant * slant - eye_m * eye_m).max(0.0) * per_m2.max(0.0)
-        })
+        .map(|s| s.within(s.reach_m(eye_m, theta)))
         .sum()
 }
 
 /// **The angular size down to which `budget` plants reach**: the `theta` at which
 /// [`plants_subtending`] is `budget`, by bisection in its logarithm; never under `floor`
 /// (one pixel: no plant smaller than that is ever geometry).
-pub fn cut_for_budget(kinds: &[(f64, f64)], eye_m: f64, floor: f64, budget: f64) -> f64 {
-    if !(budget.is_finite()) || plants_subtending(kinds, eye_m, floor) <= budget {
+pub fn cut_for_budget(stands: &[Stand], eye_m: f64, floor: f64, budget: f64) -> f64 {
+    if !(budget.is_finite()) || plants_subtending(stands, eye_m, floor) <= budget {
         return floor;
     }
     // Above the largest angle any kind can subtend from here, nothing does.
-    let top = kinds
+    let top = stands
         .iter()
-        .map(|&(h, _)| h / eye_m.max(1e-9))
+        .map(|s| s.height_m / eye_m.max(1e-9))
         .fold(floor, f64::max);
     let (mut lo, mut hi) = (floor.ln(), top.ln());
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if plants_subtending(kinds, eye_m, mid.exp()) > budget {
+        if plants_subtending(stands, eye_m, mid.exp()) > budget {
             lo = mid;
         } else {
             hi = mid;
         }
     }
     hi.exp()
+}
+
+/// ★ **THE MESH LADDER** (docs/73 §2b rung 2, docs/46 row 118): how many sectors a round
+/// part is cut into, finest first. Rung 0 is the mesh every plant had.
+pub const RUNG_SECTORS: [usize; 4] = [20, 10, 5, 4];
+
+/// A rung's `(rings, sectors)` for a sphere and its sides for a tube: rings three fifths of
+/// the sectors (as the finest's 12 to 20), no tube finer than the six sides it always had
+/// nor coarser than a triangle.
+pub fn rung_cut(rung: usize) -> ((usize, usize), usize) {
+    let sectors = RUNG_SECTORS[rung.min(RUNG_SECTORS.len() - 1)];
+    (
+        ((sectors * 3).div_ceil(5).max(2), sectors),
+        sectors.clamp(3, 6),
+    )
+}
+
+/// **The coarsest rung a plant `px_tall` pixels tall can be drawn with**: the one whose
+/// facets stand no more than half a pixel inside the round part they cut. A part as wide as
+/// the plant is tall has a radius of `px_tall / 2` pixels, and an `n`-sided cut of it stands
+/// `R·(1 − cos(π/n))` inside, so `n ≥ π / acos(1 − 0.5/R)`. Derived, and body-neutral: it
+/// knows pixels, not plants.
+pub fn rung_for(px_tall: f64) -> usize {
+    let r = 0.5 * px_tall.max(0.0);
+    if r <= 0.25 {
+        return RUNG_SECTORS.len() - 1;
+    }
+    let needed = std::f64::consts::PI / (1.0 - 0.5 / r).clamp(-1.0, 1.0).acos();
+    RUNG_SECTORS
+        .iter()
+        .rposition(|&n| n as f64 >= needed)
+        .unwrap_or(0)
 }
 
 /// **Resolve the plants standing within `radius_m` of a coordinate.**
@@ -221,6 +297,8 @@ pub struct Scatter {
     /// The kind being walked, and the row of its lattice to resume at (`None`: from its first).
     kind: usize,
     row: Option<i64>,
+    /// Kinds not walked at all ([`Scatter::without`]).
+    absent: Vec<bool>,
     out: Vec<Sited>,
 }
 
@@ -243,6 +321,7 @@ impl Scatter {
             theta_min: None,
             kind: 0,
             row: None,
+            absent: Vec::new(),
             out: Vec::new(),
         }
     }
@@ -269,8 +348,16 @@ impl Scatter {
             theta_min: Some(theta_min.max(1e-12)),
             kind: 0,
             row: None,
+            absent: Vec::new(),
             out: Vec::new(),
         }
+    }
+
+    /// Leave out the kinds marked `true`: those the caller knows stand nowhere within reach
+    /// (their [`Stand`] holds none), whose lattices would be walked cell by cell for nothing.
+    pub fn without(mut self, absent: Vec<bool>) -> Self {
+        self.absent = absent;
+        self
     }
 
     /// Walk on until done (`true`) or until `more()` says stop, asked after each row. `kinds`,
@@ -279,7 +366,24 @@ impl Scatter {
         &mut self,
         kinds: &[Kind],
         mats: &[Material],
+        mixture_at: impl FnMut(f64, f64) -> Vec<(usize, f32)>,
+        more: impl FnMut() -> bool,
+    ) -> bool {
+        self.advance_where(kinds, mats, mixture_at, |_, _| false, more)
+    }
+
+    /// [`advance`](Self::advance), with what makes a place barren whatever its cover says
+    /// (a liquid over it) asked apart, and only of a cell that would hold a plant: the
+    /// same plants as asking it of every cell, for the cost of asking it of those found.
+    /// Measured 2026-12-27 from 13 km: 2.4 million cells of the tree lattice within reach
+    /// and 1,200 plants kept; with the surface asked at every cell that set took 1,024
+    /// frames to make.
+    pub fn advance_where(
+        &mut self,
+        kinds: &[Kind],
+        mats: &[Material],
         mut mixture_at: impl FnMut(f64, f64) -> Vec<(usize, f32)>,
+        mut barren_at: impl FnMut(f64, f64) -> bool,
         mut more: impl FnMut() -> bool,
     ) -> bool {
         let (centre_lat, centre_lon, radius_m, budget) =
@@ -303,8 +407,16 @@ impl Scatter {
                 .find(|&&(m, _)| m == fol)
                 .map(|&(_, f)| f as f64)
                 .unwrap_or(0.0);
-            if frac_here <= 0.0 {
-                continue; // this plant does not grow here at all
+            // ★ By budget (the old way), a kind that does not grow under the centre is not
+            // walked: a rule about the observer, kept only for that path's own tests. By angle
+            // (docs/46 row 118) the caller says which kinds stand nowhere within reach, and
+            // every other kind is asked cell by cell, so a stand beside the eye is found.
+            let skip = match self.theta_min {
+                Some(_) => self.absent.get(ki).copied().unwrap_or(false),
+                None => frac_here <= 0.0,
+            };
+            if skip {
+                continue;
             }
             // ★★ **THE LATTICE IS A FACT ABOUT THE GROUND, NOT ABOUT THE OBSERVER** (docs/46 row 47).
             //
@@ -401,7 +513,7 @@ impl Scatter {
                         .find(|&&(m, _)| m == fol)
                         .map(|&(_, f)| f as f64)
                         .unwrap_or(0.0);
-                    if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac {
+                    if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac || barren_at(lat, lon) {
                         continue;
                     }
                     self.out.push(Sited {
@@ -511,6 +623,11 @@ impl Built {
     /// Is a mesh built for `self` still the answer at `fresh`? Tolerances rather than equality:
     /// rebuilding on every float wobble would walk a quarter of a million lattice cells per frame.
     pub fn still_current(&self, fresh: &Built) -> bool {
+        self.stale_because(fresh).is_none()
+    }
+
+    /// Which input moved, when a mesh built for `self` is no longer the answer at `fresh`.
+    pub fn stale_because(&self, fresh: &Built) -> Option<&'static str> {
         let moved_m = ((self.lat - fresh.lat).powi(2) + (self.lon - fresh.lon).powi(2)).sqrt()
             * self.m_per_deg;
         // GROUND: a quarter of a metre is well under the shortest plant the engine draws (a
@@ -529,12 +646,20 @@ impl Built {
         // changes a slant by at most its own length.
         let quarter = 2f64.powf(0.25);
         let eye_moved = (moved_m * moved_m + (fresh.alt_m - self.alt_m).powi(2)).sqrt();
-        eye_moved < (quarter - 1.0) * self.rim_m.max(1e-3)
-            && ground_moved < 0.25
-            // And the cut the frame's cost asks for has not moved by as much either way.
-            && (1.0 / quarter..quarter)
-                .contains(&(fresh.theta_asked.max(1e-12) / self.theta_asked.max(1e-12)))
-            && season_moved < 0.01
+        if eye_moved >= (quarter - 1.0) * self.rim_m.max(1e-3) {
+            Some("the eye moved")
+        } else if ground_moved >= 0.25 {
+            Some("the ground under the eye was revised")
+        } else if !(1.0 / quarter..quarter)
+            .contains(&(fresh.theta_asked.max(1e-12) / self.theta_asked.max(1e-12)))
+        {
+            // The cut the frame's cost asks for has moved by as much either way.
+            Some("the cut asked for moved")
+        } else if season_moved >= 0.01 {
+            Some("the season moved")
+        } else {
+            None
+        }
     }
 }
 
@@ -742,6 +867,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **The ladder's rungs are held to half a pixel**: at the largest size a rung is given,
+    /// its facets stand no more than half a pixel inside the round part, and the rung below
+    /// would stand further; the finest takes everything larger.
+    #[test]
+    fn a_rung_is_the_coarsest_within_half_a_pixel() {
+        let sagitta = |px_tall: f64, n: usize| {
+            0.5 * px_tall * (1.0 - (std::f64::consts::PI / n as f64).cos())
+        };
+        let mut seen = [false; RUNG_SECTORS.len()];
+        for i in 1..4000 {
+            let px = i as f64 * 0.05;
+            let rung = rung_for(px);
+            seen[rung] = true;
+            if rung > 0 {
+                assert!(
+                    sagitta(px, RUNG_SECTORS[rung]) <= 0.5 + 1e-9,
+                    "{px} px on rung {rung}: {} px inside",
+                    sagitta(px, RUNG_SECTORS[rung])
+                );
+            }
+            if rung + 1 < RUNG_SECTORS.len() {
+                assert!(
+                    sagitta(px, RUNG_SECTORS[rung + 1]) > 0.5,
+                    "{px} px could have had rung {}",
+                    rung + 1
+                );
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "every rung is used: {seen:?}");
+        // And each is cheaper than the one above it.
+        for r in 1..RUNG_SECTORS.len() {
+            let ((rings, sectors), sides) = rung_cut(r);
+            let ((rings_up, sectors_up), sides_up) = rung_cut(r - 1);
+            assert!(rings * sectors < rings_up * sectors_up && sides <= sides_up);
+        }
+        assert_eq!(
+            rung_cut(0),
+            ((12, 20), 6),
+            "the finest is the mesh a plant always had"
+        );
     }
 
     /// **★ AN UNWATCHED MEADOW KEEPS ITS TUFTS.** Law IV in its sharpest form: the scatter is derived
