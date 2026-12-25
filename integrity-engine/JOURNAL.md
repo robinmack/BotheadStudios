@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-26 (later) — the season is the Sun's geometry, continuous in latitude (row 117)
+
+**What.** `solar::senescence_fraction` is now the share of a latitude's own peak daily
+insolation that is missing today. It was the day length as a fraction of its local
+annual range, with summer and winter chosen by the latitude's sign.
+
+**Why.** The opening view showed a hard arc across Africa, orange to the north and
+green to the south: the old driver answered 1 just north of the equator and 0 just
+south in December. Mac-Claude, for Robin: the driver must be continuous in latitude
+and come from the Sun's geometry for the body and date, with no blend band.
+
+**Verified.** Two gates fail under the old driver (season step 0.99998; colour step
+0.277) and pass. The peak finder agrees with a dense search at ten tilts to 90°.
+Values changed and recorded in the row (53.3° N midwinter 1.000 → 0.875). The orange
+was `broadleaf_foliage` fully turned, a measured autumn spectrum, on cover classes
+`shrub` and `tree_evergreen_broadleaf`: a stand-in in the cover mixture, named, not
+retuned. **Open:** a mid-latitude deciduous canopy is part green in midwinter; how a
+canopy responds to the driver is a plant property the engine does not hold.
+
 ## 2026-12-26 — no far field or window before the body's declared data; the long frame's two suspects refuted (row 115)
 
 **What.** While a body's declared height field or cover is still on its way, its own

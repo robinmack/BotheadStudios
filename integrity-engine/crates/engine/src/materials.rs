@@ -1396,6 +1396,47 @@ mod senescence_tests {
         );
     }
 
+    /// **The colour of one cover meets itself across the equator** (docs/46 row 117): for
+    /// every material that has a season, on rows of the far field's own spacing, the two rows
+    /// either side of the equator differ by no more than the most two adjacent rows differ
+    /// anywhere else, at both solstices and an equinox. While the season took its summer and
+    /// winter from the latitude's sign the rows either side of the equator were a whole
+    /// season apart in December, and Africa was drawn with a hard arc across it.
+    #[test]
+    fn a_covers_colour_across_the_equator_differs_no_more_than_adjacent_rows_elsewhere() {
+        let mats = load();
+        // A quarter of a degree: Earth's far-field row.
+        let row = 0.25;
+        let colour = |m: &Material, lat: f64, t: f64| {
+            m.albedo_when_turned(crate::solar::senescence_fraction(lat, t))
+        };
+        let apart =
+            |a: [f32; 3], b: [f32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0f32, f32::max);
+        let mut seasonal = 0;
+        for m in mats.iter().filter(|m| m.senescent_spectrum.is_some()) {
+            seasonal += 1;
+            for t in [1_718_945_000.0, 1_734_744_000.0, 1_710_930_000.0] {
+                let step =
+                    |lat: f64| apart(colour(m, lat - 0.5 * row, t), colour(m, lat + 0.5 * row, t));
+                let across = step(0.0);
+                let elsewhere = (1..=340)
+                    .flat_map(|k| [f64::from(k) * row, -f64::from(k) * row])
+                    .map(step)
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    across <= elsewhere,
+                    "{}: the rows either side of the equator differ by {across}, adjacent rows \
+                     elsewhere by at most {elsewhere}",
+                    m.id
+                );
+            }
+        }
+        assert!(
+            seasonal >= 2,
+            "the gate looked at {seasonal} seasonal materials"
+        );
+    }
+
     /// **★ An evergreen does not turn, and nothing had to say so.** `conifer_foliage` carries no
     /// senescent spectrum, so it answers with the same colour in January and July — the model's own
     /// prediction, and the reason a Maine hillside reads as mixed forest rather than uniformly gold.

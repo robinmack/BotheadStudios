@@ -18429,9 +18429,12 @@ first undrawable member at {:?}",
         );
         // December: the model says Galway has turned, and the plant pixels show it — brighter in red
         // and green than the same plants held at summer under the same Sun, and the hue toward yellow.
+        // 0.875: the share of Galway's peak daily insolation missing at the December
+        // solstice. (It was "> 0.9", and 1.000, while the driver was the day length as a
+        // fraction of its local range: a recorded change of the model, docs/46 row 117.)
         assert!(
-            dec.turned > 0.9,
-            "the model says Galway has not turned at the December solstice: {:.3}",
+            (dec.turned - 0.875).abs() < 0.01,
+            "the model's season at Galway at the December solstice: {:.3}",
             dec.turned
         );
         let (r, g, b) = (

@@ -2382,10 +2382,18 @@ mod obliquity_tests {
 
         // ★ The tropics barely senesce even WITH the tilt, which the model predicts for free and is
         // why the counterfactual above is a meaningful control rather than a tautology.
+        // (It was "exactly 0 at the equator", which held AT latitude 0 and nowhere near it: the
+        // driver stepped from 1 to 0 across it. It is now the share of the place's peak
+        // insolation that is missing, slight at the equator and the same on both sides of
+        // it: docs/46 row 117.)
         let tropics = crate::solar::senescence_fraction_at_obliquity(0.0, JAN, eps);
+        let either_side = (crate::solar::senescence_fraction_at_obliquity(0.01, JAN, eps)
+            - crate::solar::senescence_fraction_at_obliquity(-0.01, JAN, eps))
+        .abs();
         assert!(
-            tropics.abs() < 1.0e-9,
-            "the equator has no season either way: {tropics:.6}"
+            tropics < 0.1 && either_side < 1.0e-3,
+            "the equator's season is slight and one season: {tropics:.6}, and {either_side:.6} \
+             across it"
         );
     }
 }

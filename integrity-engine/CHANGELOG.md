@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Changed:** the season that colours vegetation now follows the Sun's geometry continuously with latitude (how much of a place's peak daily sunlight is missing today) instead of flipping at the equator. The hard orange-and-green arc across Africa in the opening view is gone. Mid-latitude winters read as less fully turned than before (docs/46 row 117).
+
 - **Changed:** a body's whole-planet picture and its detail windows now wait for the body's own height and cover data to arrive instead of being built once without it and again with it. On Earth the finished far field arrives about twice as soon after the page opens; on the Moon no detail patch appears over a featureless sphere (docs/46 row 115).
 
 - **Fixed:** the Earth page froze for most of a second to three seconds shortly after opening while the whole-planet far field was built in one step. It is now built over frames, with a coarser version of itself shown from the first frame (docs/46 row 115).
