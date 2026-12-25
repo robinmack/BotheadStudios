@@ -242,6 +242,36 @@ impl Seen {
     }
 }
 
+/// ★ **A STAND ON A SLOPE IS LIT AS THE SAME STAND ON LEVEL GROUND UNDER A SUN AT THE HEIGHT
+/// THE SLOPE SEES IT** (docs/73 §2b, docs/46 row 118; decided by the Claude on Robin's Mac
+/// under her delegation, 2026-12-25). The Sun's light on what stands on a slope, as geometry
+/// or as its mean, is its light on level ground times
+/// `response(height the slope sees) / response(height level ground sees)`, of the stand's own
+/// count from straight above: one factor for the instance and for the mean, so the two agree
+/// on a slope as they do on the level. The response is held at these heights above the
+/// ground's own plane, even in angle from straight below to straight above, and read by
+/// straight lines between.
+///
+/// ★ DECLARED, what this leaves out: a plant stands vertical whatever the slope, so a tilted
+/// stand is not the level stand under a moved Sun; and one plant's shadow on its neighbour
+/// is counted on no ground, level or sloping. Neither is hidden: a slope that faces away
+/// from the Sun is dimmer by what the count says of a Sun below the stand's plane, not dark.
+pub const BEAM_HEIGHTS: usize = 13;
+
+/// The `i`-th Sun height the slope table holds (rad above the ground's plane).
+pub fn beam_height(i: usize) -> f64 {
+    -std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::PI / (BEAM_HEIGHTS - 1) as f64
+}
+
+impl Seen {
+    /// The Sun's light off the seen surface, over the bands, under a Sun `height` rad above
+    /// the ground's plane ([`BEAM_HEIGHTS`]).
+    pub fn response(&self, height: f64) -> f64 {
+        let sun = DVec3::new(height.cos(), height.sin(), 0.0);
+        self.look(sun, COUNT_BEARING).direct.iter().sum()
+    }
+}
+
 impl Counting {
     /// A count along `toward_ground` (a unit vector from the eye to the ground, in the
     /// plant's own axes: `y` up) of a stand whose lattice spacing is `cell_m` (the square
@@ -559,6 +589,32 @@ mod tests {
                 look.direct[0]
             );
         }
+    }
+
+    /// The response the slope's factor is made of is the same closed form, at every height
+    /// the table holds: lit afterwards from the count's facings, so within the count's own
+    /// bound and the facings' (`facing_light_bound`, of the brightest, two thirds).
+    #[test]
+    fn a_balls_response_by_sun_height_is_the_phase_law() {
+        let mut count = Counting::new(DVec3::NEG_Y, 4.0, DVec3::Y);
+        let m = ball(4.0);
+        while count.advance(&m, 4096) {}
+        let seen = &count.seen()[0];
+        let bound = 3.0 * (0.02 + facing_light_bound() * 2.0 / 3.0);
+        for i in 0..BEAM_HEIGHTS {
+            let a = std::f64::consts::FRAC_PI_2 - beam_height(i);
+            let law = 3.0 * 2.0 / (3.0 * std::f64::consts::PI)
+                * (a.sin() + (std::f64::consts::PI - a) * a.cos());
+            let got = seen.response(beam_height(i));
+            assert!(
+                (got - law).abs() < bound,
+                "Sun {:.0} deg above the plane: counted {got}, the law {law}",
+                beam_height(i).to_degrees()
+            );
+        }
+        // A Sun straight below lights nothing the eye above can see; straight above, most.
+        assert!(seen.response(beam_height(0)) < bound);
+        assert!(seen.response(beam_height(BEAM_HEIGHTS - 1)) > 1.9);
     }
 
     /// From a slant a ball hides more ground than it stands on: its shadow along the line of

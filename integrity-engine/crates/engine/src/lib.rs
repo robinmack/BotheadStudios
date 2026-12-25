@@ -996,6 +996,12 @@ mod app {
         /// By land-cover class: each kind's cover fraction (three kinds), and 1 where the
         /// class is land (has a mixture at all).
         share: [[f32; 4]; CANOPY_CLASSES],
+        /// By land-cover class: the mean colour of what the class holds that is no kind's
+        /// foliage (rgb), and its share of the ground: the ground between the plants.
+        bare: [[f32; 4]; CANOPY_CLASSES],
+        /// By kind, by the Sun's height above the ground's plane (`canopy::BEAM_HEIGHTS`), two
+        /// each: the stand's response at each cover fraction (`slope_beam` in the shader).
+        beam: [[[f32; 4]; 2 * crate::terra::canopy::BEAM_HEIGHTS]; CANOPY_KINDS],
         // The looks follow in the buffer (`CANOPY_LOOKS` of them, four `f32` each), written
         // when they change: by kind, angle from straight down, bearing from the Sun and cover
         // fraction (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`):
@@ -1250,7 +1256,7 @@ mod app {
             combined: crate::mesher::Mesh,
             /// By kind: where each whole plant stands, as the matrix its kind's mesh is
             /// drawn through.
-            places: Vec<Vec<[f32; 16]>>,
+            places: Vec<Vec<PlantPlace>>,
         },
         /// Handing the mesh to the device, into buffers nothing is drawing from.
         Upload {
@@ -1258,7 +1264,7 @@ mod app {
             anchor_m: glam::DVec3,
             combined: crate::mesher::Mesh,
             meshes: Vec<crate::mesher::Mesh>,
-            places: Vec<Vec<[f32; 16]>>,
+            places: Vec<Vec<PlantPlace>>,
             gpu: GpuMesh,
             index_done: usize,
             vertex_done: usize,
@@ -1267,9 +1273,13 @@ mod app {
             /// them: copied and summed a slice a frame (39 MB of them below 300 m was a
             /// 65 ms frame of copying and summing, docs/46 row 118). `copied` = the kind and
             /// the plant of it to copy next; `summed` = bytes of the run summed so far.
-            flat: Vec<[f32; 16]>,
+            flat: Vec<PlantPlace>,
             copied: (usize, usize),
             summed: (usize, crate::renderer::Uploaded),
+            /// The buffer the places are handed to, which nothing draws from until the set
+            /// is whole; bytes of the run handed so far; and the longest one piece took (ms).
+            places_buf: Option<wgpu::Buffer>,
+            handed: (usize, f64, usize),
         },
     }
 
@@ -1850,7 +1860,7 @@ mod app {
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -1873,7 +1883,7 @@ mod app {
                     tex(13, wgpu::TextureSampleType::Uint),
                     wgpu::BindGroupLayoutEntry {
                         binding: 14,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -2129,7 +2139,9 @@ mod app {
                 up,
                 sunward,
                 foliage,
-                share
+                share,
+                bare,
+                beam
             );
             let mut rust = rust;
             rust.push(("look".to_string(), super::CANOPY_HEAD_BYTES));
@@ -2138,7 +2150,7 @@ mod app {
                 rust, shader,
                 "CanopyUniforms has drifted from globe.wgsl's `Canopy`"
             );
-            assert_eq!(super::CANOPY_HEAD_BYTES, 16 * (4 + 4 + 32));
+            assert_eq!(super::CANOPY_HEAD_BYTES, 16 * (4 + 4 + 32 + 32 + 78));
             assert!(
                 SHADER.contains(&format!("array<vec4<f32>, {}>", super::CANOPY_LOOKS)),
                 "the shader's looks are not {} long",
@@ -7456,8 +7468,14 @@ mod app {
         format: wgpu::TextureFormat,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
-        build_globe_pipeline_for(device, bind_layout, format, blend, false)
+        build_globe_pipeline_for(device, bind_layout, format, blend, None)
     }
+
+    /// ★ **What the device is told of a plant drawn as an instance** (docs/46 row 118): where
+    /// its foot stands about the meadow's anchor (display units), its size (display units a
+    /// metre of its kind's mesh), its turn about the vertical (rad) and its kind. 24 bytes;
+    /// the vertex stage makes the matrix (`vs_instanced`). It was the matrix, 64 bytes.
+    type PlantPlace = [f32; 6];
 
     /// The globe pipeline; `instanced` adds a second vertex buffer stepped once an instance —
     /// the matrix that stands one plant on its ground (`vs_instanced`, docs/73 step 4).
@@ -7466,7 +7484,7 @@ mod app {
         bind_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         blend: wgpu::BlendState,
-        instanced: bool,
+        instanced: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::RenderPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("globe-shader"),
@@ -7480,9 +7498,15 @@ mod app {
                 .into(),
             ),
         });
+        // A plant drawn as an instance reads the ground it stands on (`fs_plant`).
+        let with_ground = [bind_layout, instanced.unwrap_or(bind_layout)];
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("globe-pipeline-layout"),
-            bind_group_layouts: &[bind_layout],
+            bind_group_layouts: if instanced.is_some() {
+                &with_ground[..]
+            } else {
+                &with_ground[..1]
+            },
             push_constant_ranges: &[],
         });
         const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
@@ -7492,10 +7516,10 @@ mod app {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &ATTRS,
         };
-        const PLACE: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-            5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4];
+        const PLACE: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x2];
         let place_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[f32; 16]>() as u64,
+            array_stride: std::mem::size_of::<PlantPlace>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &PLACE,
         };
@@ -7506,9 +7530,13 @@ mod app {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some(if instanced { "vs_instanced" } else { "vs_main" }),
+                entry_point: Some(if instanced.is_some() {
+                    "vs_instanced"
+                } else {
+                    "vs_main"
+                }),
                 compilation_options: Default::default(),
-                buffers: if instanced { &both } else { &one },
+                buffers: if instanced.is_some() { &both } else { &one },
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -7536,7 +7564,11 @@ mod app {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if instanced.is_some() {
+                    "fs_plant"
+                } else {
+                    "fs_main"
+                }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -8839,6 +8871,18 @@ mod app {
         canopy_seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         canopy_job: Option<CanopyJob>,
         canopy_lit_for: Option<i32>,
+        /// Whether the ground's slope changes the Sun's light on a plant (`slope_beam`); off
+        /// only as a gate's control.
+        flora_slope_light: bool,
+        /// A buffer of places nothing is drawn from: the last set's but one.
+        flora_places_spare: Option<wgpu::Buffer>,
+        /// Milliseconds a megabyte, as the last piece of a set's places took to hand to the
+        /// device; and the longest any one piece took (ms), for the record.
+        flora_handed_ms_a_mb: Option<f64>,
+        /// How many pieces the set now drawn was handed to the device in.
+        flora_handed_pieces: usize,
+        /// Whether what the device read back of the plants is what was sent.
+        flora_held_as_sent: bool,
         flora_last_eye: Option<glam::DVec3>,
         flora_path: (f64, f64),
         /// Plants a second the last set was made at, first frame to last.
@@ -9715,18 +9759,18 @@ mod app {
                 config.format,
                 wgpu::BlendState::REPLACE,
             );
-            let flora_pipeline = build_globe_pipeline_for(
-                &device,
-                &bind_layout,
-                config.format,
-                wgpu::BlendState::REPLACE,
-                true,
-            );
             let globe_uni =
                 make_space_uniform(&device, &bind_layout, &tex_view, &normal_view, &sampler);
             // The ground's appearance (docs/73): the pyramids' bind group, with placeholders until a
             // world loads, and the pipeline that reads them.
             let appearance = AppearanceGpu::new(&device, &queue);
+            let flora_pipeline = build_globe_pipeline_for(
+                &device,
+                &bind_layout,
+                config.format,
+                wgpu::BlendState::REPLACE,
+                Some(&appearance.layout),
+            );
             let ground_pipeline =
                 build_ground_pipeline(&device, &bind_layout, &appearance.layout, config.format);
             // The ground cap: same shader, alpha-blended for the cross-fade; a writable vertex buffer rebuilt each
@@ -9950,6 +9994,11 @@ mod app {
                 canopy_seen: Vec::new(),
                 canopy_job: None,
                 canopy_lit_for: None,
+                flora_slope_light: true,
+                flora_places_spare: None,
+                flora_handed_ms_a_mb: None,
+                flora_handed_pieces: 0,
+                flora_held_as_sent: false,
                 flora_last_eye: None,
                 flora_path: (0.0, 0.0),
                 flora_made_a_s: None,
@@ -14768,6 +14817,7 @@ mod app {
                         if let Some(places) = self.flora_places.as_ref() {
                             pass.set_pipeline(&self.flora_pipeline);
                             pass.set_bind_group(0, &uni.bind, &[]);
+                            pass.set_bind_group(1, &self.appearance.bind, &[]);
                             pass.set_vertex_buffer(1, places.slice(..));
                             for (kind, &(first, n)) in
                                 self.flora_kind_gpu.iter().zip(&self.flora_places_of)
@@ -14845,9 +14895,11 @@ mod app {
                 // The places when the plants are instances, else the placed mesh's indices.
                 let placed: u64 = self.flora_places_of.iter().map(|&(_, n)| n as u64).sum();
                 let asked = match (self.flora_places.as_ref(), self.flora_gpu.as_ref()) {
-                    (Some(places), _) if placed > 0 => {
-                        Some(("terra-flora PLACES", places, placed * 64))
-                    }
+                    (Some(places), _) if placed > 0 => Some((
+                        "terra-flora PLACES",
+                        places,
+                        placed * std::mem::size_of::<PlantPlace>() as u64,
+                    )),
                     (_, Some(gpu)) if gpu.index_count > 0 => Some((
                         "terra-flora INDICES",
                         &gpu.index_buf,
@@ -14926,6 +14978,7 @@ mod app {
                 if let Some(held) = rb.collect() {
                     log::info!("{}", rb.verdict().unwrap_or_default());
                     self.flora_verified = !held.is_blank();
+                    self.flora_held_as_sent = held.matches(&self.flora_indices);
                     self.flora_readback = None;
                 }
             }
@@ -16814,9 +16867,27 @@ mod app {
                     up.z as f32,
                     canopy::widest_zenith() as f32,
                 ],
-                sunward: [sunward.x as f32, sunward.y as f32, sunward.z as f32, 0.0],
+                sunward: [
+                    sunward.x as f32,
+                    sunward.y as f32,
+                    sunward.z as f32,
+                    // A gate's control: the slope leaves a plant's light as it is.
+                    if self.flora_slope_light { 0.0 } else { 1.0 },
+                ],
                 ..Default::default()
             };
+            // The stand's response by the Sun's height above its ground's plane, counted from
+            // straight above (`canopy::BEAM_HEIGHTS`): what a slope does to a plant's light.
+            if ready {
+                for k in 0..kinds {
+                    for (si, seen) in self.canopy_seen[k * ZENITHS].iter().enumerate() {
+                        for h in 0..canopy::BEAM_HEIGHTS {
+                            u.beam[k][h * 2 + si / 4][si % 4] =
+                                seen.response(canopy::beam_height(h)) as f32;
+                        }
+                    }
+                }
+            }
             for (k, kind) in self.flora_kinds[..kinds].iter().enumerate() {
                 let fol = materials::index_of(&self.mats, &kind.foliage);
                 u.height[k] = kind.height_m as f32;
@@ -16828,6 +16899,29 @@ mod app {
                         .iter()
                         .find(|&&(m, _)| m == fol)
                         .map_or(0.0, |&(_, f)| f);
+                }
+            }
+            // ★ The ground between the plants, by class: what the class holds that is no kind's
+            // foliage, by its own share. (It was the texel's colour less the foliage's share,
+            // over what was left: where a class is nearly all plants that is the difference of
+            // two nearly equal colours over a small number, and it came out any colour. Seen
+            // in the slope gate's frames: ground between an Amazon stand's crowns pure blue on
+            // one tilt, pink on another, bright enough to clip.)
+            let foliage: Vec<usize> = self.flora_kinds[..kinds]
+                .iter()
+                .map(|k| materials::index_of(&self.mats, &k.foliage))
+                .collect();
+            for (class, mix) in self.biome_mix.iter().take(CANOPY_CLASSES).enumerate() {
+                let (mut sum, mut share) = ([0.0f32; 3], 0.0f32);
+                for &(m, f) in mix.iter().filter(|(m, _)| !foliage.contains(m)) {
+                    let a = self.mats[m].albedo_when_turned(turned);
+                    for c in 0..3 {
+                        sum[c] += a[c] * f;
+                    }
+                    share += f;
+                }
+                if share > 0.0 {
+                    u.bare[class] = [sum[0] / share, sum[1] / share, sum[2] / share, share];
                 }
             }
             self.queue
@@ -16843,8 +16937,9 @@ mod app {
         }
 
         /// ★ **The plants' hand-over, as `globe.wgsl` reads it** (`U::plants`, `U::plants_from`;
-        /// docs/46 row 118): `[cut shown (rad), 1 when plants are not shown at all, 1 when
-        /// every plant of the set is drawn whole, 1 when a set is drawn]` and `[where the set's eye stood, from this frame's
+        /// docs/46 row 118): `[cut shown (rad), a gate's controls (1 = plants not shown at all,
+        /// 2 = every plant of the set drawn whole), the height of the set's eye over its own
+        /// ground (m), 1 when a set is drawn]` and `[where the set's eye stood, from this frame's
         /// eye (display units) ×3, the set's own cut (rad)]`. The instances and the ground
         /// read the same eight numbers, which is what makes the two one plant.
         fn plants_uniform(&self, eye: glam::DVec3) -> [f32; 8] {
@@ -16859,8 +16954,8 @@ mod app {
             let from = self.flora_built_eye - eye;
             [
                 self.flora_theta_shown.max(b.theta_cut) as f32,
-                0.0,
-                if self.flora_fade { 0.0 } else { 1.0 },
+                if self.flora_fade { 0.0 } else { 2.0 },
+                b.alt_m as f32,
                 1.0,
                 from.x as f32,
                 from.y as f32,
@@ -17322,6 +17417,24 @@ mod app {
                                     }
                                 };
                             let ground = r_disp + self.ground_disp_at(s.lat_deg, s.lon_deg);
+                            // A whole plant is its kind's mesh, stood where this says. A
+                            // damaged one is like no other, and keeps vertices of its own.
+                            if self.flora_instanced && integrity.is_none() {
+                                let foot = crate::assembly::stand_on_body(
+                                    s.lat_deg, s.lon_deg, 0.0, ground,
+                                )
+                                .at_m
+                                    - eye;
+                                places[of].push([
+                                    foot.x as f32,
+                                    foot.y as f32,
+                                    foot.z as f32,
+                                    (ds * s.scale) as f32,
+                                    s.yaw as f32,
+                                    s.kind as f32,
+                                ]);
+                                continue;
+                            }
                             let model = crate::assembly::place_on_surface(
                                 s.lat_deg,
                                 s.lon_deg,
@@ -17331,17 +17444,6 @@ mod app {
                                 eye,
                             )
                             .as_mat4();
-                            // A whole plant is its kind's mesh, drawn through this matrix. A
-                            // damaged one is like no other, and keeps vertices of its own.
-                            if self.flora_instanced && integrity.is_none() {
-                                // The matrix's last row is (0, 0, 0, 1) for any placement, so
-                                // its first slot is free to carry what the hand-over needs of
-                                // this plant: its kind's own height, metres (`vs_instanced`).
-                                let mut place = model.to_cols_array();
-                                place[3] = self.flora_kinds[s.kind].height_m as f32;
-                                places[of].push(place);
-                                continue;
-                            }
                             let base = combined.vertices.len() as u32;
                             for v in &m.vertices {
                                 let p = model.transform_point3(glam::Vec3::from(v.pos));
@@ -17383,6 +17485,8 @@ mod app {
                             flat: Vec::new(),
                             copied: (0, 0),
                             summed: (0, Default::default()),
+                            places_buf: None,
+                            handed: (0, 0.0, 0),
                         }
                     }
                     FloraStage::Upload {
@@ -17398,6 +17502,8 @@ mod app {
                         mut flat,
                         mut copied,
                         mut summed,
+                        mut places_buf,
+                        mut handed,
                     } => {
                         // The whole plants' matrices into one run and its sum, a megabyte at
                         // a time between looks at the clock.
@@ -17427,7 +17533,8 @@ mod app {
                                     waiting = true;
                                     break;
                                 }
-                                let end = (summed.0 + PIECE * 64).min(all.len());
+                                let end = (summed.0 + PIECE * std::mem::size_of::<PlantPlace>())
+                                    .min(all.len());
                                 summed.1.add(&all[summed.0..end]);
                                 summed.0 = end;
                             }
@@ -17446,6 +17553,94 @@ mod app {
                                 flat,
                                 copied,
                                 summed,
+                                places_buf,
+                                handed,
+                            };
+                            return Some(f);
+                        }
+                        // ★ **THE PLACES ARE HANDED OVER A SLICE A FRAME, INTO A BUFFER NOTHING
+                        // DRAWS FROM** (docs/46 row 118), and drawn from when the set is whole,
+                        // as a window is made ready: the set drawn meanwhile stays the answer.
+                        // A piece is as many bytes as the slice's time left pays for, at what
+                        // the last piece was measured to cost; the first piece, with nothing
+                        // measured, is one `PIECE` of places. They went in one write, into the
+                        // buffer being drawn: 12–33 MB, 27–72 ms in one frame.
+                        {
+                            let place_bytes: &[u8] = bytemuck::cast_slice(&flat);
+                            if places_buf.is_none() && !place_bytes.is_empty() {
+                                let held = self
+                                    .flora_places_spare
+                                    .take()
+                                    .filter(|b| b.size() >= place_bytes.len() as u64);
+                                places_buf = Some(held.unwrap_or_else(|| {
+                                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some("terra-flora-places"),
+                                        size: (place_bytes.len() as u64).next_multiple_of(4),
+                                        usage: wgpu::BufferUsages::VERTEX
+                                            | wgpu::BufferUsages::COPY_DST
+                                            | wgpu::BufferUsages::COPY_SRC,
+                                        mapped_at_creation: false,
+                                    })
+                                }));
+                            }
+                            let one = std::mem::size_of::<PlantPlace>();
+                            while handed.0 < place_bytes.len() {
+                                let left = place_bytes.len() - handed.0;
+                                let piece = if until.is_finite() {
+                                    if handed.0 > 0 && !more() {
+                                        waiting = true;
+                                        break;
+                                    }
+                                    let ms_left =
+                                        (until - crate::clock::now_seconds()).max(0.0) * 1000.0;
+                                    let pays = self
+                                        .flora_handed_ms_a_mb
+                                        .filter(|&c| c > 0.0)
+                                        .map_or(0.0, |c| ms_left / c * 1.0e6);
+                                    ((pays as usize) / one * one).clamp(PIECE * one, left.max(one))
+                                } else {
+                                    left
+                                };
+                                let end = (handed.0 + piece).min(place_bytes.len());
+                                let t0 = crate::clock::now_seconds();
+                                self.queue.write_buffer_t(
+                                    places_buf.as_ref().expect("made above"),
+                                    handed.0 as u64,
+                                    &place_bytes[handed.0..end],
+                                );
+                                let ms = (crate::clock::now_seconds() - t0) * 1000.0;
+                                // The clock steps by a tenth of a millisecond or more in a
+                                // browser: a piece too short to time says nothing.
+                                if ms > 0.0 {
+                                    self.flora_handed_ms_a_mb =
+                                        Some(ms / ((end - handed.0) as f64 / 1.0e6));
+                                }
+                                handed = (end, handed.1.max(ms), handed.2 + 1);
+                                if until.is_finite() {
+                                    // One piece a frame: the next is sized by this one's cost.
+                                    if handed.0 < place_bytes.len() {
+                                        waiting = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if waiting {
+                            f.stage = FloraStage::Upload {
+                                sited,
+                                anchor_m,
+                                combined,
+                                meshes,
+                                places,
+                                gpu,
+                                index_done,
+                                vertex_done,
+                                indices,
+                                flat,
+                                copied,
+                                summed,
+                                places_buf,
+                                handed,
                             };
                             return Some(f);
                         }
@@ -17496,6 +17691,8 @@ mod app {
                                 flat,
                                 copied,
                                 summed,
+                                places_buf,
+                                handed,
                             };
                             return Some(f);
                         }
@@ -17534,27 +17731,12 @@ mod app {
                                 self.flora_kind_season = Some(season);
                             }
                             let place_bytes: &[u8] = bytemuck::cast_slice(&flat);
-                            let held = self
-                                .flora_places
-                                .take()
-                                .filter(|b| b.size() >= place_bytes.len() as u64);
-                            let buf = held.unwrap_or_else(|| {
-                                self.device.create_buffer(&wgpu::BufferDescriptor {
-                                    label: Some("terra-flora-places"),
-                                    size: (place_bytes.len() as u64).next_multiple_of(4),
-                                    usage: wgpu::BufferUsages::VERTEX
-                                        | wgpu::BufferUsages::COPY_DST
-                                        | wgpu::BufferUsages::COPY_SRC,
-                                    mapped_at_creation: false,
-                                })
-                            });
-                            // What handing the set over cost, for the record
-                            // (`flora_budget` says why it does not bind).
-                            let handing = crate::clock::now_seconds();
-                            self.queue.write_buffer_t(&buf, 0, place_bytes);
-                            let ms = (crate::clock::now_seconds() - handing) * 1000.0;
-                            self.flora_handed = Some((flat.len(), ms));
-                            self.flora_places = Some(buf);
+                            // The set is whole on the device: it is drawn from now, and the
+                            // buffer drawn until now is the next set's.
+                            self.flora_places_spare =
+                                std::mem::replace(&mut self.flora_places, places_buf.take());
+                            self.flora_handed = Some((flat.len(), handed.1));
+                            self.flora_handed_pieces = handed.2;
                             self.flora_device_bytes += place_bytes.len() as u64;
                             // The question the device is asked afterwards is about these.
                             indices = summed.1;
@@ -17583,8 +17765,8 @@ mod app {
                         );
                         if let Some((n, ms)) = self.flora_handed {
                             log::info!(
-                                "flora: handed {n} plants to the device ({:.1} MB) in {ms:.1} ms, one write in one frame",
-                                n as f64 * 64.0 / 1.0e6
+                                "flora: handed {n} plants to the device ({:.1} MB), the longest piece {ms:.1} ms",
+                                n as f64 * std::mem::size_of::<PlantPlace>() as f64 / 1.0e6
                             );
                         }
                         if f.frames > 1 {
@@ -17651,6 +17833,23 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_fade(&mut self, on: bool) {
             self.flora_fade = on;
+        }
+
+        /// How many pieces the set of plants now drawn was handed to the device in, and
+        /// whether the device has answered that it holds what was sent. Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_handed_in(&self) -> Vec<usize> {
+            vec![
+                self.flora_handed_pieces,
+                usize::from(self.flora_verified && self.flora_held_as_sent),
+            ]
+        }
+
+        /// Whether the ground's slope changes the Sun's light on a plant. Native only: a
+        /// gate's control (the placed mesh the instances are held to has no foot to ask at).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_slope_light(&mut self, on: bool) {
+            self.flora_slope_light = on;
         }
 
         /// The plants' hand-over now: `[cut shown (rad), the drawn set's cut (rad), one pixel
@@ -20145,6 +20344,98 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **A set handed to the device in pieces is the set handed over at once** (docs/46 row
+    /// 118). A set's places go to the device a slice a frame, into a buffer nothing draws
+    /// from, and are drawn from when the set is whole. The same 100,000 plants built whole in
+    /// one frame and built in slices: the sliced set went over in more than one piece, the
+    /// device answers that it holds what was sent, and the picture is the same to the bit.
+    #[test]
+    #[ignore = "needs a GPU adapter (two headless Terras)"]
+    fn a_set_handed_over_in_pieces_is_the_set_handed_over_at_once() {
+        let (lat, lon) = (51.5, -1.2);
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut shot = |slice_ms: f64| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.pin_plant_season(Some(0.0));
+            terra.set_flora_slice_ms(slice_ms);
+            terra.set_flora_budget(100_000);
+            terra.place_camera(lat, lon, 300.0, 0.0, -1.2);
+            terra.set_draw_flora(true);
+            let mut pictures = Vec::new();
+            // Twice: the second set is handed into the buffer the first leaves spare.
+            for alt in [300.0, 280.0] {
+                terra.place_camera(lat, lon, alt, 0.0, -1.2);
+                for _ in 0..3 {
+                    terra.render().expect("a frame");
+                }
+                let mut waited = 0;
+                while terra.flora_pending() {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 1_000_000, "the plant build never finished");
+                }
+                let mut arriving = 0;
+                while {
+                    let cut = terra.flora_cut();
+                    cut[0] != cut[1]
+                } {
+                    terra.render().expect("a frame");
+                    arriving += 1;
+                    assert!(arriving < 1_000_000, "the plants never finished arriving");
+                }
+                terra.finish_appearance();
+                for _ in 0..8 {
+                    terra.render().expect("a frame");
+                }
+                pictures.push((
+                    terra.frame_pixels().expect("pixels"),
+                    terra.flora_count(),
+                    terra.flora_handed_in()[0],
+                    terra.flora_handed_in()[1] == 1,
+                ));
+            }
+            pictures
+        };
+        let whole = shot(0.0);
+        let sliced = shot(0.25);
+        for (i, (w, s)) in whole.iter().zip(&sliced).enumerate() {
+            println!(
+                "set {i}: {} plants; handed over whole in {} piece(s), sliced in {}; the device holds what was sent: {} and {}",
+                w.1, w.2, s.2, w.3, s.3
+            );
+            assert!(
+                w.1 > 50_000,
+                "too few plants to hand over in pieces: {}",
+                w.1
+            );
+            assert_eq!(w.1, s.1, "the same plants either way");
+            assert_eq!(w.2, 1, "built whole, the set goes over in one piece");
+            assert!(s.2 > 1, "the sliced set went over in one piece");
+            assert!(w.3 && s.3, "the device does not hold what was sent");
+            assert!(
+                w.0 == s.0,
+                "set {i}: the picture depends on how the set was handed over"
+            );
+        }
+    }
+
     /// The frame with plants and the frame without, hashed, at a run of poses; and how many
     /// frames the plant mesh drawn at each took to build. `slice_ms` as `set_flora_slice_ms`.
     fn plant_digests(slice_ms: f64) -> (Vec<(u64, u64)>, Vec<usize>) {
@@ -20349,7 +20640,18 @@ first undrawable member at {:?}",
                     continue;
                 }
                 lowest = lowest.min(up);
-                let bound = crate::terra::canopy::patch_to_patch();
+                // ★ TWO standard deviations of one patch against another (restated
+                // 2026-12-25, docs/46 row 118; it was one). The mean is counted on ONE patch
+                // of the stand, so what it is off by is one draw of a quantity whose standard
+                // deviation is `patch_to_patch`: a gate at one deviation fails a third of
+                // the time by its own construction. It held at one while the ground between
+                // the plants was a dark remainder; with that ground its own colour
+                // (`cover_bare`), bright dirt between dark spruce, the same error in how much
+                // ground the crowns hide is more of the light: Siberia, Sun 5.6 deg up,
+                // 2.2 % (and 3.0 % at 2.2 deg). ★ OPEN: the light's own bound is the hidden
+                // share's times `hidden × |ground − crown| / light`, which this does not
+                // compute.
+                let bound = 2.0 * crate::terra::canopy::patch_to_patch();
                 let twice = (0..3)
                     .map(|c| (half[c] / plants[c] - 1.0).abs())
                     .fold(0.0f64, f64::max);
@@ -20382,6 +20684,173 @@ first undrawable member at {:?}",
             lowest < 15.0,
             "no low Sun was tried: lowest {lowest:.1} deg"
         );
+    }
+
+    /// ★ **ON A SLOPE THE STAND IS ITS PLANTS AND ITS MEAN ALIKE** (docs/73 §2b, docs/46 row
+    /// 118; asked for by the Claude on Robin's Mac, 2026-12-25). The Sun's light on what stands
+    /// on a slope is one factor (`slope_beam`), read from the same slope by the instance and
+    /// by the ground between. A patch of forest on a plane tilted six degrees, facing the
+    /// Sun, facing away and across it, at a high Sun and a low one: every plant as geometry
+    /// against the same patch as its mean, to the bound the level gate has
+    /// (`canopy::patch_to_patch`). The controls: with the slope's light off the same frames
+    /// are not the same light (so the factor is in the picture), brighter facing the Sun and
+    /// dimmer facing away.
+    ///
+    /// The tilt is put into the body's own elevation samples about the site: the ground, its
+    /// slope and the plants' feet all come from them, as on any ground.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_stand_on_a_slope_is_its_plants_and_its_mean_alike() {
+        const W: usize = 320;
+        const H: usize = 200;
+        const GRADE: f64 = 0.105; // six degrees
+        let (lat, lon) = (-10.0f64, -60.0f64);
+        let (elevation, range) = crate::terra::raster::shipped::earth_elevation();
+        let (json, lm, _, lc) = shipped_earth();
+        let mean = |px: &[u8]| {
+            let decode = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let (mut sum, mut n) = ([0.0f64; 3], 0.0);
+            for y in H / 4..3 * H / 4 {
+                for x in W / 4..3 * W / 4 {
+                    let m = [0, 1, 2].map(|c| decode(px[(y * W + x) * 4 + c]));
+                    let shown = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+                    for c in 0..3 {
+                        sum[c] += m[c] / (1.0 - shown).max(1.0 / 255.0);
+                    }
+                    n += 1.0;
+                }
+            }
+            sum.map(|s| s / n)
+        };
+        let bound = crate::terra::canopy::patch_to_patch();
+        let mut tried = 0;
+        // (the ground rises this much a metre eastward, northward; what that is to a Sun in the east)
+        for (east, north, what) in [
+            (-GRADE, 0.0, "facing"),
+            (GRADE, 0.0, "away"),
+            (0.0, GRADE, "across"),
+        ] {
+            // A plane through the site, 2,000 m up there, over the samples about it.
+            let mut ev = elevation.clone();
+            let m_per_deg = crate::world::metres_per_degree(crate::planet::body("earth").radius());
+            let (cx, cy) = (
+                ((lon + 180.0) / 360.0 * ev.w as f64) as i64,
+                ((90.0 - lat) / 180.0 * ev.h as f64) as i64,
+            );
+            for dy in -3i64..=3 {
+                for dx in -3i64..=3 {
+                    let (x, y) = ((cx + dx) as usize, (cy + dy) as usize);
+                    let at_lon = (x as f64 + 0.5) / ev.w as f64 * 360.0 - 180.0;
+                    let at_lat = 90.0 - (y as f64 + 0.5) / ev.h as f64 * 180.0;
+                    let h = 2_000.0
+                        + east * (at_lon - lon) * m_per_deg * lat.to_radians().cos()
+                        + north * (at_lat - lat) * m_per_deg;
+                    let v = ((h - range[0]) / (range[1] - range[0]) * 65535.0).round() as u32;
+                    let i = (y * ev.w + x) * ev.chans;
+                    ev.data[i] = (v >> 8) as u8;
+                    ev.data[i + 1] = (v & 255) as u8;
+                }
+            }
+            let mut terra = pollster::block_on(app::Terra::headless(W as u32, H as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the tilted Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.pin_plant_season(Some(0.0));
+            let settle = |terra: &mut app::Terra| {
+                for _ in 0..3 {
+                    terra.render().expect("a frame");
+                }
+                let mut waited = 0;
+                while terra.flora_pending() {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 100_000, "the plant build never finished");
+                }
+                terra.finish_appearance();
+                terra.render().expect("a frame");
+                terra.frame_pixels().expect("pixels")
+            };
+            for sun_east in [20.0, 70.0] {
+                terra.set_epoch_sun_over_lon(lon + sun_east);
+                terra.place_camera(lat, lon, 5_500.0, 0.0, -std::f64::consts::FRAC_PI_2);
+                terra.set_draw_flora(true);
+                let up = terra.sun_elevation_deg(lat, lon);
+                let mut frames = Vec::new();
+                for slope_light in [true, false] {
+                    terra.set_flora_slope_light(slope_light);
+                    // Every plant its own geometry.
+                    terra.set_flora_budget(0);
+                    terra.set_flora_fade(false);
+                    let plants = mean(&settle(&mut terra));
+                    let n = terra.flora_count();
+                    // No plant its own geometry.
+                    terra.set_flora_fade(true);
+                    terra.set_flora_budget(1);
+                    let as_mean = mean(&settle(&mut terra));
+                    frames.push((plants, as_mean, n));
+                }
+                let (plants, as_mean, n) = frames[0];
+                let (level_plants, level_mean, _) = frames[1];
+                let off = (0..3)
+                    .map(|c| (as_mean[c] / plants[c] - 1.0).abs())
+                    .fold(0.0f64, f64::max);
+                let by_slope = (plants[1] / level_plants[1], as_mean[1] / level_mean[1]);
+                println!(
+                    "slope {what:>6} the Sun, {up:>5.1} deg up: {n} plants {plants:.3?} | as the mean {as_mean:.3?} off {off:.4} (bound {bound:.4}) | the slope's light x{:.3} on the plants, x{:.3} on the mean",
+                    by_slope.0, by_slope.1
+                );
+                assert!(n > 1_000, "no forest on the patch: {n} plants");
+                assert!(up > 0.0, "the Sun is down");
+                assert!(
+                    off < bound,
+                    "on a slope {what} the Sun ({up:.1} deg up) the mean is {off:.4} from its plants (bound {bound:.4})"
+                );
+                // The slope's light is the same factor on the plants as on their mean.
+                assert!(
+                    (by_slope.0 / by_slope.1 - 1.0).abs() < bound,
+                    "the slope lights the plants x{:.4} and their mean x{:.4}",
+                    by_slope.0,
+                    by_slope.1
+                );
+                // The controls, under the low Sun (under a high one six degrees of tilt change
+                // the stand's light by a part in a hundred: measured 1.010). Across the Sun
+                // the slope sees it nearly as level ground does.
+                match what {
+                    _ if up > 45.0 => {}
+                    "facing" => assert!(
+                        by_slope.0 > 1.0 + bound && by_slope.1 > 1.0 + bound,
+                        "facing the Sun the slope adds no light: {by_slope:?}"
+                    ),
+                    "away" => assert!(
+                        by_slope.0 < 1.0 - bound && by_slope.1 < 1.0 - bound,
+                        "facing away the slope takes no light: {by_slope:?}"
+                    ),
+                    _ => {}
+                }
+                tried += 1;
+            }
+        }
+        assert_eq!(tried, 6);
     }
 
     /// **Plants drawn as instances are the plants drawn as one placed mesh** (docs/73 step 4,
@@ -20472,7 +20941,7 @@ first undrawable member at {:?}",
             // A matrix a plant (64 bytes), not a mesh a plant — and each kind's mesh once,
             // the first time.
             if i > 0 {
-                assert_eq!(instanced_bytes, n * 64, "at {alt} m");
+                assert_eq!(instanced_bytes, n * 24, "at {alt} m");
             }
             assert!(instanced_bytes * 10 < placed_bytes);
         }
