@@ -472,12 +472,18 @@ impl RingsSync {
                     self.on = None;
                     return false;
                 }
+                // A device call, and timed as one (docs/46 row 115): the whole buffer of
+                // tiles made anew, twice the size, when the store holds more than it has
+                // slots for.
+                let call = crate::clock::DeviceCall::begin();
                 pixels = Some(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("rings-pixels-slots"),
                     size: bytes,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+                drop(call);
+                crate::clock::look("tile buffer made anew, MB", bytes as f64 / 1048576.0);
                 self.slots.clear();
                 self.free = (0..self.capacity).rev().collect();
                 self.pending.clear();
@@ -492,6 +498,7 @@ impl RingsSync {
                     }
                 }
             }
+            crate::clock::look("tiles given slots", tiles.len() as f64);
             let (slots, slot_floats) = (&self.slots, self.slot_floats);
             self.layout = store.device_layout(&mut |id, _| slots.get(&id).map(|s| s * slot_floats));
             let grids: Vec<[u32; 4]> = self
@@ -501,6 +508,8 @@ impl RingsSync {
                 .zip(&self.layout.zooms)
                 .map(|(&[_, _, gw, gh, off], &z)| [gw, gh, off, z])
                 .collect();
+            crate::clock::look("tile layout made, cells", self.layout.cells.len() as f64);
+            let call = crate::clock::DeviceCall::begin();
             self.on = Some(RingsOnDevice {
                 grids: storage(device, "rings-grids", bytemuck::cast_slice(&grids)),
                 cells: storage(
@@ -511,6 +520,8 @@ impl RingsSync {
                 pixels: pixels.expect("made above"),
                 n_rings: self.layout.zooms.len() as u32,
             });
+            drop(call);
+            crate::clock::look("tile layout on the device, rings", grids.len() as f64);
             self.epoch = Some(epoch);
         }
         let Some(on) = self.on.as_ref() else {
