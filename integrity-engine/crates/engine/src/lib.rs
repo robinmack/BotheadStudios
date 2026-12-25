@@ -8785,6 +8785,12 @@ mod app {
         appearance_pass_ms: f64,
         /// A window made ready whose opening was put off to this frame: it opens now.
         appearance_open_put_off: bool,
+        /// A window is wanted for this view and has not been begun or made ready yet: it
+        /// waits for the far field, or for a frame with room to begin it. Work in hand.
+        appearance_window_wanted: bool,
+        /// A window finished opening in the last frame's step: its ground is asked for in
+        /// the next one, and until then its queues are empty though its work is not done.
+        appearance_just_opened: bool,
         /// Frames since a far field built over several frames was bound, while the picture
         /// goes over to it from the one before (`renderer::SETTINGS.far_field_arrives_s`); `None` when
         /// it has.
@@ -9051,9 +9057,11 @@ mod app {
             // and so is the body's first far field on its own grid, which every window waits
             // for (docs/46 row 115).
             if self.appearance_filling.is_some()
+                || self.appearance_window_wanted
+                || self.appearance_just_opened
                 || self.appearance_globe_coarse
                 || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
-                    && self.body_data_owed())
+                    && (self.body_data_owed() || self.far_field_lacks_body_data()))
             {
                 return true;
             }
@@ -9582,6 +9590,8 @@ mod app {
                 appearance_owed: Vec::new(),
                 appearance_pass_ms: 0.0,
                 appearance_open_put_off: false,
+                appearance_window_wanted: false,
+                appearance_just_opened: false,
                 far_field_arriving: None,
                 shown_last_s: crate::clock::now_seconds(),
                 shown_by_host: None,
@@ -10560,6 +10570,7 @@ mod app {
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
             crate::clock::looks_begin();
+            self.appearance_just_opened = false;
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
@@ -10595,6 +10606,13 @@ mod app {
             let owed = slice > 0.0 && self.body_data_owed();
             if owed && self.appearance_globe_look.is_some() {
                 self.appearance_globe_build = None;
+                self.appearance_globe_coarse = true;
+            }
+            // Nor do they begin over a far field made before the body's ground or cover came
+            // to cover it (`far_field_lacks_body_data`): it is owed again, and until the one
+            // made of that data is whole the one shown is the coarser.
+            let behind = slice > 0.0 && self.far_field_lacks_body_data();
+            if behind && self.appearance_globe_look.is_some() {
                 self.appearance_globe_coarse = true;
             }
             if self.appearance_globe_key != Some(day) {
@@ -10634,7 +10652,11 @@ mod app {
             }
             // Nothing more is on its way and the far field shown is this day's: it is the
             // body's own, as far as the body has one (a fetch refused leaves it so).
-            if self.appearance_globe_coarse && !owed && self.appearance_globe_key == Some(day) {
+            if self.appearance_globe_coarse
+                && !owed
+                && !behind
+                && self.appearance_globe_key == Some(day)
+            {
                 self.appearance_globe_coarse = false;
             }
             crate::clock::look("far field, ms left for the window", slice);
@@ -10683,6 +10705,7 @@ mod app {
                     }
                 }
             }
+            self.appearance_window_wanted = window.is_some() && key != self.appearance_build_key;
             crate::clock::look("made ready, ms left for the build", build_ms.unwrap_or(0.0));
             let t_filled = crate::clock::now_seconds();
             self.appearance_trace = [0.0; 4];
@@ -11276,6 +11299,8 @@ mod app {
                 crate::clock::look("opening's pieces left to upload", opening.todo.len() as f64);
                 if !opening.todo.is_empty() {
                     self.appearance_opening = Some(opening);
+                } else {
+                    self.appearance_just_opened = true;
                 }
                 if !bound {
                     self.appearance_build_stats.last_slice_ms =
@@ -11992,6 +12017,19 @@ mod app {
         /// the browser: 5 s of sampling thrown away, and the far field made of its data whole
         /// 18 s after the page opened); and a window would open over a far field that is not
         /// the body's (the Moon's window of craters set in a smooth sphere).
+        /// **Whether the far field shown was made without ground or cover the body now
+        /// holds whole.** Between the frame a height field (or cover map) comes to cover
+        /// the body and the frame the far field made of it is whole, the one shown is the
+        /// older, and no window begins over it (docs/46 row 115): the Moon's first window
+        /// opened in exactly that gap, over the two-texel far field, a straight-edged patch
+        /// of craters set in a smooth sphere.
+        fn far_field_lacks_body_data(&self) -> bool {
+            (!self.heights_in_far_field
+                && self.heights.as_ref().is_some_and(|h| h.covers_the_body()))
+                || (!self.cover_in_far_field
+                    && self.cover.as_ref().is_some_and(|c| c.covers_the_body()))
+        }
+
         fn body_data_owed(&self) -> bool {
             let heights = self.heights_url.is_some()
                 && match self.heights.as_ref() {
@@ -12235,12 +12273,11 @@ mod app {
             self.appearance_globe_key = Some(day);
             self.appearance_globe_coarse = false;
             // What came to cover the body while this was being built is not in it.
-            if (!self.heights_in_far_field
-                && self.heights.as_ref().is_some_and(|h| h.covers_the_body()))
-                || (!self.cover_in_far_field
-                    && self.cover.as_ref().is_some_and(|c| c.covers_the_body()))
-            {
+            if self.far_field_lacks_body_data() {
                 self.appearance_globe_key = None;
+                // And where the work is spread over frames no window begins over it.
+                self.appearance_globe_coarse =
+                    self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0;
             }
             self.appearance_cost.2 = ms;
             self.appearance_globe_cost.2 = self
@@ -20584,6 +20621,16 @@ first undrawable member at {:?}",
         terra.set_epoch_sun_over_lon(lon + 60.0);
         terra.place_camera(lat, lon, 3.0e6, 0.0, -1.5);
         feed_body_heights(&mut terra, &dir);
+        // The descent begins as it always did, with a window open at the top: which is now
+        // once the far field of the body's ground is whole, since no window begins before
+        // it (docs/46 row 115). (On this gate's quarter-millisecond slices that far field,
+        // 2.4 s of work, would not be whole within the descent.)
+        let mut waited = 0;
+        while terra.appearance_patch_shape().is_none() {
+            terra.render().expect("a frame");
+            waited += 1;
+            assert!(waited < 20_000, "no window opens at the top of the descent");
+        }
         let slice_ms: f64 = std::env::var("DESCENT_SLICE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -21038,6 +21085,70 @@ first undrawable member at {:?}",
                 c[0], c[1], c[2], c[3], c[4], c[10]
             );
         }
+    }
+
+    /// **No window opens before the far field holds the body's measured ground** (docs/46
+    /// row 115), on a body whose ground arrives after its first frame: the Moon, sliced, its
+    /// height tiles fed as the host feeds them. Until the far field on the body's own grid
+    /// is shown there is no window and the work counts as in hand; then a window begins.
+    /// Before 2026-12-26 a window opened in the frames between the height field coming to
+    /// cover the body and the far field made of it: at frame 60 here the far field was
+    /// still two texels and a window was drawn over it.
+    #[test]
+    #[ignore]
+    fn no_window_opens_before_the_far_field_holds_the_bodys_ground() {
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1024, 768)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(-43.3, -11.4, 3.0e6, 0.0, -1.5);
+        terra.set_appearance_slice_ms(8.0);
+        let (mut fed, mut waited, mut whole_at) = (0, 0, None);
+        for frame in 0..20_000 {
+            terra.render().expect("a frame");
+            fed += feed_body_heights_once(&mut terra, &dir).0;
+            let shown = terra.far_field_shown();
+            if shown[0] > 2 {
+                whole_at = Some(frame);
+                break;
+            }
+            assert!(
+                terra.appearance_patch_shape().is_none(),
+                "frame {frame}: a window is open over a far field of {}x{} texels",
+                shown[0],
+                shown[1]
+            );
+            if fed > 0 {
+                assert!(
+                    terra.appearance_pending(),
+                    "frame {frame}: the far field of the body's ground is owed and nothing is in hand"
+                );
+                waited += 1;
+            }
+        }
+        let whole_at = whole_at.expect("the far field of the body's own grid arrives");
+        assert!(
+            fed > 0 && waited > 10,
+            "fed {fed} tiles, waited {waited} frames"
+        );
+        let mut opened = false;
+        for _ in 0..20_000 {
+            terra.render().expect("a frame");
+            feed_body_heights_once(&mut terra, &dir);
+            if terra.appearance_patch_shape().is_some() {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "a window begins once the far field is whole");
+        println!("far field of the body's grid at frame {whole_at}, after {waited} frames of waiting; {fed} tiles fed");
     }
 
     #[test]
