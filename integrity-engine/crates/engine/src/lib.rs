@@ -8785,6 +8785,12 @@ mod app {
         appearance_pass_ms: f64,
         /// A window made ready whose opening was put off to this frame: it opens now.
         appearance_open_put_off: bool,
+        /// A window is wanted for this view and has not been begun or made ready yet: it
+        /// waits for the far field, or for a frame with room to begin it. Work in hand.
+        appearance_window_wanted: bool,
+        /// A window finished opening in the last frame's step: its ground is asked for in
+        /// the next one, and until then its queues are empty though its work is not done.
+        appearance_just_opened: bool,
         /// Frames since a far field built over several frames was bound, while the picture
         /// goes over to it from the one before (`renderer::SETTINGS.far_field_arrives_s`); `None` when
         /// it has.
@@ -9051,9 +9057,11 @@ mod app {
             // and so is the body's first far field on its own grid, which every window waits
             // for (docs/46 row 115).
             if self.appearance_filling.is_some()
+                || self.appearance_window_wanted
+                || self.appearance_just_opened
                 || self.appearance_globe_coarse
                 || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
-                    && self.body_data_owed())
+                    && (self.body_data_owed() || self.far_field_lacks_body_data()))
             {
                 return true;
             }
@@ -9582,6 +9590,8 @@ mod app {
                 appearance_owed: Vec::new(),
                 appearance_pass_ms: 0.0,
                 appearance_open_put_off: false,
+                appearance_window_wanted: false,
+                appearance_just_opened: false,
                 far_field_arriving: None,
                 shown_last_s: crate::clock::now_seconds(),
                 shown_by_host: None,
@@ -10560,6 +10570,7 @@ mod app {
             // nothing had built.)
             let t_in = crate::clock::now_seconds();
             crate::clock::looks_begin();
+            self.appearance_just_opened = false;
             if self.appearance_build.is_some() {
                 self.queue_landed_tiles(false);
             }
@@ -10694,6 +10705,7 @@ mod app {
                     }
                 }
             }
+            self.appearance_window_wanted = window.is_some() && key != self.appearance_build_key;
             crate::clock::look("made ready, ms left for the build", build_ms.unwrap_or(0.0));
             let t_filled = crate::clock::now_seconds();
             self.appearance_trace = [0.0; 4];
@@ -11287,6 +11299,8 @@ mod app {
                 crate::clock::look("opening's pieces left to upload", opening.todo.len() as f64);
                 if !opening.todo.is_empty() {
                     self.appearance_opening = Some(opening);
+                } else {
+                    self.appearance_just_opened = true;
                 }
                 if !bound {
                     self.appearance_build_stats.last_slice_ms =
@@ -12261,6 +12275,9 @@ mod app {
             // What came to cover the body while this was being built is not in it.
             if self.far_field_lacks_body_data() {
                 self.appearance_globe_key = None;
+                // And where the work is spread over frames no window begins over it.
+                self.appearance_globe_coarse =
+                    self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0;
             }
             self.appearance_cost.2 = ms;
             self.appearance_globe_cost.2 = self
@@ -20604,6 +20621,16 @@ first undrawable member at {:?}",
         terra.set_epoch_sun_over_lon(lon + 60.0);
         terra.place_camera(lat, lon, 3.0e6, 0.0, -1.5);
         feed_body_heights(&mut terra, &dir);
+        // The descent begins as it always did, with a window open at the top: which is now
+        // once the far field of the body's ground is whole, since no window begins before
+        // it (docs/46 row 115). (On this gate's quarter-millisecond slices that far field,
+        // 2.4 s of work, would not be whole within the descent.)
+        let mut waited = 0;
+        while terra.appearance_patch_shape().is_none() {
+            terra.render().expect("a frame");
+            waited += 1;
+            assert!(waited < 20_000, "no window opens at the top of the descent");
+        }
         let slice_ms: f64 = std::env::var("DESCENT_SLICE_MS")
             .ok()
             .and_then(|v| v.parse().ok())
