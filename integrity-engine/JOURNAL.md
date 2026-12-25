@@ -3,6 +3,24 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-26 (night) — the Moon's patch was still a window: a correction, and the fix (row 115)
+
+**What.** No window begins over a far field made before the body's ground or cover came
+to cover it (`far_field_lacks_body_data`).
+
+**Why.** I reported the Moon's window of craters in a smooth sphere gone after PR #206,
+and put the remaining straight edge down to the mesh. Both wrong. The rule waited only
+while data was on its way; between the height field covering the body and the far
+field made of it being begun, a window opened over the two-texel far field.
+
+**Verified.** Measured before touching it: tiles all in by 1.7 s, last mesh fill drawn at
+2.0 s, the same patch in stills at 4 s and 8 s; natively at frame 60 a window is drawn
+over a 2x1 far field. The new gate passes (far field of the body's grid at frame 551,
+no window before) and fails with the rule off at frame 17. Long frame: the tile-sync
+step's own work never exceeded 1 ms over 670 working calls in the browser; one 67 ms
+tile write was inside the browser's `writeBuffer`. The recorded frame has not recurred
+and stays open.
+
 ## 2026-12-26 (later) — the season is the Sun's geometry, continuous in latitude (row 117)
 
 **What.** `solar::senescence_fraction` is now the share of a latitude's own peak daily
