@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (night) — grass in the browser for the first time: it does not meet its mean, and the picture stops (row 118)
+
+**What.** The cap now belongs to the repo (`scripts/capped.sh`, `scripts/gates.sh`,
+`scripts/test.sh` through it, a device gate refuses to start bare; AGENTS.md section 5).
+Then descents and stills with grass drawn. **Not merged.**
+
+**Verified, by looking and by the page's own clock** (2b89af8, 5060 Ti, 1280×800):
+- From 100 m over grass a brown patch lies under the eye; at eye height the drawn grass is
+  dark and the mean beyond it bright. Grass and its mean are not one brightness; the gate
+  that says so for trees was never run on grass.
+- Standing at 1.7 m the picture stops for 1 to 6 s at a time with `render()` under 7 ms.
+  Cause unknown. The device's cost of a plant is measured rightly (native whole frames agree).
+- Recorded descents: Kamchatka clean in every band; one frame at a second site with 27 ms
+  in the plants' step; one on the Moon with 46 ms in the mesh step at rest.
+- The first site tried for grass (53.10, −9.45, the device gate's own) is sea to the
+  browser's finer data: the nearest plant was 6 km away. A site is checked by its plants.
+
 ## 2026-12-25 (evening) — a plant set took 120 GB and the session with it; the budget now knows memory (row 118)
 
 **What.** The plant budget is bounded by memory as well as by frame time
