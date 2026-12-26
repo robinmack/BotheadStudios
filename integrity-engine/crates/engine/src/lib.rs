@@ -16979,52 +16979,10 @@ mod app {
             )
         }
 
-        /// PROOF (docs/46 row 118): a kind as one closed solid, an eight-sided prism whose
-        /// plan is the crown's area and whose height is the kind's. Its vertices carry a
-        /// roughness under zero, by which `fs_plant` lights it as the stand's counted look.
+        /// A kind as one closed solid (`flora::solid_mesh`), the level of a plant whose
+        /// parts are under a pixel.
         fn flora_kind_solid(kind: &crate::terra::flora::Kind) -> crate::mesher::Mesh {
-            let r = (kind.crown_m2 / (2.0 * std::f64::consts::SQRT_2)).sqrt() as f32;
-            let h = kind.height_m as f32;
-            let mut m = crate::mesher::Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-            };
-            let at = |i: usize| {
-                let a = i as f32 / 8.0 * std::f32::consts::TAU;
-                [r * a.cos(), r * a.sin()]
-            };
-            let mut push = |m: &mut crate::mesher::Mesh, pos: [f32; 3], nrm: [f32; 3]| {
-                m.vertices.push(crate::mesher::Vertex {
-                    pos,
-                    nrm,
-                    col: [1.0; 3],
-                    mat: 0,
-                    rough: -1.0,
-                });
-                (m.vertices.len() - 1) as u32
-            };
-            // The top, a fan about its middle.
-            let mid = push(&mut m, [0.0, h, 0.0], [0.0, 1.0, 0.0]);
-            let rim: Vec<u32> = (0..8)
-                .map(|i| {
-                    let [x, z] = at(i);
-                    push(&mut m, [x, h, z], [0.0, 1.0, 0.0])
-                })
-                .collect();
-            for i in 0..8 {
-                m.indices.extend([mid, rim[i], rim[(i + 1) % 8]]);
-            }
-            // The sides.
-            for i in 0..8 {
-                let ([x0, z0], [x1, z1]) = (at(i), at((i + 1) % 8));
-                let n = [(x0 + x1) * 0.5 / r, 0.0, (z0 + z1) * 0.5 / r];
-                let a = push(&mut m, [x0, 0.0, z0], n);
-                let b = push(&mut m, [x1, 0.0, z1], n);
-                let c = push(&mut m, [x1, h, z1], n);
-                let d = push(&mut m, [x0, h, z0], n);
-                m.indices.extend([a, b, c, a, c, d]);
-            }
-            m
+            crate::terra::flora::solid_mesh(kind.crown_m2, kind.height_m)
         }
 
         /// ★★ **THE PLANTS TOO SMALL TO DRAW, AS THE GROUND SHOWS THEM** (docs/73 §2b rung 3,
@@ -21449,6 +21407,13 @@ first undrawable member at {:?}",
         let (w, h) = (W * scale, H * scale);
         // A look, not the gate: the light is taken over the middle `2 / LEVEL_EDGE` of the
         // picture each way (the gate's is the middle half, 4), so 40 is close to straight down.
+        // A look: the rows the light is taken over, as shares of the picture's height from
+        // its top, `LEVEL_ROWS="0.25,0.4"` (from eye height a band of rows is a band of
+        // distances).
+        let rows: Option<[f64; 2]> = std::env::var("LEVEL_ROWS").ok().and_then(|v| {
+            let v: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 2).then(|| [v[0], v[1]])
+        });
         let edge: usize = std::env::var("LEVEL_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -21501,7 +21466,9 @@ first undrawable member at {:?}",
                 }
             };
             let (mut sum, mut n) = ([0.0f64; 3], 0.0);
-            for y in h / 2 - h / edge..h / 2 + h / edge {
+            for y in rows.map_or(h / 2 - h / edge, |r| (r[0] * h as f64) as usize)
+                ..rows.map_or(h / 2 + h / edge, |r| (r[1] * h as f64) as usize)
+            {
                 for x in w / 2 - w / edge..w / 2 + w / edge {
                     let m = [0, 1, 2].map(|c| decode(px[(y * w + x) * 4 + c]));
                     let shown = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];

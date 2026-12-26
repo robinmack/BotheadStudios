@@ -684,7 +684,9 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         let tall = canopy.height[kind];
         let across = sqrt(crown / 2.8284271247461903);
         let down = abs(dot(toward, foot_up));
-        let outline = crown * down + 1.8477590650225735 * across * tall * sqrt(max(1.0 - down * down, 0.0));
+        // Seen from the side a prism of eight sides is, over every turn of it, its plan's
+        // perimeter over pi broad (`flora::SOLID_BREADTH`, which a test holds to this figure).
+        let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
         // The count's share is of the GROUND hidden along the line of sight; seen square-on
         // that is `down` of it.
         let keep = stand_look(kind, 0.0, toward, beam).a * crown * down / max(outline, 1.0e-9);

@@ -254,6 +254,75 @@ pub fn rung_light_bound(rung: usize) -> f64 {
 /// the plant is tall has a radius of `px_tall / 2` pixels, and an `n`-sided cut of it stands
 /// `R·(1 − cos(π/n))` inside, so `n ≥ π / acos(1 − 0.5/R)`. Derived, and body-neutral: it
 /// knows pixels, not plants.
+/// How broad the solid is seen from the side, in its plan's corner radii, over every turn of
+/// it: a convex plan's mean breadth is its perimeter over pi (Cauchy), and eight sides of
+/// corner radius 1 have a perimeter of 16 sin(pi/8).
+pub const SOLID_BREADTH: f64 = 16.0 * 0.382_683_432_365_089_8 / std::f64::consts::PI;
+
+/// The corner radius of the solid's plan: eight sides holding the crown's area.
+pub fn solid_radius_m(crown_m2: f64) -> f64 {
+    (crown_m2 / (2.0 * std::f64::consts::SQRT_2)).sqrt()
+}
+
+/// **The outline of the solid to an eye** looking `down` (the cosine between the line of sight
+/// and the vertical), m², over every turn of the plant: its plan seen from above and its
+/// side seen from the side. `globe.wgsl` keeps each fragment of the solid with the chance
+/// that makes this outline hide what the stand's count says the plant hides.
+pub fn solid_outline_m2(crown_m2: f64, height_m: f64, down: f64) -> f64 {
+    crown_m2 * down
+        + SOLID_BREADTH * solid_radius_m(crown_m2) * height_m * (1.0 - down * down).max(0.0).sqrt()
+}
+
+/// **A plant as one closed solid** (docs/46 row 118): a prism of eight sides whose plan is the
+/// crown's area and whose height is the plant's. Its vertices carry a roughness under zero,
+/// by which the plant's fragment lights it as the stand's counted look.
+pub fn solid_mesh(crown_m2: f64, height_m: f64) -> crate::mesher::Mesh {
+    let r = solid_radius_m(crown_m2) as f32;
+    let h = height_m as f32;
+    let mut m = crate::mesher::Mesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+    };
+    let at = |i: usize| {
+        let a = (i % 8) as f32 / 8.0 * std::f32::consts::TAU;
+        [r * a.cos(), r * a.sin()]
+    };
+    let mut face = |corners: &[[f32; 3]], nrm: [f32; 3]| {
+        let first = m.vertices.len() as u32;
+        for &pos in corners {
+            m.vertices.push(crate::mesher::Vertex {
+                pos,
+                nrm,
+                col: [1.0; 3],
+                mat: 0,
+                rough: -1.0,
+            });
+        }
+        for i in 1..corners.len() as u32 - 1 {
+            m.indices.extend([first, first + i, first + i + 1]);
+        }
+    };
+    // The top and the foot (wound to face out), then the eight sides.
+    let ring = |y: f32, back: bool| -> Vec<[f32; 3]> {
+        let mut v: Vec<[f32; 3]> = (0..8).map(|i| [at(i)[0], y, at(i)[1]]).collect();
+        if !back {
+            v.reverse();
+        }
+        v
+    };
+    face(&ring(h, false), [0.0, 1.0, 0.0]);
+    face(&ring(0.0, true), [0.0, -1.0, 0.0]);
+    for i in 0..8 {
+        let ([x0, z0], [x1, z1]) = (at(i), at(i + 1));
+        let mid = (i as f32 + 0.5) / 8.0 * std::f32::consts::TAU;
+        face(
+            &[[x0, 0.0, z0], [x0, h, z0], [x1, h, z1], [x1, 0.0, z1]],
+            [mid.cos(), 0.0, mid.sin()],
+        );
+    }
+    m
+}
+
 /// ★ **WHICH LEVEL OF ITS MESH A PLANT IS DRAWN AT** (docs/46 row 118; the rule decided by the
 /// Claude on Robin's Mac, 2026-12-26): a level is too fine once its smallest part is under
 /// about a pixel to the eye. That is about the plant's PARTS, not the plant: a tuft a pixel
@@ -1002,6 +1071,84 @@ mod tests {
     /// **The ladder's rungs are held to half a pixel**: at the largest size a rung is given,
     /// its facets stand no more than half a pixel inside the round part, and the rung below
     /// would stand further; the finest takes everything larger.
+    /// ★ **THE LADDER'S AREA** (docs/46 row 118, condition (c) of the decision of 2026-12-26):
+    /// the solid's outline, which the shader spends to make the solid hide what the count
+    /// says, is the solid's own, measured off its mesh from many sides. The bound is derived:
+    /// eight sides are between 2 cos(pi/8) and 2 corner radii broad as the plant turns, so
+    /// from one side the side's part is within the narrowest's distance from the mean; over
+    /// the turns (every plant has its own) the mean is exact.
+    #[test]
+    fn the_solids_outline_is_its_meshs_from_every_side() {
+        // The mean is nearer the broadest (2) than the narrowest, so the narrowest is the
+        // farther from it: 5.2 %.
+        let range = 1.0 - 2.0 * (std::f64::consts::PI / 8.0).cos() / SOLID_BREADTH;
+        assert!(
+            range > 2.0 / SOLID_BREADTH - 1.0 && range < 0.053,
+            "{range}"
+        );
+        for (crown, tall) in [(0.01131, 0.35), (254.5, 15.0), (1.0, 0.1), (0.2, 3.0)] {
+            let m = solid_mesh(crown, tall);
+            // Closed: every edge is shared by two triangles, once each way.
+            let mut edges = std::collections::HashMap::new();
+            let key = |i: u32| m.vertices[i as usize].pos.map(|c| (c * 1e5).round() as i64);
+            for t in m.indices.chunks(3) {
+                for e in 0..3 {
+                    *edges.entry((key(t[e]), key(t[(e + 1) % 3]))).or_insert(0) += 1;
+                }
+            }
+            for ((a, b), n) in &edges {
+                assert_eq!((*n, edges.get(&(*b, *a))), (1, Some(&1)), "an open edge");
+            }
+            for zen in [0.0f64, 15.0, 35.0, 55.0, 75.0, 88.0] {
+                let down = zen.to_radians().cos();
+                let mut mean = 0.0;
+                let turns = 64;
+                for t in 0..turns {
+                    let az = t as f64 / turns as f64 * std::f64::consts::TAU;
+                    let s = zen.to_radians().sin();
+                    let to_eye = [s * az.cos(), down, s * az.sin()];
+                    // A convex solid's outline: its faces turned to the eye, each by how
+                    // squarely it is turned.
+                    let mut seen = 0.0;
+                    for tri in m.indices.chunks(3) {
+                        let p = |i: usize| m.vertices[tri[i] as usize].pos.map(|c| c as f64);
+                        let (a, b, c) = (p(0), p(1), p(2));
+                        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                        let n = [
+                            u[1] * v[2] - u[2] * v[1],
+                            u[2] * v[0] - u[0] * v[2],
+                            u[0] * v[1] - u[1] * v[0],
+                        ];
+                        let nrm = m.vertices[tri[0] as usize].nrm.map(|c| c as f64);
+                        // Wound to face out: the face's own normal is the one it carries.
+                        assert!(n[0] * nrm[0] + n[1] * nrm[1] + n[2] * nrm[2] > 0.0);
+                        seen +=
+                            0.5 * (n[0] * to_eye[0] + n[1] * to_eye[1] + n[2] * to_eye[2]).max(0.0);
+                    }
+                    let said = solid_outline_m2(crown, tall, down);
+                    let side = said - crown * down;
+                    assert!(
+                        (seen - said).abs() <= range * side + 1e-4 * said,
+                        "crown {crown} tall {tall} at {zen} deg, turn {t}: {seen} against {said}"
+                    );
+                    mean += seen / turns as f64;
+                }
+                let said = solid_outline_m2(crown, tall, down);
+                assert!(
+                    (mean - said).abs() < 1e-3 * said,
+                    "{mean} against {said} at {zen}"
+                );
+            }
+        }
+        // The plan holds the crown's area.
+        let r = solid_radius_m(2.0);
+        assert!((2.0 * std::f64::consts::SQRT_2 * r * r - 2.0).abs() < 1e-12);
+        // And the shader spends this breadth and no other.
+        let shader = include_str!("../../../../shaders/globe.wgsl");
+        assert!(shader.contains(&format!("{SOLID_BREADTH:.6} * across * tall")));
+    }
+
     #[test]
     fn a_plant_whose_parts_are_under_a_pixel_is_drawn_as_its_solid() {
         let last = RUNG_SECTORS.len() - 1;
