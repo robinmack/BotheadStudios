@@ -8868,6 +8868,9 @@ mod app {
         flora_unseen: bool,
         /// A gate's control: every plant drawn sends no light.
         flora_dark: bool,
+        /// The last frame's view·projection (eye at the origin) and eye: a gate's look
+        /// asks it for a pixel's line of sight.
+        look_view: Option<(glam::Mat4, glam::DVec3)>,
         /// A gate's control: whether a plant whose parts are under a pixel is drawn as its
         /// solid (`flora::level_for`). Off, every plant is its own facets.
         flora_solids: bool,
@@ -10052,6 +10055,7 @@ mod app {
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
+                look_view: None,
                 flora_solids: true,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
@@ -14325,6 +14329,7 @@ mod app {
                 }
                 None => self.fly.view(r_disp, display_scale(), aspect, ground_disp),
             };
+            self.look_view = Some((view.vp_rel, view.eye));
             // Captured here because `view` is shadowed by a texture view further down; the FOV still has
             // exactly one source (`View::fov_y`), which is the point.
             let cam_fov_y = view.fov_y;
@@ -18353,7 +18358,11 @@ mod app {
             );
             let disc = std::f64::consts::PI * radius_m * radius_m;
             let mix = Self::cover_mixture(landcover, biome_mix, lat, lon);
-            let mut out = format!("census {radius_m} m about {lat},{lon}: mixture {mix:?};");
+            let named: Vec<(String, f32)> = mix
+                .iter()
+                .map(|&(m, f)| (self.mats[m].id.to_string(), f))
+                .collect();
+            let mut out = format!("census {radius_m} m about {lat},{lon}: mixture {named:?};");
             for (k, kind) in self.flora_kinds.iter().enumerate() {
                 let of: Vec<&crate::terra::flora::Sited> = sited
                     .iter()
@@ -18385,6 +18394,36 @@ mod app {
                 }
             }
             out
+        }
+
+        /// A gate's look: how far from straight down the last frame's pixel `(x, y)` of a
+        /// `w` by `h` picture looks, degrees (the vertical is the eye's, as the stand's
+        /// mean reads it).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn pixel_zenith_deg(&self, x: usize, y: usize, w: usize, h: usize) -> Option<f64> {
+            let (vp, eye) = self.look_view?;
+            let inv = vp.inverse();
+            let ndc = |z: f32| {
+                inv.project_point3(glam::Vec3::new(
+                    (x as f32 + 0.5) / w as f32 * 2.0 - 1.0,
+                    1.0 - (y as f32 + 0.5) / h as f32 * 2.0,
+                    z,
+                ))
+            };
+            let (a, b) = (ndc(0.25).as_dvec3(), ndc(0.75).as_dvec3());
+            let along = if a.length() > b.length() {
+                a - b
+            } else {
+                b - a
+            }
+            .normalize_or_zero();
+            Some(
+                along
+                    .dot(-eye.normalize_or_zero())
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees(),
+            )
         }
 
         /// A gate's control: every plant its own facets, none its solid. For the gate that
@@ -21625,6 +21664,20 @@ first undrawable member at {:?}",
                 let left = mean(&terra.frame_pixels().expect("pixels"));
                 terra.set_flora_dark(false);
                 let uncovered: f64 = (0..3).map(|c| left[c] / gave_up[c]).sum::<f64>() / 3.0;
+                if std::env::var_os("LEVEL_LOOK").is_some() {
+                    let z =
+                        |x: usize, y: usize| terra.pixel_zenith_deg(x, y, w, h).unwrap_or(f64::NAN);
+                    println!(
+                        "   LINES OF SIGHT from the vertical, deg: picture's middle {:.2}; middle row at 0.2, 0.35, 0.65, 0.8 of the width {:.2} {:.2} {:.2} {:.2}; middle column at 0.2, 0.8 of the height {:.2} {:.2}",
+                        z(w / 2, h / 2),
+                        z(w / 5, h / 2),
+                        z(w * 35 / 100, h / 2),
+                        z(w * 65 / 100, h / 2),
+                        z(w * 4 / 5, h / 2),
+                        z(w / 2, h / 5),
+                        z(w / 2, h * 4 / 5)
+                    );
+                }
                 if std::env::var_os("LEVEL_LOOK").is_some() {
                     println!("   {}", terra.stand_census(lat, lon, 30.0));
                     // The cover's mixture 30 m to each side (a degree of longitude here is
