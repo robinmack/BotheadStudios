@@ -8868,6 +8868,9 @@ mod app {
         flora_unseen: bool,
         /// A gate's control: every plant drawn sends no light.
         flora_dark: bool,
+        /// A gate's control: the kinds (bit `k` for the `k`-th) whose share the ground's
+        /// mean leaves out, for a picture too small to hold a plant of them.
+        flora_mean_without: u32,
         /// The last frame's view·projection (eye at the origin) and eye: a gate's look
         /// asks it for a pixel's line of sight.
         look_view: Option<(glam::Mat4, glam::DVec3)>,
@@ -10055,6 +10058,7 @@ mod app {
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
+                flora_mean_without: 0,
                 look_view: None,
                 flora_solids: true,
                 device_plants_ms_last: 0.0,
@@ -17204,6 +17208,30 @@ mod app {
         }
 
         /// How many plants this frame draws as geometry.
+        /// How tall each kind stands, m.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_kind_heights(&self) -> Vec<f64> {
+            self.flora_kinds.iter().map(|k| k.height_m).collect()
+        }
+
+        /// The plants drawn, by kind (a gate's look at which kinds stand in the picture).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_drawn_by_kind(&self) -> Vec<u32> {
+            let rungs = crate::terra::flora::RUNG_SECTORS.len();
+            let mut by = vec![0u32; self.flora_kinds.len()];
+            if !self.draw_flora {
+                return by;
+            }
+            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
+                if i % FLORA_STEPS >= self.flora_open {
+                    if let Some(k) = by.get_mut(i / FLORA_STEPS / rungs) {
+                        *k += n;
+                    }
+                }
+            }
+            by
+        }
+
         pub(crate) fn flora_drawn_count(&self) -> u32 {
             if !self.draw_flora {
                 return 0;
@@ -17254,8 +17282,9 @@ mod app {
             // No set drawn: every plant is its share of the ground.
             // The gate's controls hold with no set drawn too (the dark control was lost on a
             // stand none of whose plants was held).
-            let flags =
-                (if self.flora_fade { 0.0 } else { 2.0 }) + if self.flora_dark { 4.0 } else { 0.0 };
+            let flags = (if self.flora_fade { 0.0 } else { 2.0 })
+                + if self.flora_dark { 4.0 } else { 0.0 }
+                + 8.0 * self.flora_mean_without as f32;
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -18450,6 +18479,15 @@ mod app {
         /// A gate's control: every plant drawn sends no light, so the picture is the ground
         /// the plants do not hide.
         #[cfg(not(target_arch = "wasm32"))]
+        /// A gate's control (docs/46 row 118): the ground's mean leaves out the share of
+        /// the kinds in `kinds` (bit `k` for the `k`-th kind). A stand's mean is right as
+        /// a mean, and a picture a few tens of metres across cannot hold a kind that
+        /// stands 0.3 times in it; the gate then holds the kinds that do stand there.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_mean_without(&mut self, kinds: u32) {
+            self.flora_mean_without = kinds;
+        }
+
         pub fn set_flora_dark(&mut self, dark: bool) {
             self.flora_dark = dark;
         }
@@ -21618,7 +21656,9 @@ first undrawable member at {:?}",
                 })
                 .collect();
         }
-        for (lat, lon, alt, tall, pitch) in stands {
+        let total = stands.len();
+        let mut checked = 0u32;
+        for (si, (lat, lon, alt, tall, pitch)) in stands.into_iter().enumerate() {
             for sun_east in [0.0, 30.0, 55.0] {
                 terra.set_epoch_sun_over_lon(lon + sun_east);
                 terra.place_camera(lat, lon, alt, 0.0, pitch);
@@ -21626,6 +21666,47 @@ first undrawable member at {:?}",
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
                 terra.set_flora_budget(3_000_000);
+                // ★ KIND BY KIND (docs/46 row 118, decided 2026-12-26 by the Claude on Robin's
+                // Mac): a stand's mean is right as a mean, and a picture cannot hold a kind
+                // that stands a fraction of once in it (the inland grass holds broadleaf
+                // foliage on 0.025 of its ground and no oak within 30 m). The mean is held
+                // for the kinds that have a plant drawn here; every kind must be held at
+                // some stand (asserted at the last).
+                terra.set_flora_mean_without(0);
+                terra.set_flora_fade(false);
+                let _ = settle(&mut terra);
+                let by_kind = terra.flora_drawn_by_kind();
+                let heights = terra.flora_kind_heights();
+                let without = by_kind
+                    .iter()
+                    .enumerate()
+                    // Left out: a kind big enough to the eye to be drawn here as plants
+                    // (a pixel tall and more at the eye's height above the ground), of
+                    // which none stands in the set. A kind under a pixel is the mean in
+                    // both pictures, as the eye has it, and stays.
+                    .filter(|(k, n)| {
+                        **n == 0
+                            && heights[*k]
+                                / alt
+                                / (crate::terra::fly_camera::DEFAULT_FOV_Y / h as f64)
+                                >= 1.0
+                    })
+                    .fold(0u32, |m, (k, _)| m | 1 << k);
+                terra.set_flora_mean_without(without);
+                // Held against its own plants: a kind with plants drawn here.
+                checked |= by_kind
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| **n > 0)
+                    .fold(0u32, |m, (k, _)| m | 1 << k);
+                println!("   KINDS drawn in the picture, by kind {by_kind:?}; left out of the mean (bit k = kind k): {without:#b}");
+                if si + 1 == total && std::env::var_os("LEVEL_STAND").is_none() {
+                    assert_eq!(
+                        checked,
+                        (1u32 << by_kind.len()) - 1,
+                        "a kind's mean is held at no stand (bit k = kind k)"
+                    );
+                }
                 // A look: every plant its own facets (the level below the solids).
                 if std::env::var_os("LEVEL_FACETS").is_some() {
                     terra.set_flora_solids(false);

@@ -883,7 +883,8 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         var beamed = 0.0;
         let toward = normalize(i.wpos);
         for (var k = 0; k < kinds; k++) {
-            let share = shares[k];
+            // A gate's control: this kind's share left out of the mean (`set_flora_mean_without`).
+            let share = shares[k] * select(1.0, 0.0, (u32(u.plants.y) & (8u << u32(k))) != 0u);
             if (share <= 0.0) { continue; }
             let beam = slope_beam(k, share, g.slope, i.wpos);
             let look = stand_look(k, share, toward, beam);
