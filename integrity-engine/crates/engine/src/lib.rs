@@ -8866,6 +8866,8 @@ mod app {
         /// A gate's control: the set is held, the ground gives up its share, and no plant
         /// is drawn. What is then missing from the picture is what the plants bring.
         flora_unseen: bool,
+        /// A gate's control: every plant drawn sends no light.
+        flora_dark: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
@@ -10043,6 +10045,7 @@ mod app {
                 flora_open: 0,
                 flora_recut_on: true,
                 flora_unseen: false,
+                flora_dark: false,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
@@ -17225,7 +17228,7 @@ mod app {
             let from = self.flora_built_eye - eye;
             [
                 (self.flora_theta_shown.max(b.theta_cut) * self.flora_recut) as f32,
-                if self.flora_fade { 0.0 } else { 2.0 },
+                (if self.flora_fade { 0.0 } else { 2.0 }) + if self.flora_dark { 4.0 } else { 0.0 },
                 b.alt_m as f32,
                 1.0,
                 from.x as f32,
@@ -18269,6 +18272,13 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_slope_light(&mut self, on: bool) {
             self.flora_slope_light = on;
+        }
+
+        /// A gate's control: every plant drawn sends no light, so the picture is the ground
+        /// the plants do not hide.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_dark(&mut self, dark: bool) {
+            self.flora_dark = dark;
         }
 
         /// A gate's control: the set held and its share given up by the ground, no plant drawn.
@@ -21204,9 +21214,16 @@ first undrawable member at {:?}",
         // A small picture, so that from 3,500 m a tree is about a pixel.
         const W: usize = 320;
         const H: usize = 200;
+        // A look, not the gate: the same picture `LEVEL_SCALE` times as many pixels across,
+        // so that a plant spans more pixels from the same distance.
+        let scale: usize = std::env::var("LEVEL_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let (w, h) = (W * scale, H * scale);
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra =
-            pollster::block_on(app::Terra::headless(W as u32, H as u32)).expect("headless Terra");
+            pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
         terra
             .load_world(
                 &json,
@@ -21242,7 +21259,7 @@ first undrawable member at {:?}",
         // (`tonemap.wgsl`: luminance `l` shown as `l / (1 + l)`, colour kept). A pixel holding
         // many plants is the mean of their LIGHT, shown once; so that is what is compared.
         let mean = |px: &[u8]| {
-            let (w, h) = (W, H);
+            let (w, h) = (w, h);
             let decode = |v: u8| {
                 let v = v as f64 / 255.0;
                 if v <= 0.04045 {
@@ -21268,13 +21285,23 @@ first undrawable member at {:?}",
         // Each stand from the height at which its plants are about a pixel: 20 m trees from
         // 3,500 m, and (added 2026-12-26, docs/46 row 118: the gate had only ever been run
         // on trees) a 0.35 m grass clump from 61 m. The rule is one for any cover.
-        for (lat, lon, alt, tall) in [
+        let mut stands = vec![
             (-10.0, -60.0, 3_500.0, 20.0),
             (54.34, 158.23, 3_500.0, 20.0),
             (61.0, 100.0, 3_500.0, 20.0),
             (51.5, -1.2, 3_500.0, 20.0),
             (53.5, -8.5, 61.0, 0.35),
-        ] {
+        ];
+        // A look, not the gate: one stand from the heights and of the plant height named,
+        // `LEVEL_STAND="lat,lon,tall,alt,alt,…"` (with `LEVEL_LOOK`).
+        if let Ok(named) = std::env::var("LEVEL_STAND") {
+            let v: Vec<f64> = named
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
+            stands = v[3..].iter().map(|&alt| (v[0], v[1], alt, v[2])).collect();
+        }
+        for (lat, lon, alt, tall) in stands {
             for sun_east in [0.0, 30.0, 55.0] {
                 terra.set_epoch_sun_over_lon(lon + sun_east);
                 terra.place_camera(lat, lon, alt, 0.0, -std::f64::consts::FRAC_PI_2);
@@ -21294,9 +21321,9 @@ first undrawable member at {:?}",
                 // Of the middle of the picture, the pixels a plant is drawn over.
                 let covered = {
                     let (mut on, mut all) = (0usize, 0usize);
-                    for y in H / 4..3 * H / 4 {
-                        for x in W / 4..3 * W / 4 {
-                            let at = (y * W + x) * 4;
+                    for y in h / 4..3 * h / 4 {
+                        for x in w / 4..3 * w / 4 {
+                            let at = (y * w + x) * 4;
                             all += 1;
                             if (0..3).any(|c| plants_px[at + c] != gave_up_px[at + c]) {
                                 on += 1;
@@ -21306,6 +21333,16 @@ first undrawable member at {:?}",
                     on as f64 / all as f64
                 };
                 terra.set_flora_unseen(false);
+                // ★ **WHAT THE PLANTS HIDE IS WHAT THE GROUND GAVE UP** (asked for by the
+                // Claude on Robin's Mac, 2026-12-26). The plants drawn dark leave the ground
+                // they do not hide, `(1 − covered) × ground`; the ground with their share
+                // given up and none drawn is `(1 − given up) × ground`. The two are one
+                // light when the plants cover what was handed over, whatever lights them.
+                terra.set_flora_dark(true);
+                terra.render().expect("a frame");
+                let left = mean(&terra.frame_pixels().expect("pixels"));
+                terra.set_flora_dark(false);
+                let uncovered: f64 = (0..3).map(|c| left[c] / gave_up[c]).sum::<f64>() / 3.0;
                 let n = terra.flora_count();
                 let cut = terra.flora_cut();
                 let px_tall = tall / alt / cut[2];
@@ -21324,7 +21361,7 @@ first undrawable member at {:?}",
                 let flat = mean(&settle(&mut terra));
                 let up = terra.sun_elevation_deg(lat, lon);
                 println!(
-                    "   BROUGHT at {lat},{lon}: plants are drawn over {covered:.3} of the pixels; ground with the share given up {gave_up:.3?}; the plants bring {:.2?} of what the mean brings",
+                    "   COVER at {lat},{lon}: the ground left by dark plants is {uncovered:.4} of the ground that gave up their share (left {left:.3?})\n   BROUGHT at {lat},{lon}: plants are drawn over {covered:.3} of the pixels; ground with the share given up {gave_up:.3?}; the plants bring {:.2?} of what the mean brings",
                     [0, 1, 2].map(|c| (plants[c] - gave_up[c]) / (as_mean[c] - gave_up[c]))
                 );
                 let off = (0..3)

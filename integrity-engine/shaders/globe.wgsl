@@ -184,7 +184,7 @@ fn plant_weight(height_m : f32, at : vec3<f32>) -> f32 {
     let along = length(since - up * dot(since, up)) * m_per_unit;
     let theta_then = height_m / max(sqrt(along * along + u.plants.z * u.plants.z), 1.0e-6);
     // A gate's control: every plant the set holds drawn whole, and no other.
-    if (u.plants.y > 1.5) {
+    if ((u32(u.plants.y) & 2u) != 0u) {
         return select(0.0, 1.0, theta_then * 1.4142135623730951 >= u.plants_from.w);
     }
     let theta = height_m / max(length(at) * m_per_unit, 1.0e-6);
@@ -650,6 +650,11 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     // foot's distance, over how steeply the eye looks at the ground there. That is the
     // footprint the ground's own pixel beside the plant reads its slope at; the plant's own
     // surface, which stands up out of the ground, would give another.
+    // A gate's control: every plant drawn sends no light, so that what is left in the
+    // picture is the ground the plants do not hide.
+    if ((u32(u.plants.y) & 4u) != 0u) {
+        return seen(i, vec3<f32>(0.0));
+    }
     let ray = normalize(i.wpos);
     let pixel = max(length(dpdx(ray)), length(dpdy(ray)));
     let foot_up = normalize(i.foot.xyz + ap.eye.xyz);

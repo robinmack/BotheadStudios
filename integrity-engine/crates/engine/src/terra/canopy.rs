@@ -143,6 +143,28 @@ pub struct Counting {
     /// colour × normal.
     summed: usize,
     sums: [Sums; SHARES.len()],
+    /// Patches counted whole so far, and the Sun's light on each one's seen surface under
+    /// each of [`probe_suns`] (see [`Counting::sure`]).
+    patches: usize,
+    lights: Vec<[f64; PROBES]>,
+    /// The sums as they stood before this patch.
+    before: Box<Sums>,
+}
+
+/// The Suns a count tries its patches under, to learn how much of its answer is chance: the
+/// heights the stand's response is kept at above its own plane ([`beam_height`]), at eight
+/// bearings each.
+const PROBE_BEARINGS: usize = 8;
+const PROBES: usize = (BEAM_HEIGHTS / 2) * PROBE_BEARINGS;
+
+fn probe_sun(i: usize) -> DVec3 {
+    let height = beam_height(BEAM_HEIGHTS / 2 + 1 + i / PROBE_BEARINGS);
+    let around = (i % PROBE_BEARINGS) as f64 / PROBE_BEARINGS as f64 * std::f64::consts::TAU;
+    DVec3::new(
+        height.cos() * around.cos(),
+        height.sin(),
+        height.cos() * around.sin(),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -300,12 +322,92 @@ impl Counting {
             over: vec![Vec::new(); side * side],
             summed: 0,
             sums: [Sums::default(); SHARES.len()],
+            patches: 0,
+            lights: Vec::new(),
+            before: Box::default(),
         }
     }
 
     /// Whether there is counting or summing still to do.
     pub fn pending(&self) -> bool {
         self.next < CELLS * CELLS || self.summed < self.over.len()
+    }
+
+    /// ★ **A MEAN IS COUNTED UNTIL IT IS AS SURE AS A ROUND PLANT'S** (docs/46 row 118,
+    /// 2026-12-26). One patch stands for the stand in what it hides, because what is left to
+    /// chance there is each plant's size ([`patch_to_patch`]). It does not in the Sun's light
+    /// on a plant that is not round: a tuft's blades face their own ways, and one patch of
+    /// 144 tufts was measured 2.9 to 5.8 % (one standard deviation) from another under a low
+    /// Sun, where an oak's was 0.4 to 1.2 %. The picture holds the whole stand, so the mean
+    /// was one draw of that against it: the grass stand as plants and as its mean were 5.7
+    /// and 6.7 % apart.
+    ///
+    /// So a count goes on, patch after patch of the same lattice, until the standard error
+    /// of the Sun's light on what it has seen, measured between its own patches under
+    /// [`probe_sun`]s, is no more than [`patch_to_patch`]: what a kind whose plants differ
+    /// only in size is left with after one. Any plant on any body; a round one is sure on
+    /// the two patches a spread can first be measured on.
+    fn sure(&self) -> bool {
+        let n = self.lights.len();
+        if n < 2 {
+            return false;
+        }
+        // The spread between patches as a share of the mean, pooled over the probe Suns
+        // (they are the same question asked from other sides).
+        let (mut sum, mut of) = (0.0, 0);
+        for j in 0..PROBES {
+            let mean = self.lights.iter().map(|l| l[j]).sum::<f64>() / n as f64;
+            if mean <= 0.0 {
+                continue;
+            }
+            let var = self
+                .lights
+                .iter()
+                .map(|l| (l[j] - mean).powi(2))
+                .sum::<f64>()
+                / (n - 1) as f64;
+            sum += var / (mean * mean);
+            of += 1;
+        }
+        // A spread measured on `n` patches is itself a draw, sure to one part in
+        // `√(2(n − 1))`: the error is held under the bound with two of those to spare, or a
+        // pair of patches that happen to agree would end the count (measured: four tuft
+        // counts in twelve stopped at two patches).
+        let unsure = 1.0 + 2.0 / (2.0 * (n - 1) as f64).sqrt();
+        of == 0 || (sum / of as f64 / n as f64).sqrt() * unsure <= patch_to_patch()
+    }
+
+    /// How many patches the count took (see [`Counting::sure`]).
+    pub fn patches(&self) -> usize {
+        self.patches
+    }
+
+    /// A patch is counted and summed: note the Sun's light on it alone, and go on to the
+    /// next patch of the lattice unless the mean is sure.
+    fn patch_done(&mut self) {
+        let (now, was) = (&self.sums[SHARES.len() / 2], &*self.before);
+        let hidden = (now.hidden - was.hidden).max(1e-300);
+        let mut lights = [0.0; PROBES];
+        for (j, light) in lights.iter_mut().enumerate() {
+            let sun = probe_sun(j);
+            for (f, w) in now.facing.iter().zip(&was.facing) {
+                let colour: f64 = (0..3).map(|b| f.colour[b] - w.colour[b]).sum();
+                let lit = (f.normal - w.normal).normalize_or_zero().dot(sun).max(0.0);
+                *light += colour * lit / hidden;
+            }
+        }
+        self.lights.push(lights);
+        self.patches += 1;
+        if !self.sure() {
+            *self.before = self.sums[SHARES.len() / 2];
+            self.first.0 += CELLS;
+            self.next = 0;
+            self.next_tri = 0;
+            self.summed = 0;
+            for here in &mut self.over {
+                here.clear();
+            }
+        }
     }
 
     /// Do up to `steps` more of the count: a step is one triangle of one plant of the patch
@@ -462,6 +564,9 @@ impl Counting {
                     open *= 1.0 - s;
                 }
             }
+            if self.summed == self.over.len() {
+                self.patch_done();
+            }
         }
         self.pending()
     }
@@ -469,7 +574,7 @@ impl Counting {
     /// What is seen at each of [`SHARES`], under no light yet, once nothing is
     /// [`pending`](Self::pending).
     pub fn seen(&self) -> [Seen; SHARES.len()] {
-        let samples = self.over.len() as f64;
+        let samples = (self.over.len() * self.patches.max(1)) as f64;
         let mut at = 0;
         SHARES.map(|s| {
             let sums = &self.sums[at];
@@ -494,7 +599,7 @@ impl Counting {
 
     /// The look at each of [`SHARES`], once nothing is [`pending`](Self::pending).
     pub fn looks(&self) -> [Look; SHARES.len()] {
-        let samples = self.over.len() as f64;
+        let samples = (self.over.len() * self.patches.max(1)) as f64;
         let mut at = 0;
         SHARES.map(|s| {
             let sums = &self.sums[at];
@@ -761,6 +866,73 @@ mod tests {
                             assert!((turned(was, by) - is).length() < 1e-12);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// ★ **A PLANT THAT IS NOT ROUND IS COUNTED UNTIL ITS MEAN IS AS SURE AS A ROUND ONE'S**
+    /// ([`Counting::sure`]). Twelve counts of the tuft stand, each begun somewhere else on
+    /// the lattice, lit by a low Sun from eight sides: one count is from another by no more
+    /// than [`patch_to_patch`], where one PATCH was 2.9 to 5.8 % from another. The spread of
+    /// twelve is itself a draw, sure to one part in `√(2·11)`: two of those are allowed. An
+    /// oak is sure after the fewest a spread can be measured on.
+    #[test]
+    fn a_count_goes_on_until_the_suns_light_on_it_is_sure() {
+        let mats = crate::materials::load();
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let counts: Vec<Counting> = (0..12i64)
+                .map(|at| {
+                    let mut c = Counting::from(count_toward(0), cell, DVec3::Y, (at * 37, at * 91));
+                    while c.advance(&mesh, 4096) {}
+                    c
+                })
+                .collect();
+            let patches: Vec<usize> = counts.iter().map(|c| c.patches()).collect();
+            println!("{name}: patches a count took {patches:?}");
+            if name == "oak" {
+                assert!(patches.iter().all(|&p| p == 2), "an oak took {patches:?}");
+            } else {
+                assert!(patches.iter().all(|&p| p > 2), "a tuft took {patches:?}");
+            }
+            let allowed = patch_to_patch() * (1.0 + 2.0 / (2.0f64 * 11.0).sqrt());
+            for up in [13.0f64, 9.0] {
+                for side in 0..8 {
+                    let around = side as f64 * 0.8;
+                    let sun = DVec3::new(
+                        up.to_radians().cos() * around.cos(),
+                        up.to_radians().sin(),
+                        up.to_radians().cos() * around.sin(),
+                    );
+                    let each: Vec<f64> = counts
+                        .iter()
+                        .map(|c| {
+                            let l = c.seen()[4].look(sun, COUNT_BEARING);
+                            l.direct[1] / l.colour[1]
+                        })
+                        .collect();
+                    let mean = each.iter().sum::<f64>() / 12.0;
+                    let sd = (each.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / 11.0).sqrt();
+                    println!(
+                        "  {name} Sun {up} up, side {side}: {:.2} % between counts",
+                        100.0 * sd / mean
+                    );
+                    assert!(
+                        sd / mean <= allowed,
+                        "{name}, Sun {up} up, side {side}: one count is {:.4} from another, allowed {allowed:.4}",
+                        sd / mean
+                    );
                 }
             }
         }
