@@ -8868,6 +8868,9 @@ mod app {
         flora_unseen: bool,
         /// A gate's control: every plant drawn sends no light.
         flora_dark: bool,
+        /// How far along the ground from the eye the nearest plant of each kind in the
+        /// set stands, m (infinite where the set holds none).
+        flora_nearest_m: Vec<f64>,
         /// A gate's control: the kinds (bit `k` for the `k`-th) whose share the ground's
         /// mean leaves out, for a picture too small to hold a plant of them.
         flora_mean_without: u32,
@@ -10058,6 +10061,7 @@ mod app {
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
+                flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
                 flora_solids: true,
@@ -17208,6 +17212,29 @@ mod app {
         }
 
         /// How many plants this frame draws as geometry.
+        /// How far along the ground the nearest plant of each kind in the set stands, m.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_nearest_m(&self) -> Vec<f64> {
+            self.flora_nearest_m.clone()
+        }
+
+        /// The plants of each kind the cover says stand on a square metre of ground at a
+        /// place: the cover's share of the kind's foliage over one crown's ground.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_kinds_a_m2(&self, lat: f64, lon: f64) -> Vec<f64> {
+            let mix = Self::cover_mixture(self.landcover.as_ref(), &self.biome_mix, lat, lon);
+            self.flora_kinds
+                .iter()
+                .map(|k| {
+                    mix.iter()
+                        .filter(|(m, _)| self.mats[*m].id == k.foliage.as_str())
+                        .map(|(_, f)| *f as f64)
+                        .sum::<f64>()
+                        / k.crown_m2
+                })
+                .collect()
+        }
+
         /// How tall each kind stands, m.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_kind_heights(&self) -> Vec<f64> {
@@ -17787,6 +17814,14 @@ mod app {
                             let px =
                                 crate::terra::fly_camera::DEFAULT_FOV_Y / self.config.height as f64;
                             let (mut v, mut i) = (0usize, 0usize);
+                            // How near the nearest plant of each kind stands (a gate's look).
+                            let mut nearest = vec![f64::INFINITY; self.flora_kinds.len()];
+                            for s in &sited {
+                                if s.dist_m < nearest[s.kind] {
+                                    nearest[s.kind] = s.dist_m;
+                                }
+                            }
+                            self.flora_nearest_m = nearest;
                             for s in &sited {
                                 let px_tall =
                                     s.height_m * s.scale * crate::terra::flora::HELD_BEYOND
@@ -17825,8 +17860,15 @@ mod app {
                                 };
                                 return Some(f);
                             }
+                            if next == 0 {
+                                self.flora_nearest_m = vec![f64::INFINITY; self.flora_kinds.len()];
+                            }
                             let s = &sited[next];
                             next += 1;
+                            // How near the nearest plant of each kind stands (a gate's look).
+                            if let Some(near) = self.flora_nearest_m.get_mut(s.kind) {
+                                *near = near.min(s.dist_m);
+                            }
                             let damage = self.flora_damage.about(s.id);
                             if matches!(damage, Some(None)) {
                                 continue; // remembered as GONE
@@ -21677,19 +21719,39 @@ first undrawable member at {:?}",
                 let _ = settle(&mut terra);
                 let by_kind = terra.flora_drawn_by_kind();
                 let heights = terra.flora_kind_heights();
+                let nearest = terra.flora_nearest_m();
+                // ★ The plants of each kind the cover says stand on the ground the gate's
+                // window sees (m² of it times plants a m²). Looking down that ground is the
+                // window's rectangle; toward the horizon, the sector between the window's
+                // near and far rows (without end if the far row is at the horizon or
+                // above). A window cannot hold a kind that stands less than once in it.
+                let fov = crate::terra::fly_camera::DEFAULT_FOV_Y;
+                let half = (fov / 2.0).tan() * 2.0 / edge as f64;
+                let across = half * w as f64 / h as f64;
+                let ground = if pitch == down {
+                    (2.0 * alt * half) * (2.0 * alt * across)
+                } else {
+                    let (far, near) = (-pitch - half.atan(), -pitch + half.atan());
+                    if far > 0.0 {
+                        across.atan() * ((alt / far.tan()).powi(2) - (alt / near.tan()).powi(2))
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                let expected: Vec<f64> = terra
+                    .flora_kinds_a_m2(lat, lon)
+                    .iter()
+                    .map(|n| n * ground)
+                    .collect();
                 let without = by_kind
                     .iter()
                     .enumerate()
                     // Left out: a kind big enough to the eye to be drawn here as plants
                     // (a pixel tall and more at the eye's height above the ground), of
-                    // which none stands in the set. A kind under a pixel is the mean in
-                    // both pictures, as the eye has it, and stays.
-                    .filter(|(k, n)| {
-                        **n == 0
-                            && heights[*k]
-                                / alt
-                                / (crate::terra::fly_camera::DEFAULT_FOV_Y / h as f64)
-                                >= 1.0
+                    // which the cover says less than one stands on the window's ground. A kind under a
+                    // pixel is the mean in both pictures, as the eye has it, and stays.
+                    .filter(|(k, _)| {
+                        expected[*k] < 1.0 && heights[*k] / alt / (fov / h as f64) >= 1.0
                     })
                     .fold(0u32, |m, (k, _)| m | 1 << k);
                 terra.set_flora_mean_without(without);
@@ -21697,9 +21759,9 @@ first undrawable member at {:?}",
                 checked |= by_kind
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| **n > 0)
+                    .filter(|(k, n)| **n > 0 && expected[*k] >= 1.0)
                     .fold(0u32, |m, (k, _)| m | 1 << k);
-                println!("   KINDS drawn in the picture, by kind {by_kind:?}; left out of the mean (bit k = kind k): {without:#b}");
+                println!("   KINDS in the set {by_kind:?}, the nearest of each {nearest:.0?} m off; the window's ground is {ground:.0} m2 and the cover says {expected:.2?} of each stand on it; left out of the mean (bit k = kind k): {without:#b}");
                 if si + 1 == total && std::env::var_os("LEVEL_STAND").is_none() {
                     assert_eq!(
                         checked,
