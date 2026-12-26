@@ -21982,7 +21982,12 @@ first undrawable member at {:?}",
         for (si, (lat, lon, alt, tall, pitch)) in stands.into_iter().enumerate() {
             for sun_east in [0.0, 30.0, 55.0] {
                 terra.set_epoch_sun_over_lon(lon + sun_east);
-                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                // A look along another bearing (radians east of north): `LEVEL_HEADING`.
+                let heading = std::env::var("LEVEL_HEADING")
+                    .ok()
+                    .and_then(|h| h.parse().ok())
+                    .unwrap_or(0.0);
+                terra.place_camera(lat, lon, alt, heading, pitch);
                 terra.set_draw_flora(true);
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
