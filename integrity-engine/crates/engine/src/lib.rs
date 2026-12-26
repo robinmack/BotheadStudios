@@ -9655,6 +9655,13 @@ mod app {
         /// answer to *where does the finished frame go* differs (`renderer::Target`).
         #[cfg(not(target_arch = "wasm32"))]
         pub async fn headless(width: u32, height: u32) -> Result<Terra, JsValue> {
+            // ★ A device gate does not start outside a memory-capped scope (docs/46 row
+            // 118: one took 120 GB and the session with it). Tests only; CI has no device.
+            #[cfg(all(test, target_os = "linux"))]
+            assert!(
+                crate::clock::memory_is_capped() || std::env::var_os("CI").is_some(),
+                "a device gate is run through `bash scripts/gates.sh` (the memory-capped scope), never bare"
+            );
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {

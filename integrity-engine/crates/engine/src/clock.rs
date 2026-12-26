@@ -382,6 +382,13 @@ fn cgroup_bytes_free() -> Option<u64> {
     least
 }
 
+/// Whether this process runs under a memory limit the kernel enforces (a control group's).
+/// A device gate asks it before it starts (`scripts/capped.sh`).
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+pub fn memory_is_capped() -> bool {
+    cgroup_bytes_free().is_some()
+}
+
 /// A control group's `memory.max` less its `memory.current`, in bytes; `None` for "max".
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cgroup_left(max: &str, current: &str) -> Option<u64> {

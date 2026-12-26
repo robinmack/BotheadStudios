@@ -53,8 +53,16 @@ a blame-ignored commit is one nobody will ever be shown.
 ```bash
 bash scripts/test.sh              # the full gate: the suite AND `mod app` compiled for wasm32
 cargo fmt                         # stock rustfmt defaults; there is no rustfmt.toml, deliberately
+bash scripts/gates.sh             # the DEVICE gates, where there is a card (local only)
 bash scripts/commit.sh MSG.txt    # commit — the message comes from a FILE, never from the shell
 ```
+
+★ **Gates run inside the memory cap, never bare.** `scripts/test.sh` and `scripts/gates.sh` put themselves
+in a memory-capped scope through `scripts/capped.sh`, which states the cap once; anything else heavy goes
+through it too (`bash scripts/capped.sh <command>`). Do not type `cargo test ... --ignored` for a device gate:
+it refuses to start outside the scope. On 2026-12-25 one gate took 120 GB, and the kernel killed it and the
+session that ran it, uncommitted work included (docs/46 row 118). This machine serves other things; the cap
+is what protects them, and the engine reads the same limit, so a set sized by memory sees it.
 
 ★ **Write the commit message to a file, always.** Messages here are long and explain reasoning, so they are
 full of the characters a shell eats — backticks around identifiers, `$`, `!`, quotes. A heredoc *looks* safe

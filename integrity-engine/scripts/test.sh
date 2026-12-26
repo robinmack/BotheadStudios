@@ -24,6 +24,11 @@
 set -uo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Inside the memory-capped scope, always (scripts/capped.sh says why and states the cap).
+if [ -z "${INTEGRITY_CAPPED:-}" ]; then
+  exec bash scripts/capped.sh bash scripts/test.sh "$@"
+fi
+
 # The long-running integration tests. `terminal_velocity` joined them 2026-09-15 (docs/46 row 85): a
 # single blade falling for 0.3 s of sim time is ~700,000 steps at this member's timestep and costs ~12 s.
 # It is here rather than `#[ignore]`d on purpose — an ignored test is an orphan (row 82), and this one
