@@ -8861,6 +8861,8 @@ mod app {
         flora_recut: f64,
         /// The least step of the drawn set given to the device (0 = all of it).
         flora_open: usize,
+        /// A gate's control: the drawn set is never re-cut. Native only.
+        flora_recut_on: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
@@ -10036,6 +10038,7 @@ mod app {
                 flora_theta_shown: 0.0,
                 flora_recut: 1.0,
                 flora_open: 0,
+                flora_recut_on: true,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
@@ -17182,7 +17185,7 @@ mod app {
         /// first; the top step is always drawn.
         fn flora_open_for(&self, plants: f64) -> usize {
             // A gate that names its own number of plants is given all of them.
-            if self.flora_budget_pin.is_some() {
+            if self.flora_budget_pin.is_some() || !self.flora_recut_on {
                 return 0;
             }
             let mut by_step = [0u64; FLORA_STEPS];
@@ -18261,6 +18264,15 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_slope_light(&mut self, on: bool) {
             self.flora_slope_light = on;
+        }
+
+        /// A gate's control: whether the drawn set is re-cut as the device's answers allow.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_recut(&mut self, on: bool) {
+            self.flora_recut_on = on;
+            if !on {
+                self.flora_open = 0;
+            }
         }
 
         /// What the device last said and what was done about it: `[its frame less the plants
@@ -22019,6 +22031,13 @@ first undrawable member at {:?}",
         let mut asked = std::collections::HashSet::new();
         // [altitude, render ms, of it inside device writes]
         let mut rows: Vec<[f64; 3]> = Vec::new();
+        // Per frame: how many plant sets had been handed over, and whether the device had
+        // answered since the frame before.
+        let mut sets_and_answers: Vec<(usize, bool)> = Vec::new();
+        let mut last_answer = 0.0f64;
+        if std::env::var_os("BAND_NO_RECUT").is_some() {
+            terra.set_flora_recut(false);
+        }
         for i in 0..down + held {
             let t = (f64::from(i) / f64::from(down - 1)).min(1.0);
             let alt = top * (bottom / top).powf(t);
@@ -22036,6 +22055,11 @@ first undrawable member at {:?}",
                 );
             }
             rows.push([alt, ms, writes]);
+            {
+                let answer = terra.device_frame_said()[3];
+                sets_and_answers.push((terra.flora_handed_in()[1], answer != last_answer));
+                last_answer = answer;
+            }
             if alt <= 40.0 && std::env::var_os("BAND_TRACE").is_some() {
                 let d = terra.device_frame_said();
                 println!(
@@ -22069,6 +22093,47 @@ first undrawable member at {:?}",
                         ms.last().copied().unwrap_or(0.0),
                         h.iter().map(|r| r[2]).sum::<f64>() / n,
                         ms.iter().filter(|&&m| m > 1000.0 / 30.0).count()
+                    );
+                }
+                // ★ **THE GATE ASSERTS ON WHAT ROBIN ASKED FOR** (spec change, docs/46 row
+                // 118; it printed 836 frames over 33.3 ms and passed). Below 300 m a frame
+                // may take over 33.3 ms, counted with its wait on the device, only while a
+                // newly handed-over set of plants is still unanswered by the device: the
+                // engine cannot know what a set costs before the device has drawn it once
+                // and said. That is, in each band, no more frames over than the sets handed
+                // over in it times the frames the device takes to answer (measured in this
+                // run: frames over answers, rounded up, and the frame that acts on it). On a
+                // body with no plants that is none.
+                let low: Vec<usize> = (0..rows.len()).filter(|&j| rows[j][0] <= 300.0).collect();
+                let answers = low.iter().filter(|&&j| sets_and_answers[j].1).count();
+                let to_answer = if answers > 0 {
+                    low.len().div_ceil(answers) + 1
+                } else {
+                    0
+                };
+                for (name, lo, hi) in [
+                    ("held at the bottom", 0.0, 5.001),
+                    ("5 m to 30 m", 5.001, 30.0),
+                    ("30 m to 300 m", 30.0, 300.0),
+                ] {
+                    let of: Vec<usize> = low
+                        .iter()
+                        .copied()
+                        .filter(|&j| rows[j][0] > lo && rows[j][0] <= hi)
+                        .collect();
+                    let (Some(&a), Some(&b)) = (of.first(), of.last()) else {
+                        continue;
+                    };
+                    let sets = sets_and_answers[b].0 - sets_and_answers[a.saturating_sub(1)].0;
+                    let over = of.iter().filter(|&&j| rows[j][1] > 1000.0 / 30.0).count();
+                    println!(
+                        "  ASSERTED {name}: {over} frames over 33.3 ms; {sets} sets handed over, the device answers in {to_answer} frames: {} allowed",
+                        sets * to_answer
+                    );
+                    assert!(
+                        over <= sets * to_answer,
+                        "{name}: {over} frames over 33.3 ms where {sets} sets × {to_answer} frames to answer allow {}",
+                        sets * to_answer
                     );
                 }
                 println!(
