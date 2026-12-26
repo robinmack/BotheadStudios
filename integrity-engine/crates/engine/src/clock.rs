@@ -501,48 +501,208 @@ mod host_tests {
     }
 }
 
-/// ★ **HOW MANY PLANTS THE FRAME HAS TIME FOR, BY WHAT THE NEXT PLANT COSTS** (docs/46 row
-/// 118). The device's time for a set is not so much a plant: the nearest plants cover
-/// many pixels and the rest few, so a set of 2,400 near plants was measured at 4.6e-3 ms
-/// a plant and a set of a million at 1.3e-4. Priced at its mean, a small set of near
-/// plants prices every plant as a near one and can never grow; and cutting a set largest
-/// first raises the mean and cuts it again. Two sets of different size, measured, say what
-/// the plants BETWEEN them cost, and those are the plants a move of the cut adds or takes
-/// away: `[(plants, ms); 2]`, the later one last, and `may_ms` the frame's time for
-/// plants. `None` where the two do not say (one size only, or the larger set no dearer).
-pub fn plants_for(may_ms: f64, measured: [(f64, f64); 2]) -> Option<f64> {
-    let [(n0, ms0), (n1, ms1)] = measured;
-    if n0 <= 0.0 || n1 <= 0.0 || n0 == n1 {
-        return None;
+/// ★ **A SET IS CUT AND OPENED ONE STEP AT A TIME, BY WHAT EACH STEP IS MEASURED TO COST**
+/// (docs/46 row 118). A set of plants stands in steps of angular size and the device is
+/// given the largest steps only (`open`: the least step drawn). What the device takes for
+/// a set is no line in its plants: measured at 1600 by 1000, 19,726 plants took 1.4 ms
+/// and every set from 40,054 to 78,832 took 26 to 28 ms. A price read from a mean, or
+/// from two sets, swung the set between one plant and all of them. So nothing is
+/// extrapolated: over the frame's time one step is closed, inside it one is opened, and
+/// what a step costs is the difference the device itself showed between the two openings.
+///
+/// - A timing is [`Recut::FRAMES_A_TIMING`] frames of one unchanged set, the first
+///   [`Recut::FRAMES_SKIPPED`] after a change left out (their passes straddle it).
+/// - A step closed because it did not fit is tried again only when the frame's time for
+///   plants has grown by more than the step cost, or after a wait that doubles each time
+///   it fails again. The first wait is one timing's length: a trial is one timing over
+///   the bound, so the share of frames spent over it by trials is at most a half, then a
+///   third, a fifth, … and falls toward nothing while nothing changes.
+#[derive(Clone, Debug)]
+pub struct Recut {
+    /// The least step drawn.
+    pub open: usize,
+    sum: f64,
+    n: u32,
+    skip: u32,
+    /// The opening before this one and what it took, until this one is timed.
+    before: Option<(usize, f64)>,
+    /// What the plants of the steps from `k` up to the next drawn cost, where measured.
+    cost: Vec<Option<f64>>,
+    /// Frames to wait before step `k`, closed for not fitting, is tried again (0: never
+    /// closed), the frames since, and the time there was for plants when it was closed.
+    wait: Vec<u32>,
+    since: Vec<u32>,
+    may_then: Vec<f64>,
+}
+
+impl Recut {
+    pub const FRAMES_A_TIMING: u32 = 8;
+    pub const FRAMES_SKIPPED: u32 = 2;
+
+    /// A new set of `steps` steps, drawn from `open` up.
+    pub fn begin(steps: usize, open: usize) -> Self {
+        Self {
+            open,
+            sum: 0.0,
+            n: 0,
+            skip: Self::FRAMES_SKIPPED,
+            before: None,
+            cost: vec![None; steps],
+            wait: vec![0; steps],
+            since: vec![0; steps],
+            may_then: vec![0.0; steps],
+        }
     }
-    let each = (ms1 - ms0) / (n1 - n0);
-    (each > 0.0).then(|| (n1 + (may_ms - ms1) / each).max(1.0))
+
+    /// One frame that drew the set as it is now took the device `ms` for its plants, of
+    /// `may_ms` there is for them; `by_step` is how many plants each step holds. Returns
+    /// the least step to draw from now on.
+    pub fn frame(&mut self, ms: f64, may_ms: f64, by_step: &[u64]) -> usize {
+        let steps = by_step.len().min(self.cost.len());
+        for s in self.since.iter_mut() {
+            *s = s.saturating_add(1);
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return self.open;
+        }
+        self.sum += ms;
+        self.n += 1;
+        if self.n < Self::FRAMES_A_TIMING {
+            return self.open;
+        }
+        let took = self.sum / f64::from(self.n);
+        (self.sum, self.n) = (0.0, 0);
+        // What the step between this opening and the last is now known to cost.
+        let came_by_opening = self.before.is_some_and(|(was, _)| was > self.open);
+        if let Some((was, then)) = self.before.take() {
+            let (low, more, less) = if was > self.open {
+                (self.open, took, then)
+            } else {
+                (was, then, took)
+            };
+            self.cost[low] = Some((more - less).max(0.0));
+        }
+        // The next opening either way, past steps that hold no plant.
+        let closed = (self.open + 1..steps).find(|&j| by_step[self.open..j].iter().any(|&n| n > 0));
+        let opened = (0..self.open).rev().find(|&j| by_step[j] > 0);
+        let to = if took > may_ms {
+            // Over the frame's time: close one step, if any but the top is drawn.
+            if let Some(j) = closed {
+                let k = self.open;
+                self.wait[k] = if came_by_opening && self.wait[k] > 0 {
+                    self.wait[k].saturating_mul(2)
+                } else {
+                    Self::FRAMES_A_TIMING
+                };
+                self.since[k] = 0;
+                self.may_then[k] = may_ms;
+                Some(j)
+            } else {
+                None
+            }
+        } else {
+            if came_by_opening {
+                // The step just opened fits: it is no longer one that did not.
+                self.wait[self.open] = 0;
+            }
+            opened.filter(|&j| {
+                if self.wait[j] == 0 {
+                    // Never closed for not fitting: open it unless its cost is known and
+                    // would not fit.
+                    self.cost[j].is_none_or(|c| took + c <= may_ms)
+                } else {
+                    self.since[j] >= self.wait[j]
+                        || self.cost[j].is_some_and(|c| may_ms - self.may_then[j] > c)
+                }
+            })
+        };
+        if let Some(to) = to {
+            self.before = Some((self.open, took));
+            self.open = to;
+            self.skip = Self::FRAMES_SKIPPED;
+        }
+        self.open
+    }
 }
 
 #[cfg(test)]
-mod plants_for_tests {
-    use super::plants_for;
+mod recut_tests {
+    use super::Recut;
 
-    /// A device whose near plants take 11 ms between them and every plant 1.2e-4 ms more:
-    /// read from two sets, the frame's time is met exactly, where the mean of the small
-    /// set would have allowed a twentieth of it.
+    /// A device like the one measured: the two largest steps take 1 ms each, the third
+    /// takes 25 ms (the cliff), every other 0.3 ms. Step 9 is the largest.
+    fn took(open: usize) -> f64 {
+        (open..10)
+            .map(|k| match k {
+                8 | 9 => 1.0,
+                7 => 25.0,
+                _ => 0.3,
+            })
+            .sum()
+    }
+
+    fn run(r: &mut Recut, may: f64, frames: usize, by_step: &[u64]) -> (usize, usize) {
+        let (mut over, mut changes, mut last) = (0, 0, r.open);
+        for _ in 0..frames {
+            if took(r.open) > may {
+                over += 1;
+            }
+            r.frame(took(r.open), may, by_step);
+            if r.open != last {
+                changes += 1;
+                last = r.open;
+            }
+        }
+        (over, changes)
+    }
+
     #[test]
-    fn the_next_plant_is_priced_by_two_sets() {
-        let cost = |n: f64| 11.0 + 1.2e-4 * n;
-        let may = 25.9;
-        let n = plants_for(may, [(2_400.0, cost(2_400.0)), (25_000.0, cost(25_000.0))])
-            .expect("two sizes say");
-        assert!(
-            (cost(n) - may).abs() < 1e-9,
-            "{n} plants take {} ms",
-            cost(n)
-        );
-        assert!(n > 20.0 * 2_400.0 * may / cost(2_400.0));
-        // Over the frame's time the same line comes back down to it.
-        let n = plants_for(may, [(25_000.0, cost(25_000.0)), (1.0e6, cost(1.0e6))]).unwrap();
-        assert!((cost(n) - may).abs() < 1e-9);
-        // One size, or a larger set that is no dearer, does not say.
-        assert_eq!(plants_for(may, [(0.0, 0.0), (25_000.0, 14.0)]), None);
-        assert_eq!(plants_for(may, [(2_400.0, 14.0), (25_000.0, 14.0)]), None);
+    fn a_set_is_cut_to_what_fits_and_stays() {
+        let by_step = [100u64; 10];
+        // All ten steps take 28.8 ms; there are 20 ms: the cliff must go, and all under it.
+        let mut r = Recut::begin(10, 0);
+        run(&mut r, 20.0, 400, &by_step);
+        assert_eq!(r.open, 8, "the two cheap steps are what fits");
+        // Settled: over the next 10,000 frames the cliff is tried at a lengthening wait,
+        // so the frames over the bound are few and fewer.
+        let (over, changes) = run(&mut r, 20.0, 10_000, &by_step);
+        assert_eq!(r.open, 8);
+        let trial = (Recut::FRAMES_A_TIMING + Recut::FRAMES_SKIPPED) as usize;
+        assert!(changes <= 2 * 12, "{changes} changes in 10,000 frames");
+        assert!(over <= 12 * trial, "{over} frames over the bound");
+    }
+
+    #[test]
+    fn a_set_cut_small_opens_to_what_fits() {
+        let by_step = [100u64; 10];
+        // Begun with the top step alone and time for everything: every step is opened.
+        let mut r = Recut::begin(10, 9);
+        run(&mut r, 40.0, 400, &by_step);
+        assert_eq!(r.open, 0);
+        // And it never moves again.
+        assert_eq!(run(&mut r, 40.0, 2_000, &by_step), (0, 0));
+    }
+
+    #[test]
+    fn more_time_than_the_step_costs_opens_it_at_once() {
+        let by_step = [100u64; 10];
+        let mut r = Recut::begin(10, 0);
+        run(&mut r, 20.0, 5_000, &by_step);
+        assert_eq!(r.open, 8);
+        // The frame's time for plants grows past the cliff's cost: opened within two
+        // timings, not at the end of a long wait.
+        let two = 2 * (Recut::FRAMES_A_TIMING + Recut::FRAMES_SKIPPED) as usize;
+        run(&mut r, 20.0 + 25.5, two, &by_step);
+        assert!(r.open <= 7, "still at {}", r.open);
+    }
+
+    #[test]
+    fn steps_that_hold_no_plant_are_passed_over() {
+        let mut by_step = [0u64; 10];
+        (by_step[9], by_step[2]) = (100, 100);
+        let mut r = Recut::begin(10, 9);
+        run(&mut r, 40.0, 30, &by_step);
+        assert_eq!(r.open, 2);
     }
 }
