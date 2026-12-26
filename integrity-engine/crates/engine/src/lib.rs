@@ -21677,6 +21677,19 @@ first undrawable member at {:?}",
             // about 3 m to 85 m out, where the tufts go from their own blades through
             // their solids to the mean. What was seen there was a band.
             (53.5, -8.5, 1.7, 0.35, -0.25),
+            // ★ The view this gate had from above until 2026-12-26, kept as a pose of its
+            // own: asked for straight down, the camera's degenerate basis gave a picture
+            // whose middle was 9.7 degrees off the vertical (`fly_camera`'s
+            // `straight_down_is_straight_down`). With that cured the stands above are
+            // truly vertical, where a stand of blades hides least and the count bends
+            // most; this one keeps the lines of sight every figure before then was taken at.
+            (
+                53.5,
+                -8.5,
+                61.0,
+                0.35,
+                -(std::f64::consts::FRAC_PI_2 - 0.17),
+            ),
         ];
         // A look, not the gate: one stand from the heights and of the plant height named,
         // `LEVEL_STAND="lat,lon,tall,alt,alt,…"` (with `LEVEL_LOOK`).
