@@ -118,7 +118,15 @@ impl FlyCamera {
         let f_orbit = -up;
         let fwd = f_orbit.lerp(f_ground, g).normalize_or_zero();
         // View-up: north when looking down (orbital), local up when looking at the horizon (ground).
-        let up_view = north.lerp(up, g).normalize_or_zero();
+        let mut up_view = north.lerp(up, g).normalize_or_zero();
+        // ★ Looking straight down (or up) from near the ground, forward is along the local
+        // up and a picture's up cannot be taken from it: the basis was degenerate and the
+        // picture's middle came out 9.73 degrees off the vertical it was asked for
+        // (measured 2026-12-26, docs/46 row 118). The picture's up is then the bearing,
+        // which is what it tends to as the pitch nears the vertical.
+        if fwd.cross(up_view).length() < 1e-6 {
+            up_view = (north * cy + east * sy).normalize_or_zero();
+        }
         (eye, fwd, up_view)
     }
 
@@ -378,6 +386,43 @@ mod tests {
     /// basin: the ground stands kilometres under the body's reference radius, and an eye 300 m
     /// over it is under that radius too. Its horizon is the horizon of the sphere through the
     /// ground it stands over, and the far plane lies past the ground below.
+    /// Asked to look straight down, the picture's middle is the ground straight below,
+    /// from near the ground and from high up, at any bearing; and the picture's top is
+    /// toward the bearing, as it is a hair short of the vertical.
+    #[test]
+    fn straight_down_is_straight_down() {
+        let (r_m, ds) = (6_371_000.0, 1.0 / 6_371_000.0);
+        for alt in [1.7, 61.0, 3_500.0, 400_000.0] {
+            for yaw in [0.0, 1.0, 4.0] {
+                for (lat, lon) in [(0.0, 0.0), (53.5, -8.5), (-10.0, -60.0)] {
+                    let mut c = cam();
+                    c.lat = lat;
+                    c.lon = lon;
+                    c.alt_m = alt;
+                    c.yaw = yaw;
+                    c.pitch = -std::f64::consts::FRAC_PI_2;
+                    let v = c.view(r_m * ds, ds, 1.6, 0.0);
+                    let below = v.vp_rel.project_point3((-v.up * alt * ds).as_vec3());
+                    assert!(
+                    below.x.abs() < 1e-3 && below.y.abs() < 1e-3,
+                    "from {alt} m over {lat}, {lon}, bearing {yaw}: the ground below is at {below:?} of the picture"
+                );
+                    if c.ground_blend() == 1.0 {
+                        let (sy, cy) = yaw.sin_cos();
+                        let ahead = v.north * cy + v.east * sy;
+                        let toward = v
+                            .vp_rel
+                            .project_point3(((-v.up + ahead * 0.1) * alt * ds).as_vec3());
+                        assert!(
+                        toward.y > 0.05 && toward.x.abs() < 1e-3,
+                        "from {alt} m, bearing {yaw}: the bearing is at {toward:?} of the picture"
+                    );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_eye_below_the_datum_still_sees_the_ground_beneath_it() {
         let (r_m, ds) = (1_737_000.0, 1.0 / 1_737_000.0);

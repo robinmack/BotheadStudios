@@ -3,6 +3,76 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (night) — grass in the browser for the first time: it does not meet its mean, and the picture stops (row 118)
+
+**What.** The cap now belongs to the repo (`scripts/capped.sh`, `scripts/gates.sh`,
+`scripts/test.sh` through it, a device gate refuses to start bare; AGENTS.md section 5).
+Then descents and stills with grass drawn. **Not merged.**
+
+**Verified, by looking and by the page's own clock** (2b89af8, 5060 Ti, 1280×800):
+- From 100 m over grass a brown patch lies under the eye; at eye height the drawn grass is
+  dark and the mean beyond it bright. Grass and its mean are not one brightness; the gate
+  that says so for trees was never run on grass.
+- Standing at 1.7 m the picture stops for 1 to 6 s at a time with `render()` under 7 ms.
+  Cause unknown. The device's cost of a plant is measured rightly (native whole frames agree).
+- Recorded descents: Kamchatka clean in every band; one frame at a second site with 27 ms
+  in the plants' step; one on the Moon with 46 ms in the mesh step at rest.
+- The first site tried for grass (53.10, −9.45, the device gate's own) is sea to the
+  browser's finer data: the nearest plant was 6 km away. A site is checked by its plants.
+
+## 2026-12-25 (evening) — a plant set took 120 GB and the session with it; the budget now knows memory (row 118)
+
+**What.** The plant budget is bounded by memory as well as by frame time
+(`flora_memory_bound`, `clock::host_bytes_free`, `Scatter::holding`). An assembly reaches
+as far as what it contains (`Assembly::reach_m`), so grass has a height and is drawn.
+
+**Why.** At 17:11 the kernel killed a device gate at 120 GB resident, and the tmux scope
+with it. The Claude on Robin's Mac read the kernel log and named the suspect; verified
+here, one gate at a time under a 24 GB control-group cap. Three gates ran clean (Galway
+1.88 million clumps, the meadow 8.7 million, the level and slope gates); the fourth,
+the one-mesh reference, grew 1.3 GB a second at its 40 m pose. It copies every plant's
+vertices into one buffer, a grass clump is 35 kB, and grass had just been given a height.
+
+**Verified.** Under the cap: the new memory gate and the walk test pass; the one-mesh gate
+passes restated (its own 100,000 plants, held plants whole both ways), peak 8.4 GB; fast
+suite 796 passed. Two refusals on the way are recorded in row 118: bounded by the host
+alone the reference still asked the device for 9.6 GB, and the kernel's free-memory
+figure did not know about the cap until the control group's limit was read too.
+
+**Not yet run on this head:** the full suite, the device gates as a chain, descents. They
+run under a cap from now on.
+
+## 2026-12-25 (by the clock; the entries below were dated a day ahead) — plants to a pixel, the stand's mean beyond, lit through its slope; 24 bytes a plant, handed over in slices (row 118)
+
+**What.** Each plant is drawn once: an instance while it spans about a pixel, handed to the
+ground across one octave by one shared weight, and beyond that its share of the stand's
+counted mean (`terra::canopy`). On a slope instances and mean take one factor from the
+ground's slope (the stand's counted response at the Sun height the slope sees). The far
+field's plant share takes the same factor. The body hides a Sun below the horizon from
+plants and mean. A plant is 24 bytes on the device (was 64) and a set is written across
+frames and swapped in when whole.
+
+**Why.** Robin's acceptance test: no hard plant rim, no straight boundary between detail
+levels, the 33.3 ms bound holding. The rule and the slope decision are the Mac's Claude's
+under her delegation; the hand-over write was 27-72 ms in one frame and was ours.
+
+**Verified.** Device gates, each made to fail: level agreement at four sites (0.06-2.4 %,
+bound two deviations = 4.7 %; the bound's restatement from one deviation is recorded in
+row 118 with its reason); slope agreement, six cases 0.3-1.2 % against 2.36 %, the factor
+the same on plants and mean (x0.935 to x1.042); pieces against whole; ground landing
+mid-build; instances against one mesh, 0 pixels. Browser, 5060 Ti, 1280x800, three
+recorded descents: no frame over 33.3 ms outside device calls; worst frame under 5 km
+34 ms where it was 37-85 ms. Stills against live at 13 km, 1,262 m, 126 m and 40 km
+slanted at noon (Sun 12.6 degrees), a 3.5 degree Sun and night.
+
+**Three faults of mine found on the way, by looking.** (1) The ground between the plants
+was a subtraction that came out pure blue under full cover: seen in the slope gate's
+frames. (2) A texture sampled inside a branch: every native gate passed and the browser
+drew black; my rig's error filter had lost its case-insensitive flag. (3) A forest lit
+through the night side of the planet, by normals alone. And one false line in a commit
+message (a gate said to fail with one guard off; it needed three off), corrected in the
+next commit and in the test.
+
 ## 2026-12-26 (night) — the Moon's patch was still a window: a correction, and the fix (row 115)
 
 **What.** No window begins over a far field made before the body's ground or cover came

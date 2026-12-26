@@ -1,0 +1,1161 @@
+//! **Plants too small to be drawn one by one, as what a patch of them shows** (docs/73 §2b rung
+//! 3, §8 rule 3; docs/46 row 118).
+//!
+//! Beyond the angle at which a plant stops being geometry it is its share of the ground's mean,
+//! and that mean has to be the integral of the plants it stands for: how much of the ground they
+//! hide from where the eye is, and what light comes off the parts of them the eye can see. Neither
+//! is a property of one plant. Crowns overlap, a tall plant hides the ground behind it from a
+//! slanting eye, and a neighbour hides a trunk. So the integral is taken of what is actually
+//! placed: a patch of the kind's own lattice, with the scatter's own jitter, size and occupancy
+//! (`flora::Scatter`), drawn here the way the device draws it and counted.
+//!
+//! This is the renderer's arithmetic about light (docs/68). It moves no matter and nothing
+//! interacts with it.
+
+use crate::mesher::Mesh;
+use crate::terra::flora::cell_unit;
+use glam::DVec3;
+
+/// The cover fractions a kind's look is worked out at; between them it is read by a straight
+/// line. At the first there is one plant alone, which is the limit of a thin stand.
+pub const SHARES: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// Cells of the lattice along one side of the patch, and ground samples along one cell. The
+/// patch repeats: what leaves one side enters the other, so a slanting eye's long occlusions
+/// are counted.
+const CELLS: i64 = 12;
+const SAMPLES_A_CELL: usize = 8;
+
+/// No eye is taken as lower than this sine above the ground's plane: below it the stand hides
+/// all the ground anyway and the work grows without bound.
+pub const LOWEST_EYE_SINE: f64 = 0.2;
+
+/// Lines of sight a kind's look is worked out along (docs/46 row 118): [`ZENITHS`] angles
+/// from straight down, even from 0 to the lowest eye ([`widest_zenith`]), by [`AZIMUTHS`]
+/// bearings from the Sun's, even over the half turn (the other half is its mirror image: a
+/// stand's plants are turned at random). Between them the look is read by straight lines.
+pub const ZENITHS: usize = 9;
+
+/// The even steps the widest line of sight is reached in; the first of them is cut again
+/// into [`FIRST_STEP_CUT`].
+pub const ZENITH_STEPS: usize = 6;
+
+/// ★ How many lines the first step from straight down is cut into (docs/46 row 118,
+/// 2026-12-26). A stand of upright blades hides the same ground from straight above as
+/// from a few degrees off it, then more in proportion to the angle: counted, a tuft hides
+/// 0.176, 0.179, 0.191, 0.245, 0.317 and 0.393 of its crowns' ground at 0, 1.6, 3.3, 6.5,
+/// 9.8 and 13.1 degrees, and beyond that goes straight to within 2 %. Read by a straight
+/// line across the whole first step that is 21 % too much at a quarter of it, which the
+/// level gate measured as a mean hiding 0.335 where its plants hide 0.321. Cut in three
+/// the same read is within 4 %.
+pub const FIRST_STEP_CUT: usize = 3;
+
+/// The table's `zi`-th angle from straight down, radians.
+pub fn table_zenith(zi: usize) -> f64 {
+    let step = widest_zenith() / ZENITH_STEPS as f64;
+    if zi <= FIRST_STEP_CUT {
+        step * zi as f64 / FIRST_STEP_CUT as f64
+    } else {
+        step * (zi + 1 - FIRST_STEP_CUT) as f64
+    }
+}
+pub const AZIMUTHS: usize = 7;
+
+/// The line of sight furthest from straight down the table holds, radians.
+pub fn widest_zenith() -> f64 {
+    LOWEST_EYE_SINE.acos()
+}
+
+/// ★ **Where between two of the table's lines an angle from the vertical is read** (docs/46
+/// row 118, decided 2026-12-26): the line below it and how far toward the next, by the
+/// TANGENT of the angle. A plant alone hides the ground under its crown and the ground
+/// behind its side, and the second goes as the tangent, so a lone plant's counted figures
+/// lie on a straight line in it; no constant is chosen. `globe.wgsl` reads the same way.
+pub fn read_between(zenith: f64) -> (usize, f64) {
+    let z = zenith.clamp(0.0, widest_zenith());
+    let zi = (0..ZENITHS - 1)
+        .rev()
+        .find(|&i| table_zenith(i) <= z)
+        .unwrap_or(0);
+    let (a, b) = (table_zenith(zi).tan(), table_zenith(zi + 1).tan());
+    (zi, ((z.tan() - a) / (b - a)).clamp(0.0, 1.0))
+}
+
+/// The table's line of sight `(zi, ai)`: a unit vector from the eye toward the ground, in the
+/// stand's Sun axes (`x` along the ground toward the Sun, `y` up). Bearing 0 looks toward the
+/// Sun's side of the sky, the last looks away from it.
+pub fn table_toward(zi: usize, ai: usize) -> DVec3 {
+    let z = table_zenith(zi);
+    let a = std::f64::consts::PI * ai as f64 / (AZIMUTHS - 1) as f64;
+    DVec3::new(z.sin() * a.cos(), -z.cos(), z.sin() * a.sin())
+}
+
+/// The bearing a kind is counted along, from the lattice's rows: half-way between a row and
+/// a diagonal ([`Seen::look`]).
+pub const COUNT_BEARING: f64 = std::f64::consts::FRAC_PI_8;
+
+/// The line of sight a kind is counted along for the table's `zi`-th angle from straight
+/// down ([`Seen::look`] turns it to any bearing).
+pub fn count_toward(zi: usize) -> DVec3 {
+    let z = table_zenith(zi);
+    DVec3::new(
+        z.sin() * COUNT_BEARING.cos(),
+        -z.cos(),
+        z.sin() * COUNT_BEARING.sin(),
+    )
+}
+
+/// The table's bearing `ai` from the Sun's, radians.
+pub fn table_bearing(ai: usize) -> f64 {
+    std::f64::consts::PI * ai as f64 / (AZIMUTHS - 1) as f64
+}
+
+/// What a patch of one kind shows at one cover fraction, along one line of sight, under a
+/// Sun at one height. Everything about the light that can change from frame to frame (how
+/// bright the Sun is, what the sky sends) is left out of it and multiplied in when it is
+/// read: the sky's light on a surface is a straight-line function of its normal
+/// (`atmosphere::SkyLight`), so the mean of colour and of colour × normal over the seen
+/// surface is all a sky needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// The share of the ground hidden by the plants, over the share of it their crowns stand
+    /// on: 1 for crowns that do not overlap seen from straight above, more from a slant, less
+    /// where they overlap.
+    pub hidden_per_share: f64,
+    /// The mean over the plant surface the eye sees of `colour × max(n·sun, 0)`.
+    pub direct: [f64; 3],
+    /// The mean of its colour.
+    pub colour: [f64; 3],
+    /// The mean of its colour × its normal: by band, then by axis (the Sun axes).
+    pub colour_normal: [[f64; 3]; 3],
+}
+
+impl Look {
+    /// The mean light off the seen surface: the device's own surface arithmetic,
+    /// `colour × (max(n·sun, 0)·gain + ambient + gradient·n)`, with the sky's `gradient` (by
+    /// band) in the Sun axes. ★ DECLARED: the device clamps the sky's term at nothing for
+    /// each normal; here it is clamped for the mean, which is the same wherever no normal
+    /// sees a sky darker than nothing.
+    pub fn radiance(&self, gain: f64, ambient: [f64; 3], gradient: [[f64; 3]; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|b| {
+            let sky = self.colour[b] * ambient[b]
+                + (0..3)
+                    .map(|a| self.colour_normal[b][a] * gradient[b][a])
+                    .sum::<f64>();
+            self.direct[b] * gain + sky.max(0.0)
+        })
+    }
+}
+
+/// What one plant shows over one sample of the ground.
+#[derive(Clone, Copy)]
+struct Shown {
+    plant: u32,
+    near: f64,
+    direct: [f64; 3],
+    colour: [f64; 3],
+    normal: DVec3,
+}
+
+/// **A kind's look at each of [`SHARES`], being counted** — a plant at a time, so that a
+/// frame can do a little of it ([`Counting::advance`]).
+///
+/// ★ ONE DRAWING SERVES EVERY COVER FRACTION, EXACTLY. A cell holds a plant with probability
+/// `s`, each cell on its own (`flora::Scatter`: the cell's own number against the cover). So
+/// a plant is drawn in EVERY cell, and each ground sample keeps which plants lie over it,
+/// nearest the eye first. With `k` plants over a sample it is hidden with probability
+/// `1 − (1−s)^k`, and it shows the `j`-th nearest with probability `s(1−s)^j`: the mean over
+/// every way the cells could be filled, with no way drawn at random. (Measured before this:
+/// one random filling of a 6 × 6 patch gave the hidden share to 3–7% from draw to draw, which
+/// was the whole of the gate's residual.) What is left to chance is where each plant stands
+/// in its cell, its size and its turn, over [`CELLS`]² plants.
+pub struct Counting {
+    v: DVec3,
+    sun: DVec3,
+    cell_m: f64,
+    first: (i64, i64),
+    /// The plant being counted and the triangle of it to count next.
+    next: i64,
+    next_tri: usize,
+    over: Vec<Vec<Shown>>,
+    /// Samples summed so far, and the sums at each of [`SHARES`]: hidden, direct, colour,
+    /// colour × normal.
+    summed: usize,
+    sums: [Sums; SHARES.len()],
+    /// Patches counted whole so far, and the Sun's light on each one's seen surface under
+    /// each of [`probe_suns`] (see [`Counting::sure`]).
+    patches: usize,
+    lights: Vec<[f64; PROBES]>,
+    /// The sums as they stood before this patch.
+    before: Box<Sums>,
+}
+
+/// The Suns a count tries its patches under, to learn how much of its answer is chance: the
+/// heights the stand's response is kept at above its own plane ([`beam_height`]), at eight
+/// bearings each.
+const PROBE_BEARINGS: usize = 8;
+const PROBES: usize = (BEAM_HEIGHTS / 2) * PROBE_BEARINGS;
+
+fn probe_sun(i: usize) -> DVec3 {
+    let height = beam_height(BEAM_HEIGHTS / 2 + 1 + i / PROBE_BEARINGS);
+    let around = (i % PROBE_BEARINGS) as f64 / PROBE_BEARINGS as f64 * std::f64::consts::TAU;
+    DVec3::new(
+        height.cos() * around.cos(),
+        height.sin(),
+        height.cos() * around.sin(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Sums {
+    hidden: f64,
+    direct: [f64; 3],
+    colour: [f64; 3],
+    cn: [[f64; 3]; 3],
+    facing: [Facing; FACINGS],
+}
+
+impl Default for Sums {
+    fn default() -> Self {
+        Self {
+            hidden: 0.0,
+            direct: [0.0; 3],
+            colour: [0.0; 3],
+            cn: [[0.0; 3]; 3],
+            facing: [Facing::default(); FACINGS],
+        }
+    }
+}
+
+/// The seen surface is also kept by which way it faces, so that a Sun anywhere can light it
+/// later ([`Seen::look`]) without a recount: [`FACING_RINGS`] bands of the angle from up by
+/// [`FACING_SECTORS`] of bearing.
+pub const FACING_RINGS: usize = 8;
+pub const FACING_SECTORS: usize = 16;
+pub const FACINGS: usize = FACING_RINGS * FACING_SECTORS;
+
+/// The seen surface that faces one way: its colour summed, and its normals summed by how
+/// much colour each carries (so the band's own mean normal lights it, not its middle).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Facing {
+    pub colour: [f64; 3],
+    pub normal: DVec3,
+}
+
+/// How far the light on a band of facings may be from the light on its surfaces one by one,
+/// as a share of the brightest: the cosine of half a band's diagonal short of one.
+pub fn facing_light_bound() -> f64 {
+    let half = std::f64::consts::PI / FACING_RINGS as f64 / 2.0;
+    1.0 - (half * std::f64::consts::SQRT_2).cos()
+}
+
+fn facing_of(n: DVec3) -> usize {
+    let ring = ((n.y.clamp(-1.0, 1.0).acos() / std::f64::consts::PI * FACING_RINGS as f64)
+        as usize)
+        .min(FACING_RINGS - 1);
+    let sector =
+        (((n.z.atan2(n.x) / std::f64::consts::TAU).rem_euclid(1.0) * FACING_SECTORS as f64)
+            as usize)
+            .min(FACING_SECTORS - 1);
+    ring * FACING_SECTORS + sector
+}
+
+/// **What a patch of one kind shows at one cover fraction along one line of sight, under no
+/// light yet**: the count's own axes (`y` up; the eye looks toward the ground along the
+/// count's `toward_ground`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub hidden_per_share: f64,
+    /// The mean colour of the seen surface, and of its colour × normal (by band, by axis).
+    pub colour: [f64; 3],
+    pub colour_normal: [[f64; 3]; 3],
+    /// The same surface by which way it faces; the colours sum to `colour`.
+    pub facing: Vec<Facing>,
+}
+
+impl Seen {
+    /// The [`Look`] from bearing `bearing` under a Sun toward `sun`, both in the axes the
+    /// look is read in (`y` up; the bearing is the angle from `x` to the way the eye looks
+    /// along the ground). The count was made looking along [`COUNT_BEARING`]; a stand's
+    /// plants are turned at random, so from any other bearing it shows the same surface
+    /// turned with the eye. ★ DECLARED: the lattice the plants stand on is not turned at
+    /// random; what it hides from a slant differs by bearing by a few parts in a hundred
+    /// (measured: a grass tuft 31° off straight down, 2.5% between along a row and 30° off
+    /// it). The count is made half-way between a row and a diagonal.
+    pub fn look(&self, sun: DVec3, bearing: f64) -> Look {
+        let (sin, cos) = (bearing - COUNT_BEARING).sin_cos();
+        let turn = |v: [f64; 3]| [v[0] * cos - v[2] * sin, v[1], v[0] * sin + v[2] * cos];
+        // The Sun in the count's axes: turned back.
+        let sun = DVec3::new(sun.x * cos + sun.z * sin, sun.y, -sun.x * sin + sun.z * cos);
+        let mut direct = [0.0; 3];
+        for f in &self.facing {
+            let lit = f.normal.normalize_or_zero().dot(sun).max(0.0);
+            for b in 0..3 {
+                direct[b] += f.colour[b] * lit;
+            }
+        }
+        Look {
+            hidden_per_share: self.hidden_per_share,
+            direct,
+            colour: self.colour,
+            colour_normal: self.colour_normal.map(turn),
+        }
+    }
+}
+
+/// ★ **A STAND ON A SLOPE IS LIT AS THE SAME STAND ON LEVEL GROUND UNDER A SUN AT THE HEIGHT
+/// THE SLOPE SEES IT** (docs/73 §2b, docs/46 row 118; decided by the Claude on Robin's Mac
+/// under her delegation, 2026-12-25). The Sun's light on what stands on a slope, as geometry
+/// or as its mean, is its light on level ground times
+/// `response(height the slope sees) / response(height level ground sees)`, of the stand's own
+/// count from straight above: one factor for the instance and for the mean, so the two agree
+/// on a slope as they do on the level. The response is held at these heights above the
+/// ground's own plane, even in angle from straight below to straight above, and read by
+/// straight lines between.
+///
+/// ★ DECLARED, what this leaves out: a plant stands vertical whatever the slope, so a tilted
+/// stand is not the level stand under a moved Sun; and one plant's shadow on its neighbour
+/// is counted on no ground, level or sloping. Neither is hidden: a slope that faces away
+/// from the Sun is dimmer by what the count says of a Sun below the stand's plane, not dark.
+pub const BEAM_HEIGHTS: usize = 13;
+
+/// The `i`-th Sun height the slope table holds (rad above the ground's plane).
+pub fn beam_height(i: usize) -> f64 {
+    -std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::PI / (BEAM_HEIGHTS - 1) as f64
+}
+
+impl Seen {
+    /// The Sun's light off the seen surface, over the bands, under a Sun `height` rad above
+    /// the ground's plane ([`BEAM_HEIGHTS`]).
+    pub fn response(&self, height: f64) -> f64 {
+        let sun = DVec3::new(height.cos(), height.sin(), 0.0);
+        self.look(sun, COUNT_BEARING).direct.iter().sum()
+    }
+}
+
+impl Counting {
+    /// A count along `toward_ground` (a unit vector from the eye to the ground, in the
+    /// plant's own axes: `y` up) of a stand whose lattice spacing is `cell_m` (the square
+    /// root of the kind's crown area), under a Sun toward `sun` (the same axes).
+    pub fn new(toward_ground: DVec3, cell_m: f64, sun: DVec3) -> Self {
+        Self::from(toward_ground, cell_m, sun, (0, 0))
+    }
+
+    /// [`Counting::new`] of the patch whose first cell is `first` of the lattice: other
+    /// plants of the same stand.
+    fn from(toward_ground: DVec3, cell_m: f64, sun: DVec3, first: (i64, i64)) -> Self {
+        let mut v = toward_ground.normalize_or(DVec3::NEG_Y);
+        if v.y > -LOWEST_EYE_SINE {
+            let flat = DVec3::new(v.x, 0.0, v.z).normalize_or_zero();
+            v = flat * (1.0 - LOWEST_EYE_SINE * LOWEST_EYE_SINE).sqrt()
+                - DVec3::Y * LOWEST_EYE_SINE;
+        }
+        let side = CELLS as usize * SAMPLES_A_CELL;
+        Self {
+            v,
+            sun: sun.normalize_or(DVec3::Y),
+            cell_m,
+            first,
+            next: 0,
+            next_tri: 0,
+            over: vec![Vec::new(); side * side],
+            summed: 0,
+            sums: [Sums::default(); SHARES.len()],
+            patches: 0,
+            lights: Vec::new(),
+            before: Box::default(),
+        }
+    }
+
+    /// Whether there is counting or summing still to do.
+    pub fn pending(&self) -> bool {
+        self.next < CELLS * CELLS || self.summed < self.over.len()
+    }
+
+    /// ★ **A MEAN IS COUNTED UNTIL IT IS AS SURE AS A ROUND PLANT'S** (docs/46 row 118,
+    /// 2026-12-26). One patch stands for the stand in what it hides, because what is left to
+    /// chance there is each plant's size ([`patch_to_patch`]). It does not in the Sun's light
+    /// on a plant that is not round: a tuft's blades face their own ways, and one patch of
+    /// 144 tufts was measured 2.9 to 5.8 % (one standard deviation) from another under a low
+    /// Sun, where an oak's was 0.4 to 1.2 %. The picture holds the whole stand, so the mean
+    /// was one draw of that against it: the grass stand as plants and as its mean were 5.7
+    /// and 6.7 % apart.
+    ///
+    /// So a count goes on, patch after patch of the same lattice, until the standard error
+    /// of the Sun's light on what it has seen, measured between its own patches under
+    /// [`probe_sun`]s, is no more than [`patch_to_patch`]: what a kind whose plants differ
+    /// only in size is left with after one. Any plant on any body; a round one is sure on
+    /// the two patches a spread can first be measured on.
+    fn sure(&self) -> bool {
+        let n = self.lights.len();
+        if n < 2 {
+            return false;
+        }
+        // The spread between patches as a share of the mean, pooled over the probe Suns
+        // (they are the same question asked from other sides).
+        let (mut sum, mut of) = (0.0, 0);
+        for j in 0..PROBES {
+            let mean = self.lights.iter().map(|l| l[j]).sum::<f64>() / n as f64;
+            if mean <= 0.0 {
+                continue;
+            }
+            let var = self
+                .lights
+                .iter()
+                .map(|l| (l[j] - mean).powi(2))
+                .sum::<f64>()
+                / (n - 1) as f64;
+            sum += var / (mean * mean);
+            of += 1;
+        }
+        // A spread measured on `n` patches is itself a draw, sure to one part in
+        // `√(2(n − 1))`: the error is held under the bound with two of those to spare, or a
+        // pair of patches that happen to agree would end the count (measured: four tuft
+        // counts in twelve stopped at two patches).
+        let unsure = 1.0 + 2.0 / (2.0 * (n - 1) as f64).sqrt();
+        of == 0 || (sum / of as f64 / n as f64).sqrt() * unsure <= patch_to_patch()
+    }
+
+    /// How many patches the count took (see [`Counting::sure`]).
+    pub fn patches(&self) -> usize {
+        self.patches
+    }
+
+    /// A patch is counted and summed: note the Sun's light on it alone, and go on to the
+    /// next patch of the lattice unless the mean is sure.
+    fn patch_done(&mut self) {
+        let (now, was) = (&self.sums[SHARES.len() / 2], &*self.before);
+        let hidden = (now.hidden - was.hidden).max(1e-300);
+        let mut lights = [0.0; PROBES];
+        for (j, light) in lights.iter_mut().enumerate() {
+            let sun = probe_sun(j);
+            for (f, w) in now.facing.iter().zip(&was.facing) {
+                let colour: f64 = (0..3).map(|b| f.colour[b] - w.colour[b]).sum();
+                let lit = (f.normal - w.normal).normalize_or_zero().dot(sun).max(0.0);
+                *light += colour * lit / hidden;
+            }
+        }
+        self.lights.push(lights);
+        self.patches += 1;
+        if !self.sure() {
+            *self.before = self.sums[SHARES.len() / 2];
+            self.first.0 += CELLS;
+            self.next = 0;
+            self.next_tri = 0;
+            self.summed = 0;
+            for here in &mut self.over {
+                here.clear();
+            }
+        }
+    }
+
+    /// Do up to `steps` more of the count: a step is one triangle of one plant of the patch
+    /// (`mesh` is the kind's mesh about its foot, stood where the scatter stands it), or,
+    /// once every plant is counted, one sample of the ground summed. Answers whether any is
+    /// left.
+    pub fn advance(&mut self, mesh: &Mesh, steps: usize) -> bool {
+        let (v, cell_m, first) = (self.v, self.cell_m, self.first);
+        let side = CELLS as usize * SAMPLES_A_CELL;
+        let per_m = SAMPLES_A_CELL as f64 / cell_m;
+        // Where a point is seen on the ground: along the line of sight to `y = 0`.
+        let fall = |p: DVec3| {
+            let t = p.y / -v.y;
+            ((p.x + v.x * t) * per_m, (p.z + v.z * t) * per_m)
+        };
+        let tris = mesh.indices.len() / 3;
+        let mut left = steps;
+        while left > 0 && self.next < CELLS * CELLS {
+            if self.next_tri >= tris {
+                self.next += 1;
+                self.next_tri = 0;
+                continue;
+            }
+            let (cx, cz) = (first.0 + self.next % CELLS, first.1 + self.next / CELLS);
+            let plant = self.next as u32 + 1;
+            // The scatter's own rule for where a cell's plant stands, how big and which way
+            // (`flora::Scatter::advance_where`).
+            let at = DVec3::new(
+                ((cx - first.0) as f64 + cell_unit(cx, cz, 1)) * cell_m,
+                0.0,
+                ((cz - first.1) as f64 + cell_unit(cx, cz, 2)) * cell_m,
+            );
+            let turn = glam::DQuat::from_rotation_y(cell_unit(cx, cz, 3) * std::f64::consts::TAU);
+            let size = 0.75 + 0.5 * cell_unit(cx, cz, 4);
+            let place = |p: [f32; 3]| {
+                at + turn * (DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) * size)
+            };
+            while left > 0 && self.next_tri < tris {
+                left -= 1;
+                let tri = &mesh.indices[self.next_tri * 3..self.next_tri * 3 + 3];
+                self.next_tri += 1;
+                let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                let ps = vs.map(|vx| place(vx.pos));
+                let ns = vs.map(|vx| {
+                    turn * DVec3::new(vx.nrm[0] as f64, vx.nrm[1] as f64, vx.nrm[2] as f64)
+                });
+                let gs = ps.map(fall);
+                let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
+                    - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
+                if area.abs() < 1e-12 {
+                    continue;
+                }
+                let (z0, z1) = (
+                    gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min),
+                    gs.iter().map(|g| g.1).fold(f64::NEG_INFINITY, f64::max),
+                );
+                for iz in (z0 - 0.5).ceil() as i64..=(z1 - 0.5).floor() as i64 {
+                    let pz = iz as f64 + 0.5;
+                    // The row's own span of the triangle: where its edges cross the row. (The
+                    // triangle's whole box was walked before; a grass blade seen from a slant
+                    // is a long thin diagonal, nearly all of whose box is empty, and a row of
+                    // tufts took 200 ms.)
+                    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for e in 0..3 {
+                        let (a, b) = (gs[e], gs[(e + 1) % 3]);
+                        if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
+                            let x = a.0 + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                        }
+                    }
+                    if x0 > x1 {
+                        continue;
+                    }
+                    // A sample either side of the span, so that rounding at an edge is the
+                    // edge test's to settle, as it was.
+                    for ix in (x0 - 0.5).ceil() as i64 - 1..=(x1 - 0.5).floor() as i64 + 1 {
+                        let px = ix as f64 + 0.5;
+                        let edge = |a: (f64, f64), b: (f64, f64)| {
+                            (b.0 - a.0) * (pz - a.1) - (px - a.0) * (b.1 - a.1)
+                        };
+                        let w = [
+                            edge(gs[1], gs[2]) / area,
+                            edge(gs[2], gs[0]) / area,
+                            edge(gs[0], gs[1]) / area,
+                        ];
+                        if w.iter().any(|&w| w < 0.0) {
+                            continue;
+                        }
+                        let p = ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2];
+                        let near = p.dot(v);
+                        let here = &mut self.over[iz.rem_euclid(side as i64) as usize * side
+                            + ix.rem_euclid(side as i64) as usize];
+                        // Plants are counted one after another, so this plant's entry, if
+                        // it has one, is the last.
+                        let known = here
+                            .last()
+                            .is_some_and(|s| s.plant == plant)
+                            .then(|| here.len() - 1);
+                        if known.is_some_and(|i| here[i].near <= near) {
+                            continue;
+                        }
+                        let normal =
+                            (ns[0] * w[0] + ns[1] * w[1] + ns[2] * w[2]).normalize_or(DVec3::Y);
+                        let colour = [0, 1, 2].map(|c| {
+                            vs[0].col[c] as f64 * w[0]
+                                + vs[1].col[c] as f64 * w[1]
+                                + vs[2].col[c] as f64 * w[2]
+                        });
+                        let lit = normal.dot(self.sun).max(0.0);
+                        let shown = Shown {
+                            plant,
+                            near,
+                            direct: colour.map(|c| c * lit),
+                            colour,
+                            normal,
+                        };
+                        match known {
+                            Some(i) => here[i] = shown,
+                            None => here.push(shown),
+                        }
+                    }
+                }
+            }
+        }
+        // Every plant counted: sum the samples, the chance each is hidden at each cover
+        // fraction and what it then shows.
+        while left > 0 && self.next >= CELLS * CELLS && self.summed < self.over.len() {
+            left -= 1;
+            let here = &mut self.over[self.summed];
+            self.summed += 1;
+            here.sort_by(|nearer, farther| nearer.near.total_cmp(&farther.near));
+            for (sums, s) in self.sums.iter_mut().zip(SHARES) {
+                let mut open = 1.0;
+                for shown in here.iter() {
+                    // The chance this plant is the one seen: it stands, and none nearer does.
+                    // As the cover goes to nothing every plant is alone, and each counts.
+                    let seen = if s > 0.0 { s * open } else { 1.0 };
+                    let n = shown.normal.to_array();
+                    for b in 0..3 {
+                        sums.direct[b] += seen * shown.direct[b];
+                        sums.colour[b] += seen * shown.colour[b];
+                        for a in 0..3 {
+                            sums.cn[b][a] += seen * shown.colour[b] * n[a];
+                        }
+                    }
+                    let lum = shown.colour[0] + shown.colour[1] + shown.colour[2];
+                    let f = &mut sums.facing[facing_of(shown.normal)];
+                    for b in 0..3 {
+                        f.colour[b] += seen * shown.colour[b];
+                    }
+                    f.normal += shown.normal * (seen * lum);
+                    sums.hidden += seen;
+                    open *= 1.0 - s;
+                }
+            }
+            if self.summed == self.over.len() {
+                self.patch_done();
+            }
+        }
+        self.pending()
+    }
+
+    /// What is seen at each of [`SHARES`], under no light yet, once nothing is
+    /// [`pending`](Self::pending).
+    pub fn seen(&self) -> [Seen; SHARES.len()] {
+        let samples = (self.over.len() * self.patches.max(1)) as f64;
+        let mut at = 0;
+        SHARES.map(|s| {
+            let sums = &self.sums[at];
+            at += 1;
+            let stood_on = if s > 0.0 { s * samples } else { samples };
+            let over = sums.hidden.max(1e-300);
+            Seen {
+                hidden_per_share: sums.hidden / stood_on,
+                colour: sums.colour.map(|l| l / over),
+                colour_normal: sums.cn.map(|band| band.map(|l| l / over)),
+                facing: sums
+                    .facing
+                    .iter()
+                    .map(|f| Facing {
+                        colour: f.colour.map(|l| l / over),
+                        normal: f.normal,
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    /// The look at each of [`SHARES`], once nothing is [`pending`](Self::pending).
+    pub fn looks(&self) -> [Look; SHARES.len()] {
+        let samples = (self.over.len() * self.patches.max(1)) as f64;
+        let mut at = 0;
+        SHARES.map(|s| {
+            let sums = &self.sums[at];
+            at += 1;
+            // The ground the crowns stand on is `s` of it (one crown's area a cell); with no
+            // cover, one crown each for the plants counted alone.
+            let stood_on = if s > 0.0 { s * samples } else { samples };
+            let over = sums.hidden.max(1e-300);
+            Look {
+                hidden_per_share: sums.hidden / stood_on,
+                direct: sums.direct.map(|l| l / over),
+                colour: sums.colour.map(|l| l / over),
+                colour_normal: sums.cn.map(|band| band.map(|l| l / over)),
+            }
+        })
+    }
+}
+
+/// **A kind's look at each of [`SHARES`]**, counted whole: see [`Counting`].
+pub fn looks(mesh: &Mesh, cell_m: f64, toward_ground: DVec3, sun: DVec3) -> [Look; SHARES.len()] {
+    looks_from(mesh, cell_m, toward_ground, sun, (0, 0))
+}
+
+/// [`looks`] of the patch whose first cell is `first` of the lattice.
+fn looks_from(
+    mesh: &Mesh,
+    cell_m: f64,
+    toward_ground: DVec3,
+    sun: DVec3,
+    first: (i64, i64),
+) -> [Look; SHARES.len()] {
+    let mut count = Counting::from(toward_ground, cell_m, sun, first);
+    while count.advance(mesh, 4096) {}
+    count.looks()
+}
+
+/// **How far one patch's look is from another's of the same stand** (one standard deviation,
+/// as a share of it), derived: what is left to chance is each plant's own draw, and the
+/// largest of those is its size, even over 0.75..1.25 (`flora::Scatter`). A crown hides ground
+/// by its size squared, whose mean is `1 + 1/48` and whose variance is
+/// `(1.25⁵ − 0.75⁵)/2.5 − (1 + 1/48)²`; the mean over a patch of [`CELLS`]² plants varies by
+/// that deviation over the root of their number. Overlap only shares it out.
+/// `one_patch_stands_for_the_stand` holds twelve patches to it.
+pub fn patch_to_patch() -> f64 {
+    let mean = 1.0 + 1.0 / 48.0;
+    let var = (1.25f64.powi(5) - 0.75f64.powi(5)) / 2.5 - mean * mean;
+    var.sqrt() / mean / CELLS as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ball standing on the ground whose shadow from straight above is one cell's area.
+    fn ball(cell_m: f64) -> Mesh {
+        let r = (cell_m * cell_m / std::f64::consts::PI).sqrt() as f32;
+        let mut m = crate::mesher::build_uv_sphere(r, 0, [1.0, 1.0, 1.0], 24, 48);
+        for v in m.vertices.iter_mut() {
+            v.pos[1] += r;
+        }
+        m
+    }
+
+    /// Plants alone, seen from straight above, each hide their own crown's area: the ratio is
+    /// the mean of the scatter's size squared, and a size even over 0.75..1.25 has the mean
+    /// square `1 + 1/48`.
+    #[test]
+    fn a_plant_alone_from_above_hides_its_own_shadow() {
+        let look = looks(&ball(4.0), 4.0, DVec3::NEG_Y, DVec3::Y)[0];
+        assert!(
+            (look.hidden_per_share / (1.0 + 1.0 / 48.0) - 1.0).abs() < 0.03,
+            "hidden {} of a crown",
+            look.hidden_per_share
+        );
+    }
+
+    /// **The light off a lit ball is the Lambert sphere's phase law**: seen at angle `a` from
+    /// the Sun, the mean over its disc of `max(n·l, 0)` is `(2/3π)(sin a + (π − a) cos a)`.
+    /// That is the closed form of the integral this module takes by counting, so it is what
+    /// the counting is held to.
+    #[test]
+    fn a_ball_is_lit_by_the_lambert_phase_law() {
+        for deg in [0.0f64, 30.0, 60.0, 90.0, 120.0] {
+            let a = deg.to_radians();
+            let sun = DVec3::new(a.sin(), a.cos(), 0.0);
+            let look = looks(&ball(4.0), 4.0, DVec3::NEG_Y, sun)[0];
+            let law = 2.0 / (3.0 * std::f64::consts::PI)
+                * (a.sin() + (std::f64::consts::PI - a) * a.cos());
+            assert!(
+                (look.direct[0] - law).abs() < 0.02,
+                "{deg} deg from the Sun: counted {}, the law {law}",
+                look.direct[0]
+            );
+        }
+    }
+
+    /// The response the slope's factor is made of is the same closed form, at every height
+    /// the table holds: lit afterwards from the count's facings, so within the count's own
+    /// bound and the facings' (`facing_light_bound`, of the brightest, two thirds).
+    #[test]
+    fn a_balls_response_by_sun_height_is_the_phase_law() {
+        let mut count = Counting::new(DVec3::NEG_Y, 4.0, DVec3::Y);
+        let m = ball(4.0);
+        while count.advance(&m, 4096) {}
+        let seen = &count.seen()[0];
+        let bound = 3.0 * (0.02 + facing_light_bound() * 2.0 / 3.0);
+        for i in 0..BEAM_HEIGHTS {
+            let a = std::f64::consts::FRAC_PI_2 - beam_height(i);
+            let law = 3.0 * 2.0 / (3.0 * std::f64::consts::PI)
+                * (a.sin() + (std::f64::consts::PI - a) * a.cos());
+            let got = seen.response(beam_height(i));
+            assert!(
+                (got - law).abs() < bound,
+                "Sun {:.0} deg above the plane: counted {got}, the law {law}",
+                beam_height(i).to_degrees()
+            );
+        }
+        // A Sun straight below lights nothing the eye above can see; straight above, most.
+        assert!(seen.response(beam_height(0)) < bound);
+        assert!(seen.response(beam_height(BEAM_HEIGHTS - 1)) > 1.9);
+    }
+
+    /// From a slant a ball hides more ground than it stands on: its shadow along the line of
+    /// sight is an ellipse longer by one over the sine of the eye's height.
+    #[test]
+    fn a_slanting_eye_sees_less_ground() {
+        let above = looks(&ball(4.0), 4.0, DVec3::NEG_Y, DVec3::Y)[0];
+        let slant = looks(
+            &ball(4.0),
+            4.0,
+            DVec3::new(0.75f64.sqrt(), -0.5, 0.0),
+            DVec3::Y,
+        )[0];
+        let ratio = slant.hidden_per_share / above.hidden_per_share;
+        assert!((ratio - 2.0).abs() < 0.08, "hidden {ratio} times as much");
+    }
+
+    /// At full cover the crowns overlap (each is jittered in its cell and a disc is wider than
+    /// the square of its area), so less than all the ground is hidden from above, and a thin
+    /// stand hides nearly a crown a plant.
+    #[test]
+    fn crowns_overlap_as_the_stand_fills() {
+        let m = ball(4.0);
+        let ls = looks(&m, 4.0, DVec3::NEG_Y, DVec3::Y);
+        let full = ls[SHARES.len() - 1].hidden_per_share;
+        assert!(full < 0.95 && full > 0.55, "full cover hides {full}");
+        for pair in ls.windows(2) {
+            assert!(
+                pair[0].hidden_per_share > pair[1].hidden_per_share,
+                "a thinner stand overlaps less: {ls:?}"
+            );
+        }
+    }
+
+    /// ★ **EVERY RUNG OF THE MESH LADDER IS THE SAME PLANT TO THE EYE** (docs/73 §8 rule 3,
+    /// docs/46 row 118): it hides the ground the finest hides (the counting's own grid apart:
+    /// a sample is an eighth of a cell, 3% of a crown's edge), and is lit as the finest is to
+    /// within the cosine of half its widest band of latitude (`flora::rung_light_bound`).
+    /// Measured before the ladder kept either: three rings put a sphere's widest ring at 60°
+    /// (three quarters of its outline), and two lit an oak 26% darker under a high Sun.
+    #[test]
+    fn every_rung_hides_and_is_lit_as_the_finest() {
+        let mats = crate::materials::load();
+        let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+        for (name, txt) in [
+            ("oak", crate::assembly::compiled::BROADLEAF_TREE_OAK),
+            ("spruce", crate::assembly::compiled::CONIFER_TREE_SPRUCE),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let cell_m = 20.0;
+            for deg in [13.0f64, 45.0, 75.0] {
+                let sun = DVec3::new(deg.to_radians().sin(), deg.to_radians().cos(), 0.0);
+                let look = |rung: usize| {
+                    let (round, sides) = crate::terra::flora::rung_cut(rung);
+                    let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+                    (
+                        looks(&mesh, cell_m, DVec3::NEG_Y, sun)[0],
+                        mesh.indices.len() / 3,
+                    )
+                };
+                let (finest, _) = look(0);
+                for rung in 1..crate::terra::flora::RUNG_SECTORS.len() {
+                    let (l, tris) = look(rung);
+                    let hides = l.hidden_per_share / finest.hidden_per_share - 1.0;
+                    let light = l.direct[1] / finest.direct[1] - 1.0;
+                    println!(
+                        "{name} rung {rung} ({tris} tris), Sun {deg} deg off: hides {hides:+.4}, lit {light:+.4}"
+                    );
+                    assert!(hides.abs() < 0.03, "{name} rung {rung} hides {hides:+.4}");
+                    assert!(
+                        light.abs() < crate::terra::flora::rung_light_bound(rung),
+                        "{name} rung {rung} is lit {light:+.4}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// ★ **THE SEEN SURFACE KEPT BY WHICH WAY IT FACES IS LIT AS THE SURFACE ITSELF IS**, to
+    /// the cosine of half a band (`facing_light_bound`), under any Sun: one count, lit
+    /// afterwards (`Seen::look`), against the same count lit as it was made. What it hides
+    /// and its colour are the same sums, exactly. And looking from another bearing is the
+    /// same surface turned with the eye: turn the Sun with it and the light is the same
+    /// number, and the colour × normal turns as a vector does.
+    #[test]
+    fn a_count_lit_afterwards_is_the_count_lit_as_it_was_made() {
+        let mats = crate::materials::load();
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                "spruce",
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let turned = |v: DVec3, by: f64| {
+                DVec3::new(
+                    v.x * by.cos() - v.z * by.sin(),
+                    v.y,
+                    v.x * by.sin() + v.z * by.cos(),
+                )
+            };
+            for zi in [0, 2, 5] {
+                let mut count = Counting::new(count_toward(zi), cell, DVec3::Y);
+                while count.advance(&mesh, 4096) {}
+                let seen = count.seen();
+                for up in [2.0f64, 20.0, 70.0] {
+                    for around in [0.0f64, 1.0, 2.5, 4.0] {
+                        let sun = turned(
+                            DVec3::new(up.to_radians().cos(), up.to_radians().sin(), 0.0),
+                            around,
+                        );
+                        let made = looks(&mesh, cell, count_toward(zi), sun)[2];
+                        let later = seen[2].look(sun, COUNT_BEARING);
+                        assert_eq!(later.hidden_per_share, made.hidden_per_share);
+                        for b in 0..3 {
+                            assert!((later.colour[b] - made.colour[b]).abs() < 1e-12);
+                            // Against the brightest a surface of this colour could be.
+                            let off = (later.direct[b] - made.direct[b]).abs() / made.colour[b];
+                            assert!(
+                                off < facing_light_bound(),
+                                "{name} z{zi} Sun {up} up, {around} rad round: lit afterwards {:.5}, as made {:.5} of {:.5}",
+                                later.direct[b],
+                                made.direct[b],
+                                made.colour[b]
+                            );
+                        }
+                        // From another bearing, with the Sun turned as far.
+                        let by = 1.3;
+                        let other = seen[2].look(turned(sun, by), COUNT_BEARING + by);
+                        for b in 0..3 {
+                            assert!((other.direct[b] - later.direct[b]).abs() < 1e-12);
+                            let was = DVec3::from_array(later.colour_normal[b]);
+                            let is = DVec3::from_array(other.colour_normal[b]);
+                            assert!((turned(was, by) - is).length() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ★ **A PLANT THAT IS NOT ROUND IS COUNTED UNTIL ITS MEAN IS AS SURE AS A ROUND ONE'S**
+    /// ([`Counting::sure`]). Twelve counts of the tuft stand, each begun somewhere else on
+    /// the lattice, lit by a low Sun from eight sides: one count is from another by no more
+    /// than [`patch_to_patch`], where one PATCH was 2.9 to 5.8 % from another. The spread of
+    /// twelve is itself a draw, sure to one part in `√(2·11)`: two of those are allowed. An
+    /// oak is sure after the fewest a spread can be measured on.
+    /// The table's angles rise from straight down to the widest, the first even step cut
+    /// in [`FIRST_STEP_CUT`], and the shader reads the table at the same angles.
+    #[test]
+    fn the_tables_angles_are_the_shaders() {
+        assert_eq!(ZENITHS, ZENITH_STEPS + FIRST_STEP_CUT);
+        assert_eq!(table_zenith(0), 0.0);
+        assert!((table_zenith(ZENITHS - 1) - widest_zenith()).abs() < 1e-12);
+        let step = widest_zenith() / ZENITH_STEPS as f64;
+        assert!((table_zenith(FIRST_STEP_CUT) - step).abs() < 1e-12);
+        for zi in 1..ZENITHS {
+            assert!(table_zenith(zi) > table_zenith(zi - 1));
+        }
+        // The shader's place in the table for an angle, as it is written there.
+        let shader = include_str!("../../../../shaders/globe.wgsl");
+        for line in [
+            format!("let even = zenith / canopy.up.w * {ZENITH_STEPS}.0;"),
+            format!(
+                "let zf = select(even + {}.0, even * {FIRST_STEP_CUT}.0, even < 1.0);",
+                FIRST_STEP_CUT - 1
+            ),
+            format!("let z0 = min(i32(floor(zf)), {});", ZENITHS - 2),
+            format!("(kind * {ZENITHS} + z0 + dz) * {AZIMUTHS} + a0 + da"),
+        ] {
+            assert!(shader.contains(&line), "the shader does not hold `{line}`");
+        }
+        let place = |z: f64| {
+            let even = z / widest_zenith() * ZENITH_STEPS as f64;
+            if even < 1.0 {
+                even * FIRST_STEP_CUT as f64
+            } else {
+                even + (FIRST_STEP_CUT - 1) as f64
+            }
+        };
+        for zi in 0..ZENITHS {
+            assert!(
+                (place(table_zenith(zi)) - zi as f64).abs() < 1e-9,
+                "line {zi}"
+            );
+        }
+    }
+
+    /// ★ **THE TABLE READ BETWEEN ITS LINES, AGAINST DIRECT COUNTS AT ANGLES IT DOES NOT
+    /// HOLD** (docs/46 row 118): a tuft and an oak, alone (cover 0) and as a full stand
+    /// (cover 1), at two angles inside every interval, the first step from the vertical
+    /// and the last toward the horizon included. The bound is the count's own chance error
+    /// ([`patch_to_patch`]): a read finer than that cannot be told from the count.
+    ///
+    /// Held: a plant alone beyond the first even step, where reading by the angle itself
+    /// was up to 14 % over; a stand everywhere beyond the first step from the vertical.
+    /// OPEN, measured and printed here, held only to what a straight read by the angle
+    /// gives: a tuft within the first step from the vertical (5.0 % over at 1.6 degrees:
+    /// upright blades hide the same ground from straight above as from a little off it,
+    /// which no straight line between two lines 4.4 degrees apart follows), and an oak
+    /// alone between 13 and 26 degrees (3.8 % over at 18: its crown hides its own side
+    /// until then). Nine lines are all the table's uniform holds in a browser.
+    #[test]
+    fn the_table_read_between_its_lines_is_the_count() {
+        let mats = crate::materials::load();
+        let bound = patch_to_patch();
+        let first = table_zenith(FIRST_STEP_CUT);
+        let mut worst = (0.0f64, String::new());
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let count = |z: f64| {
+                let t = DVec3::new(
+                    z.sin() * COUNT_BEARING.cos(),
+                    -z.cos(),
+                    z.sin() * COUNT_BEARING.sin(),
+                );
+                let mut c = Counting::from(t, cell, DVec3::Y, (0, 0));
+                while c.advance(&mesh, 4096) {}
+                c.seen().map(|s| s.hidden_per_share)
+            };
+            let lines: Vec<[f64; SHARES.len()]> =
+                (0..ZENITHS).map(|zi| count(table_zenith(zi))).collect();
+            for zi in 0..ZENITHS - 1 {
+                let (z0, z1) = (table_zenith(zi), table_zenith(zi + 1));
+                for f in [0.375, 0.75] {
+                    let z = z0 + (z1 - z0) * f;
+                    let truth = count(z);
+                    let (at, w) = read_between(z);
+                    assert_eq!(at, zi);
+                    for si in [0, SHARES.len() - 1] {
+                        let read = lines[zi][si] + (lines[zi + 1][si] - lines[zi][si]) * w;
+                        let by_angle = lines[zi][si] + (lines[zi + 1][si] - lines[zi][si]) * f;
+                        let (miss, was) = (
+                            (read / truth[si] - 1.0).abs(),
+                            (by_angle / truth[si] - 1.0).abs(),
+                        );
+                        let what = format!(
+                            "{name} at cover {} {:.1} deg from the vertical: read {read:.4}, counted {:.4} ({:.1} % off; by the angle {:.1} %)",
+                            SHARES[si],
+                            z.to_degrees(),
+                            truth[si],
+                            miss * 100.0,
+                            was * 100.0
+                        );
+                        if miss > worst.0 {
+                            worst = (miss, what.clone());
+                        }
+                        let alone = si == 0;
+                        if (alone && z > first) || (!alone && z > table_zenith(1)) {
+                            let open =
+                                name == "oak" && alone && z < table_zenith(FIRST_STEP_CUT + 1);
+                            if !open {
+                                assert!(miss <= bound, "{what}; bound {:.2} %", bound * 100.0);
+                            }
+                        }
+                        // Nowhere is the read by tangent worse than the count's error
+                        // beyond what the straight read by the angle already was.
+                        assert!(miss <= was.max(bound), "{what}");
+                    }
+                }
+            }
+        }
+        println!("the worst read between lines: {}", worst.1);
+        // And the shader reads the same way.
+        let shader = include_str!("../../../../shaders/globe.wgsl");
+        for line in [
+            "let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);",
+            "let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);",
+            "let wz = select(1.0 - tz, tz, dz == 1);",
+        ] {
+            assert!(shader.contains(line), "the shader does not hold `{line}`");
+        }
+    }
+
+    #[test]
+    fn a_count_goes_on_until_the_suns_light_on_it_is_sure() {
+        let mats = crate::materials::load();
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let counts: Vec<Counting> = (0..12i64)
+                .map(|at| {
+                    let mut c = Counting::from(count_toward(0), cell, DVec3::Y, (at * 37, at * 91));
+                    while c.advance(&mesh, 4096) {}
+                    c
+                })
+                .collect();
+            let patches: Vec<usize> = counts.iter().map(|c| c.patches()).collect();
+            println!("{name}: patches a count took {patches:?}");
+            {
+                let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for v in &mesh.vertices {
+                    for c in 0..3 {
+                        lo[c] = lo[c].min(v.pos[c]);
+                        hi[c] = hi[c].max(v.pos[c]);
+                    }
+                }
+                println!(
+                    "{name}: crown {:.5} m2 (cell {cell:.4} m), mesh spans {lo:.3?} to {hi:.3?} m, {} triangles",
+                    a.crown_m2(fol),
+                    mesh.indices.len() / 3
+                );
+            }
+            println!(
+                "{name}: from straight above a stand hides, of the ground its crowns stand on, {:.4?} at cover {SHARES:?}",
+                counts[0].seen().map(|s| s.hidden_per_share)
+            );
+            if name == "oak" {
+                assert!(patches.iter().all(|&p| p == 2), "an oak took {patches:?}");
+            } else {
+                assert!(patches.iter().all(|&p| p > 2), "a tuft took {patches:?}");
+            }
+            let allowed = patch_to_patch() * (1.0 + 2.0 / (2.0f64 * 11.0).sqrt());
+            for up in [13.0f64, 9.0] {
+                for side in 0..8 {
+                    let around = side as f64 * 0.8;
+                    let sun = DVec3::new(
+                        up.to_radians().cos() * around.cos(),
+                        up.to_radians().sin(),
+                        up.to_radians().cos() * around.sin(),
+                    );
+                    let each: Vec<f64> = counts
+                        .iter()
+                        .map(|c| {
+                            let l = c.seen()[4].look(sun, COUNT_BEARING);
+                            l.direct[1] / l.colour[1]
+                        })
+                        .collect();
+                    let mean = each.iter().sum::<f64>() / 12.0;
+                    let sd = (each.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / 11.0).sqrt();
+                    println!(
+                        "  {name} Sun {up} up, side {side}: {:.2} % between counts",
+                        100.0 * sd / mean
+                    );
+                    assert!(
+                        sd / mean <= allowed,
+                        "{name}, Sun {up} up, side {side}: one count is {:.4} from another, allowed {allowed:.4}",
+                        sd / mean
+                    );
+                }
+            }
+        }
+    }
+
+    /// **How far one patch's look is from another's of the same stand**, which is what is
+    /// left to chance (where each plant stands in its cell, its size, its turn): under one
+    /// part in fifty of the hidden share at every cover fraction, over twelve patches.
+    /// That spread is the bound the device's gate holds the picture to
+    /// (`a_stand_as_plants_and_as_its_mean_are_one_brightness`).
+    #[test]
+    fn one_patch_stands_for_the_stand() {
+        let m = ball(4.0);
+        let sun = DVec3::new(0.5, 0.75f64.sqrt(), 0.0);
+        let all: Vec<[Look; SHARES.len()]> = (0..12)
+            .map(|i| looks_from(&m, 4.0, DVec3::NEG_Y, sun, (i * 12, i * 29)))
+            .collect();
+        for (si, share) in SHARES.iter().enumerate() {
+            let spread = |of: &dyn Fn(&Look) -> f64| {
+                let v: Vec<f64> = all.iter().map(|l| of(&l[si])).collect();
+                let mean = v.iter().sum::<f64>() / v.len() as f64;
+                (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt() / mean
+            };
+            let (hidden, light) = (spread(&|l| l.hidden_per_share), spread(&|l| l.direct[0]));
+            println!(
+                "share {share}: hidden {:.4} of a crown to {hidden:.4}, light to {light:.4}",
+                all[0][si].hidden_per_share
+            );
+            assert!(hidden < patch_to_patch() && light < patch_to_patch());
+        }
+    }
+}

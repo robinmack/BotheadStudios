@@ -25,11 +25,14 @@ struct U {
     emissive  : vec4<f32>,  // xyz = triplanar anchor (the eye mod the 8 m texture tile, display units)
     atm       : vec4<f32>,  // xyz = Rayleigh optical depth per band (docs/26), w = sun gain
     glow      : vec4<f32>,  // rgb = Planck colour of the surface's own temperature, w = its radiance gain
-    // KEPT AS PADDING, deliberately: these two carried the crater the vertex shader used to apply
-    // (docs/46 row 54), and `SKYLIGHT_UNIFORM_OFFSET` names a byte offset PAST them. Removing them
-    // would silently move every field below and nothing would say so.
-    _was_crater  : vec4<f32>,
-    _was_crater2 : vec4<f32>,
+    // ★ THE PLANTS' HAND-OVER (docs/46 row 118), in the two slots a crater once used (docs/46 row
+    // 54; `SKYLIGHT_UNIFORM_OFFSET` names a byte offset PAST them, so they stay where they are).
+    // plants: x = the angular size (rad) at which a plant stops being geometry, as shown this
+    // frame; y = a gate's controls (1 when plants are not shown at all, as geometry or as their share; 2 when every plant of the set is drawn whole); z = the height of the eye the set was scattered for over its own ground (m); w = 1 when a set
+    // of plants is drawn at all. plants_from: xyz = where the eye stood when the set was
+    // scattered, from this frame's eye (display units); w = the set's own cut (rad).
+    plants       : vec4<f32>,
+    plants_from  : vec4<f32>,
     // ★ WHERE THE EYE STANDS IN THIS BODY'S AIR (docs/66): xyz = its local zenith from the body's
     // centre (unit), w = its altitude above SEA LEVEL in metres. Formed in f64 on the CPU — a camera at
     // head height is 3e-7 of Earth's radius, and reconstructing that from two f32 radii returns noise.
@@ -92,6 +95,31 @@ struct Appear {
 @group(1) @binding(10) var gb_look  : texture_2d<f32>;
 @group(1) @binding(11) var gb_slope : texture_2d<f32>;
 @group(1) @binding(12) var gb_mat   : texture_2d<u32>;
+// ★ THE PLANTS TOO SMALL TO DRAW (docs/73 §2b rung 3, docs/46 row 118;
+// `Terra::write_canopy_uniform`). The land cover's class at each of its samples, and by class each
+// kind of plant's cover fraction: the table the plants themselves are scattered from
+// (`Terra::cover_mixture`), read here between the same four samples by the same weights, so the
+// ground's share of a kind is the density its instances stand at.
+@group(1) @binding(13) var cover_class : texture_2d<u32>;
+struct Canopy {
+    dims    : vec4<f32>,             // x = kinds of plant (0 until their looks are counted), y = the land cover's width (samples), z = its height, w = the liquid's material + 1
+    height  : vec4<f32>,             // each kind's height (m)
+    up      : vec4<f32>,             // xyz = up at the eye, w = the widest angle from straight down the looks hold (rad)
+    sunward : vec4<f32>,             // xyz = along the ground toward the Sun; w = 1 when the slope does not change a plant's light (a gate's control)
+    foliage : array<vec4<f32>, 4>,   // each kind: rgb = its foliage this season, a = its crown's area (m²)
+    share   : array<vec4<f32>, 32>,  // by class: xyz = each kind's cover fraction, w = 1 where the class is land
+    // By kind, by angle from straight down (7), by bearing from the Sun's (7), by cover fraction
+    // 0, ¼, ½, ¾, 1 (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`): rgb = the
+    // seen surface's colour × max(n·sun, 0), a = the ground a stand hides over the ground its
+    // crowns stand on; then by band xyz = its colour × normal (Sun axes), w = its colour.
+    bare    : array<vec4<f32>, 32>,  // by class: rgb = the mean colour of what is no kind's foliage, w = its share of the ground
+    // ★ The stand's response to the Sun by its height above the ground's own plane
+    // (`canopy::BEAM_HEIGHTS`: 13 heights, even in angle from straight below to straight
+    // above), by kind; two each: the five cover fractions' responses (x y z w, then x).
+    beam    : array<vec4<f32>, 78>,
+    look    : array<vec4<f32>, 3780>,
+};
+@group(1) @binding(14) var<uniform> canopy : Canopy;
 
 struct VOut {
     @builtin(position) clip : vec4<f32>,
@@ -103,6 +131,10 @@ struct VOut {
     // (docs/63). Interpolated, not flat: roughness varies continuously across the ground, and a flat
     // value would draw the mesh's own cell boundaries as shading facets.
     @location(4) rough      : f32,
+    // How much of this mesh is drawn (1 for everything but a plant near its hand-over).
+    @location(5) fade       : f32,
+    // For a plant drawn as an instance: xyz = where it stands, from the eye; w = its kind.
+    @location(6) @interpolate(flat) foot : vec4<f32>,
 };
 
 @vertex
@@ -121,27 +153,82 @@ fn vs_main(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location
     o.col = col;
     o.mat = mat;
     o.rough = rough;
+    o.fade = 1.0;
+    o.foot = vec4<f32>(0.0);
     return o;
 }
 
-// **A plant as an instance of its kind's mesh** (docs/73 step 4): the instance carries the
-// matrix that stands this plant on its ground, about the meadow's anchor; `u.model` then carries
-// the anchor to the eye, as it does for a mesh whose vertices were placed on the CPU. The same
-// two multiplications in the same order, so the picture is the placed mesh's.
+// ★★ **HOW MUCH OF A PLANT IS ITS OWN GEOMETRY** (docs/73 §2b, docs/46 row 118;
+// `flora::instance_weight` is the same arithmetic). `height_m` is the KIND's height and `at` where
+// the plant stands, from the eye (display units): a function of the kind and the place alone, so
+// an instance and the ground beneath it get the same number, and the plant is drawn once —
+// this much as geometry, the rest as its share of the ground's mean.
+//
+// Two factors. The first is the hand-over itself: 0 where the plant subtends the cut or less, 1
+// at twice that, even in the logarithm between. The second says whether the set of plants that
+// was scattered HOLDS this one: the set was made from another eye, down to half an octave under
+// its cut, and this goes from 1 a quarter octave inside that edge to 0 at it. While the eye is
+// within a quarter octave of where the set was made (`flora::Built::still_current`) every plant
+// the first factor asks for has the second at 1; when a set is late, its edge fades instead of
+// leaving plants out that the ground has already given up.
+fn plant_weight(height_m : f32, at : vec3<f32>) -> f32 {
+    if (u.plants.w < 0.5) { return 0.0; }
+    let m_per_unit = u.air2.w;
+    // ★ Which plants the set HOLDS is asked as the scatter asked it (`flora::subtended`): by
+    // the distance along the ground from under the eye that scattered them, and that eye's
+    // height over its own ground. Asked by the straight line to the plant instead, ground
+    // rising toward the eye counted plants the set does not hold: on a six-degree slope the
+    // ground gave up their share to instances that were not there, a bare crescent uphill.
+    let since = at - u.plants_from.xyz;
+    let up = normalize(at + ap.eye.xyz);
+    let along = length(since - up * dot(since, up)) * m_per_unit;
+    let theta_then = height_m / max(sqrt(along * along + u.plants.z * u.plants.z), 1.0e-6);
+    // A gate's control: every plant the set holds drawn whole, and no other.
+    if ((u32(u.plants.y) & 2u) != 0u) {
+        return select(0.0, 1.0, theta_then * 1.4142135623730951 >= u.plants_from.w);
+    }
+    let theta = height_m / max(length(at) * m_per_unit, 1.0e-6);
+    let handed = clamp(log2(theta / max(u.plants.x, 1.0e-12)), 0.0, 1.0);
+    let held = clamp(4.0 * log2(theta_then * 1.4142135623730951 / max(u.plants_from.w, 1.0e-12)), 0.0, 1.0);
+    return handed * held;
+}
+
+// **A plant as an instance of its kind's mesh** (docs/73 step 4; docs/46 row 118). The device
+// is told what a plant IS: where its foot stands (about the meadow's anchor, display units),
+// its size (display units a metre of the kind's mesh), its turn about the vertical (rad) and
+// its kind: 24 bytes. The matrix that stands it on its ground is made here, by the geometry
+// `assembly::stand_on_body` states: +X along the bearing, +Y up, +Z completing a right-handed
+// set, up being the direction from the body's centre. (It was sent whole, 64 bytes a plant.)
 @vertex
 fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location(2) col : vec3<f32>,
                 @location(3) mat : u32, @location(4) rough : f32,
-                @location(5) m0 : vec4<f32>, @location(6) m1 : vec4<f32>,
-                @location(7) m2 : vec4<f32>, @location(8) m3 : vec4<f32>) -> VOut {
+                @location(5) stood : vec4<f32>, @location(6) turned : vec2<f32>) -> VOut {
     var o : VOut;
-    let place = mat4x4<f32>(m0, m1, m2, m3);
-    let placed = (place * vec4<f32>(pos, 1.0)).xyz;
-    let n = (place * vec4<f32>(nrm, 0.0)).xyz;
-    let len = length(n);
-    let world = u.model * vec4<f32>(placed, 1.0);
-    o.clip = u.view_proj * world;
-    o.wpos = world.xyz;
-    o.normal = (u.model * vec4<f32>(select(vec3<f32>(0.0), n / len, len > 0.0), 0.0)).xyz;
+    let foot = (u.model * vec4<f32>(stood.xyz, 1.0)).xyz;
+    let kind = i32(turned.y);
+    o.fade = plant_weight(canopy.height[kind], foot);
+    // w: the kind, and after the point the plant's own draw (its turn, which the scatter
+    // draws per plant), for a chance that is the plant's and stays with it.
+    o.foot = vec4<f32>(foot, turned.y + 0.99 * fract(turned.x / 6.283185307179586));
+    // A plant with no share of its own is not drawn: every vertex at one point, no triangle.
+    if (o.fade <= 0.0) {
+        o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        o.wpos = vec3<f32>(0.0);
+        o.normal = vec3<f32>(0.0, 1.0, 0.0);
+        o.col = col;
+        o.mat = mat;
+        o.rough = rough;
+        return o;
+    }
+    let up = normalize(foot + ap.eye.xyz);
+    let east = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), up));
+    let north = cross(up, east);
+    let fwd = north * cos(turned.x) + east * sin(turned.x);
+    let side = cross(fwd, up);
+    let world = foot + (fwd * pos.x + up * pos.y + side * pos.z) * stood.w;
+    o.clip = u.view_proj * vec4<f32>(world, 1.0);
+    o.wpos = world;
+    o.normal = fwd * nrm.x + up * nrm.y + side * nrm.z;
     o.col = col;
     o.mat = mat;
     o.rough = rough;
@@ -168,6 +255,9 @@ struct GroundLook {
     // and the window's own texel at the level read, metres (0 where it does not answer).
     window : f32,
     window_texel_m : f32,
+    // Where on the body this is (degrees).
+    lat : f32,
+    lon : f32,
 };
 
 // The material texel under `uv` at level `l` of an integer pyramid — unfiltered, as a material index
@@ -203,6 +293,74 @@ fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) ->
                  + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), level));
 }
 
+// **Each kind of plant's cover fraction at a place** (xyz, by kind): the classes of the four
+// land-cover samples around it through the table, by `Raster::samples_around`'s weights over the
+// samples that are land. `Terra::cover_mixture` is the same arithmetic on the CPU, and the plants
+// are scattered from that.
+fn cover_shares(lat : f32, lon : f32) -> vec3<f32> {
+    let dims = vec2<f32>(canopy.dims.y, canopy.dims.z);
+    if (dims.x < 1.0) { return vec3<f32>(0.0); }
+    var uu = (lon + 180.0) / 360.0;
+    uu = uu - floor(uu);
+    let vv = clamp((90.0 - lat) / 180.0, 0.0, 1.0);
+    let c = vec2<f32>(uu, vv) * dims - vec2<f32>(0.5);
+    let c0 = floor(c);
+    let t = c - c0;
+    let w_i = i32(dims.x);
+    let h_i = i32(dims.y);
+    var acc = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var j = 0; j < 2; j++) {
+        for (var k = 0; k < 2; k++) {
+            let x = ((i32(c0.x) + k) % w_i + w_i) % w_i;
+            let y = clamp(i32(c0.y) + j, 0, h_i - 1);
+            let cls = min(textureLoad(cover_class, vec2<i32>(x, y), 0).r, 31u);
+            let row = canopy.share[cls];
+            let wx = select(1.0 - t.x, t.x, k == 1);
+            let wy = select(1.0 - t.y, t.y, j == 1);
+            acc += row.xyz * (wx * wy * row.w);
+            total += wx * wy * row.w;
+        }
+    }
+    if (total <= 0.0) { return vec3<f32>(0.0); }
+    return acc / total;
+}
+
+// **The ground between the plants at a place**: rgb = the mean colour of what its classes hold
+// that is no kind's foliage, by the same four samples and weights as `cover_shares` and by each
+// class's share of such ground; a = that share (0 where the classes say nothing but plants).
+fn cover_bare(lat : f32, lon : f32) -> vec4<f32> {
+    let dims = vec2<f32>(canopy.dims.y, canopy.dims.z);
+    if (dims.x < 1.0) { return vec4<f32>(0.0); }
+    var uu = (lon + 180.0) / 360.0;
+    uu = uu - floor(uu);
+    let vv = clamp((90.0 - lat) / 180.0, 0.0, 1.0);
+    let c = vec2<f32>(uu, vv) * dims - vec2<f32>(0.5);
+    let c0 = floor(c);
+    let t = c - c0;
+    let w_i = i32(dims.x);
+    let h_i = i32(dims.y);
+    var acc = vec3<f32>(0.0);
+    var share = 0.0;
+    var total = 0.0;
+    for (var j = 0; j < 2; j++) {
+        for (var k = 0; k < 2; k++) {
+            let x = ((i32(c0.x) + k) % w_i + w_i) % w_i;
+            let y = clamp(i32(c0.y) + j, 0, h_i - 1);
+            let cls = min(textureLoad(cover_class, vec2<i32>(x, y), 0).r, 31u);
+            let land = canopy.share[cls].w;
+            let row = canopy.bare[cls];
+            let wx = select(1.0 - t.x, t.x, k == 1);
+            let wy = select(1.0 - t.y, t.y, j == 1);
+            acc += row.rgb * (wx * wy * land * row.w);
+            share += wx * wy * land * row.w;
+            total += wx * wy * land;
+        }
+    }
+    if (share <= 0.0 || total <= 0.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(acc / share, share / total);
+}
+
 // ★★★ **THE PYRAMID, READ AT THE FOOTPRINT THIS PIXEL SEES** (docs/73 §2a). The fragment recovers
 // where on the body it is from its camera-relative position and the eye; how much ground it stands
 // for from its own screen-space derivatives (the same quantity `render::Fidelity` derives from the
@@ -212,6 +370,12 @@ fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) ->
 fn ground_look(wpos : vec3<f32>) -> GroundLook {
     // Derivatives first, in uniform control flow: the ground one pixel sees here, in metres.
     let fp = max(length(dpdx(wpos)), length(dpdy(wpos))) * ap.eye.w;
+    return ground_look_at(wpos, fp);
+}
+
+// The same, for a footprint the caller states (metres): a plant asks about the ground at its
+// foot at the footprint of the pixels it is drawn on.
+fn ground_look_at(wpos : vec3<f32>, fp : f32) -> GroundLook {
     let dir = normalize(wpos + ap.eye.xyz);
     // `geo::lat_lon_from_dir`: latitude from y, longitude from (x, −z).
     let lat = degrees(asin(clamp(dir.y, -1.0, 1.0)));
@@ -263,6 +427,8 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
     out.texel_m = g_texel_n * exp2(lod_g);
     out.window = 0.0;
     out.window_texel_m = 0.0;
+    out.lat = lat;
+    out.lon = lon;
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -339,7 +505,31 @@ fn ground_look(wpos : vec3<f32>) -> GroundLook {
 
 // **The one shading of a surface** — given what it is made of here: its footprint's albedo, the grain
 // layer to sample, and the slope spread the mesh is not showing.
-fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) -> vec4<f32> {
+// ★ A surface's light is two statements (docs/46 row 118): what falls on it and comes back for a
+// surface of albedo ONE (`lit`: the Sun by its normal and roughness, the sky by its normal, and
+// the material's own unit-mean grain), and what the eye then gets of a radiance through the air
+// between (`seen`). `shade` is the two in turn, for a surface of one colour; the ground, which is
+// several things in one pixel, adds them between the two.
+fn lit(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>) -> vec3<f32> {
+    return lit_through(i, mat, rough, base_n, 1.0);
+}
+
+// `beam` is the share of the Sun's light that reaches this surface through the ground it stands
+// on (`slope_beam`; 1 for anything that is not a plant on a slope). The sky's light is not
+// changed by it.
+fn lit_through(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>, beam : f32) -> vec3<f32> {
+    let parts = lit_parts(i, mat, rough, base_n);
+    return parts.sun * beam + parts.sky;
+}
+
+// The Sun's part and the sky's part of `lit`, apart: for a caller that learns the beam only
+// inside a branch, where a texture may not be sampled.
+struct LitParts {
+    sun : vec3<f32>,
+    sky : vec3<f32>,
+}
+
+fn lit_parts(i : VOut, mat : u32, rough : f32, base_n : vec3<f32>) -> LitParts {
     // Relief from the material's own sub-resolution surface statistic (the shared chunk). `i.wpos` is
     // camera-relative (globe AND cap; one convention, so the relief cannot mismatch across the
     // cross-fade); the anchor restores surface-fixed texture coordinates modulo the tile period.
@@ -373,8 +563,9 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     let levels = textureNumLevels(tex);
     let mean = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), mat, f32(levels - 1u)).rgb;
     let detail = grain / max(mean, vec3<f32>(1.0 / 255.0));
-    let albedo = detail * col * u.tint.rgb;
-    var radiance = albedo * (ndl * SUN_GAIN);
+    let albedo = detail * u.tint.rgb;
+    var parts : LitParts;
+    parts.sun = albedo * (ndl * SUN_GAIN);
     // ★★★ **AND THE SKY LIGHTS IT TOO** (docs/46 row 56). Every surface here received direct sunlight
     // and nothing else, which a horizontal ground hides and a vertical one exposes: a grass blade
     // standing up under a high sun has `ndl` ≈ 0 and rendered BLACK beside ground of the same
@@ -386,7 +577,15 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
         max(0.0, u.sky_ambient.y + dot(u.sky_grad_g.xyz, n)),
         max(0.0, u.sky_ambient.z + dot(u.sky_grad_b.xyz, n)),
     );
-    radiance += albedo * sky_e;
+    parts.sky = albedo * sky_e;
+    return parts;
+}
+
+fn seen(i : VOut, reflected : vec3<f32>) -> vec4<f32> {
+    var radiance = reflected;
+    let l = normalize(u.light_dir.xyz);
+    let SUN_GAIN = u.atm.w;
+
     // **The body's own heat.** A surface hot enough to glow emits regardless of where the Sun is, so this
     // is added on BOTH sides of the terminator — which is the physics: proto-Earth's 1,900 K magma ocean
     // radiates ~547x what a sunlit white surface reflects, so it outshines its own daylight and has no
@@ -426,10 +625,81 @@ fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) 
     return vec4<f32>(mapped, u.tint.a);
 }
 
+fn shade(i : VOut, col : vec3<f32>, mat : u32, rough : f32, base_n : vec3<f32>) -> vec4<f32> {
+    return seen(i, col * lit(i, mat, rough, base_n));
+}
+
 // A mesh that carries its own appearance per vertex: the plants, the gun, the space band's bodies.
 @fragment
 fn fs_main(i : VOut) -> @location(0) vec4<f32> {
+    // A plant near its hand-over is drawn on that share of its pixels (docs/46 row 118): which
+    // ones is a number of the pixel alone, even over the screen, so a patch of such plants
+    // averages to the share. HOW the share is shown is the renderer's; the share is the rule's.
+    if (i.fade < 1.0) {
+        let p = floor(i.clip.xy);
+        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+        if (even >= i.fade) { discard; }
+    }
     return shade(i, i.col, i.mat, i.rough, normalize(i.normal));
+}
+
+// A plant drawn as an instance (docs/46 row 118): as `fs_main`, and the Sun's light on it is
+// what reaches it through the ground it stands on (`slope_beam`), read at its foot at the
+// footprint of the pixels it is drawn on.
+@fragment
+fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
+    // The ground one pixel sees at the plant's foot (metres): the angle a pixel spans, at the
+    // foot's distance, over how steeply the eye looks at the ground there. That is the
+    // footprint the ground's own pixel beside the plant reads its slope at; the plant's own
+    // surface, which stands up out of the ground, would give another.
+    // A gate's control: every plant drawn sends no light, so that what is left in the
+    // picture is the ground the plants do not hide.
+    let dark = (u32(u.plants.y) & 4u) != 0u;
+    let ray = normalize(i.wpos);
+    let pixel = max(length(dpdx(ray)), length(dpdy(ray)));
+    let foot_up = normalize(i.foot.xyz + ap.eye.xyz);
+    let fp = length(i.foot.xyz) * pixel / max(abs(dot(normalize(i.foot.xyz), foot_up)), 1.0e-2)
+        * ap.eye.w;
+    if (i.fade < 1.0) {
+        let p = floor(i.clip.xy);
+        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+        if (even >= i.fade) { discard; }
+    }
+    let g = ground_look_at(i.foot.xyz, fp);
+    let kind = i32(i.foot.w);
+    let share = cover_shares(g.lat, g.lon)[kind];
+    let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
+    let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
+    // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
+    // roughness under zero) is lit as the stand's own counted look, the mean's.
+    var shown = own;
+    if (i.rough < -0.5) {
+        let toward = normalize(i.wpos);
+        // The solid is lit as the stand's own counted look, the mean's (no texture is
+        // read in here).
+        shown = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
+        // The solid hides what the plant alone was counted to hide along this line of sight:
+        // each of its fragments is kept with the chance that makes it so.
+        let crown = canopy.foliage[kind].a;
+        let tall = canopy.height[kind];
+        let across = sqrt(crown / 2.8284271247461903);
+        let down = abs(dot(toward, foot_up));
+        // Seen from the side a prism of eight sides is, over every turn of it, its plan's
+        // perimeter over pi broad (`flora::SOLID_BREADTH`, which a test holds to this figure).
+        let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
+        // The count's share is of the GROUND hidden along the line of sight; seen square-on
+        // that is `down` of it.
+        let keep = stand_look(kind, 0.0, toward, beam).a * crown * down / max(outline, 1.0e-9);
+        let p = floor(i.clip.xy);
+        // The plant's own draw: neighbours must not share it, or where two solids overlap
+        // both are dropped together and the stand hides less than its plants do (measured:
+        // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
+        // place, which two plants a decimetre apart do not tell apart in single precision).
+        let own_draw = fract(fract(i.foot.w) * 7919.137);
+        let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
+        if (chance >= keep) { discard; }
+    }
+    return seen(i, select(shown, vec3<f32>(0.0), dark));
 }
 
 // ★★★ Terra's ground: the mesh carries shape only; appearance is the pyramid's, per pixel footprint.
@@ -443,6 +713,120 @@ fn fs_main(i : VOut) -> @location(0) vec4<f32> {
 // smaller than the mesh's cell here (`i.rough` carries the cell, metres), the mesh's where the mesh is
 // finer (near the eye, where the generated relief lives in the geometry) — blended over the octave in
 // which the two band limits cross, so nothing changes in a step.
+// **What a stand of one kind shows along this pixel's own line of sight** (`terra::canopy`,
+// docs/46 row 118): rgb = the mean light off the plant surface the eye sees, a = the ground the
+// stand hides over the ground its crowns stand on. Read from the kind's table by straight lines
+// between the lines of sight and cover fractions it was counted at. `toward` is the unit vector
+// from the eye to the ground; the light is the device's own surface arithmetic,
+// `colour × (max(n·sun, 0)·gain + ambient + gradient·n)`, spent on the seen surface's means.
+// The stand's counted response to a Sun `height` rad above the ground's plane, at this cover.
+fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
+    let hf = clamp((height + HALF_PI) / (2.0 * HALF_PI), 0.0, 1.0) * 12.0;
+    let h0 = min(i32(floor(hf)), 11);
+    let sf = clamp(share, 0.0, 1.0) * 4.0;
+    let s0 = min(i32(floor(sf)), 3);
+    var out = 0.0;
+    for (var c = 0; c < 4; c++) {
+        let dh = c & 1;
+        let ds = c >> 1u;
+        let wh = select(1.0 - (hf - f32(h0)), hf - f32(h0), dh == 1);
+        let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
+        let at = s0 + ds;
+        let b = (kind * 13 + h0 + dh) * 2 + at / 4;
+        out += wh * ws * canopy.beam[b][at % 4];
+    }
+    return out;
+}
+
+// ★ **THE SUN'S LIGHT ON WHAT STANDS ON A SLOPE** (docs/73 §2b, docs/46 row 118;
+// `canopy::BEAM_HEIGHTS`): a stand on a slope is lit as the same stand on level ground under a
+// Sun at the height the slope sees it. So the Sun's light on a plant, drawn as itself or as
+// its share of the ground, is its light on level ground times the stand's counted response
+// at the height the slope sees over its response at the height level ground sees. One factor,
+// read from the same slope by the instance and by the ground between, so the two agree on a
+// slope as on the level. `slope` is the pyramid's mean gradient (east, north) at `wpos`.
+//
+// ★ And the body hides the Sun: where the Sun is below the level horizon at `wpos` no direct
+// light reaches a plant there, whatever its slope. (A plant's side faces a Sun ten degrees
+// under the horizon as well as one ten degrees over it, and by its normals alone a forest
+// was lit through the night side of its own planet: seen in a still at 40 km, 2026-12-25.)
+// The Sun is a point here, as it is for the ground's own light; a stand's light therefore
+// ends in a line where the Sun's centre sets, where the ground's fades to nothing. What
+// would end it gradually is the plants' shadows on one another at a low Sun, which the
+// count does not hold: recorded open (docs/46 row 118).
+fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f32 {
+    let up = normalize(wpos + ap.eye.xyz);
+    if (dot(up, normalize(u.light_dir.xyz)) <= 0.0) { return 0.0; }
+    if (canopy.dims.x < 0.5 || canopy.sunward.w > 0.5) { return 1.0; }
+    let east = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), up));
+    let north = cross(up, east);
+    let sl = slope * ap.scale.x;
+    let n = normalize(up - east * sl.x - north * sl.y);
+    let l = normalize(u.light_dir.xyz);
+    let level = stand_response(kind, share, asin(clamp(dot(up, l), -1.0, 1.0)));
+    let tilted = stand_response(kind, share, asin(clamp(dot(n, l), -1.0, 1.0)));
+    return max(tilted, 0.0) / max(level, 1.0e-6);
+}
+
+fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f32> {
+    let up = canopy.up.xyz;
+    let ex = canopy.sunward.xyz;
+    let ez = cross(ex, up);
+    let down = clamp(dot(toward, up), -1.0, 1.0);
+    let zenith = min(acos(clamp(-down, -1.0, 1.0)), canopy.up.w);
+    let flat = toward - up * down;
+    let flat_len = length(flat);
+    var bearing = 0.0;
+    var side = 1.0;
+    if (flat_len > 1.0e-6) {
+        bearing = acos(clamp(dot(flat, ex) / flat_len, -1.0, 1.0));
+        // The far half of the turn is the near half's mirror image.
+        if (dot(flat, ez) < 0.0) { side = -1.0; }
+    }
+    // The table's angles (`canopy::table_zenith`): six even steps, the first cut in three.
+    let even = zenith / canopy.up.w * 6.0;
+    let zf = select(even + 2.0, even * 3.0, even < 1.0);
+    let af = bearing / 3.14159265358979 * 6.0;
+    let sf = clamp(share, 0.0, 1.0) * 4.0;
+    let z0 = min(i32(floor(zf)), 7);
+    // ★ Between two lines the table is read by the TANGENT of the angle from the vertical
+    // (`canopy::read_between`): a plant alone hides its crown's ground and its side's,
+    // which goes as the tangent, so its counted figures lie on a straight line in it.
+    // Read by the angle itself a lone plant between 65 and 78 degrees came out 14 % over.
+    let step = canopy.up.w / 6.0;
+    let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);
+    let zb = select(step * (f32(z0) - 1.0), step * f32(z0 + 1) / 3.0, z0 + 1 <= 3);
+    let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);
+    let a0 = min(i32(floor(af)), 5);
+    let s0 = min(i32(floor(sf)), 3);
+    let SUN_GAIN = u.atm.w;
+    // The sky's gradient by band, in the stand's Sun axes.
+    let gr = vec3<f32>(dot(u.sky_grad_r.xyz, ex), dot(u.sky_grad_r.xyz, up), side * dot(u.sky_grad_r.xyz, ez));
+    let gg = vec3<f32>(dot(u.sky_grad_g.xyz, ex), dot(u.sky_grad_g.xyz, up), side * dot(u.sky_grad_g.xyz, ez));
+    let gb = vec3<f32>(dot(u.sky_grad_b.xyz, ex), dot(u.sky_grad_b.xyz, up), side * dot(u.sky_grad_b.xyz, ez));
+    var out = vec4<f32>(0.0);
+    for (var n = 0; n < 8; n++) {
+        let dz = n & 1;
+        let da = (n >> 1) & 1;
+        let ds = (n >> 2) & 1;
+        let wz = select(1.0 - tz, tz, dz == 1);
+        let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
+        let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
+        let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
+        let direct = canopy.look[b];
+        let r = canopy.look[b + 1];
+        let g = canopy.look[b + 2];
+        let bl = canopy.look[b + 3];
+        let sky = vec3<f32>(
+            max(0.0, r.w * u.sky_ambient.x + dot(r.xyz, gr)),
+            max(0.0, g.w * u.sky_ambient.y + dot(g.xyz, gg)),
+            max(0.0, bl.w * u.sky_ambient.z + dot(bl.xyz, gb)),
+        );
+        out += wz * wa * ws * vec4<f32>(direct.rgb * SUN_GAIN * beam + sky, direct.a);
+    }
+    return out;
+}
+
 @fragment
 fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     let g = ground_look(i.wpos);
@@ -469,5 +853,74 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // in the window's margin: there the blended texel is kilometres and every mesh cell passed.
     let t = clamp(log2(max(g.window_texel_m, 1.0e-6) / cell_m), 0.0, 1.0) * g.window;
     let base_n = normalize(mix(n_pyr, n_mesh, t));
-    return shade(i, g.albedo, g.mat, g.sigma, base_n);
+    let light = lit(i, g.mat, g.sigma, base_n);
+    // Level ground's light here, for the far field's plants (below).
+    let level = lit_parts(i, g.mat, g.sigma, up);
+    let flat = g.albedo * light;
+    // ★★ **EACH PLANT ONCE, AND THE REST LIT LIKE ITS CROWNS** (docs/73 §2b, docs/46 row 118).
+    // The texel's colour is the mean of everything on it, plants included, lit as flat ground.
+    // Inside the detail window the plants are taken out of that mean and put back as what they
+    // are: for each kind, its cover fraction `s` here; the share of the ground a stand at that
+    // cover hides from this eye (`c`, counted by `terra::canopy`); and how much of each plant is
+    // its own geometry (`w`, `plant_weight`: the same number the instance over this ground was
+    // drawn by). The instances hide `c·w`; this fragment is what shows between them, so it holds
+    // the bare ground and the `c·(1 − w)` that is not geometry, lit as a stand of crowns is, over
+    // what is left of the pixel. Averaged with the instances that is the whole of each kind,
+    // once, at every `w`: nothing for a blend band to hide.
+    //
+    // Kinds are taken in the order they are listed, tallest first: a later kind shows only where
+    // the earlier ones leave the ground open (grass under trees).
+    //
+    // ★ The far field keeps its texel's mean colour (what a stand looks like from a place whose
+    // season is not the eye's is recorded open), but the Sun's light on its plants' share is
+    // the window's: level ground's, times the same factor from the same slope (`slope_beam`).
+    // A mountain's forest is then shaded by its slope alike on both sides of the window's edge;
+    // lit as a tilted sheet, a far slope facing a low Sun was brighter than the same slope a
+    // texel inside the window.
+    var reflected = flat;
+    let kinds = i32(canopy.dims.x);
+    // Nothing grows under a liquid (`Terra::plant_mixture_at`).
+    let dry = f32(g.mat) + 1.0 != canopy.dims.w;
+    if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && dry) {
+        let shares = cover_shares(g.lat, g.lon);
+        var open = 1.0;         // the ground no kind hides
+        var stood = 0.0;        // the ground crowns stand on
+        var drawn = 0.0;        // hidden by plants that are geometry
+        var crowns = vec3<f32>(0.0);
+        var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
+        var beamed = 0.0;
+        let toward = normalize(i.wpos);
+        for (var k = 0; k < kinds; k++) {
+            // A gate's control: this kind's share left out of the mean (`set_flora_mean_without`).
+            let share = shares[k] * select(1.0, 0.0, (u32(u.plants.y) & (8u << u32(k))) != 0u);
+            if (share <= 0.0) { continue; }
+            let beam = slope_beam(k, share, g.slope, i.wpos);
+            let look = stand_look(k, share, toward, beam);
+            let hides = clamp(share * look.a, 0.0, 1.0) * open;
+            hidden += hides;
+            beamed += hides * beam;
+            let w = plant_weight(canopy.height[k], i.wpos);
+            drawn += hides * w;
+            // A gate's control (as in `fs_plant`): the plants the ground carries send no light.
+            crowns += hides * (1.0 - w) * look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
+            stood += share;
+            open *= 1.0 - clamp(share * look.a, 0.0, 1.0);
+        }
+        if (stood > 0.0) {
+            // The ground between the plants: what the cover's classes hold here that is no
+            // kind's foliage (`cover_bare`). Where they hold nothing but plants, the texel's
+            // mean is all there is to say of it.
+            var bare = g.albedo;
+            let between_plants = cover_bare(g.lat, g.lon);
+            if (between_plants.a > 0.0) {
+                bare = between_plants.rgb;
+            }
+            let between = (open * bare * light + crowns) / max(1.0 - drawn, 1.0e-3);
+            // Beyond the window: the texel's colour, its plants' share lit as plants on a slope.
+            let on_plants = level.sun * (beamed / max(hidden, 1.0e-6)) + level.sky;
+            let far = g.albedo * mix(light, on_plants, hidden);
+            reflected = mix(far, between, g.window);
+        }
+    }
+    return seen(i, reflected);
 }

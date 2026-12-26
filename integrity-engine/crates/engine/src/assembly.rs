@@ -856,8 +856,16 @@ impl Assembly {
     /// ★ This exists because things downstream were INFERRING it — a rig scanning pixel columns for
     /// the edge of a planet, a ballistics helper reaching for the equal-volume radius because there
     /// was nothing else to reach for. A boundary is a fact the assembly holds.
+    ///
+    /// ★ Over the assembly's matter one level flat (`resolved_parts`), not its own `parts`
+    /// alone: an assembly that is nothing but what it contains (a grass clump is its blades)
+    /// answered 0, and a plant drawn by the angle its height subtends was then never drawn
+    /// (docs/46 row 118; found by `the_grass_at_galway_is_in_the_picture`).
     pub fn reach_m(&self) -> f64 {
-        self.parts.iter().map(Part::reach_m).fold(0.0, f64::max)
+        self.resolved_parts()
+            .iter()
+            .map(Part::reach_m)
+            .fold(0.0, f64::max)
     }
 
     /// ★★★ **THIS ASSEMBLY AS MATTER, ONE LEVEL FLAT** (docs/71) — its own parts, plus the parts of
@@ -944,6 +952,27 @@ impl Assembly {
             .into_iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
+    }
+
+    /// **The breadth of the narrowest part of `material` that is not round**, m, or `None`
+    /// where every such part is round (docs/46 row 118). A round part is cut into fewer
+    /// facets as it shrinks to the eye (`terra::flora::RUNG_SECTORS`); a slab has no such
+    /// ladder, and one narrower than a pixel is drawn as slivers the device does not draw
+    /// truly. A slab's breadth is the middle of its three sides: a blade's width, not its
+    /// thickness (seen edge-on either way) and not its length.
+    pub fn thin_part_m(&self, material: &str) -> Option<f64> {
+        self.resolved_parts()
+            .iter()
+            .filter(|p| p.material == material)
+            .filter_map(|p| match p.shape {
+                Shape::Slab { x, y, z } => {
+                    let mut sides = [x, y, z];
+                    sides.sort_by(f64::total_cmp);
+                    Some(sides[1])
+                }
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
     }
 
     /// **The ground this assembly's `material` parts cover**, m² — its crown.
@@ -1191,6 +1220,29 @@ impl Assembly {
         integrity: Option<&[f64]>,
         turned: f64,
     ) -> crate::mesher::Mesh {
+        self.mesh_resolved(mats, segments, (12, 20), (segments, 20), integrity, turned)
+    }
+
+    /// [`mesh_seasoned`](Self::mesh_seasoned) with how finely a round part is cut named too:
+    /// `round` is a sphere's `(rings, sectors)`, as `segments` is a tube's sides. The same
+    /// parts in the same places and colours; a renderer that draws a thing a few pixels
+    /// across asks for no more facets than those pixels can show (docs/73 §2b rung 2).
+    ///
+    /// ★ A round part cut into fewer sides is swollen so that its outline from along its axis
+    /// encloses the area it does at the cut `finest` (a tube's sides, a sphere's sectors;
+    /// `same_outline`): a coarser rung of one thing must hide as much of what is behind it, or
+    /// a stand of plants changes brightness where its rungs change (docs/73 §8 rule 3, each
+    /// level the integral of the one below). A sphere's rings should be even, so that one of
+    /// them is its equator and the outline is as wide as the sphere.
+    pub fn mesh_resolved(
+        &self,
+        mats: &[Material],
+        segments: usize,
+        round: (usize, usize),
+        finest: (usize, usize),
+        integrity: Option<&[f64]>,
+        turned: f64,
+    ) -> crate::mesher::Mesh {
         let mut out = crate::mesher::Mesh {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -1204,23 +1256,38 @@ impl Assembly {
             };
             let (col, mat) = (mats[mi].albedo_when_turned(turned), mi as u32);
             let part = match p.shape {
-                Shape::Sphere { r } => crate::mesher::build_uv_sphere(r as f32, mat, col, 12, 20),
+                Shape::Sphere { r } => crate::mesher::build_uv_sphere(
+                    (r * same_outline(round.1, finest.1)) as f32,
+                    mat,
+                    col,
+                    round.0,
+                    round.1,
+                ),
                 // A shell is drawn as its OUTER surface: from outside, a planet's crust is what you
                 // see, and the interior is only visible to something that has cut it open. When that
                 // exists it is the same mesh with the inner surface added, not a different rule.
-                Shape::Shell { r_outer, .. } => {
-                    crate::mesher::build_uv_sphere(r_outer as f32, mat, col, 12, 20)
-                }
-                Shape::Cylinder { r, length } => {
-                    crate::mesher::build_tube(r as f32, 0.0, length as f32, segments, mat, col)
-                }
+                Shape::Shell { r_outer, .. } => crate::mesher::build_uv_sphere(
+                    (r_outer * same_outline(round.1, finest.1)) as f32,
+                    mat,
+                    col,
+                    round.0,
+                    round.1,
+                ),
+                Shape::Cylinder { r, length } => crate::mesher::build_tube(
+                    (r * same_outline(segments, finest.0)) as f32,
+                    0.0,
+                    length as f32,
+                    segments,
+                    mat,
+                    col,
+                ),
                 Shape::Tube {
                     r_outer,
                     r_bore,
                     length,
                 } => crate::mesher::build_tube(
-                    r_outer as f32,
-                    r_bore as f32,
+                    (r_outer * same_outline(segments, finest.0)) as f32,
+                    (r_bore * same_outline(segments, finest.0)) as f32,
                     length as f32,
                     segments,
                     mat,
@@ -1255,6 +1322,14 @@ impl Assembly {
         }
         out
     }
+}
+
+/// By how much a round part cut into `sides` is swollen so that the polygon it shows along
+/// its axis encloses the area the cut into `finest` sides does: a regular `n`-gon of
+/// circumradius `R` encloses `(n/2)·sin(2π/n)·R²`. 1 for the finest itself.
+pub fn same_outline(sides: usize, finest: usize) -> f64 {
+    let enclosed = |n: usize| 0.5 * n as f64 * (std::f64::consts::TAU / n as f64).sin();
+    (enclosed(finest.max(3)) / enclosed(sides.max(3))).sqrt()
 }
 
 /// **What arrives at a piece of matter** (docs/70). Energy, where it entered, and where it is going —
@@ -2399,6 +2474,29 @@ mod reach_tests {
     /// Robin, 2026-08-05: *"An assembly ends at the outermost boundary of the assembly."* A ship is
     /// bounded by its MAST, which is neither its largest part nor its most massive, and any boundary
     /// taken from volume or mass gets it wrong.
+    /// An assembly ends where its outermost component does, contained ones included: a
+    /// clump of grass is nothing but its blades, and reaches as far as the farthest of them.
+    #[test]
+    fn an_assembly_of_contained_members_reaches_as_far_as_they_do() {
+        let tuft = compiled::parse(compiled::GRASS_TUFT);
+        assert!(tuft.parts.is_empty(), "the clump has parts of its own now");
+        let blade = compiled::parse(compiled::GRASS_BLADE);
+        assert!(blade.reach_m() > 0.0);
+        assert!(
+            tuft.reach_m() >= blade.reach_m(),
+            "the clump reaches {} m, one blade {} m",
+            tuft.reach_m(),
+            blade.reach_m()
+        );
+        // And no farther than a blade standing at the clump's widest offset.
+        let widest = tuft
+            .resolved_parts()
+            .iter()
+            .map(|p| p.at_m.iter().map(|v| v * v).sum::<f64>().sqrt())
+            .fold(0.0, f64::max);
+        assert!(tuft.reach_m() <= blade.reach_m() + 2.0 * widest + 1e-9);
+    }
+
     #[test]
     fn an_assembly_ends_at_its_outermost_component_whichever_that_is() {
         let hull = part(
