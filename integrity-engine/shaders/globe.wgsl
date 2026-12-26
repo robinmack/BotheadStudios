@@ -674,6 +674,10 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     // roughness under zero) is lit as the stand's own counted look, the mean's.
     var shown = own;
     if (i.rough < -0.5) {
+        // Lit as its stand is counted: until the count is there (it is spread over frames
+        // after a world loads) it has no light to be drawn in, and the ground, which reads
+        // the same count, has given up none of its share to it.
+        if (canopy.dims.x < 0.5) { discard; }
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).

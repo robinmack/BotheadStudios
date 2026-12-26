@@ -1027,6 +1027,9 @@ mod app {
         /// What is seen so far, by kind and angle.
         seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         counting: Option<crate::terra::canopy::Counting>,
+        /// When the count was begun, and the frames it has been carried through.
+        began_s: f64,
+        frames: usize,
     }
 
     impl Default for CanopyUniforms {
@@ -8904,6 +8907,8 @@ mod app {
         canopy_for: Option<(i32, usize)>,
         canopy_seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         canopy_job: Option<CanopyJob>,
+        /// A gate's control: the stands' count is not carried on (native only).
+        canopy_held: bool,
         canopy_lit_for: Option<i32>,
         /// Whether the ground's slope changes the Sun's light on a plant (`slope_beam`); off
         /// only as a gate's control.
@@ -10079,6 +10084,7 @@ mod app {
                 canopy_for: None,
                 canopy_seen: Vec::new(),
                 canopy_job: None,
+                canopy_held: false,
                 canopy_lit_for: None,
                 flora_slope_light: true,
                 flora_places_spare: None,
@@ -17127,6 +17133,8 @@ mod app {
                         .collect(),
                     seen: Vec::new(),
                     counting: None,
+                    began_s: crate::clock::now_seconds(),
+                    frames: 0,
                 });
             }
             if let Some(job) = self.canopy_job.as_mut() {
@@ -17135,7 +17143,7 @@ mod app {
                 let until =
                     (self.mesh_slice_ms > 0.0).then(|| began + MESH_SLICE_MS / 8.0 / 1000.0);
                 let total = job.kinds.len() * ZENITHS;
-                while job.seen.len() < total {
+                while job.seen.len() < total && !self.canopy_held {
                     let (k, zi) = (job.seen.len() / ZENITHS, job.seen.len() % ZENITHS);
                     let (mesh, cell_m) = &job.kinds[k];
                     let count = job.counting.get_or_insert_with(|| {
@@ -17161,8 +17169,15 @@ mod app {
                         job.seen.len()
                     );
                 }
+                job.frames += 1;
                 if job.seen.len() == total {
                     let job = self.canopy_job.take().expect("the job in hand");
+                    // Until now no level lit by this count was drawn (`fs_plant`).
+                    log::info!(
+                        "canopy: the stands are counted, {:.1} s and {} frames after the count began",
+                        crate::clock::now_seconds() - job.began_s,
+                        job.frames
+                    );
                     self.canopy_seen = job.seen;
                     self.canopy_for = Some(job.key);
                     self.canopy_lit_for = None;
@@ -18605,6 +18620,13 @@ mod app {
                     .acos()
                     .to_degrees(),
             )
+        }
+
+        /// A gate's control: the stands are not counted, as in the first seconds after a
+        /// world loads in a browser (the count is spread over frames). Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_canopy_held(&mut self, held: bool) {
+            self.canopy_held = held;
         }
 
         /// A gate's control: every plant its own facets, none its solid. For the gate that
@@ -20573,6 +20595,58 @@ first undrawable member at {:?}",
             "{changes} changes of a settled set in 600 frames"
         );
         assert_eq!(now, last, "the settled set of {last} plants ended at {now}");
+    }
+
+    /// ★ **NO PLANT IS DRAWN BEFORE THE LIGHT IT IS DRAWN IN IS KNOWN** (docs/46 row 118;
+    /// Robin's Mac, 2026-12-26). A plant's coarser levels are lit as its stand is counted,
+    /// and the count is spread over frames after a world loads: in a browser the first
+    /// half minute had none, the levels read a table of nothing, and the ground out to
+    /// ten metres was black. Until the count is there those levels are not drawn and the
+    /// ground keeps their share. The gate holds the count back, stands at eye height over
+    /// the inland grass, and finds no black pixel in the lower half of the picture.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn no_plant_is_drawn_before_its_light_is_known() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_canopy_held(true);
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_budget(200_000);
+        terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.15);
+        for _ in 0..30 {
+            terra.render().expect("a frame");
+        }
+        assert!(
+            terra.flora_drawn_count() > 10_000,
+            "no set to speak of was drawn"
+        );
+        let px = terra.frame_pixels().expect("a frame to read");
+        let (w, h) = (640usize, 400usize);
+        let black = (h / 2..h)
+            .flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
+            .filter(|&i| px[i] < 8 && px[i + 1] < 8 && px[i + 2] < 8)
+            .count();
+        println!("with the stands not counted: {black} black pixels of {} in the lower half; {} plants drawn", w * h / 2, terra.flora_drawn_count());
+        assert_eq!(
+            black, 0,
+            "{black} black pixels in the lower half of the picture"
+        );
     }
 
     /// ★ **A SMALL SET DOES NOT SHRINK ITSELF** (docs/46 row 118; found on Robin's Mac by the
