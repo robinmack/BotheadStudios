@@ -8902,6 +8902,8 @@ mod app {
         /// The mean of those frames with no plant drawn, and with the set now drawn:
         /// `(sum ms, frames)`.
         device_with: (f64, f64),
+        /// Frames given to the device that it has not said it finished.
+        device_unfinished: std::sync::Arc<std::sync::atomic::AtomicU32>,
         /// A finer set of plants arriving: the cut the picture showed when it came, and the
         /// seconds since.
         flora_arriving: Option<(f64, f64)>,
@@ -10022,6 +10024,7 @@ mod app {
                 flora_path: (0.0, 0.0),
                 flora_made_a_s: None,
                 device_with: (0.0, 0.0),
+                device_unfinished: Default::default(),
                 flora_arriving: None,
                 device_bare_ms: None,
                 device_ms_a_plant: None,
@@ -14949,6 +14952,27 @@ mod app {
             {
                 let _in_device = crate::clock::DeviceCall::begin();
                 self.queue.submit(std::iter::once(encoder.finish()));
+                // ★ NO FRAME IS GIVEN TO THE DEVICE WHILE IT STILL OWES MORE THAN ONE (docs/46
+                // row 118). Nothing held frames back: a loop that records a frame in 3 ms gave
+                // the device 25 ms of plants each time, the device fell seconds behind, and the
+                // picture stopped (and a native run timed out waiting for it at the end). A
+                // native build waits here, and the wait is counted as a device call's, so a
+                // frame's time says what the device took. The browser build does not wait yet.
+                {
+                    let unfinished = self.device_unfinished.clone();
+                    unfinished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.queue.on_submitted_work_done(move || {
+                        unfinished.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self
+                        .device_unfinished
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        > 1
+                    {
+                        let _ = self.device.poll(wgpu::Maintain::Wait);
+                    }
+                }
             }
             // ★ What the device took over this frame's pass, and how many plants were in it:
             // the measured cost the plants' number comes from (`flora_budget`). One question
@@ -17104,9 +17128,9 @@ mod app {
             if let Some(n) = self.flora_budget_pin {
                 return n as f64;
             }
-            if self.flora_slice_ms <= 0.0 {
-                return f64::INFINITY;
-            }
+            // A build that is not timed is made whole in one frame: nothing binds how long
+            // it may take to MAKE. What the device draws in a frame binds it all the same.
+            let untimed = self.flora_slice_ms <= 0.0;
             let drawn = self.flora_at.map_or(0, |b| b.n);
             if drawn == 0 {
                 return first as f64;
@@ -17130,7 +17154,7 @@ mod app {
             // begun that is so many seconds, and at the rate the last set was made, so many
             // plants. An eye standing still has all the time there is, and the device binds.
             let makeable = match (self.flora_made_a_s, self.flora_at) {
-                (Some(a_second), Some(built)) if self.flora_path.1 > 0.0 => {
+                (Some(a_second), Some(built)) if !untimed && self.flora_path.1 > 0.0 => {
                     let speed = self.flora_path.0 / self.flora_path.1;
                     if speed > 0.0 {
                         a_second * (2f64.powf(0.25) - 1.0) * built.rim_m / speed
