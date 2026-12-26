@@ -8902,6 +8902,27 @@ mod app {
         /// The mean of those frames with no plant drawn, and with the set now drawn:
         /// `(sum ms, frames)`.
         device_with: (f64, f64),
+        /// What the device finished, frame after frame (`clock::Finishing`).
+        device_finishing: std::sync::Arc<std::sync::Mutex<crate::clock::Finishing>>,
+        /// Of the set now drawn: the whole frame by the passes' clock, and by what was
+        /// finished with no rest between, each `(sum of ms, frames)`.
+        device_whole: (f64, f64),
+        device_busy: (f64, f64),
+        /// What the device finishes a frame in, over what its passes' clock says: measured
+        /// on this device, of the last set that showed both.
+        device_clock_short: Option<f64>,
+        /// The last frame given to the device (a native build waits on it).
+        #[cfg(not(target_arch = "wasm32"))]
+        device_last_given: Option<wgpu::SubmissionIndex>,
+        /// Frames the browser build did not give the device because it still owed more
+        /// than one. Each is a missed frame.
+        frames_withheld: u32,
+        /// The marks a browser's frames carry to say when they are finished: where the
+        /// eight bytes come from, and the marks not in use.
+        #[cfg(target_arch = "wasm32")]
+        device_mark_from: Option<wgpu::Buffer>,
+        #[cfg(target_arch = "wasm32")]
+        device_marks: std::sync::Arc<std::sync::Mutex<Vec<wgpu::Buffer>>>,
         /// Frames given to the device that it has not said it finished.
         device_unfinished: std::sync::Arc<std::sync::atomic::AtomicU32>,
         /// A finer set of plants arriving: the cut the picture showed when it came, and the
@@ -10025,6 +10046,17 @@ mod app {
                 flora_made_a_s: None,
                 device_with: (0.0, 0.0),
                 device_unfinished: Default::default(),
+                device_finishing: Default::default(),
+                device_whole: (0.0, 0.0),
+                device_busy: (0.0, 0.0),
+                device_clock_short: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                device_last_given: None,
+                frames_withheld: 0,
+                #[cfg(target_arch = "wasm32")]
+                device_mark_from: None,
+                #[cfg(target_arch = "wasm32")]
+                device_marks: Default::default(),
                 flora_arriving: None,
                 device_bare_ms: None,
                 device_ms_a_plant: None,
@@ -12700,6 +12732,18 @@ mod app {
                 .write_buffer_t(&self.appearance.uni, 0, bytemuck::bytes_of(&u));
         }
 
+        /// How many frames were not given to the device because it still owed more than one
+        /// (browser builds; natively the frame waits instead). Each is a missed frame.
+        pub fn frames_withheld(&self) -> u32 {
+            self.frames_withheld
+        }
+
+        /// What the device finishes a frame in over what its passes' clock says, once
+        /// measured; 0 until then.
+        pub fn device_clock_short(&self) -> f64 {
+            self.device_clock_short.unwrap_or(0.0)
+        }
+
         /// **Where the last frame's time went**, ms: `[before the surface, tile and height
         /// housekeeping, the mesh, the window build, after it, the slice the build was given,
         /// the patch level shown, and of the time before the surface: the camera against the
@@ -14120,6 +14164,17 @@ mod app {
         }
 
         pub fn render(&mut self) -> Result<(), JsValue> {
+            // A browser's frame is not given to a device that still owes more than one
+            // (see where a frame is given). It is a missed frame, and counted.
+            #[cfg(target_arch = "wasm32")]
+            if self
+                .device_unfinished
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 1
+            {
+                self.frames_withheld += 1;
+                return Ok(());
+            }
             self.frame_started_s = crate::clock::now_seconds();
             let _ = crate::clock::take_device_write_s();
             let r_disp = self.planet_radius * display_scale(); // = 1.0 for Earth
@@ -14431,22 +14486,48 @@ mod app {
                     .map(|mut v| std::mem::take(&mut *v))
                     .unwrap_or_default();
                 let drawn_now = self.flora_drawn_count();
+                // ★ And what the device FINISHED, frame after frame with no rest between
+                // (`clock::Finishing`): throughput, which the passes' clock falls short of
+                // (measured: 38 ms a frame finished where the clock said 33). The ratio of
+                // the two over the same set is what the clock leaves out on this device, and
+                // every figure the clock gives is raised by it.
+                let finished: Vec<(f64, u32)> = self
+                    .device_finishing
+                    .lock()
+                    .map(|mut f| std::mem::take(&mut f.took))
+                    .unwrap_or_default();
+                for &(all, ms, plants) in &said {
+                    if plants > 0 && plants == drawn_now {
+                        self.device_with = (self.device_with.0 + ms, self.device_with.1 + 1.0);
+                        self.device_whole = (self.device_whole.0 + all, self.device_whole.1 + 1.0);
+                    }
+                }
+                for (ms, plants) in finished {
+                    if plants > 0 && plants == drawn_now {
+                        self.device_busy = (self.device_busy.0 + ms, self.device_busy.1 + 1.0);
+                    }
+                }
+                if self.device_busy.1 > 0.0 && self.device_whole.1 > 0.0 {
+                    let by_clock = self.device_whole.0 / self.device_whole.1;
+                    let finished = self.device_busy.0 / self.device_busy.1;
+                    if by_clock > 0.0 {
+                        self.device_clock_short = Some((finished / by_clock).max(1.0));
+                    }
+                }
+                let short = self.device_clock_short.unwrap_or(1.0);
                 if !said.is_empty() {
                     self.device_bare_ms = Some(
-                        said.iter()
-                            .map(|&(all, plants, _)| all - plants)
-                            .sum::<f64>()
+                        short
+                            * said
+                                .iter()
+                                .map(|&(all, plants, _)| all - plants)
+                                .sum::<f64>()
                             / said.len() as f64,
                     );
                 }
-                for (_, ms, plants) in said {
-                    if plants > 0 && plants == drawn_now {
-                        self.device_with = (self.device_with.0 + ms, self.device_with.1 + 1.0);
-                    }
-                }
                 if self.device_with.1 > 0.0 && drawn_now > 0 {
                     self.device_ms_a_plant =
-                        Some(self.device_with.0 / self.device_with.1 / drawn_now as f64);
+                        Some(short * self.device_with.0 / self.device_with.1 / drawn_now as f64);
                 }
                 // How far the eye has come since the set now in the making, or the last made,
                 // was begun (`flora_budget`).
@@ -14951,27 +15032,88 @@ mod app {
             self.frame_record_ms = (crate::clock::now_seconds() - t_record) * 1e3;
             {
                 let _in_device = crate::clock::DeviceCall::begin();
-                self.queue.submit(std::iter::once(encoder.finish()));
+                // The browser's device does not say when a frame is finished (wgpu's web
+                // queue has no `on_submitted_work_done`), so the frame carries a mark: eight
+                // bytes copied into a buffer of its own, whose mapping the device grants only
+                // once everything given before it is done.
+                #[cfg(target_arch = "wasm32")]
+                let mark = {
+                    let src = self.device_mark_from.get_or_insert_with(|| {
+                        self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("terra-frame-mark-from"),
+                            size: 8,
+                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        })
+                    });
+                    let mark = self
+                        .device_marks
+                        .lock()
+                        .ok()
+                        .and_then(|mut free| free.pop())
+                        .unwrap_or_else(|| {
+                            self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("terra-frame-mark"),
+                                size: 8,
+                                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                                mapped_at_creation: false,
+                            })
+                        });
+                    encoder.copy_buffer_to_buffer(src, 0, &mark, 0, 8);
+                    mark
+                };
+                let given = self.queue.submit(std::iter::once(encoder.finish()));
                 // ★ NO FRAME IS GIVEN TO THE DEVICE WHILE IT STILL OWES MORE THAN ONE (docs/46
                 // row 118). Nothing held frames back: a loop that records a frame in 3 ms gave
                 // the device 25 ms of plants each time, the device fell seconds behind, and the
                 // picture stopped (and a native run timed out waiting for it at the end). A
-                // native build waits here, and the wait is counted as a device call's, so a
-                // frame's time says what the device took. The browser build does not wait yet.
+                // native build waits here for the frame BEFORE this one, so the device always
+                // has this one to go on with, and the wait is counted as a device call's: a
+                // frame's time says what the device took. A browser's frame cannot wait; it
+                // is not given at all (`render`, `frames_withheld`).
                 {
                     let unfinished = self.device_unfinished.clone();
+                    let finishing = self.device_finishing.clone();
+                    let plants = self.flora_drawn_count();
                     unfinished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.queue.on_submitted_work_done(move || {
-                        unfinished.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    });
+                    let finished = move || {
+                        let left = unfinished
+                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(1);
+                        if let Ok(mut f) = finishing.lock() {
+                            f.done(crate::clock::now_seconds(), left, plants);
+                        }
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
-                    if self
-                        .device_unfinished
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        > 1
+                    self.queue.on_submitted_work_done(finished);
+                    #[cfg(target_arch = "wasm32")]
                     {
-                        let _ = self.device.poll(wgpu::Maintain::Wait);
+                        let (free, back) = (self.device_marks.clone(), mark.clone());
+                        mark.slice(..).map_async(wgpu::MapMode::Read, move |_| {
+                            finished();
+                            back.unmap();
+                            if let Ok(mut free) = free.lock() {
+                                free.push(back);
+                            }
+                        });
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if let Some(before) = self.device_last_given.take() {
+                            if self
+                                .device_unfinished
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                > 1
+                            {
+                                let _ = self
+                                    .device
+                                    .poll(wgpu::Maintain::WaitForSubmissionIndex(before));
+                            }
+                        }
+                        self.device_last_given = Some(given);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = given;
                 }
             }
             // ★ What the device took over this frame's pass, and how many plants were in it:
@@ -17950,6 +18092,8 @@ mod app {
                         }
                         // What the device is measured to take is measured of this set.
                         self.device_with = (0.0, 0.0);
+                        self.device_whole = (0.0, 0.0);
+                        self.device_busy = (0.0, 0.0);
                         self.flora_built_eye = crate::geo::dir_from_lat_lon(fresh.lat, fresh.lon)
                             * ((self.planet_radius + fresh.ground_m + fresh.alt_m) * ds);
                         self.flora_at = Some(crate::terra::flora::Built {
@@ -21763,6 +21907,33 @@ first undrawable member at {:?}",
                 println!("  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}");
             }
             rows.push([alt, ms, writes]);
+            if i == down + held - 1 {
+                for (name, lo, hi) in [
+                    ("held at the bottom", 0.0, 5.001),
+                    ("5 m to 30 m", 5.001, 30.0),
+                    ("30 m to 300 m", 30.0, 300.0),
+                ] {
+                    let h: Vec<&[f64; 3]> =
+                        rows.iter().filter(|r| r[0] > lo && r[0] <= hi).collect();
+                    let n = h.len().max(1) as f64;
+                    let mut ms: Vec<f64> = h.iter().map(|r| r[1]).collect();
+                    ms.sort_by(f64::total_cmp);
+                    println!(
+                        "  NEAR THE GROUND {name}: {} frames, mean {:.1} ms, p99 {:.1}, worst {:.1}; {:.1} ms of the mean in device calls; over 33.3 ms: {}",
+                        h.len(),
+                        ms.iter().sum::<f64>() / n,
+                        ms.get((ms.len() * 99) / 100).copied().unwrap_or(0.0),
+                        ms.last().copied().unwrap_or(0.0),
+                        h.iter().map(|r| r[2]).sum::<f64>() / n,
+                        ms.iter().filter(|&&m| m > 1000.0 / 30.0).count()
+                    );
+                }
+                println!(
+                    "  plants {}; the device finishes a frame in {:.2} of what its passes' clock says",
+                    terra.flora_count(),
+                    terra.device_clock_short()
+                );
+            }
             if i == 600 {
                 println!(
                     "  the far field's last build (ms in all, frames, most in a frame): {:.1?}; \

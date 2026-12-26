@@ -333,6 +333,34 @@ impl Drop for DeviceCall {
     }
 }
 
+/// ★ **What the device takes a frame, by what it finishes** (docs/46 row 118): the time
+/// between one frame being finished and the next, counted only when the device had another
+/// frame waiting as it finished the first, so that it was never idle between them. That is
+/// throughput. A frame that waited behind another is not charged the wait, and a device
+/// that sat idle is not charged the idleness.
+#[derive(Default, Debug)]
+pub struct Finishing {
+    last_s: Option<f64>,
+    /// Whether the device had a frame waiting when it finished the last.
+    busy: bool,
+    /// `(ms, plants in the frame)` of each frame finished straight after another.
+    pub took: Vec<(f64, u32)>,
+}
+
+impl Finishing {
+    /// A frame holding `plants` was finished at `now_s`, leaving `left` given and unfinished.
+    pub fn done(&mut self, now_s: f64, left: u32, plants: u32) {
+        if let (Some(last), true) = (self.last_s, self.busy) {
+            // No more than a few seconds' worth waits to be read.
+            if self.took.len() < 256 {
+                self.took.push(((now_s - last) * 1e3, plants));
+            }
+        }
+        self.last_s = Some(now_s);
+        self.busy = left >= 1;
+    }
+}
+
 /// **How many bytes the host says a program may still take**, or `None` where it does not
 /// say. On Linux the kernel's own estimate of what can be given without swapping
 /// (`MemAvailable`); in a browser what is left of the 4 GiB a 32-bit WebAssembly memory can
@@ -407,6 +435,20 @@ pub fn meminfo_available(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod host_tests {
+    /// Frames finished at 0, 40 and 80 ms with another waiting each time, then one after
+    /// the device sat idle: two frames of 40 ms, and the idle gap is nobody's frame.
+    #[test]
+    fn a_frame_finished_straight_after_another_took_the_time_between_them() {
+        let mut f = super::Finishing::default();
+        f.done(0.000, 1, 7);
+        f.done(0.040, 1, 7);
+        f.done(0.080, 0, 9);
+        f.done(0.500, 2, 9);
+        f.done(0.530, 0, 9);
+        let ms: Vec<(i64, u32)> = f.took.iter().map(|&(m, p)| (m.round() as i64, p)).collect();
+        assert_eq!(ms, vec![(40, 7), (40, 9), (30, 9)]);
+    }
+
     #[test]
     fn the_kernels_available_memory_is_read_in_bytes() {
         let text = "MemTotal:       131072000 kB\nMemFree:         1000 kB\nMemAvailable:   120000000 kB\n";
