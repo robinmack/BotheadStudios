@@ -7475,7 +7475,7 @@ mod app {
         format: wgpu::TextureFormat,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
-        build_globe_pipeline_for(device, bind_layout, format, blend, None)
+        build_globe_pipeline_for(device, bind_layout, format, blend, None, PlantPass::One)
     }
 
     /// ★ **What the device is told of a plant drawn as an instance** (docs/46 row 118): where
@@ -7486,12 +7486,26 @@ mod app {
 
     /// The globe pipeline; `instanced` adds a second vertex buffer stepped once an instance —
     /// the matrix that stands one plant on its ground (`vs_instanced`, docs/73 step 4).
+    /// ★ Which of the plants' passes a pipeline is (docs/46 row 118): `One` draws them in a
+    /// single pass (a gate's control); `Depth` writes only the depth of the fragments kept
+    /// (`plant_kept` in the shader); `Seen` then colours the fragment at that depth and
+    /// writes none. The air's integral is run once a pixel instead of once a layer.
+    #[derive(Clone, Copy, PartialEq)]
+    enum PlantPass {
+        One,
+        Depth,
+        Seen,
+        /// A gate's: `Seen`, counting the fragments at the seen depth (`fs_plant_tally`).
+        Tally,
+    }
+
     fn build_globe_pipeline_for(
         device: &wgpu::Device,
         bind_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         blend: wgpu::BlendState,
         instanced: Option<&wgpu::BindGroupLayout>,
+        plants: PlantPass,
     ) -> wgpu::RenderPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("globe-shader"),
@@ -7559,8 +7573,12 @@ mod app {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
+                depth_write_enabled: matches!(plants, PlantPass::One | PlantPass::Depth),
+                depth_compare: if matches!(plants, PlantPass::Seen | PlantPass::Tally) {
+                    wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::Less
+                },
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -7571,16 +7589,22 @@ mod app {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some(if instanced.is_some() {
-                    "fs_plant"
-                } else {
-                    "fs_main"
+                entry_point: Some(match (instanced.is_some(), plants) {
+                    (false, _) => "fs_main",
+                    (true, PlantPass::One) => "fs_plant",
+                    (true, PlantPass::Depth) => "fs_plant_depth",
+                    (true, PlantPass::Seen) => "fs_plant_seen",
+                    (true, PlantPass::Tally) => "fs_plant_tally",
                 }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
+                    write_mask: if plants == PlantPass::Depth {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
                 })],
             }),
             multiview: None,
@@ -8818,6 +8842,12 @@ mod app {
         /// The ground mesh owed a rebuild by tiles that landed or were smoothed.
         mesh_owed: Settling,
         flora_pipeline: wgpu::RenderPipeline,
+        /// The plants' two passes (`PlantPass`), and a gate's control that draws them in one.
+        flora_depth_pipeline: wgpu::RenderPipeline,
+        flora_seen_pipeline: wgpu::RenderPipeline,
+        flora_one_pass: bool,
+        flora_tally_pipeline: Option<wgpu::RenderPipeline>,
+        flora_tally: bool,
         /// One mesh a kind of plant, on the device, for the season in `flora_kind_season`.
         flora_kind_gpu: Vec<GpuMesh>,
         flora_kind_season: Option<u64>,
@@ -9854,13 +9884,37 @@ mod app {
             // The ground's appearance (docs/73): the pyramids' bind group, with placeholders until a
             // world loads, and the pipeline that reads them.
             let appearance = AppearanceGpu::new(&device, &queue);
-            let flora_pipeline = build_globe_pipeline_for(
-                &device,
-                &bind_layout,
-                config.format,
-                wgpu::BlendState::REPLACE,
-                Some(&appearance.layout),
-            );
+            let plants_pipeline = |pass| {
+                build_globe_pipeline_for(
+                    &device,
+                    &bind_layout,
+                    config.format,
+                    wgpu::BlendState::REPLACE,
+                    Some(&appearance.layout),
+                    pass,
+                )
+            };
+            let flora_pipeline = plants_pipeline(PlantPass::One);
+            let flora_depth_pipeline = plants_pipeline(PlantPass::Depth);
+            let flora_seen_pipeline = plants_pipeline(PlantPass::Seen);
+            // A gate's tally of the fragments at the seen depth: each halves its pixel.
+            let flora_tally_pipeline = (!cfg!(target_arch = "wasm32")).then(|| {
+                build_globe_pipeline_for(
+                    &device,
+                    &bind_layout,
+                    config.format,
+                    wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Dst,
+                            dst_factor: wgpu::BlendFactor::Zero,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    },
+                    Some(&appearance.layout),
+                    PlantPass::Tally,
+                )
+            });
             let ground_pipeline =
                 build_ground_pipeline(&device, &bind_layout, &appearance.layout, config.format);
             // The ground cap: same shader, alpha-blended for the cross-fade; a writable vertex buffer rebuilt each
@@ -10055,6 +10109,11 @@ mod app {
                 flora_instanced: true,
                 mesh_owed: Settling::default(),
                 flora_pipeline,
+                flora_depth_pipeline,
+                flora_seen_pipeline,
+                flora_one_pass: false,
+                flora_tally_pipeline,
+                flora_tally: false,
                 flora_kind_gpu: Vec::new(),
                 flora_kind_season: None,
                 flora_places: None,
@@ -15067,23 +15126,40 @@ mod app {
                     if self.draw_flora && self.flora_at.is_some_and(|b| b.n > 0) {
                         // Every whole plant: its kind's mesh, once for each place one stands.
                         if let Some(places) = self.flora_places.as_ref() {
-                            pass.set_pipeline(&self.flora_pipeline);
                             pass.set_bind_group(0, &uni.bind, &[]);
                             pass.set_bind_group(1, &self.appearance.bind, &[]);
                             pass.set_vertex_buffer(1, places.slice(..));
-                            for (i, &(first, n)) in self.flora_places_of.iter().enumerate() {
-                                let Some(kind) = self.flora_kind_gpu.get(i / FLORA_STEPS) else {
-                                    continue;
-                                };
-                                // Re-cut: only those that stood large enough (`flora_open`).
-                                if n > 0 && i % FLORA_STEPS >= self.flora_open && !self.flora_unseen
-                                {
-                                    pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
-                                    pass.set_index_buffer(
-                                        kind.index_buf.slice(..),
-                                        wgpu::IndexFormat::Uint32,
-                                    );
-                                    pass.draw_indexed(0..kind.index_count, 0, first..first + n);
+                            // ★ Depth first, then the colour of what is seen (`PlantPass`).
+                            let tally = self
+                                .flora_tally_pipeline
+                                .as_ref()
+                                .filter(|_| self.flora_tally);
+                            let passes: &[&wgpu::RenderPipeline] = if let Some(tally) = tally {
+                                &[&self.flora_depth_pipeline, tally]
+                            } else if self.flora_one_pass {
+                                &[&self.flora_pipeline]
+                            } else {
+                                &[&self.flora_depth_pipeline, &self.flora_seen_pipeline]
+                            };
+                            for pipeline in passes {
+                                pass.set_pipeline(pipeline);
+                                for (i, &(first, n)) in self.flora_places_of.iter().enumerate() {
+                                    let Some(kind) = self.flora_kind_gpu.get(i / FLORA_STEPS)
+                                    else {
+                                        continue;
+                                    };
+                                    // Re-cut: only those that stood large enough (`flora_open`).
+                                    if n > 0
+                                        && i % FLORA_STEPS >= self.flora_open
+                                        && !self.flora_unseen
+                                    {
+                                        pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
+                                        pass.set_index_buffer(
+                                            kind.index_buf.slice(..),
+                                            wgpu::IndexFormat::Uint32,
+                                        );
+                                        pass.draw_indexed(0..kind.index_count, 0, first..first + n);
+                                    }
                                 }
                             }
                         }
@@ -18748,6 +18824,20 @@ mod app {
             }
         }
 
+        /// A gate's control: the plants are drawn in one pass, as they were, for the two
+        /// passes to be held to (`PlantPass`). Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_one_pass(&mut self, on: bool) {
+            self.flora_one_pass = on;
+        }
+
+        /// A gate's control: in place of the plants' colour, each fragment at the depth a
+        /// pixel sees halves that pixel (`fs_plant_tally`). Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_tally(&mut self, on: bool) {
+            self.flora_tally = on;
+        }
+
         /// A gate's control: the stands are not counted, as in the first seconds after a
         /// world loads in a browser (the count is spread over frames). Native only.
         #[cfg(not(target_arch = "wasm32"))]
@@ -20865,6 +20955,126 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **THE PLANTS IN TWO PASSES ARE THE PICTURE IN ONE** (docs/46 row 118). The plants
+    /// are drawn depth first and then the colour of the one fragment a pixel sees, so that
+    /// the air's integral is run once a pixel and not once a layer. Which fragments are
+    /// thrown away is decided by one function in both passes and in the single pass, and
+    /// the second pass finds the first by its depth (the position is declared invariant).
+    /// So the picture is the single pass's to the bit wherever one fragment lies at the
+    /// depth seen. Where two of the plants' fragments lie at exactly one depth neither is
+    /// the nearer: a single pass shows the one drawn first and two passes the one drawn
+    /// last. The gate tallies the kept fragments at the seen depth of every pixel and
+    /// holds that no pixel differs but those (measured at eye height: 409 of 906,553
+    /// plant pixels; 1,455 pixels hold two). (With the first pass alone throwing fragments
+    /// away, one thrown away at exactly the ground's depth was coloured: 73 more pixels
+    /// here, black ones before the stands were counted, and solids hiding 0.31 of the
+    /// ground where their count says 0.28. The gates found it.) At eye height
+    /// (blades, fewer broader blades), from 20 m over the grass and from 40 m over oak
+    /// forest (plants at their hand-over and solids, kept by chance).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_plants_in_two_passes_are_the_picture_in_one() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1600, 1000)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(true);
+        terra.set_flora_budget(200_000);
+        for (lat, lon, alt, pitch) in [
+            (53.5, -8.5, 1.7, -0.15),
+            (53.5, -8.5, 20.0, -0.6),
+            (51.5, -1.2, 40.0, -0.6),
+        ] {
+            terra.set_epoch_sun_over_lon(lon);
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            terra.set_flora_one_pass(true);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            assert!(
+                !terra.flora_pending(),
+                "the set at {alt} m was still being made"
+            );
+            // The picture at rest: a set arrives over a second or so, and a picture taken
+            // while it does is not the picture taken a frame later, in one pass or two.
+            let mut one = terra.frame_pixels().expect("a frame to read");
+            let mut still = 0;
+            for frame in 0.. {
+                terra.render().expect("a frame");
+                let now = terra.frame_pixels().expect("a frame to read");
+                still = if now == one { still + 1 } else { 0 };
+                one = now;
+                if still == 20 {
+                    break;
+                }
+                assert!(frame < 5_000, "the picture at {alt} m never came to rest");
+            }
+            let bare = {
+                terra.set_draw_flora(false);
+                terra.render().expect("a frame");
+                let px = terra.frame_pixels().expect("a frame to read");
+                terra.set_draw_flora(true);
+                terra.render().expect("a frame");
+                assert!(
+                    terra.frame_pixels().expect("a frame to read") == one,
+                    "the plants at {alt} m did not come back as they were"
+                );
+                px
+            };
+            terra.set_flora_one_pass(false);
+            terra.render().expect("a frame");
+            let two = terra.frame_pixels().expect("a frame to read");
+            terra.set_flora_tally(true);
+            terra.render().expect("a frame");
+            let tally = terra.frame_pixels().expect("a frame to read");
+            terra.set_flora_tally(false);
+            // Two fragments or more at the seen depth: the bare picture halved twice, in
+            // light (the display's curve undone), so under 1/√8 of it.
+            let light = |v: u8| {
+                let c = f64::from(v) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let tied = |i: usize| light(tally[i * 4 + 1]) < light(bare[i * 4 + 1]) / 8f64.sqrt();
+            let px = one.len() / 4;
+            let differ = (0..px).filter(|&i| one[i * 4..i * 4 + 4] != two[i * 4..i * 4 + 4]);
+            let (differing, not_tied) =
+                differ.fold((0, 0), |(d, n), i| (d + 1, n + usize::from(!tied(i))));
+            let ties = (0..px).filter(|&i| tied(i)).count();
+            let plants = one
+                .chunks(4)
+                .zip(bare.chunks(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "{alt} m: {} plants drawn; {plants} pixels are plants; {ties} hold two fragments at the depth seen; {differing} pixels differ between one pass and two, {not_tied} of them not among those",
+                terra.flora_drawn_count()
+            );
+            assert!(plants > 1_000, "only {plants} pixels of plants at {alt} m");
+            assert_eq!(
+                not_tied, 0,
+                "{not_tied} pixels differ at {alt} m where one fragment lies at the depth seen"
+            );
+        }
+    }
+
     /// ★ **A SMALL SET DOES NOT SHRINK ITSELF** (docs/46 row 118; found on Robin's Mac by the
     /// Claude there, 2026-12-26: 22,345 plants became one). On a display the frames wait
     /// for, a frame finishes one display period after the last however little it holds. The
@@ -22939,6 +23149,10 @@ first undrawable member at {:?}",
         // The placed mesh has no solids: every plant is its own facets on both sides
         // (docs/46 row 118).
         terra.set_flora_solids(false);
+        // In one pass, as the placed mesh is drawn: where two of a plant's faces lie at exactly
+        // one depth a single pass shows the first drawn and two passes the last, which is
+        // another gate's matter (`the_plants_in_two_passes_are_the_picture_in_one`).
+        terra.set_flora_one_pass(true);
         let mut frame = |terra: &mut app::Terra, instanced: bool, plants: bool| {
             terra.set_flora_instanced(instanced);
             terra.set_draw_flora(true);

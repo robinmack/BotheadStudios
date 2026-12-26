@@ -122,7 +122,9 @@ struct Canopy {
 @group(1) @binding(14) var<uniform> canopy : Canopy;
 
 struct VOut {
-    @builtin(position) clip : vec4<f32>,
+    // Invariant: the plants are drawn twice (depth first, then the colour of what is
+    // seen, `fs_plant_depth`), and the second pass finds the first by its depth.
+    @invariant @builtin(position) clip : vec4<f32>,
     @location(0) normal     : vec3<f32>,
     @location(1) wpos       : vec3<f32>,
     @location(2) col        : vec3<f32>,
@@ -646,8 +648,53 @@ fn fs_main(i : VOut) -> @location(0) vec4<f32> {
 // A plant drawn as an instance (docs/46 row 118): as `fs_main`, and the Sun's light on it is
 // what reaches it through the ground it stands on (`slope_beam`), read at its foot at the
 // footprint of the pixels it is drawn on.
-@fragment
-fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
+// ★ **WHICH OF A PLANT'S FRAGMENTS ARE THROWN AWAY, DECIDED IN ONE PLACE** (docs/46 row 118).
+// The plants are drawn twice: first their depth alone (`fs_plant_depth`), then the colour of
+// the one fragment of each pixel that is seen (`fs_plant_seen`, at equal depth). The air's
+// marched integral ran on every fragment of every blade, hidden or not, some ten layers deep
+// over a meadow at eye height: 17 of the 25 ms of 76,560 plants. Both passes throw
+// fragments away by this one function.
+fn plant_kept(i : VOut) -> bool {
+    let p = floor(i.clip.xy);
+    if (i.fade < 1.0) {
+        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+        if (even >= i.fade) { return false; }
+    }
+    if (i.rough < -0.5) {
+        // Lit as its stand is counted: until the count is there (it is spread over frames
+        // after a world loads) it has no light to be drawn in, and the ground, which reads
+        // the same count, has given up none of its share to it.
+        if (canopy.dims.x < 0.5) { return false; }
+        // Fewer, broader blades (roughness -2) are lit as the stand is and all shown.
+        if (i.rough > -1.5) {
+            // The solid hides what the plant alone was counted to hide along this line of
+            // sight: each of its fragments is kept with the chance that makes it so.
+            let kind = i32(i.foot.w);
+            let toward = normalize(i.wpos);
+            let foot_up = normalize(i.foot.xyz + ap.eye.xyz);
+            let crown = canopy.foliage[kind].a;
+            let tall = canopy.height[kind];
+            let across = sqrt(crown / 2.8284271247461903);
+            let down = abs(dot(toward, foot_up));
+            // Seen from the side a prism of eight sides is, over every turn of it, its plan's
+            // perimeter over pi broad (`flora::SOLID_BREADTH`, which a test holds to this figure).
+            let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
+            // The count's share is of the GROUND hidden along the line of sight; seen square-on
+            // that is `down` of it. (What is hidden does not turn on the Sun: beam 1.)
+            let keep = stand_look(kind, 0.0, toward, 1.0).a * crown * down / max(outline, 1.0e-9);
+            // The plant's own draw: neighbours must not share it, or where two solids overlap
+            // both are dropped together and the stand hides less than its plants do (measured:
+            // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
+            // place, which two plants a decimetre apart do not tell apart in single precision).
+            let own_draw = fract(fract(i.foot.w) * 7919.137);
+            let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
+            if (chance >= keep) { return false; }
+        }
+    }
+    return true;
+}
+
+fn plant_shown(i : VOut) -> vec4<f32> {
     // The ground one pixel sees at the plant's foot (metres): the angle a pixel spans, at the
     // foot's distance, over how steeply the eye looks at the ground there. That is the
     // footprint the ground's own pixel beside the plant reads its slope at; the plant's own
@@ -660,11 +707,6 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     let foot_up = normalize(i.foot.xyz + ap.eye.xyz);
     let fp = length(i.foot.xyz) * pixel / max(abs(dot(normalize(i.foot.xyz), foot_up)), 1.0e-2)
         * ap.eye.w;
-    if (i.fade < 1.0) {
-        let p = floor(i.clip.xy);
-        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
-        if (even >= i.fade) { discard; }
-    }
     let g = ground_look_at(i.foot.xyz, fp);
     let kind = i32(i.foot.w);
     let share = cover_shares(g.lat, g.lon)[kind];
@@ -674,37 +716,49 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     // roughness under zero) is lit as the stand's own counted look, the mean's.
     var shown = own;
     if (i.rough < -0.5) {
-        // Lit as its stand is counted: until the count is there (it is spread over frames
-        // after a world loads) it has no light to be drawn in, and the ground, which reads
-        // the same count, has given up none of its share to it.
-        if (canopy.dims.x < 0.5) { discard; }
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
         shown = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
-        // The solid hides what the plant alone was counted to hide along this line of sight:
-        // each of its fragments is kept with the chance that makes it so.
-        let crown = canopy.foliage[kind].a;
-        let tall = canopy.height[kind];
-        let across = sqrt(crown / 2.8284271247461903);
-        let down = abs(dot(toward, foot_up));
-        // Seen from the side a prism of eight sides is, over every turn of it, its plan's
-        // perimeter over pi broad (`flora::SOLID_BREADTH`, which a test holds to this figure).
-        let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
-        // The count's share is of the GROUND hidden along the line of sight; seen square-on
-        // that is `down` of it.
-        let keep = stand_look(kind, 0.0, toward, beam).a * crown * down / max(outline, 1.0e-9);
-        let p = floor(i.clip.xy);
-        // The plant's own draw: neighbours must not share it, or where two solids overlap
-        // both are dropped together and the stand hides less than its plants do (measured:
-        // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
-        // place, which two plants a decimetre apart do not tell apart in single precision).
-        let own_draw = fract(fract(i.foot.w) * 7919.137);
-        let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
-        // Fewer, broader blades (roughness -2) are lit as the stand is and all shown.
-        if (i.rough > -1.5 && chance >= keep) { discard; }
     }
     return seen(i, select(shown, vec3<f32>(0.0), dark));
+}
+
+// The plants in one pass (a gate's control, and what the two passes are held to).
+@fragment
+fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
+    // Shown first, thrown away after: the footprint is read from screen derivatives,
+    // which are not defined beside a fragment already thrown away.
+    let shown = plant_shown(i);
+    if (!plant_kept(i)) { discard; }
+    return shown;
+}
+
+// The plants' first pass: depth alone, of the fragments that are kept.
+@fragment
+fn fs_plant_depth(i : VOut) -> @location(0) vec4<f32> {
+    if (!plant_kept(i)) { discard; }
+    return vec4<f32>(0.0);
+}
+
+// The plants' second pass: the colour of the fragment whose depth the first pass left.
+@fragment
+fn fs_plant_seen(i : VOut) -> @location(0) vec4<f32> {
+    // A fragment the first pass threw away may still lie at exactly the depth another
+    // surface left (the ground's, far off, where depths are coarse), so it is thrown
+    // away here too, by the same function. (Found by the gates: black pixels before the
+    // stands were counted, and solids hiding 0.31 of the ground where the count says 0.28.)
+    let shown = plant_shown(i);
+    if (!plant_kept(i)) { discard; }
+    return shown;
+}
+
+// A gate's tally: drawn in place of the second pass with a blend that multiplies, it
+// halves a pixel once for every fragment that lies at the depth seen there.
+@fragment
+fn fs_plant_tally(i : VOut) -> @location(0) vec4<f32> {
+    if (!plant_kept(i)) { discard; }
+    return vec4<f32>(0.5, 0.5, 0.5, 1.0);
 }
 
 // ★★★ Terra's ground: the mesh carries shape only; appearance is the pyramid's, per pixel footprint.
