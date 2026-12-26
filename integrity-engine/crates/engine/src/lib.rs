@@ -17241,6 +17241,27 @@ mod app {
             self.flora_kinds.iter().map(|k| k.height_m).collect()
         }
 
+        /// The plants drawn, by kind and by the level of its mesh each is drawn at, kind by
+        /// kind, `RUNG_SECTORS.len()` levels each (the
+        /// last level of a kind with a part that is not round is its solid).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_drawn_by_level(&self) -> Vec<u32> {
+            let rungs = crate::terra::flora::RUNG_SECTORS.len();
+            let mut by = vec![0u32; rungs * self.flora_kinds.len()];
+            if !self.draw_flora {
+                return by;
+            }
+            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
+                if i % FLORA_STEPS >= self.flora_open {
+                    let group = i / FLORA_STEPS;
+                    if let Some(k) = by.get_mut(group) {
+                        *k += n;
+                    }
+                }
+            }
+            by
+        }
+
         /// The plants drawn, by kind (a gate's look at which kinds stand in the picture).
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_drawn_by_kind(&self) -> Vec<u32> {
@@ -21706,7 +21727,14 @@ first undrawable member at {:?}",
                         v[1],
                         alt.abs(),
                         v[2],
-                        if alt < 0.0 { -0.25 } else { down },
+                        if alt < 0.0 {
+                            std::env::var("LEVEL_PITCH")
+                                .ok()
+                                .and_then(|p| p.parse().ok())
+                                .unwrap_or(-0.25)
+                        } else {
+                            down
+                        },
                     )
                 })
                 .collect();
@@ -21788,6 +21816,24 @@ first undrawable member at {:?}",
                 }
                 terra.set_flora_fade(false);
                 let plants_px = settle(&mut terra);
+                if let Ok(to) = std::env::var("LEVEL_PNG") {
+                    println!(
+                        "   LEVELS drawn, by kind then level: {:?}",
+                        terra.flora_drawn_by_level()
+                    );
+                    // The first Sun's picture only.
+                    if std::path::Path::new(&to).exists() {
+                        continue;
+                    }
+                    let f = std::fs::File::create(&to).expect("the picture's file");
+                    let mut e = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
+                    e.set_color(png::ColorType::Rgba);
+                    e.set_depth(png::BitDepth::Eight);
+                    e.write_header()
+                        .unwrap()
+                        .write_image_data(&plants_px)
+                        .unwrap();
+                }
                 let plants = mean(&plants_px);
                 // What the plants bring, of what the mean says they bring: the same frame
                 // with no plant drawn and the ground still giving up their share.
