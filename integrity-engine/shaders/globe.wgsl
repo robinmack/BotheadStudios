@@ -207,7 +207,9 @@ fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @loc
     let foot = (u.model * vec4<f32>(stood.xyz, 1.0)).xyz;
     let kind = i32(turned.y);
     o.fade = plant_weight(canopy.height[kind], foot);
-    o.foot = vec4<f32>(foot, turned.y);
+    // w: the kind, and after the point the plant's own draw (its turn, which the scatter
+    // draws per plant), for a chance that is the plant's and stays with it.
+    o.foot = vec4<f32>(foot, turned.y + 0.99 * fract(turned.x / 6.283185307179586));
     // A plant with no share of its own is not drawn: every vertex at one point, no triangle.
     if (o.fade <= 0.0) {
         o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -684,7 +686,11 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         // that is `down` of it.
         let keep = stand_look(kind, 0.0, toward, beam).a * crown * down / max(outline, 1.0e-9);
         let p = floor(i.clip.xy);
-        let own_draw = fract(sin(dot(i.foot.xyz, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+        // The plant's own draw: neighbours must not share it, or where two solids overlap
+        // both are dropped together and the stand hides less than its plants do (measured:
+        // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
+        // place, which two plants a decimetre apart do not tell apart in single precision).
+        let own_draw = fract(fract(i.foot.w) * 7919.137);
         let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
         if (chance >= keep) { discard; }
     }
@@ -879,7 +885,8 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             beamed += hides * beam;
             let w = plant_weight(canopy.height[k], i.wpos);
             drawn += hides * w;
-            crowns += hides * (1.0 - w) * look.rgb * u.tint.rgb;
+            // A gate's control (as in `fs_plant`): the plants the ground carries send no light.
+            crowns += hides * (1.0 - w) * look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
             stood += share;
             open *= 1.0 - clamp(share * look.a, 0.0, 1.0);
         }

@@ -17270,13 +17270,17 @@ mod app {
                 return [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             }
             // No set drawn: every plant is its share of the ground.
+            // The gate's controls hold with no set drawn too (the dark control was lost on a
+            // stand none of whose plants was held).
+            let flags =
+                (if self.flora_fade { 0.0 } else { 2.0 }) + if self.flora_dark { 4.0 } else { 0.0 };
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
-                return [0.0; 8];
+                return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
             let from = self.flora_built_eye - eye;
             [
                 (self.flora_theta_shown.max(b.theta_cut) * self.flora_recut) as f32,
-                (if self.flora_fade { 0.0 } else { 2.0 }) + if self.flora_dark { 4.0 } else { 0.0 },
+                flags,
                 b.alt_m as f32,
                 1.0,
                 from.x as f32,
@@ -21323,6 +21327,12 @@ first undrawable member at {:?}",
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
         let (w, h) = (W * scale, H * scale);
+        // A look, not the gate: the light is taken over the middle `2 / LEVEL_EDGE` of the
+        // picture each way (the gate's is the middle half, 4), so 40 is close to straight down.
+        let edge: usize = std::env::var("LEVEL_EDGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra =
             pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
@@ -21371,8 +21381,8 @@ first undrawable member at {:?}",
                 }
             };
             let (mut sum, mut n) = ([0.0f64; 3], 0.0);
-            for y in h / 4..3 * h / 4 {
-                for x in w / 4..3 * w / 4 {
+            for y in h / 2 - h / edge..h / 2 + h / edge {
+                for x in w / 2 - w / edge..w / 2 + w / edge {
                     let m = [0, 1, 2].map(|c| decode(px[(y * w + x) * 4 + c]));
                     let shown = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
                     for c in 0..3 {
@@ -21458,12 +21468,20 @@ first undrawable member at {:?}",
                 terra.set_flora_budget(1);
                 let as_mean = mean(&settle(&mut terra));
                 let held = terra.flora_count();
+                // What the mean hides, measured as the plants' cover is: the ground's plants
+                // sending no light leave `(1 − hidden) × ground`.
+                terra.set_flora_dark(true);
+                terra.render().expect("a frame");
+                let mean_left = mean(&terra.frame_pixels().expect("pixels"));
+                terra.set_flora_dark(false);
+                let mean_uncovered: f64 =
+                    (0..3).map(|c| mean_left[c] / gave_up[c]).sum::<f64>() / 3.0;
                 // And the ground as it was: the texel's mean lit flat.
                 terra.set_draw_flora(false);
                 let flat = mean(&settle(&mut terra));
                 let up = terra.sun_elevation_deg(lat, lon);
                 println!(
-                    "   COVER at {lat},{lon}: the ground left by dark plants is {uncovered:.4} of the ground that gave up their share (left {left:.3?})\n   BROUGHT at {lat},{lon}: plants are drawn over {covered:.3} of the pixels; ground with the share given up {gave_up:.3?}; the plants bring {:.2?} of what the mean brings",
+                    "   COVER at {lat},{lon}: the mean leaves {mean_uncovered:.4}; the ground left by dark plants is {uncovered:.4} of the ground that gave up their share (left {left:.3?})\n   BROUGHT at {lat},{lon}: plants are drawn over {covered:.3} of the pixels; ground with the share given up {gave_up:.3?}; the plants bring {:.2?} of what the mean brings",
                     [0, 1, 2].map(|c| (plants[c] - gave_up[c]) / (as_mean[c] - gave_up[c]))
                 );
                 let off = (0..3)
