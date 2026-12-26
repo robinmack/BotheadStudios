@@ -510,20 +510,29 @@ mod host_tests {
 /// extrapolated: over the frame's time one step is closed, inside it one is opened, and
 /// what a step costs is the difference the device itself showed between the two openings.
 ///
-/// - A timing is [`Recut::FRAMES_A_TIMING`] frames of one unchanged set, the first
-///   [`Recut::FRAMES_SKIPPED`] after a change left out (their passes straddle it).
+/// - A timing is readings of one unchanged set, none from the first
+///   [`Recut::FRAMES_SKIPPED`] frames after a change (their passes straddle it): at least
+///   [`Recut::READINGS_AT_LEAST`], and as many more as it takes for their mean to be two
+///   of its own standard errors from the time there is, [`Recut::READINGS_AT_MOST`] at
+///   most. A device answers one reading at a time and a browser's answer was seen to take
+///   0.4 s, so readings are not frames: a timing of ten took 4 s there.
 /// - A step closed because it did not fit is tried again only when the frame's time for
-///   plants has grown by more than the step cost, or after a wait that doubles each time
-///   it fails again. The first wait is one timing's length: a trial is one timing over
-///   the bound, so the share of frames spent over it by trials is at most a half, then a
-///   third, a fifth, … and falls toward nothing while nothing changes.
+///   plants has grown by more than the step cost, or after a wait in FRAMES that doubles
+///   each time it fails again. The first wait is as many frames as the timing that closed
+///   it took: a trial is one timing over the bound, so the share of frames spent over it
+///   by trials is at most a half, then a third, a fifth, … and falls toward nothing
+///   while nothing changes.
+/// - What a step costs is measured again each time it is opened or closed, and nothing
+///   is kept from one set to the next: a step of another set holds other plants.
 #[derive(Clone, Debug)]
 pub struct Recut {
     /// The least step drawn.
     pub open: usize,
     sum: f64,
+    squares: f64,
     n: u32,
-    skip: u32,
+    /// Frames since the set last changed.
+    frames: u32,
     /// The opening before this one and what it took, until this one is timed.
     before: Option<(usize, f64)>,
     /// What the plants of the steps from `k` up to the next drawn cost, where measured.
@@ -536,7 +545,8 @@ pub struct Recut {
 }
 
 impl Recut {
-    pub const FRAMES_A_TIMING: u32 = 8;
+    pub const READINGS_AT_LEAST: u32 = 3;
+    pub const READINGS_AT_MOST: u32 = 8;
     pub const FRAMES_SKIPPED: u32 = 2;
 
     /// A new set of `steps` steps, drawn from `open` up.
@@ -544,8 +554,9 @@ impl Recut {
         Self {
             open,
             sum: 0.0,
+            squares: 0.0,
             n: 0,
-            skip: Self::FRAMES_SKIPPED,
+            frames: 0,
             before: None,
             cost: vec![None; steps],
             wait: vec![0; steps],
@@ -554,25 +565,36 @@ impl Recut {
         }
     }
 
-    /// One frame that drew the set as it is now took the device `ms` for its plants, of
-    /// `may_ms` there is for them; `by_step` is how many plants each step holds. Returns
-    /// the least step to draw from now on.
-    pub fn frame(&mut self, ms: f64, may_ms: f64, by_step: &[u64]) -> usize {
-        let steps = by_step.len().min(self.cost.len());
+    /// A frame was drawn.
+    pub fn tick(&mut self) {
+        self.frames = self.frames.saturating_add(1);
         for s in self.since.iter_mut() {
             *s = s.saturating_add(1);
         }
-        if self.skip > 0 {
-            self.skip -= 1;
+    }
+
+    /// A frame that drew the set as it is now took the device `ms` for its plants, of
+    /// `may_ms` there is for them; `by_step` is how many plants each step holds. Returns
+    /// the least step to draw from now on.
+    pub fn reading(&mut self, ms: f64, may_ms: f64, by_step: &[u64]) -> usize {
+        let steps = by_step.len().min(self.cost.len());
+        if self.frames <= Self::FRAMES_SKIPPED {
             return self.open;
         }
         self.sum += ms;
+        self.squares += ms * ms;
         self.n += 1;
-        if self.n < Self::FRAMES_A_TIMING {
+        if self.n < Self::READINGS_AT_LEAST {
             return self.open;
         }
-        let took = self.sum / f64::from(self.n);
-        (self.sum, self.n) = (0.0, 0);
+        let n = f64::from(self.n);
+        let took = self.sum / n;
+        let error = ((self.squares / n - took * took).max(0.0) / (n - 1.0)).sqrt();
+        if self.n < Self::READINGS_AT_MOST && (took - may_ms).abs() <= 2.0 * error {
+            return self.open;
+        }
+        (self.sum, self.squares, self.n) = (0.0, 0.0, 0);
+        let timing_frames = self.frames.max(1);
         // What the step between this opening and the last is now known to cost.
         let came_by_opening = self.before.is_some_and(|(was, _)| was > self.open);
         if let Some((was, then)) = self.before.take() {
@@ -593,7 +615,7 @@ impl Recut {
                 self.wait[k] = if came_by_opening && self.wait[k] > 0 {
                     self.wait[k].saturating_mul(2)
                 } else {
-                    Self::FRAMES_A_TIMING
+                    timing_frames
                 };
                 self.since[k] = 0;
                 self.may_then[k] = may_ms;
@@ -620,7 +642,7 @@ impl Recut {
         if let Some(to) = to {
             self.before = Some((self.open, took));
             self.open = to;
-            self.skip = Self::FRAMES_SKIPPED;
+            self.frames = 0;
         }
         self.open
     }
@@ -648,7 +670,8 @@ mod recut_tests {
             if took(r.open) > may {
                 over += 1;
             }
-            r.frame(took(r.open), may, by_step);
+            r.tick();
+            r.reading(took(r.open), may, by_step);
             if r.open != last {
                 changes += 1;
                 last = r.open;
@@ -668,7 +691,7 @@ mod recut_tests {
         // so the frames over the bound are few and fewer.
         let (over, changes) = run(&mut r, 20.0, 10_000, &by_step);
         assert_eq!(r.open, 8);
-        let trial = (Recut::FRAMES_A_TIMING + Recut::FRAMES_SKIPPED) as usize;
+        let trial = (Recut::READINGS_AT_MOST + Recut::FRAMES_SKIPPED) as usize;
         assert!(changes <= 2 * 12, "{changes} changes in 10,000 frames");
         assert!(over <= 12 * trial, "{over} frames over the bound");
     }
@@ -692,7 +715,7 @@ mod recut_tests {
         assert_eq!(r.open, 8);
         // The frame's time for plants grows past the cliff's cost: opened within two
         // timings, not at the end of a long wait.
-        let two = 2 * (Recut::FRAMES_A_TIMING + Recut::FRAMES_SKIPPED) as usize;
+        let two = 2 * (Recut::READINGS_AT_MOST + Recut::FRAMES_SKIPPED) as usize;
         run(&mut r, 20.0 + 25.5, two, &by_step);
         assert!(r.open <= 7, "still at {}", r.open);
     }

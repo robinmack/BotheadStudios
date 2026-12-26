@@ -14554,6 +14554,8 @@ mod app {
                     .map(|mut v| std::mem::take(&mut *v))
                     .unwrap_or_default();
                 let drawn_now = self.flora_drawn_count();
+                // A frame was drawn (`clock::Recut` counts its waits in frames).
+                self.flora_stepper.tick();
                 // ★ And what the device FINISHED, frame after frame with no rest between
                 // (`clock::Finishing`): throughput, which the passes' clock falls short of
                 // (measured: 38 ms a frame finished where the clock said 33). The ratio of
@@ -14644,7 +14646,7 @@ mod app {
                                 crate::clock::Recut::begin(FLORA_STEPS, self.flora_open);
                         }
                         for &ms in &under {
-                            open = self.flora_stepper.frame(ms, may, &by_step);
+                            open = self.flora_stepper.reading(ms, may, &by_step);
                             if open != self.flora_open {
                                 break;
                             }
@@ -18317,6 +18319,9 @@ mod app {
                         } else {
                             0
                         };
+                        // A new set: nothing measured of the last one's steps is kept.
+                        self.flora_stepper =
+                            crate::clock::Recut::begin(FLORA_STEPS, self.flora_open);
                         if !flat.is_empty() {
                             let season = turned.to_bits();
                             if self.flora_kind_season != Some(season)
