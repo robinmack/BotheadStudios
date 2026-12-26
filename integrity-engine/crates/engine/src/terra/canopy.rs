@@ -34,7 +34,31 @@ pub const LOWEST_EYE_SINE: f64 = 0.2;
 /// from straight down, even from 0 to the lowest eye ([`widest_zenith`]), by [`AZIMUTHS`]
 /// bearings from the Sun's, even over the half turn (the other half is its mirror image: a
 /// stand's plants are turned at random). Between them the look is read by straight lines.
-pub const ZENITHS: usize = 7;
+pub const ZENITHS: usize = 9;
+
+/// The even steps the widest line of sight is reached in; the first of them is cut again
+/// into [`FIRST_STEP_CUT`].
+pub const ZENITH_STEPS: usize = 6;
+
+/// ★ How many lines the first step from straight down is cut into (docs/46 row 118,
+/// 2026-12-26). A stand of upright blades hides the same ground from straight above as
+/// from a few degrees off it, then more in proportion to the angle: counted, a tuft hides
+/// 0.176, 0.179, 0.191, 0.245, 0.317 and 0.393 of its crowns' ground at 0, 1.6, 3.3, 6.5,
+/// 9.8 and 13.1 degrees, and beyond that goes straight to within 2 %. Read by a straight
+/// line across the whole first step that is 21 % too much at a quarter of it, which the
+/// level gate measured as a mean hiding 0.335 where its plants hide 0.321. Cut in three
+/// the same read is within 4 %.
+pub const FIRST_STEP_CUT: usize = 3;
+
+/// The table's `zi`-th angle from straight down, radians.
+pub fn table_zenith(zi: usize) -> f64 {
+    let step = widest_zenith() / ZENITH_STEPS as f64;
+    if zi <= FIRST_STEP_CUT {
+        step * zi as f64 / FIRST_STEP_CUT as f64
+    } else {
+        step * (zi + 1 - FIRST_STEP_CUT) as f64
+    }
+}
 pub const AZIMUTHS: usize = 7;
 
 /// The line of sight furthest from straight down the table holds, radians.
@@ -46,7 +70,7 @@ pub fn widest_zenith() -> f64 {
 /// stand's Sun axes (`x` along the ground toward the Sun, `y` up). Bearing 0 looks toward the
 /// Sun's side of the sky, the last looks away from it.
 pub fn table_toward(zi: usize, ai: usize) -> DVec3 {
-    let z = widest_zenith() * zi as f64 / (ZENITHS - 1) as f64;
+    let z = table_zenith(zi);
     let a = std::f64::consts::PI * ai as f64 / (AZIMUTHS - 1) as f64;
     DVec3::new(z.sin() * a.cos(), -z.cos(), z.sin() * a.sin())
 }
@@ -58,7 +82,7 @@ pub const COUNT_BEARING: f64 = std::f64::consts::FRAC_PI_8;
 /// The line of sight a kind is counted along for the table's `zi`-th angle from straight
 /// down ([`Seen::look`] turns it to any bearing).
 pub fn count_toward(zi: usize) -> DVec3 {
-    let z = widest_zenith() * zi as f64 / (ZENITHS - 1) as f64;
+    let z = table_zenith(zi);
     DVec3::new(
         z.sin() * COUNT_BEARING.cos(),
         -z.cos(),
@@ -877,6 +901,47 @@ mod tests {
     /// than [`patch_to_patch`], where one PATCH was 2.9 to 5.8 % from another. The spread of
     /// twelve is itself a draw, sure to one part in `√(2·11)`: two of those are allowed. An
     /// oak is sure after the fewest a spread can be measured on.
+    /// The table's angles rise from straight down to the widest, the first even step cut
+    /// in [`FIRST_STEP_CUT`], and the shader reads the table at the same angles.
+    #[test]
+    fn the_tables_angles_are_the_shaders() {
+        assert_eq!(ZENITHS, ZENITH_STEPS + FIRST_STEP_CUT);
+        assert_eq!(table_zenith(0), 0.0);
+        assert!((table_zenith(ZENITHS - 1) - widest_zenith()).abs() < 1e-12);
+        let step = widest_zenith() / ZENITH_STEPS as f64;
+        assert!((table_zenith(FIRST_STEP_CUT) - step).abs() < 1e-12);
+        for zi in 1..ZENITHS {
+            assert!(table_zenith(zi) > table_zenith(zi - 1));
+        }
+        // The shader's place in the table for an angle, as it is written there.
+        let shader = include_str!("../../../../shaders/globe.wgsl");
+        for line in [
+            format!("let even = zenith / canopy.up.w * {ZENITH_STEPS}.0;"),
+            format!(
+                "let zf = select(even + {}.0, even * {FIRST_STEP_CUT}.0, even < 1.0);",
+                FIRST_STEP_CUT - 1
+            ),
+            format!("let z0 = min(i32(floor(zf)), {});", ZENITHS - 2),
+            format!("(kind * {ZENITHS} + z0 + dz) * {AZIMUTHS} + a0 + da"),
+        ] {
+            assert!(shader.contains(&line), "the shader does not hold `{line}`");
+        }
+        let place = |z: f64| {
+            let even = z / widest_zenith() * ZENITH_STEPS as f64;
+            if even < 1.0 {
+                even * FIRST_STEP_CUT as f64
+            } else {
+                even + (FIRST_STEP_CUT - 1) as f64
+            }
+        };
+        for zi in 0..ZENITHS {
+            assert!(
+                (place(table_zenith(zi)) - zi as f64).abs() < 1e-9,
+                "line {zi}"
+            );
+        }
+    }
+
     #[test]
     fn a_count_goes_on_until_the_suns_light_on_it_is_sure() {
         let mats = crate::materials::load();

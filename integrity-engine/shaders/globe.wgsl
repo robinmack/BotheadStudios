@@ -117,7 +117,7 @@ struct Canopy {
     // (`canopy::BEAM_HEIGHTS`: 13 heights, even in angle from straight below to straight
     // above), by kind; two each: the five cover fractions' responses (x y z w, then x).
     beam    : array<vec4<f32>, 78>,
-    look    : array<vec4<f32>, 2940>,
+    look    : array<vec4<f32>, 3780>,
 };
 @group(1) @binding(14) var<uniform> canopy : Canopy;
 
@@ -783,10 +783,12 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f
         // The far half of the turn is the near half's mirror image.
         if (dot(flat, ez) < 0.0) { side = -1.0; }
     }
-    let zf = zenith / canopy.up.w * 6.0;
+    // The table's angles (`canopy::table_zenith`): six even steps, the first cut in three.
+    let even = zenith / canopy.up.w * 6.0;
+    let zf = select(even + 2.0, even * 3.0, even < 1.0);
     let af = bearing / 3.14159265358979 * 6.0;
     let sf = clamp(share, 0.0, 1.0) * 4.0;
-    let z0 = min(i32(floor(zf)), 5);
+    let z0 = min(i32(floor(zf)), 7);
     let a0 = min(i32(floor(af)), 5);
     let s0 = min(i32(floor(sf)), 3);
     let SUN_GAIN = u.atm.w;
@@ -802,7 +804,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f
         let wz = select(1.0 - (zf - f32(z0)), zf - f32(z0), dz == 1);
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
-        let b = ((((kind * 7 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
+        let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
         let direct = canopy.look[b];
         let r = canopy.look[b + 1];
         let g = canopy.look[b + 2];
