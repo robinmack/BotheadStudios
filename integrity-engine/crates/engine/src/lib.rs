@@ -17174,7 +17174,7 @@ mod app {
         }
 
         /// How many plants this frame draws as geometry.
-        fn flora_drawn_count(&self) -> u32 {
+        pub(crate) fn flora_drawn_count(&self) -> u32 {
             if !self.draw_flora {
                 return 0;
             }
@@ -19926,12 +19926,52 @@ first undrawable member at {:?}",
             fidelity.angular_resolution,
             fidelity.resolve_out_to(0.35)
         );
+        let mut gate_started_with = None;
         for (alt, pitch) in [(1.6f64, -0.25f64), (3.0, -0.25)] {
             terra.place_camera(53.27, -9.05, alt, 0.0, pitch);
             terra.set_draw_flora(true);
             for _ in 0..4 {
                 terra.render().expect("a frame");
             }
+            // ★ THE SET HAS GROWN BEFORE IT IS MEASURED (restated 2026-12-26, docs/46 row
+            // 118). Every build is now bound by the device's frame, so the first set is a
+            // start (4,800 plants reaching 3.1 m), widened as the device answers: four
+            // frames in, the gate measured the start and passed hollow. It now waits until
+            // no build is pending and the number drawn has stood still for as long as it
+            // took to get there (and a second at 30 Hz at least), and asserts the set grew.
+            let started_with = terra.flora_drawn_count();
+            let (mut frames, mut changed_at, mut last) = (4usize, 4usize, started_with);
+            while frames - changed_at < changed_at.max(30) {
+                terra.render().expect("a frame");
+                frames += 1;
+                let now = terra.flora_drawn_count();
+                if terra.flora_pending() || now != last {
+                    changed_at = frames;
+                    last = now;
+                }
+                if std::env::var_os("MEADOW_TRACE").is_some() && frames % 100 == 0 {
+                    println!(
+                        "  TRACE frame {frames}: {now} drawn, pending {}, built {} times, said {:?}",
+                        terra.flora_pending(),
+                        terra.flora_handed_in()[1],
+                        terra.device_frame_said()
+                    );
+                    if frames >= 3_000 {
+                        break;
+                    }
+                }
+                assert!(frames < 20_000, "the plant set never settled: {now} drawn");
+            }
+            println!(
+                "meadow @ {alt} m: the set last changed at frame {changed_at}, {started_with} plants drawn at first, {last} settled"
+            );
+            // The start is the first pose's: the second stands at the same site with the
+            // set the first left.
+            let start = *gate_started_with.get_or_insert(started_with);
+            assert!(
+                last > start,
+                "the set did not grow past its start: {start} then {last}"
+            );
             let with_plants = terra.frame_pixels().expect("a frame is readable");
             let (n, far_m, cap_m) = (
                 terra.flora_count(),

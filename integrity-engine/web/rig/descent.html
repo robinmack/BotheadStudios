@@ -81,19 +81,21 @@ async function run(k) {
     // that; neither is a step of the engine's window work, and both can stop a frame.
     const heap0 = w.performance.memory ? w.performance.memory.usedJSHeapSize : NaN;
     const mem0 = w.__wasm_memory ? w.__wasm_memory.buffer.byteLength : NaN;
-    // A frame the engine did not give the device (it still owed more than one) is a MISSED
-    // frame, however little render() took: it is charged the time since the last frame that
-    // was given, which is how old the picture on the screen then is (docs/46 row 118).
+    // What is held to 33.3 ms is the time between frames GIVEN to the device: on a display
+    // faster than the budget the engine gives it no new frame while it still owes more than
+    // one, by design, so a withheld callback is not a miss; a long wait between two frames
+    // given is (docs/46 row 118). Withheld callbacks are counted beside it.
     const held0 = t.frames_withheld ? t.frames_withheld() : 0;
-    const a = w.performance.now(); orig(); let ms = w.performance.now() - a;
+    const a = w.performance.now(); orig(); const ms = w.performance.now() - a;
     const notGiven = (t.frames_withheld ? t.frames_withheld() : 0) > held0;
-    if (notGiven) { ms = w.performance.now() - lastGiven; withheld += 1; } else { lastGiven = w.performance.now(); }
+    let givenGap = NaN;
+    if (notGiven) { withheld += 1; } else { givenGap = a - lastGiven; lastGiven = a; }
     const dHeap = (w.performance.memory ? w.performance.memory.usedJSHeapSize : NaN) - heap0;
     const dMem = (w.__wasm_memory ? w.__wasm_memory.buffer.byteLength : NaN) - mem0;
     // Last of the engine's frame phases: the time this frame spent inside device calls (writes, submits, asks, read-backs).
     const ph = t.frame_phases ? t.frame_phases() : null;
     const wr = ph && ph.length >= 14 ? ph[ph.length - 1] : NaN;
-    f.push([(now - start) / 1000, alt, ms, worstGap, wr, ms - (wr || 0) > FRAME_MS && ph ? Array.from(ph).map((v) => +v.toFixed(1)).join(' ') : '', dHeap, dMem, heap0 - lastHeap]);
+    f.push([(now - start) / 1000, alt, ms, worstGap, wr, ms - (wr || 0) > FRAME_MS && ph ? Array.from(ph).map((v) => +v.toFixed(1)).join(' ') : '', dHeap, dMem, heap0 - lastHeap, givenGap]);
     lastHeap = heap0 + dHeap;
     worstGap = 0;
   };
@@ -111,7 +113,20 @@ async function run(k) {
   };
   for (const [lo, hi] of bands) row(named(lo, hi), f.filter((x) => x[1] >= lo && x[1] < hi));
   row('held at the bottom', f.filter((x) => x[1] <= BOTTOM * 1.001));
-  say(`  frames not given to the device because it still owed more than one: ${withheld} of ${f.length} (each charged the age of the picture)`);
+  {
+    // Between frames given to the device, by band near the ground and over the whole run.
+    const given = f.filter((x) => Number.isFinite(x[9]));
+    const line = (name, fr) => {
+      if (!fr.length) return;
+      const g = fr.map((x) => x[9]);
+      say(`${g.filter((v) => v > FRAME_MS).length ? '✗' : ' '} between frames given, ${name.padEnd(20)} ${pad(fr.length, 5)} frames  p50 ${q(g, 0.5).toFixed(1)}  p99 ${q(g, 0.99).toFixed(1)}  worst ${Math.max(...g).toFixed(0)} ms; over ${FRAME_MS} ms: ${g.filter((v) => v > FRAME_MS).length}`);
+    };
+    line('whole run', given.slice(1));
+    line('300 m – 30 m', given.filter((x) => x[1] >= 30 && x[1] < 300));
+    line('30 m – 5 m', given.filter((x) => x[1] >= 5.01 && x[1] < 30));
+    line('held at the bottom', given.filter((x) => x[1] <= BOTTOM * 1.001));
+    say(`  callbacks in which no frame was given because the device still owed more than one: ${withheld} of ${f.length}`);
+  }
   const built = log.filter(([, t]) => /patch pyramid/.test(t));
   say(`  windows built whole: ${built.length}`);
   for (const [at, t] of built) {
