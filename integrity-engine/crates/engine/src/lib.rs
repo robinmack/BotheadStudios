@@ -21254,19 +21254,29 @@ first undrawable member at {:?}",
             sum.map(|s| s / n)
         };
         let mut lowest = f64::INFINITY;
-        for (lat, lon) in [(-10.0, -60.0), (54.34, 158.23), (61.0, 100.0), (51.5, -1.2)] {
+        // Each stand from the height at which its plants are about a pixel: 20 m trees from
+        // 3,500 m, and (added 2026-12-26, docs/46 row 118: the gate had only ever been run
+        // on trees) a 0.35 m grass clump from 61 m. The rule is one for any cover.
+        for (lat, lon, alt, tall) in [
+            (-10.0, -60.0, 3_500.0, 20.0),
+            (54.34, 158.23, 3_500.0, 20.0),
+            (61.0, 100.0, 3_500.0, 20.0),
+            (51.5, -1.2, 3_500.0, 20.0),
+            (53.5, -8.5, 61.0, 0.35),
+        ] {
             for sun_east in [0.0, 30.0, 55.0] {
                 terra.set_epoch_sun_over_lon(lon + sun_east);
-                terra.place_camera(lat, lon, 3_500.0, 0.0, -std::f64::consts::FRAC_PI_2);
+                terra.place_camera(lat, lon, alt, 0.0, -std::f64::consts::FRAC_PI_2);
                 terra.set_draw_flora(true);
-                // Every plant its own geometry.
-                terra.set_flora_budget(0);
+                // Every plant its own geometry: more than stand in the picture, named, so
+                // that the set is not re-cut to what the device draws in a frame.
+                terra.set_flora_budget(3_000_000);
                 terra.set_flora_fade(false);
                 let plants_px = settle(&mut terra);
                 let plants = mean(&plants_px);
                 let n = terra.flora_count();
                 let cut = terra.flora_cut();
-                let px_tall = 20.0 / 3_500.0 / cut[2];
+                let px_tall = tall / alt / cut[2];
                 // Half of them their own geometry, by the shared weight: each plant once,
                 // whichever way it is drawn (Mac-Claude's gate 2).
                 terra.set_flora_fade(true);
@@ -21288,7 +21298,7 @@ first undrawable member at {:?}",
                     .map(|c| (flat[c] / plants[c] - 1.0).abs())
                     .fold(0.0f64, f64::max);
                 println!(
-                    "stand @ {lat:>6.2},{lon:>7.2} Sun {up:>5.1} deg up, a 20 m plant {px_tall:.2} px: {n} plants {plants:.3?} | as the mean ({held} held) {as_mean:.3?} off {off:.4} | flat {flat:.3?} off {gone:.4}"
+                    "stand @ {lat:>6.2},{lon:>7.2} Sun {up:>5.1} deg up, a {tall} m plant {px_tall:.2} px: {n} plants {plants:.3?} | as the mean ({held} held) {as_mean:.3?} off {off:.4} | flat {flat:.3?} off {gone:.4}"
                 );
                 if up <= 0.0 {
                     // Below the horizon the meshes are still lit by a Sun the planet hides
