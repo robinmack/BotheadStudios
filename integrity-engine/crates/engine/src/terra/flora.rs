@@ -311,6 +311,8 @@ pub struct Scatter {
     row: Option<i64>,
     /// Kinds not walked at all ([`Scatter::without`]).
     absent: Vec<bool>,
+    /// The most plants the walk is asked to end with ([`Scatter::holding`]).
+    at_most: usize,
     out: Vec<Sited>,
 }
 
@@ -334,6 +336,7 @@ impl Scatter {
             kind: 0,
             row: None,
             absent: Vec::new(),
+            at_most: usize::MAX,
             out: Vec::new(),
         }
     }
@@ -361,6 +364,7 @@ impl Scatter {
             kind: 0,
             row: None,
             absent: Vec::new(),
+            at_most: usize::MAX,
             out: Vec::new(),
         }
     }
@@ -370,7 +374,22 @@ impl Scatter {
     /// plant sited so far: at half a million plants that was 32 MB copied in one frame
     /// (measured 34–40 ms in the siting step at 5 m in a browser, docs/46 row 118).
     pub fn expecting(mut self, plants: usize) -> Self {
-        self.out.reserve_exact(plants);
+        self.out
+            .reserve_exact(plants.min(self.at_most.saturating_mul(2)));
+        self
+    }
+
+    /// ★ **No more than `at_most` plants are wanted, so no more than twice that are ever
+    /// held** (docs/46 row 118). A walk by angle keeps every plant that subtends its angle,
+    /// and a kind as small and dense as grass from an eye near the ground is millions of
+    /// them: the list was bounded by nothing, and what was made of it took the machine's
+    /// memory (2026-12-25). When the list reaches twice `at_most` it keeps the `at_most`
+    /// that subtend most and the walk's angle rises to the least of them, so what follows is
+    /// cut before it is kept. What is dropped is below the `at_most`-th largest angle seen,
+    /// so the `at_most` largest the walk ends with are those of the walk with no bound: the
+    /// smallest on screen go first, whichever kind they are.
+    pub fn holding(mut self, at_most: usize) -> Self {
+        self.at_most = at_most.max(1);
         self
     }
 
@@ -494,6 +513,7 @@ impl Scatter {
             if reach_m <= 0.0 {
                 continue;
             }
+            let by_angle = self.theta_min.is_some();
             let lat_span = reach_m / m_per_deg_lat;
             // ★ Each KIND gets its own lattice, and they are meant to overlap — grass grows under an oak,
             // and their spacings differ by two orders of magnitude. What must never overlap is IDENTITY,
@@ -510,6 +530,15 @@ impl Scatter {
                 let lat_row = cz as f64 * d_lat;
                 let m_per_deg_lon = m_per_deg_lat * lat_row.to_radians().cos().abs().max(1e-6);
                 let d_lon = cell_m / m_per_deg_lon;
+                // By angle the reach is asked again each row: the angle rises when the list
+                // is cut to what is wanted (`holding`).
+                let reach_m = match self.theta_min {
+                    Some(theta) => {
+                        let slant = kind.height_m / theta;
+                        (slant * slant - self.eye_m * self.eye_m).max(0.0).sqrt()
+                    }
+                    None => reach_m,
+                };
                 let lon_span = reach_m / m_per_deg_lon;
                 let cx0 = ((centre_lon - lon_span) / d_lon).floor() as i64;
                 let cx1 = ((centre_lon + lon_span) / d_lon).ceil() as i64;
@@ -550,6 +579,18 @@ impl Scatter {
                         // Real stands vary; ±25% about the assembly's own size.
                         scale: 0.75 + 0.5 * cell_unit(cx, cz, salt(4)),
                     });
+                    if by_angle && self.out.len() >= self.at_most.saturating_mul(2) {
+                        let eye_m = self.eye_m;
+                        let angle = |s: &Sited| {
+                            s.height_m / (s.dist_m * s.dist_m + eye_m * eye_m).sqrt().max(1e-12)
+                        };
+                        let keep = self.at_most;
+                        self.out
+                            .select_nth_unstable_by(keep - 1, |a, b| angle(b).total_cmp(&angle(a)));
+                        let least = angle(&self.out[keep - 1]);
+                        self.out.truncate(keep);
+                        self.theta_min = self.theta_min.map(|t| t.max(least));
+                    }
                 }
                 if cz < cz1 && !more() {
                     self.kind = ki;
@@ -798,6 +839,47 @@ mod tests {
             ],
             mats,
         )
+    }
+
+    /// ★ **A walk asked for no more than N holds no more than 2N, and ends with the N a walk
+    /// with no bound would rank first** (docs/46 row 118). Grass from an eye 0.4 m up, every
+    /// tuft that subtends a pixel of a 480-row frame: tens of thousands here, millions at
+    /// its real density over the same ground.
+    #[test]
+    fn a_walk_holding_no_more_than_it_is_asked_keeps_the_largest_on_screen() {
+        let (k, mats) = kinds();
+        let grass = crate::materials::index_of(&mats, "grass");
+        let mix = vec![(grass, 0.2f32)];
+        let (eye, theta) = (0.4, 1.88e-3 * 8.0);
+        let angle = |s: &Sited| s.height_m / (s.dist_m * s.dist_m + eye * eye).sqrt();
+        let walk = |at_most: Option<usize>| {
+            let mut w = Scatter::down_to(EARTH_M_PER_DEG, 53.1, -9.45, eye, theta);
+            if let Some(n) = at_most {
+                w = w.holding(n);
+            }
+            let mut most = 0usize;
+            // A row at a time, as a build spread over frames walks it.
+            while !w.advance_where(&k, &mats, |_, _| mix.clone(), |_, _| false, || false) {
+                most = most.max(w.out.len());
+            }
+            most = most.max(w.out.len());
+            let mut out = w.finish();
+            out.sort_by(|a, b| angle(b).total_cmp(&angle(a)));
+            (out, most)
+        };
+        let (all, _) = walk(None);
+        const N: usize = 2_000;
+        assert!(
+            all.len() > 10 * N,
+            "the unbounded walk found only {} tufts: nothing is tested",
+            all.len()
+        );
+        let (held, most) = walk(Some(N));
+        assert!(most <= 2 * N, "the walk held {most} at once, asked for {N}");
+        assert!(held.len() >= N, "the walk ended with {} of {N}", held.len());
+        for (i, (a, b)) in all.iter().zip(&held).take(N).enumerate() {
+            assert_eq!(a.id, b.id, "the {i}th largest on screen differs");
+        }
     }
 
     /// **The density is the class's own cover fraction, not a dial.**

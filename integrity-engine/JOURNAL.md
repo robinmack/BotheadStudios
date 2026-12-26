@@ -3,6 +3,28 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (evening) — a plant set took 120 GB and the session with it; the budget now knows memory (row 118)
+
+**What.** The plant budget is bounded by memory as well as by frame time
+(`flora_memory_bound`, `clock::host_bytes_free`, `Scatter::holding`). An assembly reaches
+as far as what it contains (`Assembly::reach_m`), so grass has a height and is drawn.
+
+**Why.** At 17:11 the kernel killed a device gate at 120 GB resident, and the tmux scope
+with it. The Claude on Robin's Mac read the kernel log and named the suspect; verified
+here, one gate at a time under a 24 GB control-group cap. Three gates ran clean (Galway
+1.88 million clumps, the meadow 8.7 million, the level and slope gates); the fourth,
+the one-mesh reference, grew 1.3 GB a second at its 40 m pose. It copies every plant's
+vertices into one buffer, a grass clump is 35 kB, and grass had just been given a height.
+
+**Verified.** Under the cap: the new memory gate and the walk test pass; the one-mesh gate
+passes restated (its own 100,000 plants, held plants whole both ways), peak 8.4 GB; fast
+suite 796 passed. Two refusals on the way are recorded in row 118: bounded by the host
+alone the reference still asked the device for 9.6 GB, and the kernel's free-memory
+figure did not know about the cap until the control group's limit was read too.
+
+**Not yet run on this head:** the full suite, the device gates as a chain, descents. They
+run under a cap from now on.
+
 ## 2026-12-25 (by the clock; the entries below were dated a day ahead) — plants to a pixel, the stand's mean beyond, lit through its slope; 24 bytes a plant, handed over in slices (row 118)
 
 **What.** Each plant is drawn once: an instance while it spans about a pixel, handed to the

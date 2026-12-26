@@ -332,3 +332,84 @@ impl Drop for DeviceCall {
         DEVICE_WRITE_S.with(|c| c.set(c.get() + now_seconds() - self.0));
     }
 }
+
+/// **How many bytes the host says a program may still take**, or `None` where it does not
+/// say. On Linux the kernel's own estimate of what can be given without swapping
+/// (`MemAvailable`); in a browser what is left of the 4 GiB a 32-bit WebAssembly memory can
+/// ever grow to. It is what bounds a thing whose size the engine chooses, such as how many
+/// plants a set holds (docs/46 row 118): a set sized by frame time alone asked for more
+/// memory than the machine had.
+pub fn host_bytes_free() -> Option<u64> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        const PAGE: u64 = 65_536;
+        let held = core::arch::wasm32::memory_size(0) as u64 * PAGE;
+        Some((1u64 << 32).saturating_sub(held))
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let machine = meminfo_available(&text)?;
+        // And no more than the control group this process runs in is allowed: the kernel
+        // kills at that limit whatever the machine has free.
+        Some(machine.min(cgroup_bytes_free().unwrap_or(u64::MAX)))
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// What is left under the memory limit of this process's control group (cgroup v2), walking
+/// up from its own group to the root and taking the least; `None` where no group sets one.
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+fn cgroup_bytes_free() -> Option<u64> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    let mut least: Option<u64> = None;
+    loop {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        if let (Some(max), Some(now)) = (read("memory.max"), read("memory.current")) {
+            if let Some(left) = cgroup_left(&max, &now) {
+                least = Some(least.map_or(left, |l| l.min(left)));
+            }
+        }
+        if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+            break;
+        }
+    }
+    least
+}
+
+/// A control group's `memory.max` less its `memory.current`, in bytes; `None` for "max".
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cgroup_left(max: &str, current: &str) -> Option<u64> {
+    let max: u64 = max.trim().parse().ok()?;
+    let now: u64 = current.trim().parse().ok()?;
+    Some(max.saturating_sub(now))
+}
+
+/// `MemAvailable` of a `/proc/meminfo` text, in bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn meminfo_available(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(test)]
+mod host_tests {
+    #[test]
+    fn the_kernels_available_memory_is_read_in_bytes() {
+        let text = "MemTotal:       131072000 kB\nMemFree:         1000 kB\nMemAvailable:   120000000 kB\n";
+        assert_eq!(super::meminfo_available(text), Some(120_000_000 * 1024));
+        assert_eq!(super::meminfo_available("MemTotal: 5 kB\n"), None);
+        assert_eq!(
+            super::cgroup_left("25769803776\n", "1073741824\n"),
+            Some(23 << 30)
+        );
+        assert_eq!(super::cgroup_left("max\n", "1073741824\n"), None);
+        assert_eq!(super::cgroup_left("100\n", "200\n"), Some(0));
+    }
+}

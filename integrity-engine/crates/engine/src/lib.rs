@@ -8881,6 +8881,8 @@ mod app {
         flora_handed_ms_a_mb: Option<(f64, usize)>,
         /// How many plants the last build sited, before its budget: the room the next asks for.
         flora_sited_last: usize,
+        /// A gate's own figure for what the host has free, in place of the host's. Native only.
+        flora_host_bytes_pin: Option<u64>,
         /// How many builds of the plants have been carried to their end and drawn.
         flora_builds_done: usize,
         /// The ground (`flora_ground_stamp`) the set of plants now drawn was built on.
@@ -10004,6 +10006,7 @@ mod app {
                 flora_places_spare: None,
                 flora_handed_ms_a_mb: None,
                 flora_sited_last: 0,
+                flora_host_bytes_pin: None,
                 flora_builds_done: 0,
                 flora_built_on: None,
                 flora_handed_pieces: 0,
@@ -17043,6 +17046,54 @@ mod app {
         ///   cost too small to read (the difference under the device's own scatter) stands
         ///   as none, so the next set is four times this one and is measured in its turn.
         fn flora_budget(&self, first: usize) -> f64 {
+            self.flora_budget_by_time(first)
+                .min(self.flora_memory_bound())
+        }
+
+        /// ★ **NO MORE PLANTS THAN THE HOST AND THE DEVICE HAVE MEMORY FOR** (docs/46 row 118).
+        /// Frame time bounds a set where frames are timed; nothing bounded it by what it
+        /// takes to HOLD. On 2026-12-25 a gate's reference (every plant's own mesh in one
+        /// buffer) was asked for every grass clump over a pixel from an eye 40 m up and took
+        /// 120 GB before the kernel killed it, and the session with it.
+        ///
+        /// Two bounds, each bytes a plant against what is reported, neither a literal:
+        /// - the HOST: a plant sited (`flora::Sited`), twice, because the walk holds up to
+        ///   twice what is wanted before it cuts (`Scatter::holding`), and its place twice (by
+        ///   kind, then the one run that is sent), or its own mesh where the set is one mesh;
+        ///   against half
+        ///   of what the host says is free (`clock::host_bytes_free`), because two sets are
+        ///   alive at once, the one drawn and the one being made;
+        /// - the DEVICE: a plant's place, or its mesh's larger buffer, against the largest
+        ///   buffer the device says it will make (`Limits::max_buffer_size`).
+        /// Where the bound bites, the smallest on screen go to the ground's mean first, as
+        /// for any budget. ★ DECLARED: a host that does not say what is free does not bound.
+        fn flora_memory_bound(&self) -> f64 {
+            let sited = std::mem::size_of::<crate::terra::flora::Sited>() as f64;
+            let place = std::mem::size_of::<PlantPlace>() as f64;
+            let (host_each, device_each) = if self.flora_instanced {
+                (2.0 * sited + 2.0 * place, place)
+            } else {
+                // One mesh of every plant: the largest kind's own, whole.
+                let turned = self.plant_season_pin.unwrap_or(0.0);
+                let (mut host, mut device) = (0.0f64, 0.0f64);
+                for k in &self.flora_kinds {
+                    let m = Self::flora_kind_mesh(k, &self.mats, 0, turned);
+                    let v = std::mem::size_of_val(&m.vertices[..]) as f64;
+                    let i = std::mem::size_of_val(&m.indices[..]) as f64;
+                    host = host.max(v + i);
+                    device = device.max(v.max(i));
+                }
+                (2.0 * sited + host, device)
+            };
+            let free = self
+                .flora_host_bytes_pin
+                .or_else(crate::clock::host_bytes_free);
+            let by_host = free.map_or(f64::INFINITY, |b| b as f64 / 2.0 / host_each.max(1.0));
+            let by_device = self.device.limits().max_buffer_size as f64 / device_each.max(1.0);
+            by_host.min(by_device).floor()
+        }
+
+        fn flora_budget_by_time(&self, first: usize) -> f64 {
             if let Some(n) = self.flora_budget_pin {
                 return n as f64;
             }
@@ -17234,6 +17285,11 @@ mod app {
                                     .map(|st| st.within(st.reach_m(alt.max(0.05), held)) <= 0.0)
                                     .collect(),
                             )
+                            .holding(if budget.is_finite() {
+                                budget.max(1.0) as usize
+                            } else {
+                                usize::MAX
+                            })
                             .expecting(self.flora_sited_last),
                         ),
                     }
@@ -17386,6 +17442,29 @@ mod app {
                     } => {
                         let mats = &self.mats;
                         let eye = anchor_m * ds;
+                        // The one mesh is given its room once: grown by doubling it held up
+                        // to three times its own size while it was copied (the memory bound
+                        // counts it once, `flora_memory_bound`).
+                        if next == 0 && !self.flora_instanced {
+                            let rungs = crate::terra::flora::RUNG_SECTORS.len();
+                            let px =
+                                crate::terra::fly_camera::DEFAULT_FOV_Y / self.config.height as f64;
+                            let (mut v, mut i) = (0usize, 0usize);
+                            for s in &sited {
+                                let px_tall =
+                                    s.height_m * s.scale * crate::terra::flora::HELD_BEYOND
+                                        / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
+                                            .sqrt()
+                                            .max(1e-6)
+                                        / px;
+                                let m = &meshes
+                                    [s.kind * rungs + crate::terra::flora::rung_for(px_tall)];
+                                v += m.vertices.len();
+                                i += m.indices.len();
+                            }
+                            combined.vertices.reserve_exact(v);
+                            combined.indices.reserve_exact(i);
+                        }
                         while next < sited.len() {
                             if next > 0 && !more() {
                                 f.stage = FloraStage::Instance {
@@ -17857,6 +17936,16 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_slice_ms(&mut self, ms: f64) {
             self.flora_slice_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        }
+
+        /// What a gate says the host has free, in place of what the host says; `0` gives it
+        /// back to the host. And what the memory allows now. Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_host_memory(&mut self, bytes: u64) -> f64 {
+            self.flora_host_bytes_pin = (bytes > 0).then_some(bytes);
+            self.flora_stale = true;
+            self.flora_filling = None;
+            self.flora_memory_bound()
         }
 
         /// A gate's own number of plants in place of the measured one; 0 gives it back to the
@@ -20604,6 +20693,93 @@ first undrawable member at {:?}",
         assert_eq!(before.1, during.1, "the same plants on the same ground");
     }
 
+    /// ★ **A kind as small and dense as grass, from an eye near the ground, is a set the
+    /// memory allows** (docs/46 row 118). At Galway from 0.4 m every clump over a pixel is
+    /// 1.9 million plants. Told the host has 32 MiB free, the set is no more than that
+    /// holds (`flora_memory_bound`), it is not empty, its cut is above the pixel (the
+    /// smallest on screen went to the mean), and the grass is still in the picture.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_dense_small_kind_near_the_ground_is_a_set_the_memory_allows() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(480, 320)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-9.45);
+        terra.place_camera(53.10, -9.45, 0.4, 0.0, -0.10);
+        let mut settle = |terra: &mut app::Terra| {
+            for _ in 0..4 {
+                terra.render().expect("a frame");
+            }
+            let mut waited = 0;
+            while terra.flora_pending() {
+                terra.render().expect("a frame");
+                waited += 1;
+                assert!(waited < 100_000, "the plant build never finished");
+            }
+            (terra.flora_count() as f64, terra.flora_cut()[1])
+        };
+        let by_host = terra.set_flora_host_memory(0);
+        let (free, cut_free) = settle(&mut terra);
+        let bound = terra.set_flora_host_memory(32 << 20);
+        let (held, cut_held) = settle(&mut terra);
+        println!(
+            "galway from 0.4 m: {free:.0} plants with the host's own memory (it allows {by_host:.0}), cut {cut_free:.5} rad; \
+             told 32 MiB is free the memory allows {bound:.0} and the set is {held:.0}, cut {cut_held:.5} rad"
+        );
+        assert!(
+            free <= by_host,
+            "{free} plants where the host allows {by_host}"
+        );
+        assert!(
+            bound < free,
+            "32 MiB allows {bound} plants and the place holds {free}: nothing is tested"
+        );
+        assert!(
+            held <= bound,
+            "{held} plants where the memory allows {bound}"
+        );
+        assert!(
+            held * 2.0 > bound,
+            "{held} plants of the {bound} allowed: the bound emptied the set"
+        );
+        assert!(
+            cut_held > cut_free,
+            "the cut did not rise: which plants went to the mean?"
+        );
+        let with = terra.frame_pixels().expect("pixels");
+        terra.set_draw_flora(false);
+        for _ in 0..2 {
+            terra.render().expect("a frame");
+        }
+        let without = terra.frame_pixels().expect("pixels");
+        let changed = with
+            .chunks_exact(4)
+            .zip(without.chunks_exact(4))
+            .skip(480 * 160)
+            .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 8))
+            .count() as f64
+            / (480.0 * 160.0);
+        println!(
+            "   the plants change {:.0} % of the ground half",
+            changed * 100.0
+        );
+        assert!(changed > 0.05, "the grass left the picture");
+    }
+
     /// The frame with plants and the frame without, hashed, at a run of poses; and how many
     /// frames the plant mesh drawn at each took to build. `slice_ms` as `set_flora_slice_ms`.
     fn plant_digests(slice_ms: f64) -> (Vec<(u64, u64)>, Vec<usize>) {
@@ -21050,6 +21226,24 @@ first undrawable member at {:?}",
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon);
         terra.pin_plant_season(Some(0.0));
+        // ★ RESTATED 2026-12-25 (docs/46 row 118). The one mesh holds every plant's own
+        // vertices (a grass clump's are 35 kB), so memory allows it far fewer plants than
+        // it allows instances (`flora_memory_bound`), and left to themselves the two ways
+        // are asked for different sets below 300 m, where grass is now drawn. Unbounded,
+        // this reference took 120 GB at 40 m and the kernel killed it; bounded by the
+        // host alone it asked the device for a 9.6 GB buffer and was refused (the device
+        // does not say how much memory it has: recorded open). The subject here is the
+        // drawing, so both ways are given this gate's own number, as
+        // `a_set_handed_over_in_pieces_is_the_set_handed_over_at_once` is.
+        terra.set_flora_instanced(false);
+        let may_hold = terra.set_flora_host_memory(0);
+        println!("memory allows the one mesh {may_hold:.0} plants");
+        terra.set_flora_budget(100_000);
+        // And every plant the set holds is drawn whole, both ways: an instance fades over
+        // the octave above the set's cut and the one mesh does not, which no tree here
+        // showed (they stand far above the cut) and grass from 8 m does (seen: the placed
+        // meadow whole, the instanced one thinned, 78,946 px apart).
+        terra.set_flora_fade(false);
         let mut frame = |terra: &mut app::Terra, instanced: bool, plants: bool| {
             terra.set_flora_instanced(instanced);
             terra.set_draw_flora(true);
@@ -21112,6 +21306,11 @@ first undrawable member at {:?}",
                 assert_eq!(instanced_bytes, n * 24, "at {alt} m");
             }
             assert!(instanced_bytes * 10 < placed_bytes);
+        }
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(l) = status.lines().find(|l| l.starts_with("VmHWM")) {
+                println!("peak resident memory of this gate: {}", l.trim());
+            }
         }
     }
 
