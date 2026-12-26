@@ -18369,6 +18369,21 @@ mod app {
                     sizes * kind.crown_m2 / disc
                 );
             }
+            // What the engine's own count holds for each kind, by the table's first lines
+            // of sight from the vertical, at each cover.
+            for (k, kind) in self.flora_kinds.iter().enumerate() {
+                for zi in 0..5 {
+                    if let Some(seen) = self.canopy_seen.get(k * crate::terra::canopy::ZENITHS + zi)
+                    {
+                        out += &format!(
+                            " {} line {zi} ({:.1} deg) hides {:.4?};",
+                            kind.assembly_id,
+                            crate::terra::canopy::table_zenith(zi).to_degrees(),
+                            seen.iter().map(|s| s.hidden_per_share).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
             out
         }
 
@@ -21572,11 +21587,6 @@ first undrawable member at {:?}",
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
                 terra.set_flora_budget(3_000_000);
-                if std::env::var_os("LEVEL_LOOK").is_some() {
-                    for r in [3.0, 30.0] {
-                        println!("   {}", terra.stand_census(lat, lon, r));
-                    }
-                }
                 // A look: every plant its own facets (the level below the solids).
                 if std::env::var_os("LEVEL_FACETS").is_some() {
                     terra.set_flora_solids(false);
@@ -21615,6 +21625,9 @@ first undrawable member at {:?}",
                 let left = mean(&terra.frame_pixels().expect("pixels"));
                 terra.set_flora_dark(false);
                 let uncovered: f64 = (0..3).map(|c| left[c] / gave_up[c]).sum::<f64>() / 3.0;
+                if std::env::var_os("LEVEL_LOOK").is_some() {
+                    println!("   {}", terra.stand_census(lat, lon, 30.0));
+                }
                 let n = terra.flora_count();
                 let cut = terra.flora_cut();
                 let px_tall = tall / alt / cut[2];
