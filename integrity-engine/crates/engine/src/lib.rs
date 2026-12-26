@@ -18332,6 +18332,46 @@ mod app {
             self.flora_slope_light = on;
         }
 
+        /// A gate's look (docs/46 row 118): who stands within `radius_m` of a place, against
+        /// what the cover says should. By kind: plants standing, the ground their crowns
+        /// stand on as drawn (each at its own size) over the disc's, and the cover's share
+        /// of the kind's foliage at the middle.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn stand_census(&self, lat: f64, lon: f64, radius_m: f64) -> String {
+            let biome_mix = &self.biome_mix;
+            let landcover = self.landcover.as_ref();
+            let sited = crate::terra::flora::scatter(
+                crate::world::metres_per_degree(self.planet_radius),
+                lat,
+                lon,
+                radius_m,
+                &self.flora_kinds,
+                &self.mats,
+                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
+                radius_m,
+                10_000_000,
+            );
+            let disc = std::f64::consts::PI * radius_m * radius_m;
+            let mix = Self::cover_mixture(landcover, biome_mix, lat, lon);
+            let mut out = format!("census {radius_m} m about {lat},{lon}: mixture {mix:?};");
+            for (k, kind) in self.flora_kinds.iter().enumerate() {
+                let of: Vec<&crate::terra::flora::Sited> = sited
+                    .iter()
+                    .filter(|s| s.kind == k && s.dist_m <= radius_m)
+                    .collect();
+                let sizes: f64 = of.iter().map(|s| s.scale * s.scale).sum();
+                out += &format!(
+                    " {} ({}): {} plants, crowns at the counted size {:.4} of the disc, as drawn {:.4};",
+                    kind.assembly_id,
+                    kind.foliage,
+                    of.len(),
+                    of.len() as f64 * kind.crown_m2 / disc,
+                    sizes * kind.crown_m2 / disc
+                );
+            }
+            out
+        }
+
         /// A gate's control: every plant its own facets, none its solid. For the gate that
         /// holds the instances to the same plants placed as one mesh, which has no solids.
         #[cfg(not(target_arch = "wasm32"))]
@@ -21532,6 +21572,11 @@ first undrawable member at {:?}",
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
                 terra.set_flora_budget(3_000_000);
+                if std::env::var_os("LEVEL_LOOK").is_some() {
+                    for r in [3.0, 30.0] {
+                        println!("   {}", terra.stand_census(lat, lon, r));
+                    }
+                }
                 // A look: every plant its own facets (the level below the solids).
                 if std::env::var_os("LEVEL_FACETS").is_some() {
                     terra.set_flora_solids(false);
