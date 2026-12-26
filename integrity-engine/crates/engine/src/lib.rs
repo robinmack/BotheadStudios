@@ -21627,6 +21627,20 @@ first undrawable member at {:?}",
                 let uncovered: f64 = (0..3).map(|c| left[c] / gave_up[c]).sum::<f64>() / 3.0;
                 if std::env::var_os("LEVEL_LOOK").is_some() {
                     println!("   {}", terra.stand_census(lat, lon, 30.0));
+                    // The cover's mixture 30 m to each side (a degree of longitude here is
+                    // about 66 km, of latitude 111 km).
+                    for (dla, dlo) in [
+                        (0.0, -0.00045),
+                        (0.0, 0.00045),
+                        (-0.00027, 0.0),
+                        (0.00027, 0.0),
+                    ] {
+                        let c = terra.stand_census(lat + dla, lon + dlo, 1.0);
+                        println!(
+                            "   at {dla:+}, {dlo:+}: {}",
+                            &c[..c.find(';').unwrap_or(c.len())]
+                        );
+                    }
                 }
                 let n = terra.flora_count();
                 let cut = terra.flora_cut();
