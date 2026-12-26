@@ -8931,6 +8931,9 @@ mod app {
         /// What the device finishes a frame in, over what its passes' clock says: measured
         /// on this device, of the last set that showed both.
         device_clock_short: Option<f64>,
+        /// The least mean time between frames finished ever seen (ms): see
+        /// `clock::clock_short`.
+        device_floor_ms: Option<f64>,
         /// The last frame given to the device (a native build waits on it).
         #[cfg(not(target_arch = "wasm32"))]
         device_last_given: Option<wgpu::SubmissionIndex>,
@@ -10076,6 +10079,7 @@ mod app {
                 device_whole: (0.0, 0.0),
                 device_busy: (0.0, 0.0),
                 device_clock_short: None,
+                device_floor_ms: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 device_last_given: None,
                 frames_withheld: 0,
@@ -14538,8 +14542,19 @@ mod app {
                 if self.device_busy.1 > 0.0 && self.device_whole.1 > 0.0 {
                     let by_clock = self.device_whole.0 / self.device_whole.1;
                     let finished = self.device_busy.0 / self.device_busy.1;
+                    // The least ever seen between frames finished is the display's and the
+                    // device's own floor, not work (`clock::clock_short`). A mean of a few
+                    // frames, so that two notices arriving together do not make it nothing.
+                    if self.device_busy.1 >= 8.0 {
+                        self.device_floor_ms =
+                            Some(self.device_floor_ms.map_or(finished, |f| f.min(finished)));
+                    }
                     if by_clock > 0.0 {
-                        self.device_clock_short = Some((finished / by_clock).max(1.0));
+                        self.device_clock_short = Some(crate::clock::clock_short(
+                            finished,
+                            self.device_floor_ms.unwrap_or(finished),
+                            by_clock,
+                        ));
                     }
                 }
                 let short = self.device_clock_short.unwrap_or(1.0);
@@ -18340,6 +18355,18 @@ mod app {
             self.flora_slope_light = on;
         }
 
+        /// A gate's stand-in for a display the frames wait for: the frame now drawn is told
+        /// to have finished `ms` after the one before, with a frame waiting.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn tell_device_finished(&mut self, ms: f64) {
+            let plants = self.flora_drawn_count();
+            if let Ok(mut f) = self.device_finishing.lock() {
+                if f.took.len() < 256 {
+                    f.took.push((ms, plants));
+                }
+            }
+        }
+
         /// A gate's control: every plant drawn sends no light, so the picture is the ground
         /// the plants do not hide.
         #[cfg(not(target_arch = "wasm32"))]
@@ -19943,6 +19970,71 @@ first undrawable member at {:?}",
             sky < 0.02,
             "the plants changed {:.1}% of the SKY — the control is not controlling for what it thinks",
             sky * 100.0
+        );
+    }
+
+    /// ★ **A SMALL SET DOES NOT SHRINK ITSELF** (docs/46 row 118; found on Robin's Mac by the
+    /// Claude there, 2026-12-26: 22,345 plants became one). On a display the frames wait
+    /// for, a frame finishes one display period after the last however little it holds. The
+    /// gate stands at 100 m over the inland grass twice: once as the device is, once told
+    /// after every frame that it finished a 30th of a second after the one before (the
+    /// slowest display the frame bound allows, where the old ratio left no time for any
+    /// plant; at the Mac's 144th this card's set was too cheap to shrink and the gate
+    /// could not fail). The set
+    /// the second settles on is the first's, to the two steps of angular size a re-cut
+    /// moves by (`FLORA_STEPS_AN_OCTAVE`; a plant count goes by the angle squared).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_small_set_does_not_shrink_itself() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let settled = |period_ms: Option<f64>| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.place_camera(53.5, -8.5, 100.0, 0.0, -std::f64::consts::FRAC_PI_2);
+            terra.set_draw_flora(true);
+            let (mut frames, mut changed_at, mut last) = (0usize, 0usize, 0u32);
+            while frames - changed_at < changed_at.max(120) {
+                terra.render().expect("a frame");
+                if let Some(ms) = period_ms {
+                    terra.tell_device_finished(ms);
+                }
+                frames += 1;
+                let now = terra.flora_drawn_count();
+                if terra.flora_pending() || now != last {
+                    changed_at = frames;
+                    last = now;
+                }
+                assert!(frames < 20_000, "the plant set never settled: {now} drawn");
+            }
+            println!(
+                "small set, told {period_ms:?} ms: {last} plants drawn, last changed at frame {changed_at}; the device finishes in {:.2} of its clock",
+                terra.device_clock_short()
+            );
+            last
+        };
+        let as_it_is = settled(None);
+        let waiting = settled(Some(1000.0 / 30.0));
+        assert!(as_it_is > 1_000, "the control drew only {as_it_is} plants");
+        let step = 2.0f64.powf(2.0 / 8.0);
+        assert!(
+            f64::from(waiting) >= f64::from(as_it_is) / (step * step),
+            "told its frames wait for a display, the set shrank from {as_it_is} to {waiting}"
         );
     }
 

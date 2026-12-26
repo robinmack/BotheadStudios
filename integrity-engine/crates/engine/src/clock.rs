@@ -361,6 +361,26 @@ impl Finishing {
     }
 }
 
+/// ★ **WHAT THE PASSES' CLOCK LEAVES OUT, AT LEAST** (docs/46 row 118, 2026-12-26). The
+/// time between frames finished is the device's work only where the device is what the
+/// frames wait for. Where they wait for the display, it is the display's period however
+/// little the frame holds: on Robin's Mac (144 frames a second) a frame the clock gave
+/// 1.7 ms finished 6.9 ms after the last, the ratio read 4, the plant budget took a plant
+/// to cost four times what it does, shrank the set, and the ratio stayed: 22,345 plants
+/// became one.
+///
+/// So the least time ever seen between frames finished (`floor_ms`: what the device and
+/// its display take over a frame that holds next to nothing) is not counted as work: a
+/// frame's work is at least `finished − floor`, and at least what its passes' clock says.
+/// The ratio of that to the clock is what the clock is KNOWN to leave out; it is a lower
+/// bound, by as much as one of the display's periods.
+pub fn clock_short(finished_ms: f64, floor_ms: f64, by_clock_ms: f64) -> f64 {
+    if by_clock_ms <= 0.0 {
+        return 1.0;
+    }
+    (finished_ms - floor_ms).max(by_clock_ms) / by_clock_ms
+}
+
 /// **How many bytes the host says a program may still take**, or `None` where it does not
 /// say. On Linux the kernel's own estimate of what can be given without swapping
 /// (`MemAvailable`); in a browser what is left of the 4 GiB a 32-bit WebAssembly memory can
@@ -437,6 +457,24 @@ pub fn meminfo_available(text: &str) -> Option<u64> {
 mod host_tests {
     /// Frames finished at 0, 40 and 80 ms with another waiting each time, then one after
     /// the device sat idle: two frames of 40 ms, and the idle gap is nobody's frame.
+    /// The Mac's own figures: a near-empty frame on a display of 144 frames a second is not
+    /// four times what its clock says; a loaded frame on a device with no display to wait
+    /// for is what it finished in, less the little an empty one takes.
+    #[test]
+    fn a_frame_that_waits_for_the_display_is_not_charged_the_displays_period() {
+        // 6.9 ms between frames finished, the floor the same, 1.7 ms by the clock.
+        assert_eq!(super::clock_short(6.9, 6.9, 1.7), 1.0);
+        // Before any floor is known the first figure is its own floor.
+        assert_eq!(super::clock_short(6.9, 6.9, 0.4), 1.0);
+        // No display to wait for: an empty frame finishes in 0.6 ms, a loaded one in 38
+        // where the clock says 33.
+        let short = super::clock_short(38.0, 0.6, 33.0);
+        assert!((short - 37.4 / 33.0).abs() < 1e-12, "{short}");
+        // Never under one, and no clock is no ratio.
+        assert_eq!(super::clock_short(20.0, 6.9, 25.0), 1.0);
+        assert_eq!(super::clock_short(20.0, 6.9, 0.0), 1.0);
+    }
+
     #[test]
     fn a_frame_finished_straight_after_another_took_the_time_between_them() {
         let mut f = super::Finishing::default();
