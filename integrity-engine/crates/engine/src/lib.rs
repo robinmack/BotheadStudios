@@ -8717,6 +8717,13 @@ mod app {
     /// margin for what a frame cannot know when it sizes the slice (the submit, the browser).
     /// The frame's own work comes first and is measured; the build is last and takes the rest.
     pub(crate) const FRAME_TARGET_MS: f64 = 25.0;
+    /// A drawn set of plants stands in steps of how large each was to the eye that asked
+    /// for it: this many steps an octave of angle, over this many steps (eight octaves; the
+    /// largest plants all stand in the last). ★ DECLARED resolution of the re-cut, not a
+    /// measured quantity: an eighth of an octave is half the quarter octave a plant fades
+    /// over at the set's edge (`plant_weight`).
+    pub(crate) const FLORA_STEPS_AN_OCTAVE: f64 = 8.0;
+    pub(crate) const FLORA_STEPS: usize = 64;
     /// What the window build gets on a frame that is already over the target, ms: it never
     /// stops, and it adds this at most to a slow frame.
     pub(crate) const APPEARANCE_SLICE_FLOOR_MS: f64 = 1.0;
@@ -8852,6 +8859,8 @@ mod app {
         flora_theta_shown: f64,
         /// How far the drawn set's cut is raised for the eye that is now (1 = not at all).
         flora_recut: f64,
+        /// The least step of the drawn set given to the device (0 = all of it).
+        flora_open: usize,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
@@ -10026,6 +10035,7 @@ mod app {
                 flora_cap_m: 0.0,
                 flora_theta_shown: 0.0,
                 flora_recut: 1.0,
+                flora_open: 0,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
@@ -14504,7 +14514,8 @@ mod app {
                     .unwrap_or_default();
                 for &(all, ms, plants, recut) in &said {
                     // Only a frame that drew the whole set says what a plant of it costs.
-                    if plants > 0 && plants == drawn_now && recut <= 1.0 {
+                    let _ = recut;
+                    if plants > 0 && plants == drawn_now {
                         self.device_with = (self.device_with.0 + ms, self.device_with.1 + 1.0);
                         self.device_whole = (self.device_whole.0 + all, self.device_whole.1 + 1.0);
                     }
@@ -14538,27 +14549,31 @@ mod app {
                 }
                 // ★ **THE SET IS RE-CUT BY ANGLE AS THE EYE MOVES** (docs/46 row 118). A set
                 // is made for the eye that asked for it and takes a hundred frames and more
-                // to remake; an eye coming down meanwhile brings every plant of it nearer,
-                // and the device was given 42 ms of plants a frame where 25 were meant
-                // (between 30 m and 5 m, half the frames over 33.3 ms). The angle below which
-                // a plant is the ground's mean (`plant_weight`) is asked every frame of the
-                // eye that is, so raising it costs nothing and removes the smallest on screen
-                // first. It is raised by what the device says the plants took over what they
-                // may take, to the half power: plants standing on a surface and seen from
-                // over it number as one over the square of the angle they subtend. It comes
-                // back down the same way, and a new set starts from its own cut.
+                // to remake. Traced: a set of 453,000 far trees cost the device 6.8 ms; by
+                // that figure the next was made a million strong, its new plants were grass
+                // clumps near the eye, and it cost 75 ms a frame for 270 frames. Raising the
+                // angle in the shader changed nothing: the cost is the vertices of every
+                // plant drawn, shown or not. So fewer are DRAWN: the set stands in steps of
+                // how large each plant was to the eye that asked, and the device is given
+                // the largest steps only, as many plants as what it says they took allows.
+                // The ground takes back the share of the rest (`plants_uniform`).
                 let under: Vec<f64> = said
                     .iter()
-                    .filter(|&&(_, _, plants, recut)| {
-                        plants > 0 && plants == drawn_now && recut == self.flora_recut
-                    })
+                    .filter(|&&(_, _, plants, _)| plants > 0 && plants == drawn_now)
                     .map(|&(_, ms, _, _)| short * ms)
                     .collect();
                 if let (false, Some(rest)) = (under.is_empty(), self.device_bare_ms) {
                     let took = under.iter().sum::<f64>() / under.len() as f64;
                     self.device_plants_ms_last = took;
                     let may = (FRAME_TARGET_MS - rest).max(1e-3);
-                    self.flora_recut = (self.flora_recut * (took / may).sqrt()).max(1.0);
+                    let open = self.flora_open_for(f64::from(drawn_now) * may / took.max(1e-6));
+                    if open != self.flora_open {
+                        self.flora_open = open;
+                        // What a plant costs is asked again of the plants now drawn.
+                        self.device_with = (0.0, 0.0);
+                        self.device_whole = (0.0, 0.0);
+                        self.device_busy = (0.0, 0.0);
+                    }
                 }
                 // How far the eye has come since the set now in the making, or the last made,
                 // was begun (`flora_budget`).
@@ -14953,10 +14968,12 @@ mod app {
                             pass.set_bind_group(0, &uni.bind, &[]);
                             pass.set_bind_group(1, &self.appearance.bind, &[]);
                             pass.set_vertex_buffer(1, places.slice(..));
-                            for (kind, &(first, n)) in
-                                self.flora_kind_gpu.iter().zip(&self.flora_places_of)
-                            {
-                                if n > 0 {
+                            for (i, &(first, n)) in self.flora_places_of.iter().enumerate() {
+                                let Some(kind) = self.flora_kind_gpu.get(i / FLORA_STEPS) else {
+                                    continue;
+                                };
+                                // Re-cut: only those that stood large enough (`flora_open`).
+                                if n > 0 && i % FLORA_STEPS >= self.flora_open {
                                     pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
                                     pass.set_index_buffer(
                                         kind.index_buf.slice(..),
@@ -17150,7 +17167,36 @@ mod app {
             if !self.draw_flora {
                 return 0;
             }
-            self.flora_at.map_or(0, |b| b.n as u32)
+            if self.flora_places_of.is_empty() {
+                return self.flora_at.map_or(0, |b| b.n as u32);
+            }
+            self.flora_places_of
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % FLORA_STEPS >= self.flora_open)
+                .map(|(_, &(_, n))| n)
+                .sum()
+        }
+
+        /// The least step from which no more than `plants` of the set are drawn, largest
+        /// first; the top step is always drawn.
+        fn flora_open_for(&self, plants: f64) -> usize {
+            // A gate that names its own number of plants is given all of them.
+            if self.flora_budget_pin.is_some() {
+                return 0;
+            }
+            let mut by_step = [0u64; FLORA_STEPS];
+            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
+                by_step[i % FLORA_STEPS] += u64::from(n);
+            }
+            let mut drawn = 0u64;
+            for step in (0..FLORA_STEPS).rev() {
+                drawn += by_step[step];
+                if drawn as f64 > plants && step + 1 < FLORA_STEPS {
+                    return step + 1;
+                }
+            }
+            0
         }
 
         /// ★ **The plants' hand-over, as `globe.wgsl` reads it** (`U::plants`, `U::plants_from`;
@@ -17177,7 +17223,9 @@ mod app {
                 from.x as f32,
                 from.y as f32,
                 from.z as f32,
-                b.theta_cut as f32,
+                // The set's cut, raised to where it is re-cut (`flora_open`): the ground
+                // takes back the share of the plants no longer drawn, by the same weight.
+                (b.theta_cut * 2f64.powf(self.flora_open as f64 / FLORA_STEPS_AN_OCTAVE)) as f32,
             ]
         }
 
@@ -17627,7 +17675,7 @@ mod app {
                             .collect();
                         FloraStage::Instance {
                             sited,
-                            places: vec![Vec::new(); meshes.len()],
+                            places: vec![Vec::new(); meshes.len() * FLORA_STEPS],
                             meshes,
                             anchor_m,
                             next: 0,
@@ -17730,7 +17778,20 @@ mod app {
                                 )
                                 .at_m
                                     - eye;
-                                places[of].push([
+                                // Within its kind and mesh, by how large it stood to the eye
+                                // that asked for the set, in eighths of an octave over the
+                                // least the set holds: so the set can be re-cut by drawing
+                                // fewer of these, largest first (`flora_open`).
+                                let least = fresh.theta_cut / crate::terra::flora::HELD_BEYOND;
+                                let then = s.height_m * s.scale
+                                    / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
+                                        .sqrt()
+                                        .max(1e-6);
+                                let step = ((FLORA_STEPS_AN_OCTAVE * (then / least).log2())
+                                    .floor()
+                                    .max(0.0) as usize)
+                                    .min(FLORA_STEPS - 1);
+                                places[of * FLORA_STEPS + step].push([
                                     foot.x as f32,
                                     foot.y as f32,
                                     foot.z as f32,
@@ -18022,6 +18083,10 @@ mod app {
                         self.flora_device_bytes = (bytes.len() + index_bytes.len()) as u64;
                         // The whole plants: one matrix each, by kind, in one small write —
                         // and each kind's mesh once a season, not once a plant a build.
+                        // A new set is opened as far as the last was drawn, and from there
+                        // by what the device says: a figure read of other plants does not
+                        // open it.
+                        let drew = self.flora_drawn_count();
                         let mut first = 0u32;
                         self.flora_places_of = places
                             .iter()
@@ -18031,6 +18096,11 @@ mod app {
                                 (from, of_kind.len() as u32)
                             })
                             .collect();
+                        self.flora_open = if drew > 0 {
+                            self.flora_open_for(f64::from(drew))
+                        } else {
+                            0
+                        };
                         if !flat.is_empty() {
                             let season = turned.to_bits();
                             if self.flora_kind_season != Some(season)
@@ -20955,11 +21025,20 @@ first undrawable member at {:?}",
         };
         let by_host = terra.set_flora_host_memory(0);
         let (free, cut_free) = settle(&mut terra);
-        let bound = terra.set_flora_host_memory(32 << 20);
+        // ★ RESTATED 2026-12-26 (docs/46 row 118): the device's frame now binds every
+        // build, so the set here is tens of thousands of plants and not 1.9 million, and
+        // "32 MiB" no longer holds fewer than the place does. The host is told it has as
+        // little as leaves room for under half of what was drawn, found by halving.
+        let mut told = 32u64 << 20;
+        let mut bound = terra.set_flora_host_memory(told);
+        while bound * 2.0 >= free && told > 1024 {
+            told /= 2;
+            bound = terra.set_flora_host_memory(told);
+        }
         let (held, cut_held) = settle(&mut terra);
         println!(
             "galway from 0.4 m: {free:.0} plants with the host's own memory (it allows {by_host:.0}), cut {cut_free:.5} rad; \
-             told 32 MiB is free the memory allows {bound:.0} and the set is {held:.0}, cut {cut_held:.5} rad"
+             told {told} bytes are free the memory allows {bound:.0} and the set is {held:.0}, cut {cut_held:.5} rad"
         );
         assert!(
             free <= by_host,
@@ -20967,7 +21046,7 @@ first undrawable member at {:?}",
         );
         assert!(
             bound < free,
-            "32 MiB allows {bound} plants and the place holds {free}: nothing is tested"
+            "the memory allows {bound} plants and the place holds {free}: nothing is tested"
         );
         assert!(
             held <= bound,
@@ -21957,6 +22036,20 @@ first undrawable member at {:?}",
                 );
             }
             rows.push([alt, ms, writes]);
+            if alt <= 40.0 && std::env::var_os("BAND_TRACE").is_some() {
+                let d = terra.device_frame_said();
+                println!(
+                    "TRACE {i} {alt:.1} m {ms:.0} ms dev {writes:.0} step {:.0} | bare {:.1} each {:.6} recut {:.2} plantsms {:.1} | plants {} pending {} cut {:.4}",
+                    phases[8],
+                    d[0],
+                    d[1],
+                    d[2],
+                    d[3],
+                    terra.flora_count(),
+                    terra.flora_pending(),
+                    terra.flora_cut()[0]
+                );
+            }
             if i == down + held - 1 {
                 for (name, lo, hi) in [
                     ("held at the bottom", 0.0, 5.001),
