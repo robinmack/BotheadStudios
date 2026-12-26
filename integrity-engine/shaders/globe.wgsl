@@ -680,7 +680,9 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         let across = sqrt(crown / 2.8284271247461903);
         let down = abs(dot(toward, foot_up));
         let outline = crown * down + 1.8477590650225735 * across * tall * sqrt(max(1.0 - down * down, 0.0));
-        let keep = stand_look(kind, 0.0, toward, beam).a * crown / max(outline, 1.0e-9);
+        // The count's share is of the GROUND hidden along the line of sight; seen square-on
+        // that is `down` of it.
+        let keep = stand_look(kind, 0.0, toward, beam).a * crown * down / max(outline, 1.0e-9);
         let p = floor(i.clip.xy);
         let own_draw = fract(sin(dot(i.foot.xyz, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
         let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);

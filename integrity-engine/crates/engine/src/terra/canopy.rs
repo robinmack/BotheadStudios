@@ -901,6 +901,20 @@ mod tests {
                 .collect();
             let patches: Vec<usize> = counts.iter().map(|c| c.patches()).collect();
             println!("{name}: patches a count took {patches:?}");
+            {
+                let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for v in &mesh.vertices {
+                    for c in 0..3 {
+                        lo[c] = lo[c].min(v.pos[c]);
+                        hi[c] = hi[c].max(v.pos[c]);
+                    }
+                }
+                println!(
+                    "{name}: crown {:.5} m2 (cell {cell:.4} m), mesh spans {lo:.3?} to {hi:.3?} m, {} triangles",
+                    a.crown_m2(fol),
+                    mesh.indices.len() / 3
+                );
+            }
             println!(
                 "{name}: from straight above a stand hides, of the ground its crowns stand on, {:.4?} at cover {SHARES:?}",
                 counts[0].seen().map(|s| s.hidden_per_share)
