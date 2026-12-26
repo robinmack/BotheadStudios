@@ -20308,7 +20308,40 @@ first undrawable member at {:?}",
                 );
                     println!("   by kind then level: {:?}", terra.flora_drawn_by_level());
                     println!("   {}", terra.flora_budget_terms());
-                    (last, terra.flora_drawn_by_level())
+                    // The picture: the mean of the lowest quarter of the rows (the nearest
+                    // ground) and of the quarter above it, as the frame's own bytes.
+                    terra.render().expect("a frame");
+                    let px = terra.frame_pixels().expect("a frame to read");
+                    let (w, h) = (size.0 as usize, size.1 as usize);
+                    let band = |from: usize, to: usize| {
+                        let mut sum = [0.0f64; 3];
+                        for y in from..to {
+                            for x in 0..w {
+                                for (c, s) in sum.iter_mut().enumerate() {
+                                    *s += f64::from(px[(y * w + x) * 4 + c]);
+                                }
+                            }
+                        }
+                        sum.map(|s| s / ((to - from) * w) as f64)
+                    };
+                    let picture = [band(h * 3 / 4, h), band(h / 2, h * 3 / 4)];
+                    println!("   picture, nearest rows then the rows above: {picture:.1?}");
+                    if let Ok(path) = std::env::var("PATH_PNG") {
+                        let path = format!(
+                            "{path}-{}-{what}.png",
+                            if from_above { "above" } else { "fresh" }
+                        )
+                        .replace(' ', "-");
+                        let f = std::fs::File::create(&path).expect("a file for the picture");
+                        let mut e =
+                            png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
+                        e.set_color(png::ColorType::Rgba);
+                        e.set_depth(png::BitDepth::Eight);
+                        e.write_header()
+                            .and_then(|mut wr| wr.write_image_data(&px))
+                            .expect("the picture written");
+                    }
+                    (last, terra.flora_drawn_by_level(), picture)
                 };
                 if from_above {
                     terra.place_camera(53.5, -8.5, 100.0, 0.0, -std::f64::consts::FRAC_PI_2);
@@ -20319,8 +20352,19 @@ first undrawable member at {:?}",
             };
             let step = 2.0f64.powf(2.0 / app::FLORA_STEPS_AN_OCTAVE);
             for period in [None] {
-                let (fresh, fresh_levels) = run(false, period);
-                let (after, after_levels) = run(true, period);
+                let (fresh, fresh_levels, fresh_picture) = run(false, period);
+                let (after, after_levels, after_picture) = run(true, period);
+                // The same picture: each band of rows within the bound the level gate
+                // holds a stand to (twice what one counted patch differs from the next).
+                let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+                for (a, b) in fresh_picture.iter().zip(&after_picture) {
+                    for c in 0..3 {
+                        assert!(
+                            (a[c] - b[c]).abs() <= bound * a[c].max(b[c]),
+                            "the picture reached fresh is {fresh_picture:.1?} and from above {after_picture:.1?}"
+                        );
+                    }
+                }
                 let (fresh, after) = (f64::from(fresh), f64::from(after));
                 // Plant by plant the same level: by kind and level the same counts, within the
                 // same two steps (and none where the other has many).
