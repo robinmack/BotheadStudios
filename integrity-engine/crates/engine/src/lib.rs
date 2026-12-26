@@ -12805,8 +12805,8 @@ mod app {
             self.frames_withheld
         }
 
-        /// A gate's look at what the plant budget is made of this frame (native only).
-        #[cfg(not(target_arch = "wasm32"))]
+        /// A look at what the plant budget is made of this frame (a gate's, and the
+        /// console's in a browser).
         pub fn flora_budget_terms(&self) -> String {
             format!(
                 "held {} at cut {:.2e} rim {:.0} m, open {}, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s, recut {:?}",
@@ -17426,7 +17426,6 @@ mod app {
         /// The plants drawn, by kind and by the level of its mesh each is drawn at, kind by
         /// kind, `RUNG_SECTORS.len()` levels each (the
         /// last level of a kind with a part that is not round is its solid).
-        #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_drawn_by_level(&self) -> Vec<u32> {
             let rungs = crate::terra::flora::RUNG_SECTORS.len();
             let mut by = vec![0u32; rungs * self.flora_kinds.len()];
