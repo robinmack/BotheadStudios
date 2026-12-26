@@ -8863,6 +8863,9 @@ mod app {
         flora_open: usize,
         /// A gate's control: the drawn set is never re-cut. Native only.
         flora_recut_on: bool,
+        /// A gate's control: the set is held, the ground gives up its share, and no plant
+        /// is drawn. What is then missing from the picture is what the plants bring.
+        flora_unseen: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
@@ -10039,6 +10042,7 @@ mod app {
                 flora_recut: 1.0,
                 flora_open: 0,
                 flora_recut_on: true,
+                flora_unseen: false,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
@@ -14976,7 +14980,8 @@ mod app {
                                     continue;
                                 };
                                 // Re-cut: only those that stood large enough (`flora_open`).
-                                if n > 0 && i % FLORA_STEPS >= self.flora_open {
+                                if n > 0 && i % FLORA_STEPS >= self.flora_open && !self.flora_unseen
+                                {
                                     pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
                                     pass.set_index_buffer(
                                         kind.index_buf.slice(..),
@@ -18266,6 +18271,12 @@ mod app {
             self.flora_slope_light = on;
         }
 
+        /// A gate's control: the set held and its share given up by the ground, no plant drawn.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_unseen(&mut self, unseen: bool) {
+            self.flora_unseen = unseen;
+        }
+
         /// A gate's control: whether the drawn set is re-cut as the device's answers allow.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_recut(&mut self, on: bool) {
@@ -21274,6 +21285,27 @@ first undrawable member at {:?}",
                 terra.set_flora_fade(false);
                 let plants_px = settle(&mut terra);
                 let plants = mean(&plants_px);
+                // What the plants bring, of what the mean says they bring: the same frame
+                // with no plant drawn and the ground still giving up their share.
+                terra.set_flora_unseen(true);
+                terra.render().expect("a frame");
+                let gave_up_px = terra.frame_pixels().expect("pixels");
+                let gave_up = mean(&gave_up_px);
+                // Of the middle of the picture, the pixels a plant is drawn over.
+                let covered = {
+                    let (mut on, mut all) = (0usize, 0usize);
+                    for y in H / 4..3 * H / 4 {
+                        for x in W / 4..3 * W / 4 {
+                            let at = (y * W + x) * 4;
+                            all += 1;
+                            if (0..3).any(|c| plants_px[at + c] != gave_up_px[at + c]) {
+                                on += 1;
+                            }
+                        }
+                    }
+                    on as f64 / all as f64
+                };
+                terra.set_flora_unseen(false);
                 let n = terra.flora_count();
                 let cut = terra.flora_cut();
                 let px_tall = tall / alt / cut[2];
@@ -21291,6 +21323,10 @@ first undrawable member at {:?}",
                 terra.set_draw_flora(false);
                 let flat = mean(&settle(&mut terra));
                 let up = terra.sun_elevation_deg(lat, lon);
+                println!(
+                    "   BROUGHT at {lat},{lon}: plants are drawn over {covered:.3} of the pixels; ground with the share given up {gave_up:.3?}; the plants bring {:.2?} of what the mean brings",
+                    [0, 1, 2].map(|c| (plants[c] - gave_up[c]) / (as_mean[c] - gave_up[c]))
+                );
                 let off = (0..3)
                     .map(|c| (as_mean[c] / plants[c] - 1.0).abs())
                     .fold(0.0f64, f64::max);
@@ -21300,6 +21336,9 @@ first undrawable member at {:?}",
                 println!(
                     "stand @ {lat:>6.2},{lon:>7.2} Sun {up:>5.1} deg up, a {tall} m plant {px_tall:.2} px: {n} plants {plants:.3?} | as the mean ({held} held) {as_mean:.3?} off {off:.4} | flat {flat:.3?} off {gone:.4}"
                 );
+                if std::env::var_os("LEVEL_LOOK").is_some() {
+                    continue;
+                }
                 if up <= 0.0 {
                     // Below the horizon the meshes are still lit by a Sun the planet hides
                     // (recorded open, docs/46 row 118): not this gate's question.
