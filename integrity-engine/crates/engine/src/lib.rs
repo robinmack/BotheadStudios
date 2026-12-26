@@ -1027,6 +1027,10 @@ mod app {
         /// What is seen so far, by kind and angle.
         seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         counting: Option<crate::terra::canopy::Counting>,
+        /// ★ Each line's first counted patch (docs/46 row 118): the table is shown as soon
+        /// as every line has one, and `seen` then replaces it line by line as each is
+        /// counted until it is sure.
+        first: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         /// When the count was begun, and the frames it has been carried through.
         began_s: f64,
         frames: usize,
@@ -8907,6 +8911,12 @@ mod app {
         canopy_for: Option<(i32, usize)>,
         canopy_seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
         canopy_job: Option<CanopyJob>,
+        /// The room the stands' lines are counted in, kept from one line to the next and
+        /// from one count to the next (`Counting::begin_again`).
+        canopy_room: Option<crate::terra::canopy::Counting>,
+        /// The milliseconds of counting this count has taken and the frames it was spread
+        /// over (`canopy_count`).
+        canopy_spent: (f64, usize),
         /// A gate's control: the stands' count is not carried on (native only).
         canopy_held: bool,
         canopy_lit_for: Option<i32>,
@@ -10084,6 +10094,8 @@ mod app {
                 canopy_for: None,
                 canopy_seen: Vec::new(),
                 canopy_job: None,
+                canopy_room: None,
+                canopy_spent: (0.0, 0),
                 canopy_held: false,
                 canopy_lit_for: None,
                 flora_slope_light: true,
@@ -17120,6 +17132,7 @@ mod app {
                 && self.canopy_job.as_ref().map(|j| j.key) != Some(key)
             {
                 let rung = crate::terra::flora::RUNG_SECTORS.len() - 1;
+                self.canopy_spent = (0.0, 0);
                 self.canopy_job = Some(CanopyJob {
                     key,
                     kinds: self.flora_kinds[..kinds]
@@ -17133,6 +17146,7 @@ mod app {
                         .collect(),
                     seen: Vec::new(),
                     counting: None,
+                    first: Vec::new(),
                     began_s: crate::clock::now_seconds(),
                     frames: 0,
                 });
@@ -17143,33 +17157,116 @@ mod app {
                 let until =
                     (self.mesh_slice_ms > 0.0).then(|| began + MESH_SLICE_MS / 8.0 / 1000.0);
                 let total = job.kinds.len() * ZENITHS;
+                let mut shown_now = false;
+                let mut refined: Option<usize> = None;
+                // The longest single piece of work in this slice and what it was: a slice
+                // cannot end inside one, so one longer than the slice is an overrun of ours.
+                let mut longest = (0.0f64, "nothing");
+                let mut unit_from = began;
                 while job.seen.len() < total && !self.canopy_held {
-                    let (k, zi) = (job.seen.len() / ZENITHS, job.seen.len() % ZENITHS);
+                    // First one patch of every line, then every line until it is sure.
+                    // (A count that is not sliced is made whole at once, as it was.)
+                    let quick = until.is_some() && job.first.len() < total;
+                    let at = if quick {
+                        job.first.len()
+                    } else {
+                        job.seen.len()
+                    };
+                    let (k, zi) = (at / ZENITHS, at % ZENITHS);
                     let (mesh, cell_m) = &job.kinds[k];
-                    let count = job.counting.get_or_insert_with(|| {
-                        canopy::Counting::new(canopy::count_toward(zi), *cell_m, glam::DVec3::Y)
-                    });
+                    if job.counting.is_none() {
+                        // In the room of the line before (`Counting::begin_again`).
+                        job.counting = Some(match self.canopy_room.take() {
+                            Some(mut room) => {
+                                room.begin_again(canopy::count_toward(zi), *cell_m, glam::DVec3::Y);
+                                room
+                            }
+                            None => canopy::Counting::new(
+                                canopy::count_toward(zi),
+                                *cell_m,
+                                glam::DVec3::Y,
+                            ),
+                        });
+                        let t = crate::clock::now_seconds();
+                        if t - unit_from > longest.0 {
+                            longest = (t - unit_from, "a line begun");
+                        }
+                        unit_from = t;
+                    }
+                    let count = job.counting.as_mut().expect("the line in hand");
                     // A few steps at a time (a triangle or a sample each, about a
                     // microsecond), so the clock is asked often enough to keep the slice.
-                    if !count.advance(mesh, 64) {
-                        job.seen.push(count.seen());
-                        job.counting = None;
+                    let more = count.advance(mesh, 64);
+                    let t = crate::clock::now_seconds();
+                    if t - unit_from > longest.0 {
+                        longest = (t - unit_from, "64 steps of a line");
                     }
-                    if until.is_some_and(|t| crate::clock::now_seconds() >= t) {
+                    unit_from = t;
+                    let mut ended = false;
+                    if quick {
+                        // One patch is in: its sums are whole until the next one's are
+                        // added, which is not within these few steps.
+                        if !more || count.patches() >= 1 {
+                            job.first.push(count.seen());
+                            self.canopy_room = job.counting.take();
+                            shown_now = job.first.len() == total;
+                            ended = true;
+                        }
+                    } else if !more {
+                        job.seen.push(count.seen());
+                        self.canopy_room = job.counting.take();
+                        ended = true;
+                        if until.is_some() {
+                            refined = Some(at);
+                        }
+                    }
+                    if ended {
+                        let t = crate::clock::now_seconds();
+                        if t - unit_from > longest.0 {
+                            longest = (t - unit_from, "a line's sums read");
+                        }
+                        unit_from = t;
+                    }
+                    if shown_now || refined.is_some() || until.is_some_and(|t| unit_from >= t) {
                         break;
                     }
+                }
+                if shown_now {
+                    log::info!(
+                        "canopy: every line has its first patch, {:.1} s and {} frames after the count began",
+                        crate::clock::now_seconds() - job.began_s,
+                        job.frames
+                    );
+                    self.canopy_seen = job.first.clone();
+                    self.canopy_for = Some(job.key);
+                    self.canopy_lit_for = None;
+                }
+                if let Some(at) = refined {
+                    // ★ The line as counted until sure takes the place of its first patch
+                    // as it arrives, with no ease: measured, it moves no pixel by more than
+                    // one display level (the gate
+                    // `the_stands_table_is_shown_after_one_patch_a_line`, at a grass stand
+                    // and an oak one), which is under what a display can show. An ease
+                    // would relight the whole table every frame of the count for nothing.
+                    if let Some(line) = self.canopy_seen.get_mut(at) {
+                        *line = job.seen[at].clone();
+                    }
+                    self.canopy_lit_for = None;
                 }
                 // A count that overran its slice says so, with where it was (the recorder's
                 // rule, docs/46 row 104: a long frame names its step).
                 let spent_ms = (crate::clock::now_seconds() - began) * 1000.0;
                 if until.is_some() && spent_ms > 2.0 * MESH_SLICE_MS / 8.0 {
                     log::info!(
-                        "canopy: OVER {spent_ms:.1} ms of counting on a {:.1} ms slice, from count {began_at} to {} of {total}",
+                        "canopy: OVER {spent_ms:.1} ms of counting on a {:.1} ms slice, from count {began_at} to {} of {total}; the longest piece was {} at {:.1} ms",
                         MESH_SLICE_MS / 8.0,
-                        job.seen.len()
+                        job.seen.len(),
+                        longest.1,
+                        longest.0 * 1000.0
                     );
                 }
                 job.frames += 1;
+                self.canopy_spent = (self.canopy_spent.0 + spent_ms, job.frames);
                 if job.seen.len() == total {
                     let job = self.canopy_job.take().expect("the job in hand");
                     // Until now no level lit by this count was drawn (`fs_plant`).
@@ -17178,9 +17275,11 @@ mod app {
                         crate::clock::now_seconds() - job.began_s,
                         job.frames
                     );
-                    self.canopy_seen = job.seen;
-                    self.canopy_for = Some(job.key);
-                    self.canopy_lit_for = None;
+                    if until.is_none() {
+                        self.canopy_seen = job.seen;
+                        self.canopy_for = Some(job.key);
+                        self.canopy_lit_for = None;
+                    }
                 }
             }
             let ready = self.canopy_for.is_some_and(|k| k.1 == kinds) && kinds > 0;
@@ -18620,6 +18719,34 @@ mod app {
                     .acos()
                     .to_degrees(),
             )
+        }
+
+        /// How far the stands' count has come: `[lines with a first patch, lines counted
+        /// until sure, lines in all, 1 when the table is shown, the milliseconds of
+        /// counting spent on this count, the frames it was spread over]`.
+        pub fn canopy_count(&self) -> Vec<f64> {
+            let total =
+                (self.flora_kinds.len().min(CANOPY_KINDS) * crate::terra::canopy::ZENITHS) as f64;
+            let shown = f64::from(u8::from(self.canopy_for.is_some()));
+            let (ms, frames) = self.canopy_spent;
+            match &self.canopy_job {
+                Some(j) => vec![
+                    j.first.len() as f64,
+                    j.seen.len() as f64,
+                    total,
+                    shown,
+                    ms,
+                    frames as f64,
+                ],
+                None => vec![
+                    total * shown,
+                    total * shown,
+                    total,
+                    shown,
+                    ms,
+                    frames as f64,
+                ],
+            }
         }
 
         /// A gate's control: the stands are not counted, as in the first seconds after a
@@ -20646,6 +20773,96 @@ first undrawable member at {:?}",
         assert_eq!(
             black, 0,
             "{black} black pixels in the lower half of the picture"
+        );
+    }
+
+    /// ★ **THE STANDS' TABLE IS SHOWN AFTER ONE PATCH A LINE AND REFINED WITHOUT A STEP**
+    /// (docs/46 row 118). Counted until every line was sure before it was shown, the table
+    /// kept a browser's coarser levels undrawn for minutes after a load (17 of 27 lines
+    /// after eight minutes in the rig's browser). With the count sliced as a browser's:
+    /// the table is shown when every line has one patch and no line is yet sure; it is
+    /// then refined to the end; and from one frame to the next no pixel of the lower half
+    /// of the picture moves by more than one display level, so a refined line is taken as
+    /// it arrives. (Shown from less than a patch a line, pixels step by many levels: the
+    /// gate was seen to fail that way.)
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_stands_table_is_shown_after_one_patch_a_line() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        // A slice a hundred times a browser's, so that the count ends within the gate.
+        terra.set_mesh_slice_ms(100.0 * app::MESH_SLICE_MS);
+        terra.set_alt_bounds(0.05, 8.0e10);
+        // A look: `TABLE_STAND="lat,lon,alt,pitch"` stands somewhere else.
+        let at: Vec<f64> = std::env::var("TABLE_STAND")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .filter(|v: &Vec<f64>| v.len() == 4)
+            .unwrap_or_else(|| vec![53.5, -8.5, 1.7, -0.15]);
+        terra.set_epoch_sun_over_lon(at[1]);
+        terra.set_draw_flora(true);
+        terra.set_flora_budget(200_000);
+        terra.place_camera(at[0], at[1], at[2], 0.0, at[3]);
+        let (w, h) = (640usize, 400usize);
+        // The largest step any one pixel of the lower half takes, in display levels.
+        let step = |now: &[u8], was: &[u8]| {
+            (h / 2..h)
+                .flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
+                .flat_map(|i| i..i + 3)
+                .map(|i| now[i].abs_diff(was[i]))
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut shown_at, mut last, mut worst) = (None, None::<Vec<u8>>, 0u8);
+        let mut frames = 0;
+        loop {
+            terra.render().expect("a frame");
+            frames += 1;
+            let c: Vec<u32> = terra.canopy_count().iter().map(|&x| x as u32).collect();
+            assert!(c[2] > 0, "no kind to count");
+            if c[3] == 1 {
+                if shown_at.is_none() {
+                    println!("the table is shown at frame {frames}: {c:?}");
+                    assert_eq!(c[0], c[2], "shown before every line had a patch: {c:?}");
+                    assert!(
+                        c[1] < c[2] / 2,
+                        "shown only when the lines were sure: {c:?}"
+                    );
+                    shown_at = Some(frames);
+                }
+                // The picture from the second frame after the table is shown (the first
+                // brings in the levels it lights).
+                let now = terra.frame_pixels().expect("a frame to read");
+                if let Some(was) = last.as_ref().filter(|_| frames > shown_at.unwrap() + 2) {
+                    worst = worst.max(step(&now, was));
+                }
+                last = Some(now);
+                if c[1] == c[2] {
+                    break;
+                }
+            }
+            assert!(frames < 20_000, "the count never ended: {c:?}");
+        }
+        println!(
+            "refined by frame {frames}; no pixel of the lower half moved by more than {worst} of 255 from one frame to the next"
+        );
+        assert!(
+            worst <= 1,
+            "a pixel stepped by {worst} display levels in one frame"
         );
     }
 

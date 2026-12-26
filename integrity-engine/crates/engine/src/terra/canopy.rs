@@ -358,13 +358,34 @@ impl Counting {
             first,
             next: 0,
             next_tri: 0,
-            over: vec![Vec::new(); side * side],
+            over: Self::lists(Vec::new(), side * side),
             summed: 0,
             sums: [Sums::default(); SHARES.len()],
             patches: 0,
             lights: Vec::new(),
             before: Box::default(),
         }
+    }
+
+    /// `side²` empty lists, made of `kept`'s where it has them: their room is kept.
+    fn lists(mut kept: Vec<Vec<Shown>>, n: usize) -> Vec<Vec<Shown>> {
+        for here in &mut kept {
+            here.clear();
+        }
+        kept.resize(n, Vec::new());
+        kept
+    }
+
+    /// ★ **THE NEXT LINE IS COUNTED IN THE SAME ROOM** (docs/46 row 118, 2026-12-26). A
+    /// count keeps a list for each of its samples; letting a count go gave back nine
+    /// thousand of them in one piece of work, 2 to 4 ms in a browser on a 2 ms slice, at
+    /// the end of every line. Begun again, the count is as [`Counting::new`] in every
+    /// answer and gives nothing back.
+    pub fn begin_again(&mut self, toward_ground: DVec3, cell_m: f64, sun: DVec3) {
+        let kept = std::mem::take(&mut self.over);
+        let mut fresh = Self::from(toward_ground, cell_m, sun, (0, 0));
+        fresh.over = Self::lists(kept, fresh.over.len());
+        *self = fresh;
     }
 
     /// Whether there is counting or summing still to do.
@@ -733,6 +754,21 @@ mod tests {
                 look.direct[0]
             );
         }
+    }
+
+    /// A count begun again in the room of another line's is the count made new.
+    #[test]
+    fn a_count_begun_again_is_the_count_made_new() {
+        let m = ball(1.0);
+        let mut new = Counting::new(count_toward(3), 2.0, DVec3::Y);
+        while new.advance(&m, 4096) {}
+        let mut again = Counting::new(count_toward(7), 3.0, DVec3::Y);
+        while again.advance(&m, 4096) {}
+        again.begin_again(count_toward(3), 2.0, DVec3::Y);
+        assert!(again.pending() && again.patches() == 0);
+        while again.advance(&m, 4096) {}
+        assert_eq!(again.patches(), new.patches());
+        assert_eq!(again.seen(), new.seen());
     }
 
     /// The response the slope's factor is made of is the same closed form, at every height
