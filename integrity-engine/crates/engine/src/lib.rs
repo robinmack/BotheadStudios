@@ -21414,6 +21414,11 @@ first undrawable member at {:?}",
             let v: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (v.len() == 2).then(|| [v[0], v[1]])
         });
+        // The same for columns, `LEVEL_COLS`, shares of the picture's width from its left.
+        let cols: Option<[f64; 2]> = std::env::var("LEVEL_COLS").ok().and_then(|v| {
+            let v: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 2).then(|| [v[0], v[1]])
+        });
         let edge: usize = std::env::var("LEVEL_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -21469,7 +21474,9 @@ first undrawable member at {:?}",
             for y in rows.map_or(h / 2 - h / edge, |r| (r[0] * h as f64) as usize)
                 ..rows.map_or(h / 2 + h / edge, |r| (r[1] * h as f64) as usize)
             {
-                for x in w / 2 - w / edge..w / 2 + w / edge {
+                for x in cols.map_or(w / 2 - w / edge, |r| (r[0] * w as f64) as usize)
+                    ..cols.map_or(w / 2 + w / edge, |r| (r[1] * w as f64) as usize)
+                {
                     let m = [0, 1, 2].map(|c| decode(px[(y * w + x) * 4 + c]));
                     let shown = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
                     for c in 0..3 {
@@ -21525,6 +21532,10 @@ first undrawable member at {:?}",
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
                 terra.set_flora_budget(3_000_000);
+                // A look: every plant its own facets (the level below the solids).
+                if std::env::var_os("LEVEL_FACETS").is_some() {
+                    terra.set_flora_solids(false);
+                }
                 terra.set_flora_fade(false);
                 let plants_px = settle(&mut terra);
                 let plants = mean(&plants_px);
