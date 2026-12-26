@@ -789,6 +789,14 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f
     let af = bearing / 3.14159265358979 * 6.0;
     let sf = clamp(share, 0.0, 1.0) * 4.0;
     let z0 = min(i32(floor(zf)), 7);
+    // ★ Between two lines the table is read by the TANGENT of the angle from the vertical
+    // (`canopy::read_between`): a plant alone hides its crown's ground and its side's,
+    // which goes as the tangent, so its counted figures lie on a straight line in it.
+    // Read by the angle itself a lone plant between 65 and 78 degrees came out 14 % over.
+    let step = canopy.up.w / 6.0;
+    let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);
+    let zb = select(step * (f32(z0) - 1.0), step * f32(z0 + 1) / 3.0, z0 + 1 <= 3);
+    let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);
     let a0 = min(i32(floor(af)), 5);
     let s0 = min(i32(floor(sf)), 3);
     let SUN_GAIN = u.atm.w;
@@ -801,7 +809,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f
         let dz = n & 1;
         let da = (n >> 1) & 1;
         let ds = (n >> 2) & 1;
-        let wz = select(1.0 - (zf - f32(z0)), zf - f32(z0), dz == 1);
+        let wz = select(1.0 - tz, tz, dz == 1);
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
         let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;

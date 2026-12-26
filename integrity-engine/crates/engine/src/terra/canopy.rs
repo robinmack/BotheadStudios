@@ -66,6 +66,21 @@ pub fn widest_zenith() -> f64 {
     LOWEST_EYE_SINE.acos()
 }
 
+/// ★ **Where between two of the table's lines an angle from the vertical is read** (docs/46
+/// row 118, decided 2026-12-26): the line below it and how far toward the next, by the
+/// TANGENT of the angle. A plant alone hides the ground under its crown and the ground
+/// behind its side, and the second goes as the tangent, so a lone plant's counted figures
+/// lie on a straight line in it; no constant is chosen. `globe.wgsl` reads the same way.
+pub fn read_between(zenith: f64) -> (usize, f64) {
+    let z = zenith.clamp(0.0, widest_zenith());
+    let zi = (0..ZENITHS - 1)
+        .rev()
+        .find(|&i| table_zenith(i) <= z)
+        .unwrap_or(0);
+    let (a, b) = (table_zenith(zi).tan(), table_zenith(zi + 1).tan());
+    (zi, ((z.tan() - a) / (b - a)).clamp(0.0, 1.0))
+}
+
 /// The table's line of sight `(zi, ai)`: a unit vector from the eye toward the ground, in the
 /// stand's Sun axes (`x` along the ground toward the Sun, `y` up). Bearing 0 looks toward the
 /// Sun's side of the sky, the last looks away from it.
@@ -939,6 +954,102 @@ mod tests {
                 (place(table_zenith(zi)) - zi as f64).abs() < 1e-9,
                 "line {zi}"
             );
+        }
+    }
+
+    /// ★ **THE TABLE READ BETWEEN ITS LINES, AGAINST DIRECT COUNTS AT ANGLES IT DOES NOT
+    /// HOLD** (docs/46 row 118): a tuft and an oak, alone (cover 0) and as a full stand
+    /// (cover 1), at two angles inside every interval, the first step from the vertical
+    /// and the last toward the horizon included. The bound is the count's own chance error
+    /// ([`patch_to_patch`]): a read finer than that cannot be told from the count.
+    ///
+    /// Held: a plant alone beyond the first even step, where reading by the angle itself
+    /// was up to 14 % over; a stand everywhere beyond the first step from the vertical.
+    /// OPEN, measured and printed here, held only to what a straight read by the angle
+    /// gives: a tuft within the first step from the vertical (5.0 % over at 1.6 degrees:
+    /// upright blades hide the same ground from straight above as from a little off it,
+    /// which no straight line between two lines 4.4 degrees apart follows), and an oak
+    /// alone between 13 and 26 degrees (3.8 % over at 18: its crown hides its own side
+    /// until then). Nine lines are all the table's uniform holds in a browser.
+    #[test]
+    fn the_table_read_between_its_lines_is_the_count() {
+        let mats = crate::materials::load();
+        let bound = patch_to_patch();
+        let first = table_zenith(FIRST_STEP_CUT);
+        let mut worst = (0.0f64, String::new());
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let count = |z: f64| {
+                let t = DVec3::new(
+                    z.sin() * COUNT_BEARING.cos(),
+                    -z.cos(),
+                    z.sin() * COUNT_BEARING.sin(),
+                );
+                let mut c = Counting::from(t, cell, DVec3::Y, (0, 0));
+                while c.advance(&mesh, 4096) {}
+                c.seen().map(|s| s.hidden_per_share)
+            };
+            let lines: Vec<[f64; SHARES.len()]> =
+                (0..ZENITHS).map(|zi| count(table_zenith(zi))).collect();
+            for zi in 0..ZENITHS - 1 {
+                let (z0, z1) = (table_zenith(zi), table_zenith(zi + 1));
+                for f in [0.375, 0.75] {
+                    let z = z0 + (z1 - z0) * f;
+                    let truth = count(z);
+                    let (at, w) = read_between(z);
+                    assert_eq!(at, zi);
+                    for si in [0, SHARES.len() - 1] {
+                        let read = lines[zi][si] + (lines[zi + 1][si] - lines[zi][si]) * w;
+                        let by_angle = lines[zi][si] + (lines[zi + 1][si] - lines[zi][si]) * f;
+                        let (miss, was) = (
+                            (read / truth[si] - 1.0).abs(),
+                            (by_angle / truth[si] - 1.0).abs(),
+                        );
+                        let what = format!(
+                            "{name} at cover {} {:.1} deg from the vertical: read {read:.4}, counted {:.4} ({:.1} % off; by the angle {:.1} %)",
+                            SHARES[si],
+                            z.to_degrees(),
+                            truth[si],
+                            miss * 100.0,
+                            was * 100.0
+                        );
+                        if miss > worst.0 {
+                            worst = (miss, what.clone());
+                        }
+                        let alone = si == 0;
+                        if (alone && z > first) || (!alone && z > table_zenith(1)) {
+                            let open =
+                                name == "oak" && alone && z < table_zenith(FIRST_STEP_CUT + 1);
+                            if !open {
+                                assert!(miss <= bound, "{what}; bound {:.2} %", bound * 100.0);
+                            }
+                        }
+                        // Nowhere is the read by tangent worse than the count's error
+                        // beyond what the straight read by the angle already was.
+                        assert!(miss <= was.max(bound), "{what}");
+                    }
+                }
+            }
+        }
+        println!("the worst read between lines: {}", worst.1);
+        // And the shader reads the same way.
+        let shader = include_str!("../../../../shaders/globe.wgsl");
+        for line in [
+            "let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);",
+            "let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);",
+            "let wz = select(1.0 - tz, tz, dz == 1);",
+        ] {
+            assert!(shader.contains(line), "the shader does not hold `{line}`");
         }
     }
 
