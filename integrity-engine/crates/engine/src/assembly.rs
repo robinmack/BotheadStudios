@@ -856,8 +856,16 @@ impl Assembly {
     /// ★ This exists because things downstream were INFERRING it — a rig scanning pixel columns for
     /// the edge of a planet, a ballistics helper reaching for the equal-volume radius because there
     /// was nothing else to reach for. A boundary is a fact the assembly holds.
+    ///
+    /// ★ Over the assembly's matter one level flat (`resolved_parts`), not its own `parts`
+    /// alone: an assembly that is nothing but what it contains (a grass clump is its blades)
+    /// answered 0, and a plant drawn by the angle its height subtends was then never drawn
+    /// (docs/46 row 118; found by `the_grass_at_galway_is_in_the_picture`).
     pub fn reach_m(&self) -> f64 {
-        self.parts.iter().map(Part::reach_m).fold(0.0, f64::max)
+        self.resolved_parts()
+            .iter()
+            .map(Part::reach_m)
+            .fold(0.0, f64::max)
     }
 
     /// ★★★ **THIS ASSEMBLY AS MATTER, ONE LEVEL FLAT** (docs/71) — its own parts, plus the parts of
@@ -2445,6 +2453,29 @@ mod reach_tests {
     /// Robin, 2026-08-05: *"An assembly ends at the outermost boundary of the assembly."* A ship is
     /// bounded by its MAST, which is neither its largest part nor its most massive, and any boundary
     /// taken from volume or mass gets it wrong.
+    /// An assembly ends where its outermost component does, contained ones included: a
+    /// clump of grass is nothing but its blades, and reaches as far as the farthest of them.
+    #[test]
+    fn an_assembly_of_contained_members_reaches_as_far_as_they_do() {
+        let tuft = compiled::parse(compiled::GRASS_TUFT);
+        assert!(tuft.parts.is_empty(), "the clump has parts of its own now");
+        let blade = compiled::parse(compiled::GRASS_BLADE);
+        assert!(blade.reach_m() > 0.0);
+        assert!(
+            tuft.reach_m() >= blade.reach_m(),
+            "the clump reaches {} m, one blade {} m",
+            tuft.reach_m(),
+            blade.reach_m()
+        );
+        // And no farther than a blade standing at the clump's widest offset.
+        let widest = tuft
+            .resolved_parts()
+            .iter()
+            .map(|p| p.at_m.iter().map(|v| v * v).sum::<f64>().sqrt())
+            .fold(0.0, f64::max);
+        assert!(tuft.reach_m() <= blade.reach_m() + 2.0 * widest + 1e-9);
+    }
+
     #[test]
     fn an_assembly_ends_at_its_outermost_component_whichever_that_is() {
         let hull = part(

@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Changed:** plants no longer end in a disc around the camera. Each is drawn as geometry while it spans about a pixel on screen and fades over one octave of size into the ground, which beyond that shows the stand's own counted average look (lit the way its crowns are, including on mountain slopes) instead of a flat tint. How many are drawn comes from the device's measured frame time, not a fixed number. Forests are no longer lit by a Sun that is below the horizon.
+
+- **Fixed:** near the ground a new set of plants reached the graphics device in one 27-72 ms write, a visible hitch. A plant is now 24 bytes instead of 64 and a set is written across frames and swapped in when complete; the worst frame under 5 km in recorded descents went from 37-85 ms to 34 ms.
+
 - **Fixed:** on the Moon a straight-edged patch of craters no longer appears over a featureless sphere in the first seconds; detail waits until the whole-body picture made from the measured ground is ready (docs/46 row 115).
 
 - **Changed:** the season that colours vegetation now follows the Sun's geometry continuously with latitude (how much of a place's peak daily sunlight is missing today) instead of flipping at the equator. The hard orange-and-green arc across Africa in the opening view is gone. Mid-latitude winters read as less fully turned than before (docs/46 row 117).

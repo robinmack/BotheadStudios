@@ -125,6 +125,60 @@ The count of drawn things is bounded by the screen, never by plants: the rendere
 pixels can resolve, in order of angular size, up to the platform's budget, and the texture carries the
 rest. The budget stops being a radius.
 
+#### 2b as built (docs/46 row 118, 2026-12-25)
+
+Decided by the Claude on Robin's Mac under her delegation; what follows is what the code does.
+
+**Each plant once.** A plant of height `h` at slant distance `d` subtends `h/d`. It is an instance
+while that is about a pixel or more, and it hands over to the ground across one octave of that angle
+by one weight, `plant_weight` in `globe.wgsl`. The instance is drawn by the weight; the ground under
+it gives up the same plant's share by the same weight. There is no blend band and no disc: the set's
+edge is an angle, and the budget (the frame bound less the device's measured bare frame, over its
+measured cost a plant) is spent on the largest angles first.
+
+**The rest, lit like its crowns.** Beyond the hand-over a plant is its share of the stand's mean
+(`terra::canopy`). The mean is counted once a season from the kind's own lattice and mesh on a patch
+of 12 by 12 lattice cells: for each line of sight (7 angles from straight down, 7 bearings from the
+Sun's) and each cover fraction (0, a quarter, a half, three quarters, 1), which way the surface the
+eye sees faces, and how much of the ground the stand hides. When the Sun moves the bins are relit on
+the CPU; the device reads the table per pixel. One counted patch differs from another by 2.36 %
+(`patch_to_patch`, derived from the count), which is what the gates are held to.
+
+**The ground between the plants** is what the cover's classes hold there that is no kind's foliage,
+by each class's share of such ground (`cover_bare`), never a subtraction from the texel's mean.
+
+**On a slope.** The Sun's light on what stands on a slope, as an instance or as the mean, is its
+light on level ground times one factor: the stand's counted response at the Sun height the slope
+sees, over its response at the height level ground sees (`canopy::BEAM_HEIGHTS`, 13 heights;
+`slope_beam`). Both read the same slope from the pyramid, so they agree on a slope by construction,
+and the far field's plant share takes the same factor on level ground's light. The sky's light is
+not changed by it.
+
+What that factor leaves out, plainly:
+
+- **Plants stand vertical whatever the slope.** "The Sun height the slope sees" treats a stand on a
+  slope as the level stand tilted with its ground. A real stand on a slope is vertical plants on a
+  tilted floor; the two differ, more as the slope steepens.
+- **One plant's shadow on its neighbour is not counted**, across a slope or on the level. The count's
+  direct light is by normals only.
+- **The Sun is a point.** No direct light reaches a plant where the Sun's centre is below the level
+  horizon (the body hides it). The ground's own light fades to nothing there; a stand's does not,
+  because a plant's side faces a level Sun, so the stand's light ends in a line. Mutual shadow at a
+  low Sun is what would end it gradually.
+
+**A plant on the device** is a foot position, a size, a turn and a kind: 24 bytes (it was a 64-byte
+matrix), and the vertex stage builds the frame from the foot's own up. A set is written to the device
+a slice a frame into a buffer nothing draws from and swapped in when whole, as a window is made
+ready; the set drawn meanwhile stays the answer. Ground that lands while a set is being built is
+under the plants after exactly one more build.
+
+Open, each recorded in row 118: the far field's colour for a stand whose season is not the eye's; the
+look counted on the coarsest rung's mesh; the per-band clamp on the sky's light; the count's assumed
+lattice-bearing isotropy and mirror symmetry; the looks swapping at a season's turn; no plants told to
+the ground until the first count; the placed-mesh reference without slope light; set membership by
+level-ground slant; the light's own bound in the level gate; shrub classes drawn as the broadleaf
+kind; the set remade while tiles land at 13 km.
+
 ### 2c. What the renderer asks the model, and never recomputes (docs/68 §7)
 
 Everything crossing the boundary is asked for. The protocol is small and most of it exists:
@@ -169,6 +223,12 @@ closed form to be measured against (A) later, kept only if it agrees within the 
 - **The picture does not move when the camera does**: render, move the eye one mesh cell sideways at
   fixed altitude, and the difference is confined to parallax — no colour moves with the mesh.
 - **One footprint, one base** (row 90's gate): no magenta-family pixel across any class boundary.
+- **A stand as plants and as its mean are one brightness** (row 118): on level ground at four sites
+  and Sun heights from under the horizon to 77 degrees, and on a 6 degree slope facing, away from and
+  across the Sun at a low and a high Sun; each within two (level) or one (slope) standard deviations
+  of one counted patch against another, with the factor measured the same on both.
+- **A set handed over in pieces is the set handed over at once**, and **ground that lands during a
+  build is under the plants after one more** (row 118).
 - **The series Robin asked for**: `a_descent_is_photographed_and_the_plants_are_measured` is run at
   every step and its frames compared with the step before; a balloon descent has no tiers.
 

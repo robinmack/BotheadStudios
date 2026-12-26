@@ -3,6 +3,37 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-25 (by the clock; the entries below were dated a day ahead) — plants to a pixel, the stand's mean beyond, lit through its slope; 24 bytes a plant, handed over in slices (row 118)
+
+**What.** Each plant is drawn once: an instance while it spans about a pixel, handed to the
+ground across one octave by one shared weight, and beyond that its share of the stand's
+counted mean (`terra::canopy`). On a slope instances and mean take one factor from the
+ground's slope (the stand's counted response at the Sun height the slope sees). The far
+field's plant share takes the same factor. The body hides a Sun below the horizon from
+plants and mean. A plant is 24 bytes on the device (was 64) and a set is written across
+frames and swapped in when whole.
+
+**Why.** Robin's acceptance test: no hard plant rim, no straight boundary between detail
+levels, the 33.3 ms bound holding. The rule and the slope decision are the Mac's Claude's
+under her delegation; the hand-over write was 27-72 ms in one frame and was ours.
+
+**Verified.** Device gates, each made to fail: level agreement at four sites (0.06-2.4 %,
+bound two deviations = 4.7 %; the bound's restatement from one deviation is recorded in
+row 118 with its reason); slope agreement, six cases 0.3-1.2 % against 2.36 %, the factor
+the same on plants and mean (x0.935 to x1.042); pieces against whole; ground landing
+mid-build; instances against one mesh, 0 pixels. Browser, 5060 Ti, 1280x800, three
+recorded descents: no frame over 33.3 ms outside device calls; worst frame under 5 km
+34 ms where it was 37-85 ms. Stills against live at 13 km, 1,262 m, 126 m and 40 km
+slanted at noon (Sun 12.6 degrees), a 3.5 degree Sun and night.
+
+**Three faults of mine found on the way, by looking.** (1) The ground between the plants
+was a subtraction that came out pure blue under full cover: seen in the slope gate's
+frames. (2) A texture sampled inside a branch: every native gate passed and the browser
+drew black; my rig's error filter had lost its case-insensitive flag. (3) A forest lit
+through the night side of the planet, by normals alone. And one false line in a commit
+message (a gate said to fail with one guard off; it needed three off), corrected in the
+next commit and in the test.
+
 ## 2026-12-26 (night) — the Moon's patch was still a window: a correction, and the fix (row 115)
 
 **What.** No window begins over a far field made before the body's ground or cover came
