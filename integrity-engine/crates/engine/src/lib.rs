@@ -20154,6 +20154,96 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **THE SET AT A POSE DOES NOT DEPEND ON THE WAY TO IT** (docs/46 row 118; found on
+    /// Robin's Mac by the Claude there, 2026-12-26). Taken fresh to eye height over the
+    /// inland grass a build drew 408,888 plants; held first at 100 m looking straight down
+    /// and then brought to the same pose it drew 95,744 and stayed there. A descent ends
+    /// that way. The gate settles the eye-height pose fresh, and again after a hold at
+    /// 100 m, as the device is and told its frames wait for a display of 144 a second; the
+    /// two sets must be within two of the steps a set is cut by ([`FLORA_STEPS_AN_OCTAVE`]
+    /// to the octave of size, which is what one re-cut can move it).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_set_does_not_depend_on_the_way_to_it() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let run = |from_above: bool, period_ms: Option<f64>| {
+            let mut terra =
+                // On this picture a tuft is at the cut some 150 m off, so a set made 20 m up
+                // has its rim more than five times further off than the eye is high: a
+                // drop to eye height moves the eye by less than a quarter octave of the rim
+                // (on the Mac's larger picture the same holds from 100 m).
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            // Every plant the pose asks for, so that what the device can afford (which
+            // differs from run to run) is not part of what is compared.
+            terra.set_flora_budget(3_000_000);
+            let mut settle = |terra: &mut app::Terra, what: &str| {
+                let (mut frames, mut changed_at, mut last) = (0usize, 0usize, 0u32);
+                while frames - changed_at < changed_at.max(120) {
+                    terra.render().expect("a frame");
+                    if let Some(ms) = period_ms {
+                        terra.tell_device_finished(ms);
+                    }
+                    frames += 1;
+                    let now = terra.flora_drawn_count();
+                    if terra.flora_pending() || now != last {
+                        changed_at = frames;
+                        last = now;
+                    }
+                    assert!(frames < 20_000, "the plant set never settled: {now} drawn");
+                }
+                println!(
+                    "path (from above {from_above}, told {period_ms:?} ms) {what}: {last} plants, last changed at frame {changed_at}; the device finishes in {:.2} of its clock",
+                    terra.device_clock_short()
+                );
+                println!("   by kind then level: {:?}", terra.flora_drawn_by_level());
+                (last, terra.flora_drawn_by_level())
+            };
+            if from_above {
+                terra.place_camera(53.5, -8.5, 20.0, 0.0, -std::f64::consts::FRAC_PI_2);
+                settle(&mut terra, "at 20 m");
+            }
+            terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.15);
+            settle(&mut terra, "at eye height")
+        };
+        let step = 2.0f64.powf(2.0 / app::FLORA_STEPS_AN_OCTAVE);
+        for period in [None] {
+            let (fresh, fresh_levels) = run(false, period);
+            let (after, after_levels) = run(true, period);
+            let (fresh, after) = (f64::from(fresh), f64::from(after));
+            // Plant by plant the same level: by kind and level the same counts, within the
+            // same two steps (and none where the other has many).
+            for (a, b) in fresh_levels.iter().zip(&after_levels) {
+                let (a, b) = (f64::from(*a), f64::from(*b));
+                assert!(
+                    (a - b).abs() <= (a.max(b) * (1.0 - 1.0 / (step * step))).max(16.0),
+                    "by kind and level the set reached fresh is {fresh_levels:?} and from above {after_levels:?}"
+                );
+            }
+            assert!(fresh > 1_000.0, "the control drew only {fresh} plants");
+            assert!(
+                after >= fresh / (step * step) && after <= fresh * step * step,
+                "reached from above the set is {after} plants where reached fresh it is {fresh} (told {period:?} ms)"
+            );
+        }
+    }
+
     /// ★ **A SMALL SET DOES NOT SHRINK ITSELF** (docs/46 row 118; found on Robin's Mac by the
     /// Claude there, 2026-12-26: 22,345 plants became one). On a display the frames wait
     /// for, a frame finishes one display period after the last however little it holds. The

@@ -804,7 +804,16 @@ impl Built {
         // changes a slant by at most its own length.
         let quarter = 2f64.powf(0.25);
         let eye_moved = (moved_m * moved_m + (fresh.alt_m - self.alt_m).powi(2)).sqrt();
-        if eye_moved >= (quarter - 1.0) * self.rim_m.max(1e-3) {
+        // ★ HEIGHT, by ratio (docs/46 row 118, 2026-12-26): the plants UNDER the eye are as
+        // far off as the eye is high, and each plant's level was chosen for that distance. A
+        // set made at 100 m reaches plants hundreds of metres off on a large picture, so its
+        // rim is far and a drop to eye height moved the eye by less than a quarter of it:
+        // the set was kept, every plant in it at the level it had from 100 m (its solid),
+        // sixty times nearer. Found on Robin's Mac; a descent ends this way.
+        let height = fresh.alt_m.max(1e-3) / self.alt_m.max(1e-3);
+        if !(1.0 / quarter..quarter).contains(&height) {
+            Some("the eye's height changed")
+        } else if eye_moved >= (quarter - 1.0) * self.rim_m.max(1e-3) {
             Some("the eye moved")
         } else if ground_moved >= 0.25 {
             Some("the ground under the eye was revised")
@@ -845,6 +854,26 @@ mod cache_tests {
 
     /// **A change of season invalidates the mesh without anyone moving** (docs/46 row 58). The plants
     /// are coloured for the season they were built in; the epoch is an input like the ground height.
+    /// A set made high up is not the answer low down, however far its rim: the plants under
+    /// the eye are as far off as the eye is high.
+    #[test]
+    fn a_set_made_from_above_is_not_kept_at_eye_height() {
+        let mut high = at(53.5, -8.5, 60.0, 100.0);
+        high.rim_m = 600.0; // a large picture: a tuft is at the cut 600 m off
+        let low = Built {
+            alt_m: 1.7,
+            ..high.clone()
+        };
+        assert_eq!(high.stale_because(&low), Some("the eye's height changed"));
+        assert_eq!(low.stale_because(&high), Some("the eye's height changed"));
+        // Within a quarter octave of height it is kept.
+        let near = Built {
+            alt_m: 100.0 * 2f64.powf(0.2),
+            ..high.clone()
+        };
+        assert_eq!(high.stale_because(&near), None);
+    }
+
     #[test]
     fn a_new_season_makes_the_mesh_stale() {
         let june = at(53.27, -9.05, 390.0, 1.6);
