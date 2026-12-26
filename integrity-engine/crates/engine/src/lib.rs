@@ -20254,6 +20254,13 @@ first undrawable member at {:?}",
                     }
                     frames += 1;
                     let now = terra.flora_drawn_count();
+                    // A look at every change of the set: `PATH_LOG`.
+                    if now != last && std::env::var("PATH_LOG").is_ok() {
+                        println!(
+                            "   {what} frame {frames}: {last} -> {now}; {}",
+                            terra.flora_budget_terms()
+                        );
+                    }
                     if terra.flora_pending() || now != last {
                         changed_at = frames;
                         last = now;
