@@ -500,3 +500,49 @@ mod host_tests {
         assert_eq!(super::cgroup_left("100\n", "200\n"), Some(0));
     }
 }
+
+/// ★ **HOW MANY PLANTS THE FRAME HAS TIME FOR, BY WHAT THE NEXT PLANT COSTS** (docs/46 row
+/// 118). The device's time for a set is not so much a plant: the nearest plants cover
+/// many pixels and the rest few, so a set of 2,400 near plants was measured at 4.6e-3 ms
+/// a plant and a set of a million at 1.3e-4. Priced at its mean, a small set of near
+/// plants prices every plant as a near one and can never grow; and cutting a set largest
+/// first raises the mean and cuts it again. Two sets of different size, measured, say what
+/// the plants BETWEEN them cost, and those are the plants a move of the cut adds or takes
+/// away: `[(plants, ms); 2]`, the later one last, and `may_ms` the frame's time for
+/// plants. `None` where the two do not say (one size only, or the larger set no dearer).
+pub fn plants_for(may_ms: f64, measured: [(f64, f64); 2]) -> Option<f64> {
+    let [(n0, ms0), (n1, ms1)] = measured;
+    if n0 <= 0.0 || n1 <= 0.0 || n0 == n1 {
+        return None;
+    }
+    let each = (ms1 - ms0) / (n1 - n0);
+    (each > 0.0).then(|| (n1 + (may_ms - ms1) / each).max(1.0))
+}
+
+#[cfg(test)]
+mod plants_for_tests {
+    use super::plants_for;
+
+    /// A device whose near plants take 11 ms between them and every plant 1.2e-4 ms more:
+    /// read from two sets, the frame's time is met exactly, where the mean of the small
+    /// set would have allowed a twentieth of it.
+    #[test]
+    fn the_next_plant_is_priced_by_two_sets() {
+        let cost = |n: f64| 11.0 + 1.2e-4 * n;
+        let may = 25.9;
+        let n = plants_for(may, [(2_400.0, cost(2_400.0)), (25_000.0, cost(25_000.0))])
+            .expect("two sizes say");
+        assert!(
+            (cost(n) - may).abs() < 1e-9,
+            "{n} plants take {} ms",
+            cost(n)
+        );
+        assert!(n > 20.0 * 2_400.0 * may / cost(2_400.0));
+        // Over the frame's time the same line comes back down to it.
+        let n = plants_for(may, [(25_000.0, cost(25_000.0)), (1.0e6, cost(1.0e6))]).unwrap();
+        assert!((cost(n) - may).abs() < 1e-9);
+        // One size, or a larger set that is no dearer, does not say.
+        assert_eq!(plants_for(may, [(0.0, 0.0), (25_000.0, 14.0)]), None);
+        assert_eq!(plants_for(may, [(2_400.0, 14.0), (25_000.0, 14.0)]), None);
+    }
+}

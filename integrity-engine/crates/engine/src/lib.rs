@@ -8882,6 +8882,9 @@ mod app {
         flora_solids: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
+        /// The last two sets of different size the device timed at this pose, as (plants
+        /// drawn, ms), the later last (`clock::plants_for`).
+        device_sets_timed: [(f64, f64); 2],
         /// Where the eye stood, from the body's centre (display units), when the drawn set
         /// was scattered: with its cut, what says which plants the set holds.
         flora_built_eye: glam::DVec3,
@@ -10066,6 +10069,7 @@ mod app {
                 look_view: None,
                 flora_solids: true,
                 device_plants_ms_last: 0.0,
+                device_sets_timed: [(0.0, 0.0); 2],
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
                 flora_fade: true,
@@ -12788,7 +12792,7 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_budget_terms(&self) -> String {
             format!(
-                "held {} at cut {:.2e} rim {:.0} m, open {}, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s",
+                "held {} at cut {:.2e} rim {:.0} m, open {}, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s, sets timed {:?}",
                 self.flora_at.map_or(0, |b| b.n),
                 self.flora_at.map_or(0.0, |b| b.theta_cut),
                 self.flora_at.map_or(0.0, |b| b.rim_m),
@@ -12797,7 +12801,8 @@ mod app {
                 self.device_ms_a_plant,
                 self.flora_made_a_s,
                 self.flora_path.0,
-                self.flora_path.1
+                self.flora_path.1,
+                self.device_sets_timed
             )
         }
 
@@ -14625,7 +14630,18 @@ mod app {
                     let took = under.iter().sum::<f64>() / under.len() as f64;
                     self.device_plants_ms_last = took;
                     let may = (FRAME_TARGET_MS - rest).max(1e-3);
-                    let open = self.flora_open_for(f64::from(drawn_now) * may / took.max(1e-6));
+                    // Two sets of different size say what the plants between them cost
+                    // (`clock::plants_for`): different by half a step of the cut or more.
+                    let n = f64::from(drawn_now);
+                    let half_step = 2f64.powf(1.0 / FLORA_STEPS_AN_OCTAVE) - 1.0;
+                    let latest = self.device_sets_timed[1];
+                    if latest.0 > 0.0 && (n - latest.0).abs() > half_step * latest.0 {
+                        self.device_sets_timed[0] = latest;
+                    }
+                    self.device_sets_timed[1] = (n, took);
+                    let allowed = crate::clock::plants_for(may, self.device_sets_timed)
+                        .unwrap_or(n * may / took.max(1e-6));
+                    let open = self.flora_open_for(allowed);
                     if open != self.flora_open {
                         self.flora_open = open;
                         // What a plant costs is asked again of the plants now drawn.
@@ -17503,7 +17519,10 @@ mod app {
             let grown = 4.0 * (drawn.max(first)) as f64;
             let drawable = match (self.device_bare_ms, self.device_ms_a_plant) {
                 (Some(rest), Some(each)) if each > 0.0 => {
-                    (((FRAME_TARGET_MS - rest).max(0.0)) / each).min(grown)
+                    let may = (FRAME_TARGET_MS - rest).max(0.0);
+                    crate::clock::plants_for(may, self.device_sets_timed)
+                        .unwrap_or(may / each)
+                        .min(grown)
                 }
                 // Not yet read of this set: no larger than it is.
                 (_, None) => drawn.max(first) as f64,
@@ -17647,6 +17666,10 @@ mod app {
                     let Some(why) = why else {
                         return;
                     };
+                    // What sets cost was read at the pose they were made for.
+                    if why.contains("eye") {
+                        self.device_sets_timed = [(0.0, 0.0); 2];
+                    }
                     log::info!(
                         "flora: a build begins ({why}): cut {:.2} px for {:.0} plants",
                         theta_cut / floor,
@@ -20282,6 +20305,91 @@ first undrawable member at {:?}",
                 "reached from above the set is {after} plants where reached fresh it is {fresh} (told {period:?} ms)"
             );
         }
+    }
+
+    /// ★ **A SET CUT SMALL FINDS ITS WAY BACK** (docs/46 row 118; Robin's Mac, 2026-12-26: a
+    /// set of 537,417 plants at eye height was cut to 61,411 and stayed there 50 s with
+    /// every frame inside its bound). Standing still at one pose, the device's own budget
+    /// in, builds sliced as the browser's: a set that begins from a few plants and a set
+    /// that begins from many must settle to the same set, within two of the steps a set is
+    /// cut by. `WAY_BACK_SIZE="w,h"` looks at another picture size.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_set_cut_small_finds_its_way_back() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let size: (u32, u32) = std::env::var("WAY_BACK_SIZE")
+            .ok()
+            .and_then(|v| {
+                let mut p = v.split(',').filter_map(|x| x.trim().parse().ok());
+                Some((p.next()?, p.next()?))
+            })
+            .unwrap_or((2560, 1600));
+        let run = |begin_with: usize| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(size.0, size.1)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+            terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.15);
+            let settle = |terra: &mut app::Terra, what: &str| {
+                let (mut frames, mut changed_at, mut last) = (0usize, 0usize, 0u32);
+                let mut range = (u32::MAX, 0u32);
+                // Settled: unchanged for a thousand frames.
+                while frames - changed_at < 1_000 {
+                    terra.render().expect("a frame");
+                    frames += 1;
+                    let now = terra.flora_drawn_count();
+                    if terra.flora_pending() || now != last {
+                        changed_at = frames;
+                        last = now;
+                    }
+                    // A set that never settles is reported as where it ranged.
+                    if frames >= 7_000 {
+                        range.0 = range.0.min(now);
+                        range.1 = range.1.max(now);
+                    }
+                    if frames >= 8_000 {
+                        panic!(
+                            "begun with {begin_with} plants, {what}, the set never settled: between {} and {} plants over the last 1,000 frames; {}",
+                            range.0,
+                            range.1,
+                            terra.flora_budget_terms()
+                        );
+                    }
+                }
+                println!(
+                    "way back (begun with {begin_with}) {what}: {last} plants; {}",
+                    terra.flora_budget_terms()
+                );
+                last
+            };
+            terra.set_flora_budget(begin_with);
+            settle(&mut terra, "as begun");
+            terra.set_flora_budget(0);
+            settle(&mut terra, "left to the device")
+        };
+        let from_few = f64::from(run(2_000));
+        let from_many = f64::from(run(1_000_000));
+        let step = 2.0f64.powf(2.0 / app::FLORA_STEPS_AN_OCTAVE);
+        assert!(
+            from_few >= from_many / (step * step) && from_few <= from_many * step * step,
+            "begun from few the set settles at {from_few} plants and begun from many at {from_many}"
+        );
     }
 
     /// ★ **A SMALL SET DOES NOT SHRINK ITSELF** (docs/46 row 118; found on Robin's Mac by the
