@@ -21517,12 +21517,18 @@ first undrawable member at {:?}",
         // Each stand from the height at which its plants are about a pixel: 20 m trees from
         // 3,500 m, and (added 2026-12-26, docs/46 row 118: the gate had only ever been run
         // on trees) a 0.35 m grass clump from 61 m. The rule is one for any cover.
+        let down = -std::f64::consts::FRAC_PI_2;
         let mut stands = vec![
-            (-10.0, -60.0, 3_500.0, 20.0),
-            (54.34, 158.23, 3_500.0, 20.0),
-            (61.0, 100.0, 3_500.0, 20.0),
-            (51.5, -1.2, 3_500.0, 20.0),
-            (53.5, -8.5, 61.0, 0.35),
+            (-10.0, -60.0, 3_500.0, 20.0, down),
+            (54.34, 158.23, 3_500.0, 20.0, down),
+            (61.0, 100.0, 3_500.0, 20.0, down),
+            (51.5, -1.2, 3_500.0, 20.0, down),
+            (53.5, -8.5, 61.0, 0.35, down),
+            // ★ From eye height toward the horizon (added 2026-12-26, asked for by the
+            // Claude on Robin's Mac): the middle half of the picture is the ground from
+            // about 3 m to 85 m out, where the tufts go from their own blades through
+            // their solids to the mean. What was seen there was a band.
+            (53.5, -8.5, 1.7, 0.35, -0.25),
         ];
         // A look, not the gate: one stand from the heights and of the plant height named,
         // `LEVEL_STAND="lat,lon,tall,alt,alt,…"` (with `LEVEL_LOOK`).
@@ -21531,12 +21537,23 @@ first undrawable member at {:?}",
                 .split(',')
                 .filter_map(|x| x.trim().parse().ok())
                 .collect();
-            stands = v[3..].iter().map(|&alt| (v[0], v[1], alt, v[2])).collect();
+            stands = v[3..]
+                .iter()
+                .map(|&alt| {
+                    (
+                        v[0],
+                        v[1],
+                        alt.abs(),
+                        v[2],
+                        if alt < 0.0 { -0.25 } else { down },
+                    )
+                })
+                .collect();
         }
-        for (lat, lon, alt, tall) in stands {
+        for (lat, lon, alt, tall, pitch) in stands {
             for sun_east in [0.0, 30.0, 55.0] {
                 terra.set_epoch_sun_over_lon(lon + sun_east);
-                terra.place_camera(lat, lon, alt, 0.0, -std::f64::consts::FRAC_PI_2);
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
                 terra.set_draw_flora(true);
                 // Every plant its own geometry: more than stand in the picture, named, so
                 // that the set is not re-cut to what the device draws in a frame.
@@ -21649,6 +21666,22 @@ first undrawable member at {:?}",
                 assert!(
                     twice < bound,
                     "with half its plants drawn the stand is {twice:.4} from itself at {lat}, {lon}, Sun {up:.1} deg up (bound {bound:.4})"
+                );
+                // ★ What the plants hide is what the mean hides (the ladder's area, on the
+                // device): of the ground the mean hides, the plants drawn leave no more
+                // and no less than the same bound uncovered.
+                let hides_off =
+                    (uncovered - mean_uncovered).abs() / (1.0 - mean_uncovered).max(1e-9);
+                println!(
+                    "   the plants hide {:.4} of the ground, the mean {:.4}: {hides_off:.4} apart",
+                    1.0 - uncovered,
+                    1.0 - mean_uncovered
+                );
+                assert!(
+                    hides_off < bound,
+                    "the plants hide {:.4} of the ground and their mean {:.4} at {lat}, {lon}, Sun {up:.1} deg up (bound {bound:.4})",
+                    1.0 - uncovered,
+                    1.0 - mean_uncovered
                 );
                 assert!(
                     off < bound,
