@@ -72,6 +72,9 @@ pub struct Kind {
     /// decides how big it looks from anywhere. A grass tuft is 0.35 m and an oak is 15; the budget
     /// below spends that difference instead of ignoring it.
     pub height_m: f64,
+    /// The breadth of its narrowest part that is not round, m (`Assembly::thin_part_m`):
+    /// where that is under a pixel the plant is drawn as one solid ([`level_for`]).
+    pub part_m: Option<f64>,
 }
 
 impl Kind {
@@ -89,6 +92,7 @@ impl Kind {
             foliage: foliage.to_string(),
             crown_m2: a.crown_m2(foliage),
             height_m: a.reach_m(),
+            part_m: a.thin_part_m(foliage),
         }
     }
 }
@@ -250,6 +254,26 @@ pub fn rung_light_bound(rung: usize) -> f64 {
 /// the plant is tall has a radius of `px_tall / 2` pixels, and an `n`-sided cut of it stands
 /// `R·(1 − cos(π/n))` inside, so `n ≥ π / acos(1 − 0.5/R)`. Derived, and body-neutral: it
 /// knows pixels, not plants.
+/// ★ **WHICH LEVEL OF ITS MESH A PLANT IS DRAWN AT** (docs/46 row 118; the rule decided by the
+/// Claude on Robin's Mac, 2026-12-26): a level is too fine once its smallest part is under
+/// about a pixel to the eye. That is about the plant's PARTS, not the plant: a tuft a pixel
+/// tall failed where an oak did not, because its blades were a twentieth of a pixel wide.
+///
+/// A round part has its rungs ([`rung_for`]). A part that is not round (`px_part`, its
+/// breadth in pixels) has one coarser level, the last: the plant as one closed solid lit as
+/// the stand's own count. The plants of a stand change over across one octave, the octave
+/// the instances are handed to the ground over: all their own facets where the part is two
+/// pixels and more, all solids where it is one and less, and between, each plant by its own
+/// draw (`own`, even in `0..1`), so that no line crosses the stand.
+pub fn level_for(px_tall: f64, px_part: Option<f64>, own: f64) -> usize {
+    let last = RUNG_SECTORS.len() - 1;
+    match px_part {
+        Some(px) if px.max(1e-300).log2() < own => last,
+        Some(_) => rung_for(px_tall).min(last - 1),
+        None => rung_for(px_tall),
+    }
+}
+
 pub fn rung_for(px_tall: f64) -> usize {
     let r = 0.5 * px_tall.max(0.0);
     if r <= 0.25 {
@@ -978,6 +1002,38 @@ mod tests {
     /// **The ladder's rungs are held to half a pixel**: at the largest size a rung is given,
     /// its facets stand no more than half a pixel inside the round part, and the rung below
     /// would stand further; the finest takes everything larger.
+    #[test]
+    fn a_plant_whose_parts_are_under_a_pixel_is_drawn_as_its_solid() {
+        let last = RUNG_SECTORS.len() - 1;
+        // Round parts only: the rung for its height, whatever the draw.
+        for own in [0.0, 0.5, 0.999] {
+            assert_eq!(level_for(40.0, None, own), rung_for(40.0));
+            assert_eq!(level_for(0.4, None, own), last);
+        }
+        // A part two pixels broad and more: its own facets, never the solid, even where
+        // its height alone would ask for the coarsest rung.
+        for own in [0.0, 0.5, 0.999] {
+            assert!(level_for(400.0, Some(2.0), own) < last);
+            assert!(level_for(1.0, Some(8.0), own) < last);
+        }
+        // A pixel and less: the solid.
+        for own in [0.0, 0.5, 0.999] {
+            assert_eq!(level_for(400.0, Some(1.0 - 1e-9), own), last);
+            assert_eq!(level_for(400.0, Some(0.05), own), last);
+        }
+        // Across the octave between, the share that are solids falls evenly with the
+        // part's size in octaves: a quarter of the way up, three quarters are solids.
+        let share = |px: f64| {
+            (0..1000)
+                .filter(|&i| level_for(400.0, Some(px), (i as f64 + 0.5) / 1000.0) == last)
+                .count() as f64
+                / 1000.0
+        };
+        assert!((share(2f64.powf(0.25)) - 0.75).abs() < 1e-3);
+        assert!((share(2f64.powf(0.5)) - 0.5).abs() < 1e-3);
+        assert!((share(2f64.powf(0.75)) - 0.25).abs() < 1e-3);
+    }
+
     #[test]
     fn a_rung_is_the_coarsest_within_half_a_pixel() {
         let sagitta = |px_tall: f64, n: usize| {

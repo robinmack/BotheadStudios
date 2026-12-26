@@ -670,11 +670,14 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     let share = cover_shares(g.lat, g.lon)[kind];
     let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
     let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
-    // PROOF (docs/46 row 118): a plant drawn as one closed solid (its vertices say so by a
+    // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
     // roughness under zero) is lit as the stand's own counted look, the mean's.
-    let toward = normalize(i.wpos);
-    let counted = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
+    var shown = own;
     if (i.rough < -0.5) {
+        let toward = normalize(i.wpos);
+        // The solid is lit as the stand's own counted look, the mean's (no texture is
+        // read in here).
+        shown = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
         // The solid hides what the plant alone was counted to hide along this line of sight:
         // each of its fragments is kept with the chance that makes it so.
         let crown = canopy.foliage[kind].a;
@@ -694,7 +697,7 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
         if (chance >= keep) { discard; }
     }
-    return seen(i, select(select(own, counted, i.rough < -0.5), vec3<f32>(0.0), dark));
+    return seen(i, select(shown, vec3<f32>(0.0), dark));
 }
 
 // ★★★ Terra's ground: the mesh carries shape only; appearance is the pyramid's, per pixel footprint.

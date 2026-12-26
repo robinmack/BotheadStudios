@@ -8868,6 +8868,9 @@ mod app {
         flora_unseen: bool,
         /// A gate's control: every plant drawn sends no light.
         flora_dark: bool,
+        /// A gate's control: whether a plant whose parts are under a pixel is drawn as its
+        /// solid (`flora::level_for`). Off, every plant is its own facets.
+        flora_solids: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
@@ -10049,6 +10052,7 @@ mod app {
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
+                flora_solids: true,
                 device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
@@ -17745,20 +17749,16 @@ mod app {
                         // `meshes[kind * rungs + rung]`, the same assembly cut into fewer
                         // facets for a plant a few pixels tall (`flora::rung_for`).
                         let rungs = crate::terra::flora::RUNG_SECTORS.len();
+                        let solids = self.flora_solids;
                         let meshes: Vec<crate::mesher::Mesh> = self
                             .flora_kinds
                             .iter()
                             .flat_map(|k| (0..rungs).map(move |rung| (k, rung)))
                             .map(|(k, rung)| {
-                                // PROOF (docs/46 row 118), behind `FLORA_SOLID`: the tuft's
-                                // coarsest level is one closed solid.
-                                if rung + 1 == rungs
-                                    && !matches!(
-                                        k.assembly_id.as_str(),
-                                        "broadleaf-tree-oak" | "conifer-tree-spruce"
-                                    )
-                                    && std::env::var_os("FLORA_SOLID").is_some()
-                                {
+                                // A kind with a part that is not round has one level
+                                // coarser than its facets: one closed solid
+                                // (`flora::level_for`).
+                                if rung + 1 == rungs && k.part_m.is_some() && solids {
                                     Self::flora_kind_solid(k)
                                 } else {
                                     Self::flora_kind_mesh(k, mats, rung, turned)
@@ -17802,8 +17802,19 @@ mod app {
                                             .sqrt()
                                             .max(1e-6)
                                         / px;
-                                let m = &meshes
-                                    [s.kind * rungs + crate::terra::flora::rung_for(px_tall)];
+                                let px_part = self.flora_kinds[s.kind]
+                                    .part_m
+                                    .filter(|_| self.flora_solids)
+                                    .map(|m| {
+                                        m * s.scale * crate::terra::flora::HELD_BEYOND
+                                            / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
+                                                .sqrt()
+                                                .max(1e-6)
+                                            / px
+                                    });
+                                let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
+                                let m = &meshes[s.kind * rungs
+                                    + crate::terra::flora::level_for(px_tall, px_part, own)];
                                 v += m.vertices.len();
                                 i += m.indices.len();
                             }
@@ -17832,14 +17843,22 @@ mod app {
                             // The rung for how tall it can come to look before the set is
                             // made again: its own size, half an octave nearer (the set's own
                             // margin, `flora::HELD_BEYOND`).
-                            let px_tall = s.height_m * s.scale * crate::terra::flora::HELD_BEYOND
+                            let seen_px = crate::terra::flora::HELD_BEYOND
                                 / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
                                     .sqrt()
                                     .max(1e-6)
                                 / (crate::terra::fly_camera::DEFAULT_FOV_Y
                                     / self.config.height as f64);
+                            let px_tall = s.height_m * s.scale * seen_px;
+                            // Its parts' breadth to the eye, and the plant's own draw (its
+                            // turn): `flora::level_for`.
+                            let px_part = self.flora_kinds[s.kind]
+                                .part_m
+                                .filter(|_| self.flora_solids)
+                                .map(|m| m * s.scale * seen_px);
+                            let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
                             let of = s.kind * crate::terra::flora::RUNG_SECTORS.len()
-                                + crate::terra::flora::rung_for(px_tall);
+                                + crate::terra::flora::level_for(px_tall, px_part, own);
                             // A damaged plant gets its own mesh — only the ones something happened to pay for it.
                             let damaged;
                             let m =
@@ -18353,6 +18372,15 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_slope_light(&mut self, on: bool) {
             self.flora_slope_light = on;
+        }
+
+        /// A gate's control: every plant its own facets, none its solid. For the gate that
+        /// holds the instances to the same plants placed as one mesh, which has no solids.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_solids(&mut self, on: bool) {
+            self.flora_solids = on;
+            self.flora_stale = true;
+            self.flora_filling = None;
         }
 
         /// A gate's stand-in for a display the frames wait for: the frame now drawn is told
@@ -21854,6 +21882,9 @@ first undrawable member at {:?}",
         // showed (they stand far above the cut) and grass from 8 m does (seen: the placed
         // meadow whole, the instanced one thinned, 78,946 px apart).
         terra.set_flora_fade(false);
+        // The placed mesh has no solids: every plant is its own facets on both sides
+        // (docs/46 row 118).
+        terra.set_flora_solids(false);
         let mut frame = |terra: &mut app::Terra, instanced: bool, plants: bool| {
             terra.set_flora_instanced(instanced);
             terra.set_draw_flora(true);

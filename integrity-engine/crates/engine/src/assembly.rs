@@ -954,6 +954,27 @@ impl Assembly {
             .map(|(id, _)| id)
     }
 
+    /// **The breadth of the narrowest part of `material` that is not round**, m, or `None`
+    /// where every such part is round (docs/46 row 118). A round part is cut into fewer
+    /// facets as it shrinks to the eye (`terra::flora::RUNG_SECTORS`); a slab has no such
+    /// ladder, and one narrower than a pixel is drawn as slivers the device does not draw
+    /// truly. A slab's breadth is the middle of its three sides: a blade's width, not its
+    /// thickness (seen edge-on either way) and not its length.
+    pub fn thin_part_m(&self, material: &str) -> Option<f64> {
+        self.resolved_parts()
+            .iter()
+            .filter(|p| p.material == material)
+            .filter_map(|p| match p.shape {
+                Shape::Slab { x, y, z } => {
+                    let mut sides = [x, y, z];
+                    sides.sort_by(f64::total_cmp);
+                    Some(sides[1])
+                }
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
+    }
+
     /// **The ground this assembly's `material` parts cover**, m² — its crown.
     ///
     /// A crown is the footprint of the parts made of one substance: a tree's leaves and not its
