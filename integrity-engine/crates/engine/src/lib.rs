@@ -12784,6 +12784,23 @@ mod app {
             self.frames_withheld
         }
 
+        /// A gate's look at what the plant budget is made of this frame (native only).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_budget_terms(&self) -> String {
+            format!(
+                "held {} at cut {:.2e} rim {:.0} m, open {}, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s",
+                self.flora_at.map_or(0, |b| b.n),
+                self.flora_at.map_or(0.0, |b| b.theta_cut),
+                self.flora_at.map_or(0.0, |b| b.rim_m),
+                self.flora_open,
+                self.device_bare_ms,
+                self.device_ms_a_plant,
+                self.flora_made_a_s,
+                self.flora_path.0,
+                self.flora_path.1
+            )
+        }
+
         /// What the device finishes a frame in over what its passes' clock says, once
         /// measured; 0 until then.
         pub fn device_clock_short(&self) -> f64 {
@@ -20166,13 +20183,21 @@ first undrawable member at {:?}",
     #[ignore = "needs a GPU adapter"]
     fn a_set_does_not_depend_on_the_way_to_it() {
         let (json, lm, ev, lc) = shipped_earth();
+        // A look at another picture size: `PATH_SIZE="w,h"`.
+        let size: (u32, u32) = std::env::var("PATH_SIZE")
+            .ok()
+            .and_then(|v| {
+                let mut p = v.split(',').filter_map(|x| x.trim().parse().ok());
+                Some((p.next()?, p.next()?))
+            })
+            .unwrap_or((640, 400));
         let run = |from_above: bool, period_ms: Option<f64>| {
             let mut terra =
                 // On this picture a tuft is at the cut some 150 m off, so a set made 20 m up
                 // has its rim more than five times further off than the eye is high: a
                 // drop to eye height moves the eye by less than a quarter octave of the rim
                 // (on the Mac's larger picture the same holds from 100 m).
-                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+                pollster::block_on(app::Terra::headless(size.0, size.1)).expect("headless Terra");
             terra
                 .load_world(
                     &json,
@@ -20192,7 +20217,11 @@ first undrawable member at {:?}",
             terra.set_draw_flora(true);
             // Every plant the pose asks for, so that what the device can afford (which
             // differs from run to run) is not part of what is compared.
-            terra.set_flora_budget(3_000_000);
+            if std::env::var("PATH_AS_BROWSER").is_ok() {
+                terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+            } else {
+                terra.set_flora_budget(3_000_000);
+            }
             let mut settle = |terra: &mut app::Terra, what: &str| {
                 let (mut frames, mut changed_at, mut last) = (0usize, 0usize, 0u32);
                 while frames - changed_at < changed_at.max(120) {
@@ -20206,18 +20235,29 @@ first undrawable member at {:?}",
                         changed_at = frames;
                         last = now;
                     }
-                    assert!(frames < 20_000, "the plant set never settled: {now} drawn");
+                    if frames % 500 == 0 && std::env::var("PATH_SIZE").is_ok() {
+                        println!(
+                            "   frame {frames}: {now} drawn; {}",
+                            terra.flora_budget_terms()
+                        );
+                    }
+                    assert!(
+                        frames < 20_000,
+                        "the plant set never settled: {now} drawn; {}",
+                        terra.flora_budget_terms()
+                    );
                 }
                 println!(
                     "path (from above {from_above}, told {period_ms:?} ms) {what}: {last} plants, last changed at frame {changed_at}; the device finishes in {:.2} of its clock",
                     terra.device_clock_short()
                 );
                 println!("   by kind then level: {:?}", terra.flora_drawn_by_level());
+                println!("   {}", terra.flora_budget_terms());
                 (last, terra.flora_drawn_by_level())
             };
             if from_above {
-                terra.place_camera(53.5, -8.5, 20.0, 0.0, -std::f64::consts::FRAC_PI_2);
-                settle(&mut terra, "at 20 m");
+                terra.place_camera(53.5, -8.5, 100.0, 0.0, -std::f64::consts::FRAC_PI_2);
+                settle(&mut terra, "at 100 m");
             }
             terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.15);
             settle(&mut terra, "at eye height")
