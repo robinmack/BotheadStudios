@@ -901,6 +901,10 @@ mod tests {
                 .collect();
             let patches: Vec<usize> = counts.iter().map(|c| c.patches()).collect();
             println!("{name}: patches a count took {patches:?}");
+            println!(
+                "{name}: from straight above a stand hides, of the ground its crowns stand on, {:.4?} at cover {SHARES:?}",
+                counts[0].seen().map(|s| s.hidden_per_share)
+            );
             if name == "oak" {
                 assert!(patches.iter().all(|&p| p == 2), "an oak took {patches:?}");
             } else {

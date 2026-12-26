@@ -16960,6 +16960,54 @@ mod app {
             )
         }
 
+        /// PROOF (docs/46 row 118): a kind as one closed solid, an eight-sided prism whose
+        /// plan is the crown's area and whose height is the kind's. Its vertices carry a
+        /// roughness under zero, by which `fs_plant` lights it as the stand's counted look.
+        fn flora_kind_solid(kind: &crate::terra::flora::Kind) -> crate::mesher::Mesh {
+            let r = (kind.crown_m2 / (2.0 * std::f64::consts::SQRT_2)).sqrt() as f32;
+            let h = kind.height_m as f32;
+            let mut m = crate::mesher::Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+            };
+            let at = |i: usize| {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                [r * a.cos(), r * a.sin()]
+            };
+            let mut push = |m: &mut crate::mesher::Mesh, pos: [f32; 3], nrm: [f32; 3]| {
+                m.vertices.push(crate::mesher::Vertex {
+                    pos,
+                    nrm,
+                    col: [1.0; 3],
+                    mat: 0,
+                    rough: -1.0,
+                });
+                (m.vertices.len() - 1) as u32
+            };
+            // The top, a fan about its middle.
+            let mid = push(&mut m, [0.0, h, 0.0], [0.0, 1.0, 0.0]);
+            let rim: Vec<u32> = (0..8)
+                .map(|i| {
+                    let [x, z] = at(i);
+                    push(&mut m, [x, h, z], [0.0, 1.0, 0.0])
+                })
+                .collect();
+            for i in 0..8 {
+                m.indices.extend([mid, rim[i], rim[(i + 1) % 8]]);
+            }
+            // The sides.
+            for i in 0..8 {
+                let ([x0, z0], [x1, z1]) = (at(i), at((i + 1) % 8));
+                let n = [(x0 + x1) * 0.5 / r, 0.0, (z0 + z1) * 0.5 / r];
+                let a = push(&mut m, [x0, 0.0, z0], n);
+                let b = push(&mut m, [x1, 0.0, z1], n);
+                let c = push(&mut m, [x1, h, z1], n);
+                let d = push(&mut m, [x0, h, z0], n);
+                m.indices.extend([a, b, c, a, c, d]);
+            }
+            m
+        }
+
         /// ★★ **THE PLANTS TOO SMALL TO DRAW, AS THE GROUND SHOWS THEM** (docs/73 §2b rung 3,
         /// docs/46 row 118): what `fs_ground` needs to give each kind its share of a pixel and
         /// light it as its crowns are lit. Per land-cover class, each kind's cover fraction
@@ -17682,7 +17730,21 @@ mod app {
                             .flora_kinds
                             .iter()
                             .flat_map(|k| (0..rungs).map(move |rung| (k, rung)))
-                            .map(|(k, rung)| Self::flora_kind_mesh(k, mats, rung, turned))
+                            .map(|(k, rung)| {
+                                // PROOF (docs/46 row 118), behind `FLORA_SOLID`: the tuft's
+                                // coarsest level is one closed solid.
+                                if rung + 1 == rungs
+                                    && !matches!(
+                                        k.assembly_id.as_str(),
+                                        "broadleaf-tree-oak" | "conifer-tree-spruce"
+                                    )
+                                    && std::env::var_os("FLORA_SOLID").is_some()
+                                {
+                                    Self::flora_kind_solid(k)
+                                } else {
+                                    Self::flora_kind_mesh(k, mats, rung, turned)
+                                }
+                            })
                             .collect();
                         FloraStage::Instance {
                             sited,

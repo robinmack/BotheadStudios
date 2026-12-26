@@ -652,9 +652,7 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     // surface, which stands up out of the ground, would give another.
     // A gate's control: every plant drawn sends no light, so that what is left in the
     // picture is the ground the plants do not hide.
-    if ((u32(u.plants.y) & 4u) != 0u) {
-        return seen(i, vec3<f32>(0.0));
-    }
+    let dark = (u32(u.plants.y) & 4u) != 0u;
     let ray = normalize(i.wpos);
     let pixel = max(length(dpdx(ray)), length(dpdy(ray)));
     let foot_up = normalize(i.foot.xyz + ap.eye.xyz);
@@ -667,8 +665,28 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
     }
     let g = ground_look_at(i.foot.xyz, fp);
     let kind = i32(i.foot.w);
-    let beam = slope_beam(kind, cover_shares(g.lat, g.lon)[kind], g.slope, i.foot.xyz);
-    return seen(i, i.col * lit_through(i, i.mat, i.rough, normalize(i.normal), beam));
+    let share = cover_shares(g.lat, g.lon)[kind];
+    let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
+    let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
+    // PROOF (docs/46 row 118): a plant drawn as one closed solid (its vertices say so by a
+    // roughness under zero) is lit as the stand's own counted look, the mean's.
+    let toward = normalize(i.wpos);
+    let counted = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
+    if (i.rough < -0.5) {
+        // The solid hides what the plant alone was counted to hide along this line of sight:
+        // each of its fragments is kept with the chance that makes it so.
+        let crown = canopy.foliage[kind].a;
+        let tall = canopy.height[kind];
+        let across = sqrt(crown / 2.8284271247461903);
+        let down = abs(dot(toward, foot_up));
+        let outline = crown * down + 1.8477590650225735 * across * tall * sqrt(max(1.0 - down * down, 0.0));
+        let keep = stand_look(kind, 0.0, toward, beam).a * crown / max(outline, 1.0e-9);
+        let p = floor(i.clip.xy);
+        let own_draw = fract(sin(dot(i.foot.xyz, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+        let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
+        if (chance >= keep) { discard; }
+    }
+    return seen(i, select(select(own, counted, i.rough < -0.5), vec3<f32>(0.0), dark));
 }
 
 // ★★★ Terra's ground: the mesh carries shape only; appearance is the pyramid's, per pixel footprint.
