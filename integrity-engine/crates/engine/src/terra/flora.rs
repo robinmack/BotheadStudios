@@ -336,12 +336,30 @@ pub fn solid_mesh(crown_m2: f64, height_m: f64) -> crate::mesher::Mesh {
 /// draw (`own`, even in `0..1`), so that no line crosses the stand.
 pub fn level_for(px_tall: f64, px_part: Option<f64>, own: f64) -> usize {
     let last = RUNG_SECTORS.len() - 1;
+    // Large enough to draw: over two pixels always, under one never, and across the
+    // octave between by the plant's own draw.
+    let drawn = |px: f64| px.max(1e-300).log2() >= own;
     match px_part {
-        Some(px) if px.max(1e-300).log2() < own => last,
-        Some(_) => rung_for(px_tall).min(last - 1),
         None => rung_for(px_tall),
+        // Its own facets where its narrowest part can be drawn.
+        Some(px) if drawn(px) => 0,
+        // Else the finest of the fewer, broader blades that can be ([`BLADES_FOR_ONE`]),
+        // while the plant itself is more than a pixel or two tall.
+        Some(px) => BLADES_FOR_ONE
+            .iter()
+            .position(|&n| drawn(px * n as f64))
+            .map(|i| i + 1)
+            .or_else(|| drawn(px_tall).then_some(BLADES_FOR_ONE.len()))
+            .unwrap_or(last),
     }
 }
+
+/// ★ **THE LEVELS BETWEEN A PLANT'S OWN BLADES AND ITS SOLID** (docs/46 row 118): how many
+/// blades each stands one for, made that many times as broad
+/// (`Assembly::mesh_fewer_broader`). Four to one each time: two octaves of breadth a
+/// level, as a level of a round part halves its facets across an octave of size twice.
+/// With the plant's own blades and the solid they fill [`RUNG_SECTORS`]' four levels.
+pub const BLADES_FOR_ONE: [usize; 2] = [4, 16];
 
 pub fn rung_for(px_tall: f64) -> usize {
     let r = 0.5 * px_tall.max(0.0);
@@ -1192,16 +1210,33 @@ mod tests {
             assert!(level_for(400.0, Some(2.0), own) < last);
             assert!(level_for(1.0, Some(8.0), own) < last);
         }
-        // A pixel and less: the solid.
+        // A part under a pixel on a plant many pixels tall: fewer, broader blades, the
+        // finest whose blade is a pixel and more (never the solid, never its own).
         for own in [0.0, 0.5, 0.999] {
-            assert_eq!(level_for(400.0, Some(1.0 - 1e-9), own), last);
-            assert_eq!(level_for(400.0, Some(0.05), own), last);
+            assert_eq!(level_for(400.0, Some(1.0 - 1e-9), own), 1);
+            assert_eq!(
+                level_for(400.0, Some(0.3), own),
+                if own < 0.26 { 1 } else { 2 }
+            );
+            assert_eq!(
+                level_for(400.0, Some(0.05), own),
+                if own == 0.0 { 2 } else { 2 }
+            );
+            assert_eq!(level_for(40.0, Some(0.01), own), 2);
         }
-        // Across the octave between, the share that are solids falls evenly with the
-        // part's size in octaves: a quarter of the way up, three quarters are solids.
+        // The solid only where the whole plant is a pixel or two: all solids under one
+        // pixel tall, none over two, by the plant's own draw between.
+        for own in [0.0, 0.5, 0.999] {
+            assert_eq!(level_for(1.0 - 1e-9, Some(0.001), own), last);
+            assert!(level_for(2.0, Some(0.001), own) < last);
+        }
+        assert_eq!(level_for(1.5, Some(0.001), 0.9), last);
+        assert_eq!(level_for(1.5, Some(0.001), 0.1), 2);
+        // Across the octave between, the share drawn as their own blades rises evenly
+        // with the part's size in octaves.
         let share = |px: f64| {
             (0..1000)
-                .filter(|&i| level_for(400.0, Some(px), (i as f64 + 0.5) / 1000.0) == last)
+                .filter(|&i| level_for(400.0, Some(px), (i as f64 + 0.5) / 1000.0) != 0)
                 .count() as f64
                 / 1000.0
         };

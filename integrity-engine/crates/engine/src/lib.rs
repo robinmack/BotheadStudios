@@ -17035,6 +17035,31 @@ mod app {
             )
         }
 
+        /// A kind's mesh with one blade standing for `one_in`
+        /// (`Assembly::mesh_fewer_broader`, `flora::BLADES_FOR_ONE`).
+        fn flora_kind_fewer(
+            kind: &crate::terra::flora::Kind,
+            mats: &[materials::Material],
+            one_in: usize,
+            turned: f64,
+        ) -> crate::mesher::Mesh {
+            let txt = match kind.assembly_id.as_str() {
+                "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                _ => crate::assembly::compiled::GRASS_TUFT,
+            };
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let (round, sides) = crate::terra::flora::rung_cut(0);
+            crate::assembly::compiled::parse(txt).mesh_fewer_broader(
+                mats,
+                sides,
+                round,
+                (sides0, sectors0),
+                turned,
+                one_in,
+            )
+        }
+
         /// A kind as one closed solid (`flora::solid_mesh`), the level of a plant whose
         /// parts are under a pixel.
         fn flora_kind_solid(kind: &crate::terra::flora::Kind) -> crate::mesher::Mesh {
@@ -17852,6 +17877,15 @@ mod app {
                                 // (`flora::level_for`).
                                 if rung + 1 == rungs && k.part_m.is_some() && solids {
                                     Self::flora_kind_solid(k)
+                                } else if rung > 0 && k.part_m.is_some() && solids {
+                                    // And between its own blades and the solid, fewer
+                                    // and broader blades (`flora::BLADES_FOR_ONE`).
+                                    Self::flora_kind_fewer(
+                                        k,
+                                        mats,
+                                        crate::terra::flora::BLADES_FOR_ONE[rung - 1],
+                                        turned,
+                                    )
                                 } else {
                                     Self::flora_kind_mesh(k, mats, rung, turned)
                                 }
@@ -20366,15 +20400,19 @@ first undrawable member at {:?}",
                     }
                 }
                 let (fresh, after) = (f64::from(fresh), f64::from(after));
-                // Plant by plant the same level: by kind and level the same counts, within the
-                // same two steps (and none where the other has many).
-                for (a, b) in fresh_levels.iter().zip(&after_levels) {
-                    let (a, b) = (f64::from(*a), f64::from(*b));
-                    assert!(
-                    (a - b).abs() <= (a.max(b) * (1.0 - 1.0 / (step * step))).max(16.0),
+                // The same share of plants at each level. Two sets within two steps of each
+                // other differ in their smallest plants only, which are all of one level or
+                // two: so what differs, summed over kinds and levels, is no more than two
+                // steps of the larger set.
+                let apart: f64 = fresh_levels
+                    .iter()
+                    .zip(&after_levels)
+                    .map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs())
+                    .sum();
+                assert!(
+                    apart <= fresh.max(after) * (1.0 - 1.0 / (step * step)),
                     "by kind and level the set reached fresh is {fresh_levels:?} and from above {after_levels:?}"
                 );
-                }
                 assert!(fresh > 1_000.0, "the control drew only {fresh} plants");
                 assert!(
                 after >= fresh / (step * step) && after <= fresh * step * step,

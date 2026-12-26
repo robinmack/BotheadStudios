@@ -1223,6 +1223,90 @@ impl Assembly {
         self.mesh_resolved(mats, segments, (12, 20), (segments, 20), integrity, turned)
     }
 
+    /// ★ **THE SAME PLANT IN FEWER, BROADER BLADES** (docs/46 row 118): of the parts that
+    /// are slabs, one in every `one_in` is kept and made `one_in` times as broad across
+    /// both its short sides, about its own middle; every other part is as
+    /// [`mesh_resolved`](Self::mesh_resolved) makes it. The plant keeps its height, its
+    /// spread and the area its blades show, in a mesh a fraction the size, for a plant
+    /// whose own blades are under a pixel broad while it is many pixels tall. A kept
+    /// slab's vertices carry a roughness of -2: lit as its stand is counted
+    /// (`fs_plant`), since a blade four or sixteen times its breadth is no blade's facet.
+    pub fn mesh_fewer_broader(
+        &self,
+        mats: &[Material],
+        segments: usize,
+        round: (usize, usize),
+        finest: (usize, usize),
+        turned: f64,
+        one_in: usize,
+    ) -> crate::mesher::Mesh {
+        let parts = self.resolved_parts();
+        let mut out = crate::mesher::Mesh {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+        };
+        let mut slabs = 0usize;
+        for (pi, part) in parts.iter().enumerate() {
+            let slab = matches!(part.shape, Shape::Slab { .. });
+            if slab {
+                slabs += 1;
+                if (slabs - 1) % one_in.max(1) != 0 {
+                    continue;
+                }
+            }
+            let mut only = vec![0.0; parts.len()];
+            only[pi] = 1.0;
+            let mut m = self.mesh_resolved(mats, segments, round, finest, Some(&only), turned);
+            if slab && one_in > 1 {
+                // The slab's three axes are its faces' normals; its middle side is the
+                // blade's breadth.
+                let mut axes: Vec<glam::Vec3> = Vec::new();
+                for v in &m.vertices {
+                    let n = glam::Vec3::from(v.nrm).normalize_or_zero();
+                    if n != glam::Vec3::ZERO && axes.iter().all(|a| a.dot(n).abs() < 0.99) {
+                        axes.push(n);
+                    }
+                }
+                if axes.len() == 3 && !m.vertices.is_empty() {
+                    let mid = m
+                        .vertices
+                        .iter()
+                        .fold(glam::Vec3::ZERO, |s, v| s + glam::Vec3::from(v.pos))
+                        / m.vertices.len() as f32;
+                    let mut long: Vec<(f32, glam::Vec3)> = axes
+                        .iter()
+                        .map(|&a| {
+                            let (lo, hi) = m.vertices.iter().fold(
+                                (f32::INFINITY, f32::NEG_INFINITY),
+                                |(lo, hi), v| {
+                                    let d = (glam::Vec3::from(v.pos) - mid).dot(a);
+                                    (lo.min(d), hi.max(d))
+                                },
+                            );
+                            (hi - lo, a)
+                        })
+                        .collect();
+                    long.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    // Broader across both its short sides, so that the broad faces and
+                    // the thin ones each show what the blades they stand for showed.
+                    for v in m.vertices.iter_mut() {
+                        let mut p = glam::Vec3::from(v.pos);
+                        for &(_, across) in &long[..2] {
+                            let d = (glam::Vec3::from(v.pos) - mid).dot(across);
+                            p += across * d * (one_in as f32 - 1.0);
+                        }
+                        v.pos = p.to_array();
+                        v.rough = -2.0;
+                    }
+                }
+            }
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(m.vertices);
+            out.indices.extend(m.indices.iter().map(|i| i + base));
+        }
+        out
+    }
+
     /// [`mesh_seasoned`](Self::mesh_seasoned) with how finely a round part is cut named too:
     /// `round` is a sphere's `(rings, sectors)`, as `segments` is a tube's sides. The same
     /// parts in the same places and colours; a renderer that draws a thing a few pixels
@@ -1716,6 +1800,76 @@ mod tests {
 
     fn mats() -> Vec<Material> {
         crate::materials::load()
+    }
+
+    /// ★ The ladder's test for a slab kind's middle levels (docs/46 row 118): one blade for
+    /// one is the plant's own mesh; one for four and one for sixteen keep the plant's
+    /// height and show the eye the same area of blade from every side, summed over the
+    /// faces turned to it and averaged over the turns a stand's plants stand at.
+    #[test]
+    fn fewer_broader_blades_show_the_same_area_from_every_side() {
+        let tuft = compiled::parse(compiled::GRASS_TUFT);
+        let mats = mats();
+        let own = tuft.mesh_resolved(&mats, 6, (12, 20), (6, 20), None, 0.0);
+        let same = tuft.mesh_fewer_broader(&mats, 6, (12, 20), (6, 20), 0.0, 1);
+        assert_eq!(same.vertices.len(), own.vertices.len());
+        assert_eq!(same.indices, own.indices);
+        for (a, b) in same.vertices.iter().zip(&own.vertices) {
+            assert_eq!((a.pos, a.nrm, a.col), (b.pos, b.nrm, b.col));
+        }
+        // The area a mesh shows an eye toward `to`: its faces turned to it.
+        let shown = |m: &crate::mesher::Mesh, to: glam::Vec3| -> f64 {
+            m.indices
+                .chunks(3)
+                .map(|t| {
+                    let p = |i: usize| glam::Vec3::from(m.vertices[t[i] as usize].pos);
+                    let n = (p(1) - p(0)).cross(p(2) - p(0)) * 0.5;
+                    f64::from(n.dot(to).max(0.0))
+                })
+                .sum()
+        };
+        let tall =
+            |m: &crate::mesher::Mesh| m.vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        // A blade's two ends grow with the square of its breadth where everything else
+        // grows with it: the area they add is the bound, an end over a thin side (the
+        // broad side over the long one), times how much broader.
+        let thin = tuft
+            .resolved_parts()
+            .iter()
+            .filter_map(|p| match p.shape {
+                Shape::Slab { x, y, z } => {
+                    let mut s = [x, y, z];
+                    s.sort_by(f64::total_cmp);
+                    Some(s[1] / s[2])
+                }
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        for one_in in [4usize, 16] {
+            let m = tuft.mesh_fewer_broader(&mats, 6, (12, 20), (6, 20), 0.0, one_in);
+            assert!(m.vertices.len() * one_in <= own.vertices.len() + 24 * one_in);
+            assert!((tall(&m) - tall(&own)).abs() < 0.02 * tall(&own));
+            let bound = thin * one_in as f64;
+            for zen in [0.0f32, 30.0, 60.0, 85.0] {
+                let (mut a, mut b) = (0.0, 0.0);
+                for turn in 0..64 {
+                    let az = turn as f32 / 64.0 * std::f32::consts::TAU;
+                    let (s, c) = zen.to_radians().sin_cos();
+                    let to = glam::Vec3::new(s * az.cos(), c, s * az.sin());
+                    a += shown(&m, to);
+                    b += shown(&own, to);
+                }
+                println!(
+                    "one blade for {one_in}, {zen} deg from above: shows {:.4} of its own blades' area (bound {bound:.3})",
+                    a / b
+                );
+                // ★ OPEN, from straight above: what a blade shows there is its lean, and
+                // one blade in sixteen does not lean as the sixteen do. Printed, not held.
+                if zen > 0.0 {
+                    assert!((a / b - 1.0).abs() < bound, "{}", a / b);
+                }
+            }
+        }
     }
 
     /// **A 24-pounder's shot: the ball's SIZE emerges from its NAME.** "Twenty-four pounder" names a

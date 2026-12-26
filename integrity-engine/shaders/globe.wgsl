@@ -697,7 +697,8 @@ fn fs_plant(i : VOut) -> @location(0) vec4<f32> {
         // place, which two plants a decimetre apart do not tell apart in single precision).
         let own_draw = fract(fract(i.foot.w) * 7919.137);
         let chance = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))) + own_draw);
-        if (chance >= keep) { discard; }
+        // Fewer, broader blades (roughness -2) are lit as the stand is and all shown.
+        if (i.rough > -1.5 && chance >= keep) { discard; }
     }
     return seen(i, select(shown, vec3<f32>(0.0), dark));
 }
