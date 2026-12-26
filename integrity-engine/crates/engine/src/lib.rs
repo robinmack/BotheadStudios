@@ -8850,6 +8850,10 @@ mod app {
         /// angular size at which a plant stops being geometry. It follows the drawn set's own
         /// cut, going over to a finer one across `SETTINGS.far_field_arrives_s`.
         flora_theta_shown: f64,
+        /// How far the drawn set's cut is raised for the eye that is now (1 = not at all).
+        flora_recut: f64,
+        /// The plants' pass as the device last said it, ms.
+        device_plants_ms_last: f64,
         /// Where the eye stood, from the body's centre (display units), when the drawn set
         /// was scattered: with its cut, what says which plants the set holds.
         flora_built_eye: glam::DVec3,
@@ -8860,7 +8864,7 @@ mod app {
         flora_fade: bool,
         /// Milliseconds the device took over a frame, as it last said
         /// (`on_submitted_work_done`), in bits; 0 until it has.
-        device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, u32)>>>,
+        device_frame_ms: std::sync::Arc<std::sync::Mutex<Vec<(f64, f64, u32, f64)>>>,
         /// Where the eye was last frame (display units), and how far it has come (m) in how
         /// long (s) since the last set of plants was begun.
         /// What of the plants is seen, by kind and angle from straight down, and what it was
@@ -10021,6 +10025,8 @@ mod app {
                 flora_far_m: 0.0,
                 flora_cap_m: 0.0,
                 flora_theta_shown: 0.0,
+                flora_recut: 1.0,
+                device_plants_ms_last: 0.0,
                 flora_built_eye: glam::DVec3::ZERO,
                 flora_budget_pin: None,
                 flora_fade: true,
@@ -14480,7 +14486,7 @@ mod app {
                 }
                 // What the device has said its frames took, since last asked: everything
                 // but the plants, and the plants, of the frames that drew the set now drawn.
-                let said: Vec<(f64, f64, u32)> = self
+                let said: Vec<(f64, f64, u32, f64)> = self
                     .device_frame_ms
                     .lock()
                     .map(|mut v| std::mem::take(&mut *v))
@@ -14496,8 +14502,9 @@ mod app {
                     .lock()
                     .map(|mut f| std::mem::take(&mut f.took))
                     .unwrap_or_default();
-                for &(all, ms, plants) in &said {
-                    if plants > 0 && plants == drawn_now {
+                for &(all, ms, plants, recut) in &said {
+                    // Only a frame that drew the whole set says what a plant of it costs.
+                    if plants > 0 && plants == drawn_now && recut <= 1.0 {
                         self.device_with = (self.device_with.0 + ms, self.device_with.1 + 1.0);
                         self.device_whole = (self.device_whole.0 + all, self.device_whole.1 + 1.0);
                     }
@@ -14520,7 +14527,7 @@ mod app {
                         short
                             * said
                                 .iter()
-                                .map(|&(all, plants, _)| all - plants)
+                                .map(|&(all, plants, _, _)| all - plants)
                                 .sum::<f64>()
                             / said.len() as f64,
                     );
@@ -14528,6 +14535,30 @@ mod app {
                 if self.device_with.1 > 0.0 && drawn_now > 0 {
                     self.device_ms_a_plant =
                         Some(short * self.device_with.0 / self.device_with.1 / drawn_now as f64);
+                }
+                // ★ **THE SET IS RE-CUT BY ANGLE AS THE EYE MOVES** (docs/46 row 118). A set
+                // is made for the eye that asked for it and takes a hundred frames and more
+                // to remake; an eye coming down meanwhile brings every plant of it nearer,
+                // and the device was given 42 ms of plants a frame where 25 were meant
+                // (between 30 m and 5 m, half the frames over 33.3 ms). The angle below which
+                // a plant is the ground's mean (`plant_weight`) is asked every frame of the
+                // eye that is, so raising it costs nothing and removes the smallest on screen
+                // first. It is raised by what the device says the plants took over what they
+                // may take, to the half power: plants standing on a surface and seen from
+                // over it number as one over the square of the angle they subtend. It comes
+                // back down the same way, and a new set starts from its own cut.
+                let under: Vec<f64> = said
+                    .iter()
+                    .filter(|&&(_, _, plants, recut)| {
+                        plants > 0 && plants == drawn_now && recut == self.flora_recut
+                    })
+                    .map(|&(_, ms, _, _)| short * ms)
+                    .collect();
+                if let (false, Some(rest)) = (under.is_empty(), self.device_bare_ms) {
+                    let took = under.iter().sum::<f64>() / under.len() as f64;
+                    self.device_plants_ms_last = took;
+                    let may = (FRAME_TARGET_MS - rest).max(1e-3);
+                    self.flora_recut = (self.flora_recut * (took / may).sqrt()).max(1.0);
                 }
                 // How far the eye has come since the set now in the making, or the last made,
                 // was begun (`flora_budget`).
@@ -15123,10 +15154,11 @@ mod app {
             // second; the two times it carries are the device's own).
             if probing {
                 if let Some((_, _, read)) = self.device_probe.as_ref() {
-                    let (said, state, plants, period_ns, inner) = (
+                    let (said, state, plants, recut, period_ns, inner) = (
                         self.device_frame_ms.clone(),
                         self.device_probe_state.clone(),
                         self.flora_drawn_count(),
+                        self.flora_recut,
                         self.queue.get_timestamp_period() as f64,
                         read.clone(),
                     );
@@ -15144,7 +15176,7 @@ mod app {
                                 // No more than a few seconds' worth waits to be read.
                                 if t0 <= t1 && t1 <= t2 && t2 <= t3 && t3 > t0 && v.len() < 256 {
                                     let ms = |a: u64, b: u64| (b - a) as f64 * period_ns * 1e-6;
-                                    v.push((ms(t0, t3), ms(t1, t2), plants));
+                                    v.push((ms(t0, t3), ms(t1, t2), plants, recut));
                                 }
                             }
                         }
@@ -17138,7 +17170,7 @@ mod app {
             };
             let from = self.flora_built_eye - eye;
             [
-                self.flora_theta_shown.max(b.theta_cut) as f32,
+                (self.flora_theta_shown.max(b.theta_cut) * self.flora_recut) as f32,
                 if self.flora_fade { 0.0 } else { 2.0 },
                 b.alt_m as f32,
                 1.0,
@@ -18092,6 +18124,7 @@ mod app {
                         }
                         // What the device is measured to take is measured of this set.
                         self.device_with = (0.0, 0.0);
+                        self.flora_recut = 1.0;
                         self.device_whole = (0.0, 0.0);
                         self.device_busy = (0.0, 0.0);
                         self.flora_built_eye = crate::geo::dir_from_lat_lon(fresh.lat, fresh.lon)
@@ -18160,12 +18193,25 @@ mod app {
             self.flora_slope_light = on;
         }
 
+        /// What the device last said and what was done about it: `[its frame less the plants
+        /// (ms), a plant (ms), how far the drawn set's cut is raised, the plants' pass as
+        /// last read (ms)]`; 0 where not yet said. Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn device_frame_said(&self) -> Vec<f64> {
+            vec![
+                self.device_bare_ms.unwrap_or(0.0),
+                self.device_ms_a_plant.unwrap_or(0.0),
+                self.flora_recut,
+                self.device_plants_ms_last,
+            ]
+        }
+
         /// The plants' hand-over now: `[cut shown (rad), the drawn set's cut (rad), one pixel
         /// (rad)]`. Native only.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_cut(&self) -> Vec<f64> {
             vec![
-                self.flora_theta_shown,
+                self.flora_theta_shown * self.flora_recut,
                 self.flora_at.map_or(0.0, |b| b.theta_cut),
                 crate::terra::fly_camera::DEFAULT_FOV_Y / self.config.height as f64,
             ]
@@ -21904,7 +21950,11 @@ first undrawable member at {:?}",
             let phases = terra.frame_phases();
             let writes = *phases.last().expect("the phases");
             if ms > 1000.0 / 30.0 && std::env::var_os("BAND_PHASES").is_some() {
-                println!("  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}");
+                println!(
+                    "  frame {i} at {alt:.0} m: {ms:.1} ms, phases {phases:.1?}; device said {:.3?}; plants {}",
+                    terra.device_frame_said(),
+                    terra.flora_count()
+                );
             }
             rows.push([alt, ms, writes]);
             if i == down + held - 1 {
