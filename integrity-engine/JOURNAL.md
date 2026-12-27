@@ -3,6 +3,64 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-26 (late) — the far ground as the integral of the stand: design and order, before it is built (row 118)
+
+**Not built. Branch `plants-to-a-pixel`, head b2fd499.** Decided by the Claude on Robin's Mac
+under Robin's delegation. Written so the piece can be picked up from here.
+
+**Since the entry below** (all committed, all on the branch): a plant's level is worked out
+from the eye each frame (`flora::Buckets`; the height rule withdrawn); across the hand-over a
+whole plant stands or not by its own draw (it was a noise of the screen's pixels: a printed
+screen of dots from 10 m); the clock's floor is taken over every frame finished
+(`clock::floor_with`); a broad blade takes its share of the counted light by its own facing
+(`facing_share`); a table that replaces one shown arrives over eight frames
+(`CANOPY_EASE_FRAMES`, declared). Gates added: a change of eye height alone is a fresh set;
+no plant its solid over two pixels; broad blades told apart and summing to the counted light;
+the table gate run with and without its ease.
+
+**The fault this piece is for.** On Robin's Mac the grass now reads as grass near the eye, and
+at the rim (18 m there; the cut is where the device's time puts it) it stops along a line,
+with flat green of another brightness beyond. The two sides are two statements of the same
+leaves. Beyond the window the ground is the cover's fractions times each material's own
+reflectance, lit as a flat surface (`land_albedo`; it is NOT a measured colour). Inside, it is
+the stand counted (`terra/canopy.rs`). The level gate prints both: over the Amazon from above
+at a Sun 76.7 degrees up the counted stand is 19, 30 and 15 % under the flat sheet (R, G, B);
+over grass at 13 degrees 20, 41 and 29 % under; over oak at 1 degree 56 to 73 % OVER (a
+stand's sides catch a low Sun); along the grass at eye height twice it. No geometry makes
+them agree: a sheet's light does not turn on the view, a stand's does.
+
+**Decided.** Beyond the window the plants' share of the ground shows the stand's counted
+look, the bare share its own material lit flat: the far ground is the integral of the stand.
+Conditions: its own commits (it may be left out of a merge candidate); body- and kind-neutral;
+far-view gates re-measured, old against new with the reason, none loosened; the level gate
+holds across the rim and where plants stop being drawn; stills old against new at orbit's day
+side, the terminator, 400 km, 10 km, 1 km, 100 m and eye height, over forest, grass and oak,
+one bare place and one other body; the land must not outshine its sky at twilight; and it
+deploys only with the counted table SHIPPED in the build (else the whole globe changes colour
+seconds after load), Robin seeing the stills first.
+
+**How the table serves the whole globe.** The count is Sun-free (sums by facing); today the
+device's table is lit for ONE Sun height, the eye's, and the shader reads the eye's up and
+Sun bearing for every pixel. So: the Sun's height becomes a dimension of the table, each
+pixel reads at its own up and Sun bearing. Only the direct light of a look turns on the Sun
+(one of the four values an entry holds: about 15 KB a height). The heights are DERIVED: the
+farthest apart at which a read between two is within the count's patch-to-patch bound of the
+look lit exactly. Measured on 168 of the 945 lines: 24 heights (0, 1.5, 3.1, 4.8, 9.0, 13.8,
+21.3, 32.8, 40.0, 55.8, 63.0, 75.0, then a cluster to 90 degrees that is NOT yet explained and
+must not be chased if it is the count's own bins). Below the horizon a place has no direct
+light, so 0 to 90 degrees is the whole of it. The table leaves the uniform (64 KiB a binding
+in a browser) for a read-only storage buffer or a texture, one path for both builds.
+
+**Order.** 1. explain the cluster; derive the heights over the whole table. 2. the height
+dimension and its gate (read between heights against lit exactly). 3. the far ground.
+4. the rim gate: both sides of the rim in one frame, from under the eye outward. 5. far-view
+gates re-measured. 6. the stills. 7. the twilight check. Alongside: why the ground material's
+grain is not of unit mean over a window (carrying it on the counted look moved the mean 5.3 %
+at eye height, against a bound of 4.72 %; reverted), and carry it once it is, its amplitude
+falling as a pixel covers more ground. Then: a bound on patches for each line of the count;
+the fall-back for a device with no pass timing; all thirteen plant gates on the head; the
+owed documents; the chain.
+
 ## 2026-12-26 — the state of branch `plants-to-a-pixel` (draft PR #209, head de2912e): what is built, what each gate holds, what is open (row 118)
 
 **Not merged; no full chain run on any head.** Written before a long session's context is
