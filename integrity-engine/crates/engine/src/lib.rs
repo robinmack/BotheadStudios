@@ -8851,10 +8851,13 @@ mod app {
         /// One mesh a kind of plant, on the device, for the season in `flora_kind_season`.
         flora_kind_gpu: Vec<GpuMesh>,
         flora_kind_season: Option<u64>,
-        /// One matrix a plant standing, grouped by kind: `flora_places_of[k]` is kind `k`'s
-        /// (first, count) in it.
+        /// What each plant standing is (24 bytes), in the order of `flora_buckets`.
         flora_places: Option<wgpu::Buffer>,
-        flora_places_of: Vec<(u32, u32)>,
+        /// ★ The set's plants by what their level is a function of (`flora::Buckets`): the
+        /// level, and what is cut away, are worked out from the eye each frame. And the
+        /// buckets of the set in the making.
+        flora_buckets: crate::terra::flora::Buckets,
+        flora_buckets_next: crate::terra::flora::Buckets,
         /// Bytes the last plant build handed to the device.
         flora_device_bytes: u64,
         flora_built_frames: usize,
@@ -10117,7 +10120,8 @@ mod app {
                 flora_kind_gpu: Vec::new(),
                 flora_kind_season: None,
                 flora_places: None,
-                flora_places_of: Vec::new(),
+                flora_buckets: Default::default(),
+                flora_buckets_next: Default::default(),
                 flora_device_bytes: 0,
                 flora_slice_ms: if cfg!(target_arch = "wasm32") {
                     FLORA_SLICE_MS
@@ -14735,10 +14739,7 @@ mod app {
                     let _ = took;
                     let mut open = self.flora_steps_cut;
                     if self.flora_budget_pin.is_none() && self.flora_recut_on {
-                        let mut by_step = [0u64; FLORA_STEPS];
-                        for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                            by_step[i % FLORA_STEPS] += u64::from(n);
-                        }
+                        let by_step = self.flora_buckets.by_step(FLORA_STEPS);
                         if self.flora_stepper.steps_cut != self.flora_steps_cut {
                             self.flora_stepper =
                                 crate::clock::Recut::begin(FLORA_STEPS, self.flora_steps_cut);
@@ -15162,24 +15163,30 @@ mod app {
                             } else {
                                 &[&self.flora_depth_pipeline, &self.flora_seen_pipeline]
                             };
+                            // ★ Each run of plants at the level the eye gives it this
+                            // frame (`flora::Buckets::runs`); nothing is issued for an
+                            // empty bucket or one cut away.
+                            let runs = self.flora_runs();
+                            let rungs = crate::terra::flora::RUNG_SECTORS.len();
                             for pipeline in passes {
                                 pass.set_pipeline(pipeline);
-                                for (i, &(first, n)) in self.flora_places_of.iter().enumerate() {
-                                    let Some(kind) = self.flora_kind_gpu.get(i / FLORA_STEPS)
+                                for run in &runs {
+                                    let Some(kind) =
+                                        self.flora_kind_gpu.get(run.kind * rungs + run.level)
                                     else {
                                         continue;
                                     };
-                                    // Re-cut: only those that stood large enough (`flora_steps_cut`).
-                                    if n > 0
-                                        && i % FLORA_STEPS >= self.flora_steps_cut
-                                        && !self.flora_unseen
-                                    {
+                                    if !self.flora_unseen {
                                         pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
                                         pass.set_index_buffer(
                                             kind.index_buf.slice(..),
                                             wgpu::IndexFormat::Uint32,
                                         );
-                                        pass.draw_indexed(0..kind.index_count, 0, first..first + n);
+                                        pass.draw_indexed(
+                                            0..kind.index_count,
+                                            0,
+                                            run.first..run.first + run.n,
+                                        );
                                     }
                                 }
                             }
@@ -15245,7 +15252,7 @@ mod app {
             // steady state costs nothing.
             if self.flora_readback.is_none() && !self.flora_verified {
                 // The places when the plants are instances, else the placed mesh's indices.
-                let placed: u64 = self.flora_places_of.iter().map(|&(_, n)| n as u64).sum();
+                let placed: u64 = self.flora_buckets.of.iter().map(|&(_, n)| n as u64).sum();
                 let asked = match (self.flora_places.as_ref(), self.flora_gpu.as_ref()) {
                     (Some(places), _) if placed > 0 => Some((
                         "terra-flora PLACES",
@@ -17529,12 +17536,9 @@ mod app {
             if !self.draw_flora {
                 return by;
             }
-            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                if i % FLORA_STEPS >= self.flora_steps_cut {
-                    let group = i / FLORA_STEPS;
-                    if let Some(k) = by.get_mut(group) {
-                        *k += n;
-                    }
+            for run in self.flora_runs() {
+                if let Some(k) = by.get_mut(run.kind * rungs + run.level) {
+                    *k += run.n;
                 }
             }
             by
@@ -17543,16 +17547,13 @@ mod app {
         /// The plants drawn, by kind (a gate's look at which kinds stand in the picture).
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_drawn_by_kind(&self) -> Vec<u32> {
-            let rungs = crate::terra::flora::RUNG_SECTORS.len();
             let mut by = vec![0u32; self.flora_kinds.len()];
             if !self.draw_flora {
                 return by;
             }
-            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                if i % FLORA_STEPS >= self.flora_steps_cut {
-                    if let Some(k) = by.get_mut(i / FLORA_STEPS / rungs) {
-                        *k += n;
-                    }
+            for run in self.flora_runs() {
+                if let Some(k) = by.get_mut(run.kind) {
+                    *k += run.n;
                 }
             }
             by
@@ -17562,15 +17563,63 @@ mod app {
             if !self.draw_flora {
                 return 0;
             }
-            if self.flora_places_of.is_empty() {
+            if self.flora_buckets.is_empty() {
                 return self.flora_at.map_or(0, |b| b.n as u32);
             }
-            self.flora_places_of
+            self.flora_buckets.by_step(FLORA_STEPS)[self.flora_steps_cut.min(FLORA_STEPS)..]
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| i % FLORA_STEPS >= self.flora_steps_cut)
-                .map(|(_, &(_, n))| n)
-                .sum()
+                .sum::<u64>() as u32
+        }
+
+        /// The eye now, as the set's buckets ask it: its height over the ground (m), how
+        /// far it has moved along the ground since the set was built (m), and a pixel (rad).
+        fn flora_eye_now(&self) -> (f64, f64, f64) {
+            let moved = self.flora_at.map_or(0.0, |b| {
+                let north = self.fly.lat - b.lat;
+                let east = (self.fly.lon - b.lon) * b.lat.to_radians().cos();
+                b.m_per_deg * north.hypot(east)
+            });
+            (
+                self.fly.alt_m,
+                moved,
+                crate::terra::fly_camera::DEFAULT_FOV_Y / self.config.height as f64,
+            )
+        }
+
+        /// This frame's draws of the plants (`flora::Buckets::runs`).
+        fn flora_runs(&self) -> Vec<crate::terra::flora::Run> {
+            let (alt, moved, px) = self.flora_eye_now();
+            self.flora_buckets
+                .runs(alt, moved, px, self.flora_steps_cut, 0.0)
+        }
+
+        /// A gate's look: the plants by kind then level, of those the eye hands to
+        /// geometry at all on level ground (a set may hold more than a pose asks for), and
+        /// last the eye height the set was built at.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_handed_by_level(&self) -> Vec<f64> {
+            let rungs = crate::terra::flora::RUNG_SECTORS.len();
+            let mut by = vec![0.0f64; rungs * self.flora_kinds.len()];
+            let (alt, moved, px) = self.flora_eye_now();
+            let shown = self.flora_at.map_or(0.0, |b| {
+                self.flora_theta_shown.max(b.theta_cut) * self.flora_recut
+            });
+            for run in self
+                .flora_buckets
+                .runs(alt, moved, px, self.flora_steps_cut, shown)
+            {
+                if let Some(k) = by.get_mut(run.kind * rungs + run.level) {
+                    *k += f64::from(run.n);
+                }
+            }
+            by.push(self.flora_at.map_or(0.0, |b| b.alt_m));
+            by
+        }
+
+        /// How many draws the plants take this frame, a pass (a gate's and the console's
+        /// look).
+        pub fn flora_draw_calls(&self) -> u32 {
+            self.flora_runs().len() as u32
         }
 
         /// The least step from which no more than `plants` of the set are drawn, largest
@@ -17580,10 +17629,7 @@ mod app {
             if self.flora_budget_pin.is_some() || !self.flora_recut_on {
                 return 0;
             }
-            let mut by_step = [0u64; FLORA_STEPS];
-            for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                by_step[i % FLORA_STEPS] += u64::from(n);
-            }
+            let by_step = self.flora_buckets.by_step(FLORA_STEPS);
             let mut drawn = 0u64;
             for step in (0..FLORA_STEPS).rev() {
                 drawn += by_step[step];
@@ -18102,9 +18148,23 @@ mod app {
                                 }
                             })
                             .collect();
+                        // The buckets the plants are sorted into (`flora::Buckets`): out
+                        // to the farthest plant, for an eye no lower than the body allows.
+                        self.flora_buckets_next = crate::terra::flora::Buckets::new(
+                            &self
+                                .flora_kinds
+                                .iter()
+                                .map(|k| (k.height_m, k.part_m.filter(|_| self.flora_solids)))
+                                .collect::<Vec<_>>(),
+                            sited.iter().map(|s| s.dist_m).fold(0.0, f64::max),
+                            self.fly.min_alt,
+                            fresh.alt_m,
+                            fresh.theta_cut,
+                            FLORA_STEPS,
+                        );
                         FloraStage::Instance {
                             sited,
-                            places: vec![Vec::new(); meshes.len() * FLORA_STEPS],
+                            places: vec![Vec::new(); self.flora_buckets_next.len().max(1)],
                             meshes,
                             anchor_m,
                             next: 0,
@@ -18158,8 +18218,16 @@ mod app {
                                             / px
                                     });
                                 let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
+                                let _ = (px_tall, px_part);
+                                // The level its bucket has from the eye that built the set
+                                // (as the instances are drawn, standing there).
                                 let m = &meshes[s.kind * rungs
-                                    + crate::terra::flora::level_for(px_tall, px_part, own)];
+                                    + self.flora_buckets_next.level(
+                                        self.flora_buckets_next.at(s.kind, s.scale, own, s.dist_m),
+                                        fresh.alt_m,
+                                        0.0,
+                                        px,
+                                    )];
                                 v += m.vertices.len();
                                 i += m.indices.len();
                             }
@@ -18209,8 +18277,18 @@ mod app {
                                 .filter(|_| self.flora_solids)
                                 .map(|m| m * s.scale * seen_px);
                             let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
+                            let _ = (px_tall, px_part);
+                            // The level its bucket has from the eye that built the set: what
+                            // a plant placed as vertices of its own is drawn at (the plants
+                            // that are instances have theirs from the eye each frame).
                             let of = s.kind * crate::terra::flora::RUNG_SECTORS.len()
-                                + crate::terra::flora::level_for(px_tall, px_part, own);
+                                + self.flora_buckets_next.level(
+                                    self.flora_buckets_next.at(s.kind, s.scale, own, s.dist_m),
+                                    fresh.alt_m,
+                                    0.0,
+                                    crate::terra::fly_camera::DEFAULT_FOV_Y
+                                        / self.config.height as f64,
+                                );
                             // A damaged plant gets its own mesh — only the ones something happened to pay for it.
                             let damaged;
                             let m =
@@ -18245,16 +18323,12 @@ mod app {
                                 // that asked for the set, in eighths of an octave over the
                                 // least the set holds: so the set can be re-cut by drawing
                                 // fewer of these, largest first (`flora_steps_cut`).
-                                let least = fresh.theta_cut / crate::terra::flora::HELD_BEYOND;
-                                let then = s.height_m * s.scale
-                                    / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
-                                        .sqrt()
-                                        .max(1e-6);
-                                let step = ((FLORA_STEPS_AN_OCTAVE * (then / least).log2())
-                                    .floor()
-                                    .max(0.0) as usize)
-                                    .min(FLORA_STEPS - 1);
-                                places[of * FLORA_STEPS + step].push([
+                                let bucket = if self.flora_buckets_next.is_empty() {
+                                    0
+                                } else {
+                                    self.flora_buckets_next.at(s.kind, s.scale, own, s.dist_m)
+                                };
+                                places[bucket].push([
                                     foot.x as f32,
                                     foot.y as f32,
                                     foot.z as f32,
@@ -18551,14 +18625,13 @@ mod app {
                         // open it.
                         let drew = self.flora_drawn_count();
                         let mut first = 0u32;
-                        self.flora_places_of = places
-                            .iter()
-                            .map(|of_kind| {
-                                let from = first;
-                                first += of_kind.len() as u32;
-                                (from, of_kind.len() as u32)
-                            })
-                            .collect();
+                        self.flora_buckets = std::mem::take(&mut self.flora_buckets_next);
+                        for (bucket, of_kind) in places.iter().enumerate() {
+                            if let Some(at) = self.flora_buckets.of.get_mut(bucket) {
+                                *at = (first, of_kind.len() as u32);
+                            }
+                            first += of_kind.len() as u32;
+                        }
                         self.flora_steps_cut = if drew > 0 {
                             self.flora_open_for(f64::from(drew))
                         } else {
@@ -20501,6 +20574,121 @@ first undrawable member at {:?}",
             "the plants changed {:.1}% of the SKY — the control is not controlling for what it thinks",
             sky * 100.0
         );
+    }
+
+    /// ★ **A CHANGE OF EYE HEIGHT ALONE IS A FRESH SET AT THE NEW HEIGHT** (docs/46 row
+    /// 118; the gate the Claude on Robin's Mac asked for with the height rule's
+    /// withdrawal, 2026-12-26). A plant's level is worked out from the eye each frame
+    /// (`flora::Buckets`), so a set kept through a rise or a fall is drawn as a set made
+    /// at the new height is. Over the inland grass the eye goes from 1.7 m to 2.5 m and
+    /// from 2.5 m to 1.7 m, the set NOT made again (its own eye height says so), and is
+    /// compared with an eye taken fresh to the height it ends at: the same plants at each
+    /// level, of those handed to geometry at all, and the same picture within the bound
+    /// the level gate holds a stand to.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_change_of_eye_height_alone_is_a_fresh_set_at_the_new_height() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let stand = |from: Option<f64>, to: f64| {
+            let mut terra = pollster::block_on(app::Terra::headless(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            // Every plant the pose asks for: what the device can afford is not compared.
+            terra.set_flora_budget(3_000_000);
+            // At rest: the set made, and the picture the same for twenty frames.
+            let rest = |terra: &mut app::Terra| {
+                let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+                while same < 20 {
+                    terra.render().expect("a frame");
+                    let px = terra.frame_pixels().expect("a frame to read");
+                    same = if !terra.flora_pending() && px == last {
+                        same + 1
+                    } else {
+                        0
+                    };
+                    last = px;
+                    frames += 1;
+                    assert!(frames < 20_000, "the picture never came to rest");
+                }
+                last
+            };
+            let mut built_at = to;
+            if let Some(from) = from {
+                terra.place_camera(53.5, -8.5, from, 0.0, -0.15);
+                rest(&mut terra);
+                built_at = terra.flora_handed_by_level().pop().unwrap_or(0.0);
+            }
+            terra.place_camera(53.5, -8.5, to, 0.0, -0.15);
+            let px = rest(&mut terra);
+            let mut levels = terra.flora_handed_by_level();
+            let set_alt = levels.pop().unwrap_or(0.0);
+            if from.is_some() {
+                assert_eq!(
+                    set_alt, built_at,
+                    "the set was made again on the way to {to} m: the gate compares nothing"
+                );
+            }
+            let band = |from: usize, to: usize| {
+                let mut sum = [0.0f64; 3];
+                for y in from..to {
+                    for x in 0..w {
+                        for (c, s) in sum.iter_mut().enumerate() {
+                            *s += f64::from(px[(y * w + x) * 4 + c]);
+                        }
+                    }
+                }
+                sum.map(|s| s / ((to - from) * w) as f64)
+            };
+            println!(
+                "eye at {to} m (from {from:?}, set built at {set_alt} m): by kind then level {levels:?}, {} draws; {}",
+                terra.flora_draw_calls(),
+                terra.flora_budget_terms()
+            );
+            (levels, [band(h * 3 / 4, h), band(h / 2, h * 3 / 4)], px)
+        };
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        for (from, to) in [(1.7, 2.5), (2.5, 1.7)] {
+            let (kept, kept_picture, kept_px) = stand(Some(from), to);
+            let (fresh, fresh_picture, fresh_px) = stand(None, to);
+            let differ = kept_px
+                .chunks_exact(4)
+                .zip(fresh_px.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "{from} m to {to} m: kept {kept_picture:.1?} fresh {fresh_picture:.1?}; {differ} of {} pixels differ",
+                w * h
+            );
+            assert_eq!(
+                kept, fresh,
+                "from {from} m to {to} m the kept set's levels are not the fresh set's"
+            );
+            for (a, b) in kept_picture.iter().zip(&fresh_picture) {
+                for c in 0..3 {
+                    assert!(
+                        (a[c] - b[c]).abs() <= bound * b[c].max(1.0),
+                        "from {from} m to {to} m the pictures differ: {kept_picture:.1?} against {fresh_picture:.1?}"
+                    );
+                }
+            }
+        }
     }
 
     /// ★ **THE SET AT A POSE DOES NOT DEPEND ON THE WAY TO IT** (docs/46 row 118; found on

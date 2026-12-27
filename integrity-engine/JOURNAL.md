@@ -44,6 +44,9 @@ Robin's Mac, under her delegation.
   `a_small_set_does_not_shrink_itself`; the band, the meadow and the one-mesh gates.
 
 **Open, in the order to be worked.**
+(Item 1 is BUILT since this entry: `flora::Buckets`, the height rule withdrawn, the gate
+`a_change_of_eye_height_alone_is_a_fresh_set_at_the_new_height`; see row 118. Its two wanted
+gates, no chance-kept solid over two pixels and the level window from under the eye, are still owed.)
 1. The second half of the middle level: the level chosen from the eye each frame by both
    sizes (the plant's and its narrowest part's), the ground's take-back following the level
    drawn; withdraw the height rule if that makes it redundant. Gates wanted: no plant

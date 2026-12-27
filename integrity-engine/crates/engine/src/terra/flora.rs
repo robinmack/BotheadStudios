@@ -354,6 +354,406 @@ pub fn level_for(px_tall: f64, px_part: Option<f64>, own: f64) -> usize {
     }
 }
 
+/// A plant's own size, as a multiple of its kind's: from this, over this span (★ DECLARED:
+/// a stand is not clones; no measured spread of sizes is read yet).
+pub const SCALE_LEAST: f64 = 0.75;
+pub const SCALE_SPAN: f64 = 0.5;
+
+/// ★★ **THE PLANTS OF A SET, SORTED SO THAT THE EYE CAN CHOOSE THEIR LEVEL EACH FRAME**
+/// (docs/46 row 118; decided by the Claude on Robin's Mac, 2026-12-26). A plant's level was
+/// chosen when its set was built, from that eye; an eye that then rose or sank looked at
+/// levels chosen for somewhere else. Now a plant is put in a BUCKET by what its level is a
+/// function of, and each frame every bucket's level is worked out from the eye.
+///
+/// **What the level is a function of.** Every threshold of [`level_for`] is of the form
+/// `log2(K · scale / slant) ≥ own`: so of `v − log2(slant)`, where `v = log2(scale) − own`
+/// is the plant's (for a kind of round parts `v = log2(scale)`: no draw is made), and
+/// `slant = sqrt(d² + a²)`, `d` along the body's surface from the point under the eye that
+/// built the set and `a` the eye's height now.
+///
+/// **How wide a bucket is (derived).** The levels step by an eighth of an octave of angular
+/// size ([`STEPS_AN_OCTAVE`]). A bucket is a ROW of `v` a sixteenth of an octave wide and a
+/// RING of `d` a sixteenth of an octave wide. Across a ring `slant` spreads by no more than
+/// `d` does, whatever `a` is (`sqrt(d1² + a²)/sqrt(d0² + a²) ≤ d1/d0`), so a bucket spans
+/// no more than `2^(1/16) · 2^(1/16)`: an eighth of an octave, from any eye height. The
+/// innermost ring is `0..d0` with `sqrt(d0² + a²)/a = 2^(1/16)` at the least eye height the
+/// body allows: `d0 = a_least · sqrt(2^(1/8) − 1)`.
+///
+/// **Order.** By kind, then row, then ring: along a row the level changes monotonically with
+/// the ring, so each level of a row is ONE run of plants and one draw ([`Buckets::runs`]);
+/// an empty bucket is in no run.
+///
+/// **The step a bucket is cut at** is the shader's own arithmetic (`plant_weight`'s `held`
+/// in `globe.wgsl`): by the KIND's height, the ring's distance and the building eye's height.
+/// A bucket is left out only when the ground has taken back every plant in it. (The step
+/// was by the plant's own size, which the ground does not know: a small plant was left out
+/// while the ground still gave its share up.)
+#[derive(Clone, Debug, Default)]
+pub struct Buckets {
+    kinds: Vec<BucketKind>,
+    /// The innermost ring's outer edge (m).
+    d0: f64,
+    rings: usize,
+    /// The eye height the set was built at (m), and its cut (rad).
+    alt_m: f64,
+    theta_cut: f64,
+    /// The step each bucket is cut at (`Self::step`), of this many steps.
+    steps: Vec<u16>,
+    /// Where each bucket's plants are in the set: `(first, how many)`.
+    pub of: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+struct BucketKind {
+    height_m: f64,
+    part_m: Option<f64>,
+    /// The least `v` a plant of the kind has, how many rows, and its first bucket.
+    v_least: f64,
+    rows: usize,
+    base: usize,
+}
+
+/// One draw: these plants of the set, as this level of this kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub kind: usize,
+    pub level: usize,
+    pub first: u32,
+    pub n: u32,
+}
+
+impl Buckets {
+    /// Rows and rings a sixteenth of an octave wide: half of a step each.
+    pub const AN_OCTAVE: f64 = 2.0 * STEPS_AN_OCTAVE;
+
+    /// For kinds of `(height, narrowest part that is not round)`, plants out to `reach_m`
+    /// along the surface, an eye never under `least_alt_m`, and the set `built`.
+    pub fn new(
+        kinds: &[(f64, Option<f64>)],
+        reach_m: f64,
+        least_alt_m: f64,
+        built_alt_m: f64,
+        theta_cut: f64,
+        steps: usize,
+    ) -> Self {
+        let d0 = least_alt_m.max(1e-6) * (2f64.powf(2.0 / Self::AN_OCTAVE) - 1.0).sqrt();
+        let rings = 1
+            + (Self::AN_OCTAVE * (reach_m.max(d0) / d0).log2())
+                .ceil()
+                .max(0.0) as usize
+            + 1;
+        let mut base = 0;
+        let kinds: Vec<BucketKind> = kinds
+            .iter()
+            .map(|&(height_m, part_m)| {
+                // A draw in 0..1 is taken off `v` only where a level is by the draw.
+                let span = (1.0 + SCALE_SPAN / SCALE_LEAST).log2()
+                    + if part_m.is_some() { 1.0 } else { 0.0 };
+                let rows = (Self::AN_OCTAVE * span).ceil() as usize + 1;
+                let k = BucketKind {
+                    height_m,
+                    part_m,
+                    v_least: SCALE_LEAST.log2() - if part_m.is_some() { 1.0 } else { 0.0 },
+                    rows,
+                    base,
+                };
+                base += rows * rings;
+                k
+            })
+            .collect();
+        let mut b = Self {
+            kinds,
+            d0,
+            rings,
+            alt_m: built_alt_m,
+            theta_cut,
+            steps: Vec::new(),
+            of: vec![(0, 0); base],
+        };
+        b.steps = (0..base).map(|i| b.step_of(i, steps) as u16).collect();
+        b
+    }
+
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
+    fn v(k: &BucketKind, scale: f64, own: f64) -> f64 {
+        scale.max(1e-12).log2() - if k.part_m.is_some() { own } else { 0.0 }
+    }
+
+    /// The bucket of a plant of `kind`, this size and draw, `dist_m` along the surface.
+    pub fn at(&self, kind: usize, scale: f64, own: f64, dist_m: f64) -> usize {
+        let k = &self.kinds[kind];
+        let row = ((Self::AN_OCTAVE * (Self::v(k, scale, own) - k.v_least))
+            .floor()
+            .max(0.0) as usize)
+            .min(k.rows - 1);
+        let ring = if dist_m <= self.d0 {
+            0
+        } else {
+            (1 + (Self::AN_OCTAVE * (dist_m / self.d0).log2()).floor() as usize).min(self.rings - 1)
+        };
+        k.base + row * self.rings + ring
+    }
+
+    /// `(kind, row, ring)` of a bucket.
+    fn place(&self, bucket: usize) -> (usize, usize, usize) {
+        let kind = self
+            .kinds
+            .iter()
+            .rposition(|k| k.base <= bucket)
+            .unwrap_or(0);
+        let within = bucket - self.kinds[kind].base;
+        (kind, within / self.rings, within % self.rings)
+    }
+
+    /// A ring's inner edge and its middle (m): the innermost is taken at the eye's foot.
+    fn ring_m(&self, ring: usize) -> (f64, f64) {
+        if ring == 0 {
+            return (0.0, 0.0);
+        }
+        let inner = self.d0 * 2f64.powf((ring - 1) as f64 / Self::AN_OCTAVE);
+        (inner, inner * 2f64.powf(0.5 / Self::AN_OCTAVE))
+    }
+
+    /// The step a bucket is cut at: it is drawn while fewer steps than this plus one are
+    /// cut away. `plant_weight`'s `held` is nothing where the kind's angular size from the
+    /// building eye, half an octave up, is no more than the cut raised by the steps cut.
+    pub fn step(&self, bucket: usize) -> usize {
+        usize::from(self.steps[bucket])
+    }
+
+    fn step_of(&self, bucket: usize, steps: usize) -> usize {
+        let (kind, _, ring) = self.place(bucket);
+        let (inner, _) = self.ring_m(ring);
+        let then = self.kinds[kind].height_m / (inner * inner + self.alt_m * self.alt_m).sqrt();
+        let x = STEPS_AN_OCTAVE * (then * HELD_BEYOND / self.theta_cut.max(1e-300)).log2();
+        ((x.ceil() - 1.0).max(0.0) as usize).min(steps - 1)
+    }
+
+    /// The level a bucket's plants are drawn at by an eye `alt_m` over the ground that has
+    /// moved `moved_m` along it since the set was built, a pixel being `px_rad`: the level
+    /// of the bucket's middle, as near as the move could have brought it.
+    pub fn level(&self, bucket: usize, alt_m: f64, moved_m: f64, px_rad: f64) -> usize {
+        let (kind, row, ring) = self.place(bucket);
+        let k = &self.kinds[kind];
+        let (_, mid) = self.ring_m(ring);
+        let d = (mid - moved_m).max(0.0);
+        let size = 2f64.powf(k.v_least + (row as f64 + 0.5) / Self::AN_OCTAVE);
+        let seen = size / (d * d + alt_m * alt_m).sqrt().max(1e-6) / px_rad;
+        level_for(k.height_m * seen, k.part_m.map(|m| m * seen), 0.0)
+    }
+
+    /// The draws of a frame: each row's plants of one level as one run, skipping the
+    /// buckets cut away (`steps_cut`) and the empty. (`shown` is nothing for a frame's
+    /// draws: the shader hands each plant over by its own place.)
+    pub fn runs(
+        &self,
+        alt_m: f64,
+        moved_m: f64,
+        px_rad: f64,
+        steps_cut: usize,
+        shown: f64,
+    ) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for (bucket, &(first, n)) in self.of.iter().enumerate() {
+            if n == 0 || self.step(bucket) < steps_cut {
+                continue;
+            }
+            let (kind, _, ring) = self.place(bucket);
+            // A look's filter: only where the kind, on level ground, is over the cut shown.
+            if shown > 0.0 {
+                let (inner, _) = self.ring_m(ring);
+                if self.kinds[kind].height_m / (inner * inner + alt_m * alt_m).sqrt() <= shown {
+                    continue;
+                }
+            }
+            let level = self.level(bucket, alt_m, moved_m, px_rad);
+            match runs.last_mut() {
+                Some(r) if r.kind == kind && r.level == level && r.first + r.n == first => r.n += n,
+                _ => runs.push(Run {
+                    kind,
+                    level,
+                    first,
+                    n,
+                }),
+            }
+        }
+        runs
+    }
+
+    /// How many plants stand in the buckets of each step.
+    pub fn by_step(&self, steps: usize) -> Vec<u64> {
+        let mut by = vec![0u64; steps];
+        for (bucket, &(_, n)) in self.of.iter().enumerate() {
+            if n > 0 {
+                by[self.step(bucket).min(steps - 1)] += u64::from(n);
+            }
+        }
+        by
+    }
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::*;
+
+    fn grass_and_oak() -> Buckets {
+        Buckets::new(
+            &[(0.6, Some(0.004)), (18.0, None)],
+            2_000.0,
+            2.0,
+            1.7,
+            1.0e-3,
+            64,
+        )
+    }
+
+    /// A small generator of plants: `(kind, scale, own, dist)`.
+    fn plants(n: usize) -> Vec<(usize, f64, f64, f64)> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unit = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| {
+                let kind = (unit() * 2.0) as usize;
+                (
+                    kind,
+                    SCALE_LEAST + SCALE_SPAN * unit(),
+                    unit(),
+                    2_000.0 * unit().powi(3),
+                )
+            })
+            .collect()
+    }
+
+    /// The derivation, counted: the plants of one bucket are within an eighth of an octave
+    /// of each other in what the level is a function of, from any eye height the body
+    /// allows.
+    #[test]
+    fn a_bucket_spans_no_more_than_an_eighth_of_an_octave_from_any_height() {
+        let b = grass_and_oak();
+        let mut span: std::collections::HashMap<(usize, usize), (f64, f64)> = Default::default();
+        for (ai, alt) in [2.0, 3.7, 30.0, 400.0, 20_000.0].into_iter().enumerate() {
+            for &(kind, scale, own, d) in &plants(200_000) {
+                let v = scale.log2() - if kind == 0 { own } else { 0.0 };
+                let f = v - (d * d + alt * alt).sqrt().log2();
+                let e = span
+                    .entry((ai, b.at(kind, scale, own, d)))
+                    .or_insert((f, f));
+                *e = (e.0.min(f), e.1.max(f));
+            }
+        }
+        let widest = span.values().map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
+        println!(
+            "{} buckets held plants; the widest spans {widest:.4} octave",
+            span.len()
+        );
+        assert!(span.len() > 1_000);
+        assert!(widest <= 1.0 / STEPS_AN_OCTAVE + 1e-9, "{widest}");
+    }
+
+    /// A bucket's level is the level of a plant in it, to within the bucket's own width.
+    #[test]
+    fn a_buckets_level_is_its_plants_own_within_its_width() {
+        let b = grass_and_oak();
+        let px = 0.9 / 1000.0;
+        let within = 2f64.powf(1.0 / Buckets::AN_OCTAVE);
+        let (mut same, mut all) = (0, 0);
+        for alt in [2.0, 3.7, 30.0, 400.0] {
+            for &(kind, scale, own, d) in &plants(50_000) {
+                let (h, part) = [(0.6, Some(0.004)), (18.0, None)][kind];
+                let seen = scale / (d * d + alt * alt).sqrt() / px;
+                let at = |by: f64| level_for(h * seen * by, part.map(|m: f64| m * seen * by), own);
+                let got = b.level(b.at(kind, scale, own, d), alt, 0.0, px);
+                // Levels coarsen as a plant looks smaller.
+                assert!(
+                    at(within) <= got && got <= at(1.0 / within),
+                    "kind {kind} scale {scale} own {own} at {d} m from {alt} m: bucket level {got}, the plant's {}..{}",
+                    at(within),
+                    at(1.0 / within)
+                );
+                all += 1;
+                same += usize::from(got == at(1.0));
+            }
+        }
+        println!("{same} of {all} plants are at exactly their own level");
+        assert!(same * 10 > all * 8);
+    }
+
+    /// Every plant not cut away is in exactly one run; no run is empty; and a row's level
+    /// is one run a level.
+    #[test]
+    fn the_runs_are_the_plants_not_cut_away_once_each() {
+        let mut b = grass_and_oak();
+        let mut counts = vec![0u32; b.len()];
+        for &(kind, scale, own, d) in &plants(100_000) {
+            counts[b.at(kind, scale, own, d)] += 1;
+        }
+        let mut first = 0;
+        for (i, &n) in counts.iter().enumerate() {
+            b.of[i] = (first, n);
+            first += n;
+        }
+        let px = 0.9 / 1000.0;
+        for cut in [0, 5, 20] {
+            let runs = b.runs(1.7, 0.0, px, cut, 0.0);
+            let kept: u32 = (0..b.len())
+                .filter(|&i| b.step(i) >= cut)
+                .map(|i| b.of[i].1)
+                .sum();
+            assert!(runs.iter().all(|r| r.n > 0));
+            assert_eq!(runs.iter().map(|r| r.n).sum::<u32>(), kept);
+            for w in runs.windows(2) {
+                assert!(w[0].first + w[0].n <= w[1].first, "runs overlap");
+            }
+            let filled = counts.iter().filter(|&&n| n > 0).count();
+            println!(
+                "{cut} steps cut: {kept} plants in {} runs ({filled} buckets hold plants)",
+                runs.len()
+            );
+            assert!(runs.len() * 4 < filled, "{} runs", runs.len());
+        }
+        assert_eq!(b.by_step(64).iter().sum::<u64>(), 100_000);
+    }
+
+    /// A bucket is cut away only where the shader's `held` is nothing for all of it, and a
+    /// bucket all of whose plants have none is cut.
+    #[test]
+    fn a_bucket_is_cut_where_the_ground_has_taken_all_of_it_back() {
+        let b = grass_and_oak();
+        let held = |kind: usize, d: f64, cut: usize| {
+            let h = [0.6, 18.0][kind];
+            let then = h / (d * d + 1.7f64 * 1.7).sqrt();
+            (4.0 * (then * HELD_BEYOND / (1.0e-3 * 2f64.powf(cut as f64 / STEPS_AN_OCTAVE))).log2())
+                .clamp(0.0, 1.0)
+        };
+        let mut cut_with_weight = 0;
+        for &(kind, scale, own, d) in &plants(100_000) {
+            let step = b.step(b.at(kind, scale, own, d));
+            for cut in [1usize, 4, 9, 30] {
+                // The top step is always drawn; steps under zero are the set's own edge.
+                if step < cut && held(kind, d, cut) > 0.0 {
+                    cut_with_weight += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cut_with_weight, 0,
+            "plants cut away that the ground still gives up"
+        );
+    }
+}
+
 /// ★ **THE LEVELS BETWEEN A PLANT'S OWN BLADES AND ITS SOLID** (docs/46 row 118): how many
 /// blades each stands one for, made that many times as broad
 /// (`Assembly::mesh_fewer_broader`). Four to one each time: two octaves of breadth a
@@ -688,7 +1088,7 @@ impl Scatter {
                         kind: ki,
                         yaw: cell_unit(cx, cz, salt(3)) * std::f64::consts::TAU,
                         // Real stands vary; ±25% about the assembly's own size.
-                        scale: 0.75 + 0.5 * cell_unit(cx, cz, salt(4)),
+                        scale: SCALE_LEAST + SCALE_SPAN * cell_unit(cx, cz, salt(4)),
                     });
                     if by_angle && self.out.len() >= self.at_most.saturating_mul(2) {
                         let eye_m = self.eye_m;
@@ -833,16 +1233,13 @@ impl Built {
         // changes a slant by at most its own length.
         let quarter = 2f64.powf(0.25);
         let eye_moved = (moved_m * moved_m + (fresh.alt_m - self.alt_m).powi(2)).sqrt();
-        // ★ HEIGHT, by ratio (docs/46 row 118, 2026-12-26): the plants UNDER the eye are as
-        // far off as the eye is high, and each plant's level was chosen for that distance. A
-        // set made at 100 m reaches plants hundreds of metres off on a large picture, so its
-        // rim is far and a drop to eye height moved the eye by less than a quarter of it:
-        // the set was kept, every plant in it at the level it had from 100 m (its solid),
-        // sixty times nearer. Found on Robin's Mac; a descent ends this way.
-        let height = fresh.alt_m.max(1e-3) / self.alt_m.max(1e-3);
-        if !(1.0 / quarter..quarter).contains(&height) {
-            Some("the eye's height changed")
-        } else if eye_moved >= (quarter - 1.0) * self.rim_m.max(1e-3) {
+        // ★ The eye's HEIGHT by itself makes no set stale (docs/46 row 118, 2026-12-26). A
+        // rule that it did stood here while a plant's level was chosen when its set was
+        // built: a set made at 100 m was kept at eye height with every plant at the level
+        // it had from 100 m. The level is now worked out from the eye each frame
+        // ([`Buckets`]), and which plants a set HOLDS is the rule below: a change of height
+        // is a move of the eye like any other.
+        if eye_moved >= (quarter - 1.0) * self.rim_m.max(1e-3) {
             Some("the eye moved")
         } else if ground_moved >= 0.25 {
             Some("the ground under the eye was revised")
@@ -889,28 +1286,27 @@ mod cache_tests {
         }
     }
 
-    /// **A change of season invalidates the mesh without anyone moving** (docs/46 row 58). The plants
-    /// are coloured for the season they were built in; the epoch is an input like the ground height.
-    /// A set made high up is not the answer low down, however far its rim: the plants under
-    /// the eye are as far off as the eye is high.
+    /// ★ RESTATED 2026-12-26 (docs/46 row 118). This said a set made at 100 m is not kept at
+    /// eye height, however far its rim, because each plant's level was chosen for the eye
+    /// that built it. The level is now worked out from the eye each frame ([`Buckets`]); what
+    /// a set HOLDS turns on the rim: with a tuft at the cut 600 m off, the set made at 100 m
+    /// holds tufts out to a slant of 849 m, which from eye height is 849 m along the ground
+    /// against 843 m. So it is kept; with the rim near, it is not.
     #[test]
-    fn a_set_made_from_above_is_not_kept_at_eye_height() {
+    fn a_change_of_height_makes_a_set_stale_by_its_rim_like_any_move() {
         let mut high = at(53.5, -8.5, 60.0, 100.0);
         high.rim_m = 600.0; // a large picture: a tuft is at the cut 600 m off
-        let low = Built {
-            alt_m: 1.7,
-            ..high.clone()
-        };
-        assert_eq!(high.stale_because(&low), Some("the eye's height changed"));
-        assert_eq!(low.stale_because(&high), Some("the eye's height changed"));
-        // Within a quarter octave of height it is kept.
-        let near = Built {
-            alt_m: 100.0 * 2f64.powf(0.2),
-            ..high.clone()
-        };
-        assert_eq!(high.stale_because(&near), None);
+        let low = Built { alt_m: 1.7, ..high };
+        assert_eq!(high.stale_because(&low), None);
+        assert_eq!(low.stale_because(&high), None);
+        // A rim 400 m off: 98.3 m is more than 0.189 of it.
+        let mut near = high;
+        near.rim_m = 400.0;
+        assert_eq!(near.stale_because(&low), Some("the eye moved"));
     }
 
+    /// **A change of season invalidates the mesh without anyone moving** (docs/46 row 58). The plants
+    /// are coloured for the season they were built in; the epoch is an input like the ground height.
     #[test]
     fn a_new_season_makes_the_mesh_stale() {
         let june = at(53.27, -9.05, 390.0, 1.6);
@@ -960,10 +1356,6 @@ mod cache_tests {
         assert!(!low.still_current(&at(53.10, -9.45, 390.0, 3.0)));
     }
 
-    /// ★ RESTATED 2026-12-27 (docs/46 row 118). This said: walking 2.5 m makes the set stale
-    /// and 1.25 m does not, at any height, a number of metres nobody derived. What decides it
-    /// now is how far away the plants near the hand-over are (`rim_m`): a move under
-    /// `2^¼ − 1` (0.189) of that changes no angular size by a quarter octave.
     #[test]
     fn a_set_that_could_be_a_step_larger_is_made_again() {
         let here = Built {
@@ -988,6 +1380,10 @@ mod cache_tests {
         );
     }
 
+    /// ★ RESTATED 2026-12-27 (docs/46 row 118). This said: walking 2.5 m makes the set stale
+    /// and 1.25 m does not, at any height, a number of metres nobody derived. What decides it
+    /// now is how far away the plants near the hand-over are (`rim_m`): a move under
+    /// `2^¼ − 1` (0.189) of that changes no angular size by a quarter octave.
     #[test]
     fn a_move_makes_the_set_stale_by_how_far_its_rim_is() {
         let step = |m: f64| m / EARTH_M_PER_DEG;
