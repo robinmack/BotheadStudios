@@ -624,6 +624,18 @@ impl Counting {
                         }
                         let normal =
                             (ns[0] * w[0] + ns[1] * w[1] + ns[2] * w[2]).normalize_or(DVec3::Y);
+                        // An open face (a broad blade's, `Assembly::mesh_fewer_broader`) is
+                        // seen from either side: the face seen is the one turned to the
+                        // eye. The nearest facet of a closed mesh is turned to it already.
+                        // (A closed mesh is left as it was: at a round part's limb the
+                        // vertex normals lean past the eye, and the count's light was
+                        // taken with them so.)
+                        let open = vs[0].rough < -1.5;
+                        let normal = if open && normal.dot(v) > 0.0 {
+                            -normal
+                        } else {
+                            normal
+                        };
                         let colour = [0, 1, 2].map(|c| {
                             vs[0].col[c] as f64 * w[0]
                                 + vs[1].col[c] as f64 * w[1]
@@ -1301,7 +1313,7 @@ mod tests {
                 SUN_HEIGHTS_DEG.len(),
                 SUN_HEIGHTS_DEG.map(|d| format!("{d:?}")).join(", ")
             ),
-            format!("let per = half / {};", 4 + SUN_HEIGHTS_DEG.len()),
+            format!("let per = half / {};", 4 + 2 * SUN_HEIGHTS_DEG.len()),
             format!("for (var k = 0; k < {}; k++) {{", SUN_HEIGHTS_DEG.len() - 1),
         ] {
             assert!(shader.contains(&line), "the shader does not hold `{line}`");

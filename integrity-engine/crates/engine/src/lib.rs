@@ -1033,8 +1033,16 @@ mod app {
         * 4;
     const CANOPY_HEAD_BYTES: usize = std::mem::size_of::<CanopyUniforms>();
     const CANOPY_SUNS: usize = CANOPY_LOOKS / 4 * crate::terra::canopy::SUN_HEIGHTS_DEG.len();
+    /// ★ Then, as many again: **the mean cosine between the face seen and the Sun, level by
+    /// level** (docs/46 row 118, 2026-12-27; decided by the Claude on Robin's Mac), for each
+    /// look at each Sun height: x = the kind's own mesh, y and z = its mesh with one blade
+    /// for 4 and for 16 (`flora::BLADES_FOR_ONE`), each counted as a stand of its own. A
+    /// stand of few broad blades shows the eye more Sun-turned face than a stand of many
+    /// narrow ones, and a broad blade's share of the counted light is its own cosine over
+    /// its own level's mean.
+    const CANOPY_FACINGS: usize = CANOPY_SUNS;
     /// One end of the season in the looks' buffer, `vec4`s.
-    const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS;
+    const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS + CANOPY_FACINGS;
     /// What is seen along one line of the table at each cover, at the season's two ends.
     type CanopyLine = [[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]; 2];
 
@@ -2285,10 +2293,13 @@ mod app {
             // The looks' buffer as the shader reads it: two ends, each the looks (four a
             // look) and then their direct light at each Sun height.
             let heights = crate::terra::canopy::SUN_HEIGHTS_DEG.len();
-            assert_eq!(super::CANOPY_END, super::CANOPY_LOOKS / 4 * (4 + heights));
+            assert_eq!(
+                super::CANOPY_END,
+                super::CANOPY_LOOKS / 4 * (4 + 2 * heights)
+            );
             for line in [
                 "let half = i32(arrayLength(&canopy_table)) / 2;".to_string(),
-                format!("let per = half / {};", 4 + heights),
+                format!("let per = half / {};", 4 + 2 * heights),
             ] {
                 assert!(SHADER.contains(&line), "the shader does not hold `{line}`");
             }
@@ -17486,18 +17497,42 @@ mod app {
             {
                 let rung = crate::terra::flora::RUNG_SECTORS.len() - 1;
                 self.canopy_spent = (0.0, 0);
+                // Each kind's own mesh, then each kind's broad levels in turn
+                // (`flora::BLADES_FOR_ONE`), counted the same way for the mean cosine of
+                // the faces each shows. A kind with no blades has no such level: nothing
+                // is counted for it there (a mesh of no triangles).
+                let none = || crate::mesher::Mesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                };
+                let mut counted: Vec<(crate::mesher::Mesh, crate::mesher::Mesh, f64)> = self
+                    .flora_kinds[..kinds]
+                    .iter()
+                    .map(|k| {
+                        (
+                            Self::flora_kind_mesh(k, &self.mats, rung, 0.0),
+                            Self::flora_kind_mesh(k, &self.mats, rung, 1.0),
+                            k.crown_m2.max(1e-12).sqrt(),
+                        )
+                    })
+                    .collect();
+                for k in &self.flora_kinds[..kinds] {
+                    for one_in in crate::terra::flora::BLADES_FOR_ONE {
+                        let cell = k.crown_m2.max(1e-12).sqrt();
+                        counted.push(if k.part_m.is_some() {
+                            (
+                                Self::flora_kind_fewer(k, &self.mats, one_in, 0.0),
+                                Self::flora_kind_fewer(k, &self.mats, one_in, 1.0),
+                                cell,
+                            )
+                        } else {
+                            (none(), none(), cell)
+                        });
+                    }
+                }
                 self.canopy_job = Some(CanopyJob {
                     key,
-                    kinds: self.flora_kinds[..kinds]
-                        .iter()
-                        .map(|k| {
-                            (
-                                Self::flora_kind_mesh(k, &self.mats, rung, 0.0),
-                                Self::flora_kind_mesh(k, &self.mats, rung, 1.0),
-                                k.crown_m2.max(1e-12).sqrt(),
-                            )
-                        })
-                        .collect(),
+                    kinds: counted,
                     seen: Vec::new(),
                     counting: None,
                     first: Vec::new(),
@@ -17653,9 +17688,41 @@ mod app {
                     .enumerate()
                     .flat_map(|(at, ends)| [(at, 0, &ends[0]), (at, 1, &ends[1])])
                 {
+                    // A line of a kind's own mesh, or of one of its broad levels (they
+                    // follow the kinds' own: `write_canopy_uniform`'s job).
+                    let (line_of, zi) = (at / ZENITHS, at % ZENITHS);
+                    let levels = crate::terra::flora::BLADES_FOR_ONE.len();
+                    let (k, level) = if line_of < kinds {
+                        (line_of, 0)
+                    } else {
+                        ((line_of - kinds) / levels, 1 + (line_of - kinds) % levels)
+                    };
+                    let lum = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
                     for ai in 0..AZIMUTHS {
                         for (si, seen) in seen.iter().enumerate() {
-                            let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
+                            let entry = ((k * ZENITHS + zi) * AZIMUTHS + ai) * SHARES.len() + si;
+                            // The mean cosine of the faces this mesh's stand shows, by
+                            // Sun height: its direct light over its colour.
+                            for (hi, deg) in canopy::SUN_HEIGHTS_DEG.iter().enumerate() {
+                                let h = deg.to_radians();
+                                let l = seen.look(
+                                    glam::DVec3::new(h.cos(), h.sin(), 0.0),
+                                    canopy::table_bearing(ai),
+                                );
+                                let shows = lum(l.colour);
+                                look[end * CANOPY_END
+                                    + CANOPY_LOOKS
+                                    + CANOPY_SUNS
+                                    + hi * (CANOPY_LOOKS / 4)
+                                    + entry][level] = if shows > 0.0 {
+                                    (lum(l.direct) / shows) as f32
+                                } else {
+                                    0.0
+                                };
+                            }
+                            if level > 0 {
+                                continue;
+                            }
                             let b = end * CANOPY_END + entry * 4;
                             let mut l = seen.look(glam::DVec3::X, canopy::table_bearing(ai));
                             look[b] = [0.0, 0.0, 0.0, l.hidden_per_share as f32];
@@ -19299,8 +19366,10 @@ mod app {
         /// until sure, lines in all, 1 when the table is shown, the milliseconds of
         /// counting spent on this count, the frames it was spread over]`.
         pub fn canopy_count(&self) -> Vec<f64> {
-            let total =
-                (self.flora_kinds.len().min(CANOPY_KINDS) * crate::terra::canopy::ZENITHS) as f64;
+            // Each kind's own mesh and each of its broad levels is a set of lines.
+            let total = (self.flora_kinds.len().min(CANOPY_KINDS)
+                * (1 + crate::terra::flora::BLADES_FOR_ONE.len())
+                * crate::terra::canopy::ZENITHS) as f64;
             let shown = f64::from(u8::from(self.canopy_for.is_some()));
             let (ms, frames) = self.canopy_spent;
             match &self.canopy_job {

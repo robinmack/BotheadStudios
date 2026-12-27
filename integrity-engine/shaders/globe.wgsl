@@ -774,31 +774,32 @@ fn plant_kept(i : VOut) -> bool {
 // ★ **A BROAD BLADE'S SHARE OF THE COUNTED LIGHT, BY ITS OWN FACING** (docs/46 row 118,
 // 2026-12-26; asked for by the Claude on Robin's Mac: a stand of broad blades in the
 // stand's one counted colour is a sheet). The count says what the stand sends this way,
-// which is a mean over its blades. A blade facing the Sun sends more of it and a blade
-// edge-on to the Sun less: as `sun_to_sky * |n.l| + 1`, a leaf lit on either face (it
-// passes light as it reflects it), under a sky that lights every facing alike
-// (★ DECLARED: a leaf's two faces alike, and the sky's light not by facing).
+// which is a mean over the surfaces the eye sees: the Sun's part, each surface by the
+// cosine between the face seen and the Sun, and the sky's part.
 //
-// So that the blades still SUM to the counted light, a blade's figure is taken over the
-// mean of that figure across every turn a plant can stand at (a plant's turn is drawn even
-// about the vertical), each turn weighted by how broad the blade then looks to the eye,
-// `|n.toward|`, since a blade seen edge-on fills no pixels. Sixteen turns.
-fn facing_share(n : vec3<f32>, up : vec3<f32>, toward : vec3<f32>, sun_to_sky : f32) -> f32 {
+// ★ RESTATED 2026-12-27 (decided by the Claude on Robin's Mac). A blade's share of the
+// Sun's part is its own cosine over the MEAN COSINE OF THE FACES ITS OWN LEVEL'S STAND
+// SHOWS along this line of sight under this Sun, which is counted for each level's mesh
+// (`stand_look` leaves the three in `stand_facing`: the kind's own mesh, one blade for 4,
+// one for 16). (It was `sun_to_sky * |n.l| + 1` over the mean of that across every turn a
+// blade can stand at, weighted by how broad it then looks. That is right for a clump seen
+// alone, within 0.3 % over 360 turns. In a stand lit from behind the eye the faces seen
+// are the ones turned to the Sun, more so for 8 broad blades than for 32 narrow ones:
+// read as light, a stand's levels sent 10 to 17 % more than its mean from 2.8 to 5.2 m
+// where its own blades sent -3 to +5 % and its levels unfaced +2 to +6 %.)
+// The Sun's part of the look `stand_look` last read (per unit of the Sun's gain), and
+// the mean cosines of its levels.
+var<private> stand_sun : vec3<f32>;
+var<private> stand_facing : vec3<f32>;
+
+fn facing_share_of_sun(n : vec3<f32>, toward : vec3<f32>, level : i32) -> f32 {
     let l = normalize(u.light_dir.xyz);
-    let e = clamp(dot(n, up), -1.0, 1.0);
-    let c = sqrt(max(1.0 - e * e, 0.0));
-    let east = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), up));
-    let north = cross(up, east);
-    var broad = 0.0;
-    var lit = 0.0;
-    for (var k = 0; k < 16; k++) {
-        let a = (f32(k) + 0.5) * 0.39269908169872414;
-        let nk = up * e + (east * cos(a) + north * sin(a)) * c;
-        let looks = abs(dot(nk, toward));
-        broad += looks;
-        lit += looks * (sun_to_sky * abs(dot(nk, l)) + 1.0);
-    }
-    return (sun_to_sky * abs(dot(n, l)) + 1.0) * broad / max(lit, 1.0e-6);
+    // The face the eye sees.
+    let seen_face = select(n, -n, dot(n, toward) > 0.0);
+    let mean = stand_facing[level];
+    // A level not counted (no figure) is left in the stand's one colour.
+    if (mean <= 0.0) { return 1.0; }
+    return max(dot(seen_face, l), 0.0) / mean;
 }
 
 fn plant_shown(i : VOut) -> vec4<f32> {
@@ -822,22 +823,19 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
     // roughness under zero) is lit as the stand's own counted look, the mean's.
     var shown = own;
-    // The Sun's light over the sky's on a level leaf of this material, then per unit of
-    // facing (read out here: a texture may not be sampled inside the branch below).
-    let level_leaf = lit_parts(i, i.mat, 0.0, foot_up);
-    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let sun_to_sky = dot(level_leaf.sun, lum) * beam
-        / max(dot(foot_up, normalize(u.light_dir.xyz)), 1.0e-3)
-        / max(dot(level_leaf.sky, lum), 1.0e-6);
     if (i.rough < -0.5) {
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
-        shown = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))))).rgb * u.tint.rgb;
-        // Fewer, broader blades: each its share of that by its own facing (a gate's
-        // control turns it off: 256).
+        let look = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))))).rgb;
+        shown = look * u.tint.rgb;
+        // Fewer, broader blades: each its share of the Sun's part of that by its own
+        // facing (a gate's control turns it off: 256). Its level is in its roughness
+        // (`Assembly::mesh_fewer_broader`): -2 where one blade stands for 4, -3 for 16.
         if (i.rough < -1.5 && (u32(u.plants.y) & 256u) == 0u) {
-            shown *= facing_share(normalize(i.normal), foot_up, toward, max(sun_to_sky, 0.0));
+            let level = clamp(i32(round(-i.rough)) - 1, 1, 2);
+            let sun_part = stand_sun * u.atm.w * beam;
+            shown = (look - sun_part + sun_part * facing_share_of_sun(normalize(i.normal), toward, level)) * u.tint.rgb;
         }
     }
     return seen(i, select(shown, vec3<f32>(0.0), dark));
@@ -973,7 +971,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     // One end of the season's share of the table, and how many looks it holds (four each,
     // then their direct light at each height).
     let half = i32(arrayLength(&canopy_table)) / 2;
-    let per = half / 11;
+    let per = half / 18;
     var h0 = 0;
     var hw = 0.0;
     for (var k = 0; k < 6; k++) {
@@ -1015,6 +1013,8 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     let gg = vec3<f32>(dot(u.sky_grad_g.xyz, ex), dot(u.sky_grad_g.xyz, up), side * dot(u.sky_grad_g.xyz, ez));
     let gb = vec3<f32>(dot(u.sky_grad_b.xyz, ex), dot(u.sky_grad_b.xyz, up), side * dot(u.sky_grad_b.xyz, ez));
     var out = vec4<f32>(0.0);
+    stand_sun = vec3<f32>(0.0);
+    stand_facing = vec3<f32>(0.0);
     for (var n = 0; n < 8; n++) {
         let dz = n & 1;
         let da = (n >> 1) & 1;
@@ -1039,6 +1039,10 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
                 max(0.0, bl.w * u.sky_ambient.z + dot(bl.xyz, gb)),
             );
             out += we * wz * wa * ws * vec4<f32>(lit.rgb * SUN_GAIN * beam + sky, hid);
+            stand_sun += we * wz * wa * ws * lit.rgb;
+            let facings = suns + 7 * per;
+            stand_facing += we * wz * wa * ws
+                * mix(canopy_table[facings + h0 * per], canopy_table[facings + (h0 + 1) * per], hw).xyz;
         }
     }
     return out;

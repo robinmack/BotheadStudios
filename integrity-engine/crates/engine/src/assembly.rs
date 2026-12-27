@@ -1467,7 +1467,9 @@ impl Assembly {
                                     + wide.1 * (b * wide.0 * n / 2.0))
                                     .to_array(),
                                 nrm: normal.to_array(),
-                                rough: -2.0,
+                                // Which broad level this is, for the shader: -2 where
+                                // one blade stands for 4, -3 for 16 (a step a factor of 4).
+                                rough: -1.0 - (one_in as f32).log(4.0).round(),
                                 ..first
                             });
                         }
