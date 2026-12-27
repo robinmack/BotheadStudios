@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (morning) — the rim gate judges light; the first candidate is prepared with the far ground as it was
+
+- The rim gate undoes the display code and curve per pixel and compares light. Band bound: chance at the band's own plants and the level law, in quadrature. Pooled by drawn level over six places: one for 4 +1.2 to +1.6 %, one for 16 −0.02 %. It passes. Not judged: plants as their own blades (none in a band at 640 by 400).
+- I had written that the other level gates judge display codes. They do not; the level and slope gates already undid the curve. Corrected in the ledger. Read the gate before describing it.
+- Far ground: default as it was; counted behind `FAR_GROUND_COUNTED=1`.
+- Live at twilight photographed: ground dark, the few blades lit as at midday (the missing shadow term, live, small).
+- Decided, not built: a cover fraction is the share of ground hidden from straight above; leaf area from a cited measurement; sized with the shadow count.
+
 ## 2026-12-27 (later) — the season gate's conditions, the near eye measured, the cover at the footprint
 
 - Season gate: control taken where no kind has a share as well, floors declared, the plant-free frame no longer under the pin (a blind spot the leak test found). A leak of 30° of Sun fails it.

@@ -179,6 +179,35 @@ the ground until the first count; the placed-mesh reference without slope light;
 level-ground slant; the light's own bound in the level gate; shrub classes drawn as the broadleaf
 kind; the set remade while tiles land at 13 km.
 
+
+#### 2b since (docs/46 row 118, 2026-12-26 and 27)
+
+**Levels of a plant by its parts.** A plant whose narrowest part is under a pixel is drawn as fewer,
+broader blades (one for 4, one for 16) and then as one solid lit as the stand is counted
+(`flora::level_for`); the change-over is by each plant's own draw across an octave. Open: near
+straight above, the broader blades hide up to 20 % less ground than the plant's own (row 118).
+
+**The table.** A look's direct light is held at seven Sun heights (derived: the fewest at which a read
+between two is within patch-to-patch) and read at each pixel's own up and Sun bearing. One count
+carries both ends of the season; each pixel mixes them by its own latitude's season. The looks are a
+read-only storage buffer (333 KB).
+
+**The cover at the footprint.** The ground reads its plants' shares and the ground between them from
+the cover as means by level (`canopy::cover_levels`), at the far field's level for the pixel's
+footprint; between samples it is the arithmetic the plants are scattered from.
+
+**The far ground as the integral of the stand is built and switched off.** Beyond the detail window
+the ground is, by default, as it was: the texel's colour lit as a sheet. The counted look there
+(`FAR_GROUND_COUNTED=1`) waits for three things: the shadow of one plant on another (without it a
+stand at twilight outshines its sky), what a cover fraction means for a plant that does not fill its
+outline (decided: the share of ground hidden from straight above, with leaf area from a cited
+measurement; not built), and the counted table shipped with the build.
+
+**What the gates judge.** Light, not display codes: the picture's sRGB code and tone curve are undone
+at each pixel before means are taken (level gate, slope gate, rim gate). A band of the rim gate is
+held to chance at its own number of plants and the level law together; each drawn level, pooled over
+places with no plant in common, to the level law. Not judged yet: plants drawn as their own blades.
+
 ### 2c. What the renderer asks the model, and never recomputes (docs/68 §7)
 
 Everything crossing the boundary is asked for. The protocol is small and most of it exists:
