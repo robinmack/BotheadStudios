@@ -795,6 +795,16 @@ pub struct Built {
     pub n: usize,
 }
 
+/// The steps a set is cut by, an octave of angular size (`clock::Recut`). ★ DECLARED
+/// resolution of the re-cut, not a measured quantity: an eighth of an octave is half the
+/// quarter octave a plant fades over at the set's edge.
+pub const STEPS_AN_OCTAVE: f64 = 8.0;
+
+/// One such step, as a ratio of angle.
+pub fn one_step() -> f64 {
+    2f64.powf(1.0 / STEPS_AN_OCTAVE)
+}
+
 impl Built {
     /// Is a mesh built for `self` still the answer at `fresh`? Tolerances rather than equality:
     /// rebuilding on every float wobble would walk a quarter of a million lattice cells per frame.
@@ -803,6 +813,7 @@ impl Built {
     }
 
     /// Which input moved, when a mesh built for `self` is no longer the answer at `fresh`.
+    /// (`one_step`: a set is cut by [`STEPS_AN_OCTAVE`] steps an octave of angle.)
     pub fn stale_because(&self, fresh: &Built) -> Option<&'static str> {
         let moved_m = ((self.lat - fresh.lat).powi(2) + (self.lon - fresh.lon).powi(2)).sqrt()
             * self.m_per_deg;
@@ -835,11 +846,19 @@ impl Built {
             Some("the eye moved")
         } else if ground_moved >= 0.25 {
             Some("the ground under the eye was revised")
-        } else if !(1.0 / quarter..quarter)
-            .contains(&(fresh.theta_asked.max(1e-12) / self.theta_asked.max(1e-12)))
-        {
-            // The cut the frame's cost asks for has moved by as much either way.
+        } else if fresh.theta_asked.max(1e-12) / self.theta_asked.max(1e-12) >= quarter {
+            // The cut the frame's cost asks for has risen by as much (fewer plants): the
+            // set is cut a step at a time meanwhile (`clock::Recut`).
             Some("the cut asked for moved")
+        } else if self.theta_asked.max(1e-12) / fresh.theta_asked.max(1e-12) >= one_step() {
+            // ★ Or has FALLEN by one of the steps a set is cut by (docs/46 row 118,
+            // 2026-12-26): the device has time for a step more plants than this set holds,
+            // and only a new set can give it them. With a quarter octave to fall before a
+            // new set was made, a set grown from few came to rest anywhere in that
+            // quarter octave under what the device has time for (200,607 plants where a
+            // set cut down from many drew 315,194): where a set settles must not turn on
+            // where it began.
+            Some("there is time for a step more")
         } else if season_moved >= 0.01 {
             Some("the season moved")
         } else {
@@ -945,6 +964,30 @@ mod cache_tests {
     /// and 1.25 m does not, at any height, a number of metres nobody derived. What decides it
     /// now is how far away the plants near the hand-over are (`rim_m`): a move under
     /// `2^¼ − 1` (0.189) of that changes no angular size by a quarter octave.
+    #[test]
+    fn a_set_that_could_be_a_step_larger_is_made_again() {
+        let here = Built {
+            theta_asked: 1.0e-2,
+            ..at(53.10, -9.45, 390.0, 1.5)
+        };
+        let asked = |by: f64| Built {
+            theta_asked: here.theta_asked * by,
+            ..here
+        };
+        // Time for a step more plants (a cut a step lower): a new set.
+        assert_eq!(
+            here.stale_because(&asked(1.0 / one_step() / 1.001)),
+            Some("there is time for a step more")
+        );
+        assert!(here.still_current(&asked(1.0 / one_step() * 1.001)));
+        // Time for fewer: the set is kept (and cut by steps) until a quarter octave.
+        assert!(here.still_current(&asked(2f64.powf(0.25) / 1.001)));
+        assert_eq!(
+            here.stale_because(&asked(2f64.powf(0.25) * 1.001)),
+            Some("the cut asked for moved")
+        );
+    }
+
     #[test]
     fn a_move_makes_the_set_stale_by_how_far_its_rim_is() {
         let step = |m: f64| m / EARTH_M_PER_DEG;

@@ -526,8 +526,9 @@ mod host_tests {
 ///   is kept from one set to the next: a step of another set holds other plants.
 #[derive(Clone, Debug)]
 pub struct Recut {
-    /// The least step drawn.
-    pub open: usize,
+    /// How many of the set's steps are cut away: the least step drawn (steps are numbered
+    /// from the smallest plants up).
+    pub steps_cut: usize,
     sum: f64,
     squares: f64,
     n: u32,
@@ -552,7 +553,7 @@ impl Recut {
     /// A new set of `steps` steps, drawn from `open` up.
     pub fn begin(steps: usize, open: usize) -> Self {
         Self {
-            open,
+            steps_cut: open,
             sum: 0.0,
             squares: 0.0,
             n: 0,
@@ -579,39 +580,40 @@ impl Recut {
     pub fn reading(&mut self, ms: f64, may_ms: f64, by_step: &[u64]) -> usize {
         let steps = by_step.len().min(self.cost.len());
         if self.frames <= Self::FRAMES_SKIPPED {
-            return self.open;
+            return self.steps_cut;
         }
         self.sum += ms;
         self.squares += ms * ms;
         self.n += 1;
         if self.n < Self::READINGS_AT_LEAST {
-            return self.open;
+            return self.steps_cut;
         }
         let n = f64::from(self.n);
         let took = self.sum / n;
         let error = ((self.squares / n - took * took).max(0.0) / (n - 1.0)).sqrt();
         if self.n < Self::READINGS_AT_MOST && (took - may_ms).abs() <= 2.0 * error {
-            return self.open;
+            return self.steps_cut;
         }
         (self.sum, self.squares, self.n) = (0.0, 0.0, 0);
         let timing_frames = self.frames.max(1);
         // What the step between this opening and the last is now known to cost.
-        let came_by_opening = self.before.is_some_and(|(was, _)| was > self.open);
+        let came_by_opening = self.before.is_some_and(|(was, _)| was > self.steps_cut);
         if let Some((was, then)) = self.before.take() {
-            let (low, more, less) = if was > self.open {
-                (self.open, took, then)
+            let (low, more, less) = if was > self.steps_cut {
+                (self.steps_cut, took, then)
             } else {
                 (was, then, took)
             };
             self.cost[low] = Some((more - less).max(0.0));
         }
         // The next opening either way, past steps that hold no plant.
-        let closed = (self.open + 1..steps).find(|&j| by_step[self.open..j].iter().any(|&n| n > 0));
-        let opened = (0..self.open).rev().find(|&j| by_step[j] > 0);
+        let closed = (self.steps_cut + 1..steps)
+            .find(|&j| by_step[self.steps_cut..j].iter().any(|&n| n > 0));
+        let opened = (0..self.steps_cut).rev().find(|&j| by_step[j] > 0);
         let to = if took > may_ms {
             // Over the frame's time: close one step, if any but the top is drawn.
             if let Some(j) = closed {
-                let k = self.open;
+                let k = self.steps_cut;
                 self.wait[k] = if came_by_opening && self.wait[k] > 0 {
                     self.wait[k].saturating_mul(2)
                 } else {
@@ -626,7 +628,7 @@ impl Recut {
         } else {
             if came_by_opening {
                 // The step just opened fits: it is no longer one that did not.
-                self.wait[self.open] = 0;
+                self.wait[self.steps_cut] = 0;
             }
             opened.filter(|&j| {
                 if self.wait[j] == 0 {
@@ -640,11 +642,11 @@ impl Recut {
             })
         };
         if let Some(to) = to {
-            self.before = Some((self.open, took));
-            self.open = to;
+            self.before = Some((self.steps_cut, took));
+            self.steps_cut = to;
             self.frames = 0;
         }
-        self.open
+        self.steps_cut
     }
 }
 
@@ -665,16 +667,16 @@ mod recut_tests {
     }
 
     fn run(r: &mut Recut, may: f64, frames: usize, by_step: &[u64]) -> (usize, usize) {
-        let (mut over, mut changes, mut last) = (0, 0, r.open);
+        let (mut over, mut changes, mut last) = (0, 0, r.steps_cut);
         for _ in 0..frames {
-            if took(r.open) > may {
+            if took(r.steps_cut) > may {
                 over += 1;
             }
             r.tick();
-            r.reading(took(r.open), may, by_step);
-            if r.open != last {
+            r.reading(took(r.steps_cut), may, by_step);
+            if r.steps_cut != last {
                 changes += 1;
-                last = r.open;
+                last = r.steps_cut;
             }
         }
         (over, changes)
@@ -686,11 +688,11 @@ mod recut_tests {
         // All ten steps take 28.8 ms; there are 20 ms: the cliff must go, and all under it.
         let mut r = Recut::begin(10, 0);
         run(&mut r, 20.0, 400, &by_step);
-        assert_eq!(r.open, 8, "the two cheap steps are what fits");
+        assert_eq!(r.steps_cut, 8, "the two cheap steps are what fits");
         // Settled: over the next 10,000 frames the cliff is tried at a lengthening wait,
         // so the frames over the bound are few and fewer.
         let (over, changes) = run(&mut r, 20.0, 10_000, &by_step);
-        assert_eq!(r.open, 8);
+        assert_eq!(r.steps_cut, 8);
         let trial = (Recut::READINGS_AT_MOST + Recut::FRAMES_SKIPPED) as usize;
         assert!(changes <= 2 * 12, "{changes} changes in 10,000 frames");
         assert!(over <= 12 * trial, "{over} frames over the bound");
@@ -702,7 +704,7 @@ mod recut_tests {
         // Begun with the top step alone and time for everything: every step is opened.
         let mut r = Recut::begin(10, 9);
         run(&mut r, 40.0, 400, &by_step);
-        assert_eq!(r.open, 0);
+        assert_eq!(r.steps_cut, 0);
         // And it never moves again.
         assert_eq!(run(&mut r, 40.0, 2_000, &by_step), (0, 0));
     }
@@ -712,12 +714,12 @@ mod recut_tests {
         let by_step = [100u64; 10];
         let mut r = Recut::begin(10, 0);
         run(&mut r, 20.0, 5_000, &by_step);
-        assert_eq!(r.open, 8);
+        assert_eq!(r.steps_cut, 8);
         // The frame's time for plants grows past the cliff's cost: opened within two
         // timings, not at the end of a long wait.
         let two = 2 * (Recut::READINGS_AT_MOST + Recut::FRAMES_SKIPPED) as usize;
         run(&mut r, 20.0 + 25.5, two, &by_step);
-        assert!(r.open <= 7, "still at {}", r.open);
+        assert!(r.steps_cut <= 7, "still at {}", r.steps_cut);
     }
 
     #[test]
@@ -726,6 +728,6 @@ mod recut_tests {
         (by_step[9], by_step[2]) = (100, 100);
         let mut r = Recut::begin(10, 9);
         run(&mut r, 40.0, 30, &by_step);
-        assert_eq!(r.open, 2);
+        assert_eq!(r.steps_cut, 2);
     }
 }

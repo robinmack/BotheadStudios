@@ -8753,7 +8753,7 @@ mod app {
     /// largest plants all stand in the last). ★ DECLARED resolution of the re-cut, not a
     /// measured quantity: an eighth of an octave is half the quarter octave a plant fades
     /// over at the set's edge (`plant_weight`).
-    pub(crate) const FLORA_STEPS_AN_OCTAVE: f64 = 8.0;
+    pub(crate) const FLORA_STEPS_AN_OCTAVE: f64 = crate::terra::flora::STEPS_AN_OCTAVE;
     pub(crate) const FLORA_STEPS: usize = 64;
     /// What the window build gets on a frame that is already over the target, ms: it never
     /// stops, and it adds this at most to a slow frame.
@@ -8897,7 +8897,7 @@ mod app {
         /// How far the drawn set's cut is raised for the eye that is now (1 = not at all).
         flora_recut: f64,
         /// The least step of the drawn set given to the device (0 = all of it).
-        flora_open: usize,
+        flora_steps_cut: usize,
         /// A gate's control: the drawn set is never re-cut. Native only.
         flora_recut_on: bool,
         /// A gate's control: the set is held, the ground gives up its share, and no plant
@@ -10133,7 +10133,7 @@ mod app {
                 flora_cap_m: 0.0,
                 flora_theta_shown: 0.0,
                 flora_recut: 1.0,
-                flora_open: 0,
+                flora_steps_cut: 0,
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
@@ -12864,21 +12864,42 @@ mod app {
             self.frames_withheld
         }
 
+        /// What the step rule last read, ms: `[the frame with no plant in it, the plants'
+        /// pass, the frame's bound]` (zeros until read).
+        pub fn flora_cost_ms(&self) -> Vec<f64> {
+            vec![
+                self.device_bare_ms.unwrap_or(0.0),
+                self.device_plants_ms_last,
+                FRAME_TARGET_MS,
+            ]
+        }
+
         /// A look at what the plant budget is made of this frame (a gate's, and the
         /// console's in a browser).
         pub fn flora_budget_terms(&self) -> String {
+            // A device that gives no time for its passes measures nothing here: the set
+            // stays its first size, and the look says so.
+            if self.device_probe.is_none() {
+                return format!(
+                    "held {}: THIS DEVICE GIVES NO TIME FOR ITS PASSES (no timestamp queries), so nothing is measured and the set stays its first size",
+                    self.flora_at.map_or(0, |b| b.n)
+                );
+            }
             format!(
-                "held {} at cut {:.2e} rim {:.0} m, open {}, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s, recut {:?}",
+                "held {} at cut {:.2e} rim {:.0} m, {} steps cut away, bare {:?} ms, a plant {:?} ms, made {:?}/s, path {:.1} m in {:.2} s, the step rule holds {:?} cut; the plants' pass last took {:.2} ms, finished over clock {:?}, floor {:?} ms",
                 self.flora_at.map_or(0, |b| b.n),
                 self.flora_at.map_or(0.0, |b| b.theta_cut),
                 self.flora_at.map_or(0.0, |b| b.rim_m),
-                self.flora_open,
+                self.flora_steps_cut,
                 self.device_bare_ms,
                 self.device_ms_a_plant,
                 self.flora_made_a_s,
                 self.flora_path.0,
                 self.flora_path.1,
-                self.flora_stepper.open
+                self.flora_stepper.steps_cut,
+                self.device_plants_ms_last,
+                self.device_clock_short,
+                self.device_floor_ms
             )
         }
 
@@ -14712,25 +14733,25 @@ mod app {
                     // (`clock::Recut`); a gate that names its own number of plants, or
                     // turns the re-cut off, is given all of them.
                     let _ = took;
-                    let mut open = self.flora_open;
+                    let mut open = self.flora_steps_cut;
                     if self.flora_budget_pin.is_none() && self.flora_recut_on {
                         let mut by_step = [0u64; FLORA_STEPS];
                         for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
                             by_step[i % FLORA_STEPS] += u64::from(n);
                         }
-                        if self.flora_stepper.open != self.flora_open {
+                        if self.flora_stepper.steps_cut != self.flora_steps_cut {
                             self.flora_stepper =
-                                crate::clock::Recut::begin(FLORA_STEPS, self.flora_open);
+                                crate::clock::Recut::begin(FLORA_STEPS, self.flora_steps_cut);
                         }
                         for &ms in &under {
                             open = self.flora_stepper.reading(ms, may, &by_step);
-                            if open != self.flora_open {
+                            if open != self.flora_steps_cut {
                                 break;
                             }
                         }
                     }
-                    if open != self.flora_open {
-                        self.flora_open = open;
+                    if open != self.flora_steps_cut {
+                        self.flora_steps_cut = open;
                         // What a plant costs is asked again of the plants now drawn.
                         self.device_with = (0.0, 0.0);
                         self.device_whole = (0.0, 0.0);
@@ -15148,9 +15169,9 @@ mod app {
                                     else {
                                         continue;
                                     };
-                                    // Re-cut: only those that stood large enough (`flora_open`).
+                                    // Re-cut: only those that stood large enough (`flora_steps_cut`).
                                     if n > 0
-                                        && i % FLORA_STEPS >= self.flora_open
+                                        && i % FLORA_STEPS >= self.flora_steps_cut
                                         && !self.flora_unseen
                                     {
                                         pass.set_vertex_buffer(0, kind.vertex_buf.slice(..));
@@ -17509,7 +17530,7 @@ mod app {
                 return by;
             }
             for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                if i % FLORA_STEPS >= self.flora_open {
+                if i % FLORA_STEPS >= self.flora_steps_cut {
                     let group = i / FLORA_STEPS;
                     if let Some(k) = by.get_mut(group) {
                         *k += n;
@@ -17528,7 +17549,7 @@ mod app {
                 return by;
             }
             for (i, &(_, n)) in self.flora_places_of.iter().enumerate() {
-                if i % FLORA_STEPS >= self.flora_open {
+                if i % FLORA_STEPS >= self.flora_steps_cut {
                     if let Some(k) = by.get_mut(i / FLORA_STEPS / rungs) {
                         *k += n;
                     }
@@ -17547,7 +17568,7 @@ mod app {
             self.flora_places_of
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| i % FLORA_STEPS >= self.flora_open)
+                .filter(|(i, _)| i % FLORA_STEPS >= self.flora_steps_cut)
                 .map(|(_, &(_, n))| n)
                 .sum()
         }
@@ -17602,9 +17623,10 @@ mod app {
                 from.x as f32,
                 from.y as f32,
                 from.z as f32,
-                // The set's cut, raised to where it is re-cut (`flora_open`): the ground
+                // The set's cut, raised to where it is re-cut (`flora_steps_cut`): the ground
                 // takes back the share of the plants no longer drawn, by the same weight.
-                (b.theta_cut * 2f64.powf(self.flora_open as f64 / FLORA_STEPS_AN_OCTAVE)) as f32,
+                (b.theta_cut * 2f64.powf(self.flora_steps_cut as f64 / FLORA_STEPS_AN_OCTAVE))
+                    as f32,
             ]
         }
 
@@ -17748,7 +17770,7 @@ mod app {
                     // set made for what is drawn this moment would be cut in its turn
                     // (tried: the set fell to 347 plants and was remade without end).
                     // Drawn whole, it grows by what a plant of it took, an octave at most.
-                    if self.flora_open > 0 {
+                    if self.flora_steps_cut > 0 {
                         drawn.max(first) as f64
                     } else {
                         ((FRAME_TARGET_MS - rest).max(0.0) / each).min(grown)
@@ -18222,7 +18244,7 @@ mod app {
                                 // Within its kind and mesh, by how large it stood to the eye
                                 // that asked for the set, in eighths of an octave over the
                                 // least the set holds: so the set can be re-cut by drawing
-                                // fewer of these, largest first (`flora_open`).
+                                // fewer of these, largest first (`flora_steps_cut`).
                                 let least = fresh.theta_cut / crate::terra::flora::HELD_BEYOND;
                                 let then = s.height_m * s.scale
                                     / (s.dist_m * s.dist_m + fresh.alt_m * fresh.alt_m)
@@ -18537,14 +18559,14 @@ mod app {
                                 (from, of_kind.len() as u32)
                             })
                             .collect();
-                        self.flora_open = if drew > 0 {
+                        self.flora_steps_cut = if drew > 0 {
                             self.flora_open_for(f64::from(drew))
                         } else {
                             0
                         };
                         // A new set: nothing measured of the last one's steps is kept.
                         self.flora_stepper =
-                            crate::clock::Recut::begin(FLORA_STEPS, self.flora_open);
+                            crate::clock::Recut::begin(FLORA_STEPS, self.flora_steps_cut);
                         if !flat.is_empty() {
                             let season = turned.to_bits();
                             if self.flora_kind_season != Some(season)
@@ -18893,7 +18915,7 @@ mod app {
         pub fn set_flora_recut(&mut self, on: bool) {
             self.flora_recut_on = on;
             if !on {
-                self.flora_open = 0;
+                self.flora_steps_cut = 0;
             }
         }
 
@@ -20707,6 +20729,14 @@ first undrawable member at {:?}",
                     terra.render().expect("a frame");
                     frames += 1;
                     let now = terra.flora_drawn_count();
+                    // A look at every change of the set, and every 250th frame: `WAY_BACK_LOG`.
+                    if (now != last || frames % 250 == 0) && std::env::var("WAY_BACK_LOG").is_ok() {
+                        println!(
+                            "   frame {frames}: {now} drawn (pending {}); {}",
+                            terra.flora_pending(),
+                            terra.flora_budget_terms()
+                        );
+                    }
                     if terra.flora_pending() || now != last {
                         changed_at = frames;
                         last = now;
@@ -20751,6 +20781,15 @@ first undrawable member at {:?}",
     /// by 1000: once the set has gone a thousand frames unchanged, the next six hundred
     /// hold at most one trial of a closed step (`clock::Recut`: two changes), and end on
     /// the set they began with.
+    ///
+    /// ★ A set drawn at a fifth of the cost settles near the frame's bound, and there a
+    /// device that slows for a while is rightly answered: seen 2026-12-26, the frame with
+    /// no plant went from 2.9 to 5.3 ms and the plants' pass from 20.0 to 32.7 ms, three
+    /// steps were cut and the same three opened again. So a change that takes the set
+    /// UNDER where it settled is allowed only where the record shows it was owed: what
+    /// the rule read at the cut (the bare frame and the plants' pass) is over the frame's
+    /// bound, which the settled set was under. The slowdown is printed, and the set must
+    /// come back to where it settled. A cut with the cost steady fails as before.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_settled_set_stays_settled() {
@@ -20795,20 +20834,58 @@ first undrawable member at {:?}",
             "settled at frame {changed_at}: {last} plants; {}",
             terra.flora_budget_terms()
         );
-        let (mut changes, mut now) = (0, last);
-        for _ in 0..600 {
+        let settled = terra.flora_cost_ms();
+        assert!(
+            settled[0] + settled[1] <= settled[2],
+            "the set settled over the frame's bound: {settled:?}"
+        );
+        // Changes with the cost steady, and those a slowdown in the record asked for.
+        let (mut changes, mut owed, mut now) = (0, 0, last);
+        let mut slowed = false;
+        let mut frame = 0;
+        // Six hundred frames, and where the device slowed, until the set is back (as long
+        // again at most).
+        while frame < 600 || (slowed && now != last && frame < 1_200) {
+            frame += 1;
             terra.render().expect("a frame");
             let n = terra.flora_drawn_count();
             if n != now {
-                changes += 1;
+                let read = terra.flora_cost_ms();
+                // A cut from the settled set or under it, with what the rule read over
+                // the bound: the device took longer over the same plants.
+                let over = read[0] + read[1] > read[2];
+                if n < now && now <= last && over {
+                    println!(
+                        "   frame {frame}: THE DEVICE SLOWED: the bare frame {:.2} ms (settled {:.2}), the plants' pass over {now} plants {:.2} ms (settled {:.2} over {last}): {:.2} times the settled frame, over the bound of {:.1} ms; cut to {n}",
+                        read[0],
+                        settled[0],
+                        read[1],
+                        settled[1],
+                        (read[0] + read[1]) / (settled[0] + settled[1]),
+                        read[2]
+                    );
+                    slowed = true;
+                    owed += 1;
+                } else if n > now && n <= last && slowed {
+                    // Coming back to where it settled.
+                    owed += 1;
+                } else {
+                    changes += 1;
+                }
                 now = n;
+                // A look at each change: `SETTLED_LOG`.
+                if std::env::var("SETTLED_LOG").is_ok() {
+                    println!("   change to {n}: {}", terra.flora_budget_terms());
+                }
             }
         }
-        println!("over 600 frames more: {changes} changes, ending at {now} plants");
+        println!(
+            "over {frame} frames more: {changes} changes with the cost steady, {owed} that a slowdown in the record asked for, ending at {now} plants"
+        );
         assert!(last > 1_000, "settled at only {last} plants");
         assert!(
             changes <= 2,
-            "{changes} changes of a settled set in 600 frames"
+            "{changes} changes of a settled set with its cost steady"
         );
         assert_eq!(now, last, "the settled set of {last} plants ended at {now}");
     }
