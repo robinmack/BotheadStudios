@@ -3,6 +3,15 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (later) — the level counts were built and did not close the gap; not committed
+
+- **What:** each kind's broad levels (one blade for 4, one for 16) were counted as stands of their own, by view and Sun as the table is, and a broad blade's share of the Sun's part became its own cosine over its own level's counted mean. The count was made to turn an open face's normal to the eye. Built, measured, kept as a patch outside the tree; the head is unchanged.
+- **Measured (native, RTX 5060 Ti, one run):** rim gate, one blade for 4: +4.6 % (was +6.2 %), five of its bands 7 to 14 % off; one for 16: -3.0 % (was +1.8 %). Level gate 8.3 % (was 5.3 %; bound 4.72 %). Unfaced is still the closest (+0.7 %, +0.4 %).
+- **Why it did not work:** the counted mean cosines of the three meshes agree with each other within the count's own scatter. Grass, full cover, Sun 7.3 deg up, Sun behind the eye, line 6 of 9: own 0.592, for 4 0.585, for 16 0.589; across the Sun, widest line: 0.213, 0.248, 0.219. So the count does not show a stand of broad blades turning more face to the Sun than a stand of narrow ones, which is the cause I gave on 2026-12-27. That cause is NOT confirmed. What the draw shows and the count does not is still unplaced.
+- **Cost measured:** table 332,640 to 544,320 bytes; first table shown after 1,459 ms of counting over 709 frames (head: 1,214 ms, 589 frames); every line sure by frame 6,400 (head: 3,368).
+- **Also:** the gate `a_frame_of_light_through_the_curve_is_the_shipped_frame` was made to fail on purpose (the shader's curve changed, the CPU's not): 80,076 pixels miss. Restored, it passes.
+- **Next instrument, not built:** read the drawn blades' mean cosine from a frame of light and count the same mesh along the gate's exact line and Sun with no table between, so the draw and the count are compared on one quantity.
+
 ## 2026-12-27 (late) — the ground under drawn crowns has a limit; equal depth resolves one way
 
 - **What:** the ground between drawn plants is a mean of what is left to it, and the ground itself where nothing is left. The single plant pass and the placed plant mesh compare `LessEqual`.
