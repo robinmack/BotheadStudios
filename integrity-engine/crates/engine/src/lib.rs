@@ -21845,6 +21845,103 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **A STAND SENDS UP NO MORE LIGHT THAN FALLS ON ITS GROUND** (docs/46 row 118; asked
+    /// for by the Claude on Robin's Mac, 2026-12-27). Over the counted lines of sight, the
+    /// light a stand sends up per unit of level ground (its seen surface's light times the
+    /// share of the ground it hides, times the cosine of the line from the vertical, summed
+    /// over the solid angle the table holds, over pi) is no more than what falls on that
+    /// ground: the Sun's light times the cosine of its angle from the vertical. No sky is
+    /// given, so none is sent. Every Sun height the table holds is asked, the horizon among
+    /// them: there nothing falls on level ground, and a stand without end sends nothing. The table stops short of the horizon, so the sum is less
+    /// than all the stand sends: a stand that fails this fails the whole. The margin is
+    /// what one counted patch differs from the next (`canopy::patch_to_patch`).
+    ///
+    /// It fails while each surface is lit as if nothing stood between it and the Sun: at a
+    /// low Sun the sides of every plant in the stand are counted fully lit, though all but
+    /// the stand's edge are in the shadow of their neighbours.
+    #[test]
+    #[ignore = "counts the whole table: no device, run with the gates in release"]
+    fn a_stand_sends_up_no_more_light_than_falls_on_its_ground() {
+        use crate::terra::canopy::{self, Counting, AZIMUTHS, SHARES, SUN_HEIGHTS_DEG, ZENITHS};
+        let mats = crate::materials::load();
+        let mut over = Vec::new();
+        for (txt, fol) in [
+            (
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            (crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let seen: Vec<_> = (0..ZENITHS)
+                .map(|zi| {
+                    let mut count = Counting::new(canopy::count_toward(zi), cell, glam::DVec3::Y);
+                    while count.advance(&mesh, 4096) {}
+                    count.seen()
+                })
+                .collect();
+            for (si, &share) in SHARES.iter().enumerate().skip(1) {
+                for &deg in SUN_HEIGHTS_DEG.iter() {
+                    let h = deg.to_radians();
+                    let sun = glam::DVec3::new(h.cos(), h.sin(), 0.0);
+                    // Per line of sight: the mean over bearings (the table's run from the
+                    // Sun's bearing to opposite it; the other half is its mirror) of the
+                    // light sent, by band.
+                    let line = |zi: usize| -> [f64; 3] {
+                        let one = &seen[zi][si];
+                        let hid = (share * one.hidden_per_share).min(1.0);
+                        let mut sum = [0.0; 3];
+                        for ai in 0..AZIMUTHS {
+                            let w = if ai == 0 || ai == AZIMUTHS - 1 {
+                                0.5
+                            } else {
+                                1.0
+                            };
+                            let d = one.look(sun, canopy::table_bearing(ai)).direct;
+                            for b in 0..3 {
+                                sum[b] += w * hid * d[b] / (AZIMUTHS - 1) as f64;
+                            }
+                        }
+                        sum
+                    };
+                    // Sent up: (1/pi) * integral of L cos sin over the table's lines, all
+                    // bearings: 2 * integral over the angle of mean-over-bearing(L) cos sin.
+                    let mut sent = [0.0; 3];
+                    for zi in 1..ZENITHS {
+                        let (z0, z1) = (canopy::table_zenith(zi - 1), canopy::table_zenith(zi));
+                        let (l0, l1) = (line(zi - 1), line(zi));
+                        for b in 0..3 {
+                            sent[b] += (z1 - z0)
+                                * (l0[b] * z0.cos() * z0.sin() + l1[b] * z1.cos() * z1.sin());
+                        }
+                    }
+                    let falls = h.sin();
+                    let most = sent.iter().cloned().fold(0.0, f64::max);
+                    let colour = seen[0][si].colour.iter().cloned().fold(0.0, f64::max);
+                    println!(
+                        "{fol} at cover {share}, Sun {deg} deg up: sends {most:.4}, {falls:.4} falls; its colour from above {colour:.3}"
+                    );
+                    if most > falls * (1.0 + canopy::patch_to_patch()) {
+                        over.push(format!(
+                            "{fol} cover {share} Sun {deg}: sends {most:.4}, {falls:.4} falls"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "a stand sends up more light than falls on its ground: {over:?}"
+        );
+    }
+
     /// ★★ **THE LIQUID'S EDGE IS A SHARE OF THE FOOTPRINT, NOT A NAME** (docs/46 row 118,
     /// 2026-12-27; docs/73 §8 rule 2). Nothing grows under a liquid, so the ground shows its
     /// plants' look over the share of each pixel's footprint that is dry. That share was the

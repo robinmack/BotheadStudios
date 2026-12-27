@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (afternoon) — the conservation gate, committed failing
+
+- **What:** `a_stand_sends_up_no_more_light_than_falls_on_its_ground`: over the counted lines of sight a stand sends up no more light per unit of level ground than the Sun puts on that ground. No device needed; runs with the gates.
+- **Why:** the twilight fault. Each plant surface is lit as if unshadowed by its neighbours.
+- **Verified:** fails at the Sun on the horizon for all three kinds at all four covers (sends 0.012–0.032, nothing falls); passes from 7.3° up. First written without the horizon height it passed everywhere, which is how the missing height was found.
+
 ## 2026-12-27 (midday) — the liquid's edge is a share of the footprint
 
 - **What:** the plants' look no longer switches on the nearest sample's material name. The share of the footprint not under the body's liquid is read smoothly (`dry_share`), and the look is mixed by it.
