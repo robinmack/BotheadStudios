@@ -1027,12 +1027,17 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // Kinds are taken in the order they are listed, tallest first: a later kind shows only where
     // the earlier ones leave the ground open (grass under trees).
     //
-    // ★ The far field keeps its texel's mean colour (what a stand looks like from a place whose
-    // season is not the eye's is recorded open), but the Sun's light on its plants' share is
-    // the window's: level ground's, times the same factor from the same slope (`slope_beam`).
-    // A mountain's forest is then shaded by its slope alike on both sides of the window's edge;
-    // lit as a tilted sheet, a far slope facing a low Sun was brighter than the same slope a
-    // texel inside the window.
+    // ★★ **THE FAR GROUND IS THE INTEGRAL OF THE STAND** (docs/46 row 118, 2026-12-26; the level
+    // law, docs/73 §8 rule 3). Beyond the window it is the same sum as inside it, with no plant
+    // drawn: the bare share lit as its own material, the plants' share showing the stand's
+    // counted look along this line of sight, under this place's own Sun and in its own season.
+    // It was the texel's colour (the cover's fractions times each material's reflectance) lit
+    // as a flat sheet, with only the slope's effect taken from the stand: two statements of the
+    // same leaves that no geometry makes agree, since a sheet's light does not turn with the
+    // view and a stand's does (over grass at eye height the stand is twice the sheet; an oak
+    // stand's sides catch a Sun one degree up and send 1.6 times the sheet's light; from
+    // straight above a forest's shadowed gaps make it 15 to 30 % darker). They met along a
+    // line at the plants' rim. (A gate's control, and the picture as it was: bit 512.)
     var reflected = flat;
     let kinds = i32(canopy.dims.x);
     // Nothing grows under a liquid (`Terra::plant_mixture_at`).
@@ -1073,10 +1078,13 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
                 bare = between_plants.rgb;
             }
             let between = (open * bare * light + crowns) / max(1.0 - drawn, 1.0e-3);
-            // Beyond the window: the texel's colour, its plants' share lit as plants on a slope.
-            let on_plants = level.sun * (beamed / max(hidden, 1.0e-6)) + level.sky;
-            let far = g.albedo * mix(light, on_plants, hidden);
-            reflected = mix(far, between, g.window);
+            reflected = between;
+            if ((u32(u.plants.y) & 512u) != 0u) {
+                // As it was: the texel's colour, its plants' share lit as plants on a slope.
+                let on_plants = level.sun * (beamed / max(hidden, 1.0e-6)) + level.sky;
+                let far = g.albedo * mix(light, on_plants, hidden);
+                reflected = mix(far, between, g.window);
+            }
         }
     }
     return seen(i, reflected);

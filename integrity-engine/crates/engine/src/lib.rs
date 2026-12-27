@@ -9012,6 +9012,9 @@ mod app {
         flora_dark: bool,
         /// A gate's control: broad blades shaded by their own facing (`facing_share`).
         flora_facing: bool,
+        /// Whether the ground beyond the window shows its plants' counted look (it does; off
+        /// is a gate's control and the look before: the texel's colour lit as a sheet).
+        far_ground_counted: bool,
         /// How far along the ground from the eye the nearest plant of each kind in the
         /// set stands, m (infinite where the set holds none).
         flora_nearest_m: Vec<f64>,
@@ -10262,6 +10265,9 @@ mod app {
                 flora_unseen: false,
                 flora_dark: false,
                 flora_facing: true,
+                // (A look: `FAR_GROUND_AS_IT_WAS=1` starts with the far ground as it was, so
+                // that any gate or still can be made old against new from one build.)
+                far_ground_counted: std::env::var_os("FAR_GROUND_AS_IT_WAS").is_none(),
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
@@ -17895,7 +17901,8 @@ mod app {
             let flags = (if self.flora_fade { 0.0 } else { 2.0 })
                 + if self.flora_dark { 4.0 } else { 0.0 }
                 + 8.0 * self.flora_mean_without as f32
-                + if self.flora_facing { 0.0 } else { 256.0 };
+                + if self.flora_facing { 0.0 } else { 256.0 }
+                + if self.far_ground_counted { 0.0 } else { 512.0 };
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19229,6 +19236,12 @@ mod app {
         /// A gate's control: broad blades each in the stand's one counted colour, not
         /// shaded by their own facing.
         #[cfg(not(target_arch = "wasm32"))]
+        /// A gate's control, and the picture as it was: the ground beyond the window as its
+        /// texel's colour lit as a sheet (`false`), not its plants' counted look.
+        pub fn set_far_ground_counted(&mut self, on: bool) {
+            self.far_ground_counted = on;
+        }
+
         pub fn set_flora_facing(&mut self, on: bool) {
             self.flora_facing = on;
         }
@@ -22120,7 +22133,15 @@ first undrawable member at {:?}",
                         acc_model[c] += model[i + c] as f64;
                         acc_summer[c] += summer[i + c] as f64;
                     }
-                } else if moved > 2 {
+                } else if moved > 2 && (0..3).all(|c| model[i + c] == bare[i + c]) {
+                    // ★ A pixel NO PLANT SHOWS IN is one the frame with plants and the frame
+                    // without hold alike, to the level (2026-12-26, docs/46 row 118). It was
+                    // any pixel within 8 levels of the bare frame: but ground past the plants'
+                    // rim carries them as the stand's mean, and that mean now follows the
+                    // season at once (each place mixes the season's two ends; until then a
+                    // pinned season was a recount of seconds, which this gate's three frames
+                    // never saw). 500 such pixels of faint contrast moved with the pin, rightly:
+                    // they are plants.
                     outside_changed += 1;
                 }
             }
