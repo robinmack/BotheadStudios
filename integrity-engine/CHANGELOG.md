@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** along coasts and lakes seen from hundreds of kilometres up, the plants' look ended in squares one terrain sample wide. Whether ground is under the liquid is now read smoothly at the pixel's footprint, like the colour beside it.
+
 - **Changed:** plants no longer end in a disc around the camera. Each is drawn as geometry while it spans about a pixel on screen and fades over one octave of size into the ground, which beyond that shows the stand's own counted average look (lit the way its crowns are, including on mountain slopes) instead of a flat tint. How many are drawn comes from the device's measured frame time, not a fixed number. Forests are no longer lit by a Sun that is below the horizon. A plant whose blades are thinner than a pixel is drawn as fewer, broader blades and then as one solid, so grass no longer shimmers or thins with distance. The stand's average look follows the Sun's height and the season at each place rather than at the camera, and is read over the ground each pixel covers. Inside the detailed area around the camera the ground now shows grass as separate tufts with soil between them where it was a uniform green; seen from high above this reads greyer than before (a known disagreement between the cover data and the tuft's leaf area, recorded in docs/46 row 118).
 
 - **Fixed:** near the ground a new set of plants reached the graphics device in one 27-72 ms write, a visible hitch. A plant is now 24 bytes instead of 64 and a set is written across frames and swapped in when complete; the worst frame under 5 km in recorded descents went from 37-85 ms to 34 ms.

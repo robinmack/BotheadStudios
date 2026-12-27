@@ -9048,6 +9048,8 @@ mod app {
         /// Whether the ground beyond the window shows its plants' counted look (it does; off
         /// is a gate's control and the look before: the texel's colour lit as a sheet).
         far_ground_counted: bool,
+        /// A gate's control: the ground drawn as its dry share (`set_ground_shows_dry`).
+        ground_shows_dry: bool,
         /// How far along the ground from the eye the nearest plant of each kind in the
         /// set stands, m (infinite where the set holds none).
         flora_nearest_m: Vec<f64>,
@@ -10307,6 +10309,7 @@ mod app {
                 // the counted look, so that any gate or still can be made one against the
                 // other from one build.
                 far_ground_counted: std::env::var_os("FAR_GROUND_COUNTED").is_some(),
+                ground_shows_dry: false,
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
@@ -17975,7 +17978,8 @@ mod app {
                 + if self.flora_dark { 4.0 } else { 0.0 }
                 + 8.0 * self.flora_mean_without as f32
                 + if self.flora_facing { 0.0 } else { 256.0 }
-                + if self.far_ground_counted { 0.0 } else { 512.0 };
+                + if self.far_ground_counted { 0.0 } else { 512.0 }
+                + if self.ground_shows_dry { 1024.0 } else { 0.0 };
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19343,6 +19347,19 @@ mod app {
         /// texel's colour lit as a sheet (`false`), not its plants' counted look.
         pub fn set_far_ground_counted(&mut self, on: bool) {
             self.far_ground_counted = on;
+        }
+
+        /// A gate's control (docs/46 row 118): the ground is drawn as the share of each
+        /// pixel's footprint that is not under the body's liquid, as light: 1 dry, 0 wet.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_ground_shows_dry(&mut self, on: bool) {
+            self.ground_shows_dry = on;
+        }
+
+        /// The body's radius, m. Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn planet_radius_m(&self) -> f64 {
+            self.planet_radius
         }
 
         pub fn set_flora_facing(&mut self, on: bool) {
@@ -21826,6 +21843,163 @@ first undrawable member at {:?}",
             from_few >= from_many / (step * step) && from_few <= from_many * step * step,
             "begun from few the set settles at {from_few} plants and begun from many at {from_many}"
         );
+    }
+
+    /// ★★ **THE LIQUID'S EDGE IS A SHARE OF THE FOOTPRINT, NOT A NAME** (docs/46 row 118,
+    /// 2026-12-27; docs/73 §8 rule 2). Nothing grows under a liquid, so the ground shows its
+    /// plants' look over the share of each pixel's footprint that is dry. That share was the
+    /// NAME of the texel's material, read at the nearest texel: where a level is drawn larger
+    /// than its texels (the far field from 400 km and 63 km: 19.5 km samples under pixels of a
+    /// kilometre and less) each wet sample was a hard-edged square, the plants' look on one
+    /// side of a straight line and the texel's colour on the other.
+    ///
+    /// What is judged: the dry share itself, written to the picture (`set_ground_shows_dry`), with
+    /// the sRGB code undone. From 400 km and from 63 km over inland Ireland, looking down:
+    ///
+    /// 1. Between two neighbouring pixels the share steps by no more than a level read
+    ///    smoothly between its samples can: the steepest the cubic B-spline over samples of
+    ///    0 and 1 rises in one sample (worked out here from its own weights), times the
+    ///    ground one pixel covers (the sphere's own geometry, at the picture's corner, where
+    ///    it is most) over the far field's sample spacing each way. The least step the two
+    ///    codes allow is what is held, so the display's rounding is not charged to it.
+    /// 2. The control: both wet and dry ground are in the picture from 400 km, and the
+    ///    share is not one value from 63 km. A picture of one value passes anything.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_liquids_edge_is_a_share_of_the_footprint() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let mut terra =
+            pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let (lat, lon) = (53.5f64, -8.5f64);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.set_ground_shows_dry(true);
+        // The share a code was drawn from: the control writes the share itself to the
+        // picture, so only the sRGB code is undone, for a code moved by `by` codes.
+        let light_of = |code: u8, by: f64| -> f64 {
+            let v = ((f64::from(code) + by) / 255.0).clamp(0.0, 1.0);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        // The steepest a cubic B-spline over samples of 0 and 1 rises, per sample: at a
+        // point `f` between two samples the four weights' slopes sum to nothing, and the
+        // samples that raise it are set to 1.
+        let steepest = (0..=1000)
+            .map(|i| {
+                let f = f64::from(i) / 1000.0;
+                let d = [
+                    -0.5 * (1.0 - f) * (1.0 - f),
+                    1.5 * f * f - 2.0 * f,
+                    -1.5 * f * f + f + 0.5,
+                    0.5 * f * f,
+                ];
+                d.iter().filter(|v| **v > 0.0).sum::<f64>()
+            })
+            .fold(0.0f64, f64::max);
+        let radius = terra.planet_radius_m();
+        let pitch = -1.5f64;
+        let mut failures = Vec::new();
+        for alt in [4.0e5f64, 62_857.0] {
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            let px = terra.frame_pixels().expect("a frame to read");
+            // The ground one pixel covers, at most: along the line from the point under the
+            // eye, at the picture's corner. A line of sight `t` off the vertical meets the
+            // sphere at the arc `radius * (asin((radius + alt) / radius * sin t) - t)`.
+            let one_px = terra.flora_cut()[2];
+            let corner = (std::f64::consts::FRAC_PI_2 + pitch)
+                + (0.5 * ((w * w + h * h) as f64).sqrt() * one_px.tan()).atan();
+            let arc = |t: f64| radius * (((radius + alt) / radius * t.sin()).asin() - t);
+            let px_m = (arc(corner) - arc(corner - one_px)).max(arc(one_px));
+            // The far field's samples: the cover's grid. East to west they are closest at
+            // the latitude in the picture farthest from the equator.
+            let north = lat.abs() + (arc(corner) / radius).to_degrees();
+            let sample_n = std::f64::consts::PI * radius / lc.h as f64;
+            let sample_e = std::f64::consts::TAU * radius * north.to_radians().cos() / lc.w as f64;
+            let bound = steepest * px_m * (1.0 / sample_e + 1.0 / sample_n);
+            let at = |x: usize, y: usize| px[(y * w + x) * 4];
+            let (mut worst, mut where_, mut over) = (0.0f64, (0usize, 0usize), 0usize);
+            let (mut lo, mut hi) = (u8::MAX, u8::MIN);
+            for y in 0..h {
+                for x in 0..w {
+                    let c = at(x, y);
+                    lo = lo.min(c);
+                    hi = hi.max(c);
+                    for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                        if nx >= w || ny >= h {
+                            continue;
+                        }
+                        let n = at(nx, ny);
+                        let (a, b) = (c.min(n), c.max(n));
+                        // The least step the two codes allow.
+                        let step = (light_of(b, -0.5) - light_of(a, 0.5)).max(0.0);
+                        if step > worst {
+                            worst = step;
+                            where_ = (x, y);
+                        }
+                        if step > bound {
+                            over += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "from {:.0} km: one pixel covers at most {px_m:.0} m of samples {sample_e:.0} m \
+                 by {sample_n:.0} m; the dry share from {:.3} to {:.3}; its largest step \
+                 between neighbours {worst:.3} at {where_:?} against {bound:.3}; {over} pairs over",
+                alt / 1000.0,
+                light_of(lo, 0.0),
+                light_of(hi, 0.0),
+            );
+            if over > 0 {
+                failures.push(format!(
+                    "from {:.0} km the dry share steps by {worst:.3} between neighbouring \
+                     pixels at {where_:?}, and a level read between its samples steps by at \
+                     most {bound:.3} there ({over} pairs over)",
+                    alt / 1000.0
+                ));
+            }
+            let (least, most) = (light_of(lo, 0.0), light_of(hi, 0.0));
+            if alt > 1.0e5 && !(least < 0.05 && most > 0.95) {
+                failures.push(format!(
+                    "from {:.0} km the picture does not hold both wet and dry ground (the \
+                     share runs {least:.3} to {most:.3}): the control is lost",
+                    alt / 1000.0
+                ));
+            }
+            if most - least < 0.05 {
+                failures.push(format!(
+                    "from {:.0} km the dry share is one value ({least:.3} to {most:.3}): \
+                     nothing was judged",
+                    alt / 1000.0
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// ★ **A SETTLED SET STAYS SETTLED** (docs/46 row 118). Priced by two timings the set

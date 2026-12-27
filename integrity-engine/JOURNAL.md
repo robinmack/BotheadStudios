@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (midday) — the liquid's edge is a share of the footprint
+
+- **What:** the plants' look no longer switches on the nearest sample's material name. The share of the footprint not under the body's liquid is read smoothly (`dry_share`), and the look is mixed by it.
+- **Why:** from 400 km the head showed one-sample squares along coasts and lakes; from 63 km two hard rectangles. A hard switch on a nearest-read name is a fault whatever else changes.
+- **Verified:** gate `the_liquids_edge_is_a_share_of_the_footprint` fails on the name switch (largest step 0.995 against 0.211 at 400 km; against 0.029 at 63 km) and passes after (0.063; 0.007). Fast suite 822 passed, `mod app` compiles for wasm32. Rim, level, set and settle gates pass on this tree.
+- **Cost (native):** bare frame 7.7–8.6 ms to 9.1–10.0 ms at the set gate's pose; settled set about 485,000 to about 400,000 plants. Bisected: not the reads (switched off: same time); it is the plants' look computed over part-dry footprints the name called liquid. Pixel share not counted.
+- **Open:** the set gate failed once in a full chain (set moving between two neighbouring cuts) and passed five times alone. Unexplained.
+
 ## 2026-12-27 (morning) — the rim gate judges light; the first candidate is prepared with the far ground as it was
 
 - The rim gate undoes the display code and curve per pixel and compares light. Band bound: chance at the band's own plants and the level law, in quadrature. Pooled by drawn level over six places: one for 4 +1.2 to +1.6 %, one for 16 −0.02 %. It passes. Not judged: plants as their own blades (none in a band at 640 by 400).

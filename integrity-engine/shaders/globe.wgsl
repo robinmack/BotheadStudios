@@ -275,6 +275,8 @@ struct GroundLook {
     // Where on the body this is (degrees).
     lat : f32,
     lon : f32,
+    // The share of this footprint that is not under the body's liquid (`dry_share`).
+    dry : f32,
 };
 
 // The material texel under `uv` at level `l` of an integer pyramid — unfiltered, as a material index
@@ -283,6 +285,73 @@ fn material_at(t : texture_2d<u32>, uv : vec2<f32>, l : i32) -> u32 {
     let dims = vec2<i32>(textureDimensions(t, l));
     let p = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(t, p, l).r;
+}
+
+// 1 where a material is not the body's liquid (`canopy.dims.w` is the liquid's index and one;
+// nothing where the body has none).
+fn is_dry(t : texture_2d<u32>, p : vec2<i32>, l : i32, around : bool) -> f32 {
+    let dims = vec2<i32>(textureDimensions(t, l));
+    var q = vec2<i32>(p.x, clamp(p.y, 0, dims.y - 1));
+    // The far field goes round the body; a window ends at its edge.
+    if (around) {
+        q.x = q.x - dims.x * i32(floor(f32(q.x) / f32(dims.x)));
+    } else {
+        q.x = clamp(q.x, 0, dims.x - 1);
+    }
+    return select(1.0, 0.0, f32(textureLoad(t, q, l).r) + 1.0 == canopy.dims.w);
+}
+
+// ★★ **THE SHARE OF A FOOTPRINT THAT IS NOT UNDER THE LIQUID** (docs/46 row 118, 2026-12-27;
+// docs/73 §8 rule 2). A material is a name and a name cannot be read between texels; whether
+// it is the liquid is a quantity (1 or 0 a texel) and can. Read as the colour beside it is:
+// where the level is drawn larger than its texels (`smooth`), the cubic B-spline over the
+// sixteen around the point; otherwise straight lines between the four, at the two levels the
+// footprint lies between. The plants' look was switched on the nearest texel's name, and from
+// 400 km each wet sample of the far field was a square with the plants' look outside it.
+fn dry_share(t : texture_2d<u32>, uv : vec2<f32>, level : f32, smooth_ : bool, around : bool) -> f32 {
+    if (canopy.dims.w < 0.5) { return 1.0; }
+    let top = f32(textureNumLevels(t)) - 1.0;
+    let lv = clamp(level, 0.0, top);
+    let l0 = i32(floor(lv));
+    if (smooth_) {
+        let dims = vec2<f32>(textureDimensions(t, l0));
+        let p = uv * dims - vec2<f32>(0.5);
+        let i = floor(p);
+        let f = p - i;
+        let f2 = f * f;
+        let f3 = f2 * f;
+        let wx = vec4<f32>((1.0 - 3.0 * f.x + 3.0 * f2.x - f3.x) / 6.0,
+                           (4.0 - 6.0 * f2.x + 3.0 * f3.x) / 6.0,
+                           (1.0 + 3.0 * f.x + 3.0 * f2.x - 3.0 * f3.x) / 6.0,
+                           f3.x / 6.0);
+        let wy = vec4<f32>((1.0 - 3.0 * f.y + 3.0 * f2.y - f3.y) / 6.0,
+                           (4.0 - 6.0 * f2.y + 3.0 * f3.y) / 6.0,
+                           (1.0 + 3.0 * f.y + 3.0 * f2.y - 3.0 * f3.y) / 6.0,
+                           f3.y / 6.0);
+        var sum = 0.0;
+        for (var j = 0; j < 4; j++) {
+            for (var k = 0; k < 4; k++) {
+                sum += wx[k] * wy[j] * is_dry(t, vec2<i32>(i) + vec2<i32>(k - 1, j - 1), l0, around);
+            }
+        }
+        return sum;
+    }
+    var out = 0.0;
+    let part = lv - f32(l0);
+    for (var n = 0; n < 2; n++) {
+        let l = min(l0 + n, i32(top));
+        let dims = vec2<f32>(textureDimensions(t, l));
+        let p = uv * dims - vec2<f32>(0.5);
+        let i = floor(p);
+        let f = p - i;
+        let b = vec2<i32>(i);
+        let here = mix(mix(is_dry(t, b, l, around), is_dry(t, b + vec2<i32>(1, 0), l, around), f.x),
+                       mix(is_dry(t, b + vec2<i32>(0, 1), l, around), is_dry(t, b + vec2<i32>(1, 1), l, around), f.x),
+                       f.y);
+        out += here * select(1.0 - part, part, n == 1);
+        if (part <= 0.0) { break; }
+    }
+    return out;
 }
 
 // **A level read SMOOTHLY between its texels** (docs/46 row 104; docs/73 §8 rule 2): the uniform
@@ -350,12 +419,12 @@ fn cover_bare(lat : f32, lon : f32, turned : f32, lod : f32) -> vec4<f32> {
 fn ground_look(wpos : vec3<f32>) -> GroundLook {
     // Derivatives first, in uniform control flow: the ground one pixel sees here, in metres.
     let fp = max(length(dpdx(wpos)), length(dpdy(wpos))) * ap.eye.w;
-    return ground_look_at(wpos, fp);
+    return ground_look_at(wpos, fp, true);
 }
 
 // The same, for a footprint the caller states (metres): a plant asks about the ground at its
 // foot at the footprint of the pixels it is drawn on.
-fn ground_look_at(wpos : vec3<f32>, fp : f32) -> GroundLook {
+fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     let dir = normalize(wpos + ap.eye.xyz);
     // `geo::lat_lon_from_dir`: latitude from y, longitude from (x, −z).
     let lat = degrees(asin(clamp(dir.y, -1.0, 1.0)));
@@ -410,6 +479,11 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32) -> GroundLook {
     out.lat = lat;
     out.lon = lon;
     out.lod = max(lod_g_raw, 0.0);
+    // The window's share and its weight; the far field's share is read after the window, and
+    // only where the window does not answer alone (it is sixteen reads where drawn larger
+    // than its samples).
+    var dry_w = 0.0;
+    var dry_p = 1.0;
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -478,8 +552,25 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32) -> GroundLook {
                 if (w > 0.5 && lod >= l) {
                     out.mat = material_at(p_mat, uv, i32(round(l)));
                 }
+                // Whether it is the liquid IS read between texels, as the colour is.
+                if (liquid) {
+                    dry_p = dry_share(p_mat, uv, l, lod < l, false);
+                }
+                if (liquid && lod < l && l > floor(l)) {
+                    dry_p = mix(dry_p, dry_share(p_mat, uv, min(floor(l) + 1.0, ap.window2.z - 1.0), true, false),
+                                l - floor(l));
+                }
+                dry_w = w;
             }
         }
+    }
+    out.dry = dry_p;
+    if (liquid && dry_w < 1.0) {
+        var dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
+        if (ap.scale.z < 1.0) {
+            dry_far = mix(dry_share(gb_mat, uv_g, lod_g, lod_g_raw < 0.0, true), dry_far, ap.scale.z);
+        }
+        out.dry = mix(dry_far, dry_p, dry_w);
     }
     return out;
 }
@@ -723,7 +814,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     let foot_up = normalize(i.foot.xyz + ap.eye.xyz);
     let fp = length(i.foot.xyz) * pixel / max(abs(dot(normalize(i.foot.xyz), foot_up)), 1.0e-2)
         * ap.eye.w;
-    let g = ground_look_at(i.foot.xyz, fp);
+    let g = ground_look_at(i.foot.xyz, fp, false);
     let kind = i32(i.foot.w);
     let share = cover_shares(g.lat, g.lon, g.lod)[kind];
     let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
@@ -1010,9 +1101,10 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // line at the plants' rim. (A gate's control, and the picture as it was: bit 512.)
     var reflected = flat;
     let kinds = i32(canopy.dims.x);
-    // Nothing grows under a liquid (`Terra::plant_mixture_at`).
-    let dry = f32(g.mat) + 1.0 != canopy.dims.w;
-    if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && dry) {
+    // Nothing grows under a liquid (`Terra::plant_mixture_at`): the plants' look is the look
+    // of the footprint's dry share, and what is under the liquid stays the texel's colour.
+    if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && g.dry > 0.0) {
+        let wet_or_dry = flat;
         let shares = cover_shares(g.lat, g.lon, g.lod);
         var open = 1.0;         // the ground no kind hides
         var stood = 0.0;        // the ground crowns stand on
@@ -1056,6 +1148,12 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
                 reflected = mix(far, between, g.window);
             }
         }
+        reflected = mix(wet_or_dry, reflected, g.dry);
+    }
+    // A gate's control: the picture is the dry share itself, written past the air and
+    // the display's curve (bit 1024).
+    if ((u32(u.plants.y) & 1024u) != 0u) {
+        return vec4<f32>(vec3<f32>(g.dry), 1.0);
     }
     return seen(i, reflected);
 }
