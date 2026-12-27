@@ -21273,7 +21273,7 @@ first undrawable member at {:?}",
                      h: usize,
                      ground: bool,
                      places: &[(f64, f64)]|
-         -> Vec<Vec<[f64; 15]>> {
+         -> Vec<Vec<[f64; 21]>> {
             let mut terra = stood_up(w, h);
             let mut by_level = vec![Vec::new(); 3];
             for &(lat, lon) in places {
@@ -21297,11 +21297,26 @@ first undrawable member at {:?}",
                 let window: Vec<usize> = (h * 7 / 16..h * 9 / 16)
                     .flat_map(|y| (w * 7 / 16..w * 9 / 16).map(move |x| (y * w + x) * 4))
                     .collect();
+                // The ground's counted mean here (many places only): no plant its own
+                // geometry, one held at no share of its own, as the rim gate does it.
+                let mut mean_light = 0.0f64;
+                if places.len() > 3 {
+                    terra.set_flora_budget(1);
+                    let mean = rest(&mut terra);
+                    mean_light = window.iter().map(|&i| f64::from(mean[i + 1])).sum();
+                    terra.set_flora_budget(budget);
+                    rest(&mut terra);
+                }
                 for (level, of_level) in by_level.iter_mut().enumerate() {
-                    let mut sums = [0.0f64; 15];
+                    let mut sums = [0.0f64; 21];
+                    sums[20] = mean_light;
                     terra.set_flora_level_only(level as i32);
                     terra.set_flora_reports(0);
                     let light = rest(&mut terra);
+                    // The same with every broad blade in the stand's one colour.
+                    terra.set_flora_facing(false);
+                    let unfaced = rest(&mut terra);
+                    terra.set_flora_facing(true);
                     terra.set_ground_unseen(!ground);
                     terra.set_flora_reports(1);
                     let cosines = rest(&mut terra);
@@ -21326,6 +21341,11 @@ first undrawable member at {:?}",
                         for c in 0..3 {
                             sums[8 + c] += f64::from(light[i + c]);
                         }
+                        // ★ The window's light split by what the pixel shows (green).
+                        let plant = cosines[i + 2] == 1.0;
+                        sums[15] += f64::from(u8::from(plant));
+                        sums[if plant { 16 } else { 17 }] += f64::from(light[i + 1]);
+                        sums[if plant { 18 } else { 19 }] += f64::from(unfaced[i + 1]);
                         if cosines[i + 2] != 1.0 || lines[i + 2] != 1.0 {
                             continue;
                         }
@@ -21344,10 +21364,10 @@ first undrawable member at {:?}",
             }
             by_level
         };
-        let pooled = |by: Vec<Vec<[f64; 15]>>| -> Vec<[f64; 15]> {
+        let pooled = |by: Vec<Vec<[f64; 21]>>| -> Vec<[f64; 21]> {
             by.iter()
                 .map(|places| {
-                    let mut sum = [0.0f64; 15];
+                    let mut sum = [0.0f64; 21];
                     for p in places {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += v;
@@ -21408,7 +21428,7 @@ first undrawable member at {:?}",
             {
                 // A mean over the places and one deviation of that mean, each place
                 // weighted alike.
-                let of = |f: &dyn Fn(&[f64; 15]) -> f64| {
+                let of = |f: &dyn Fn(&[f64; 21]) -> f64| {
                     let v: Vec<f64> = over_places[level].iter().map(f).collect();
                     let mean = v.iter().sum::<f64>() / v.len() as f64;
                     let var =
@@ -21420,6 +21440,66 @@ first undrawable member at {:?}",
                 let thin = of(&|p| p[1] / p[0].max(1.0));
                 let cover = of(&|p| p[11] / p[0].max(1.0));
                 let light = of(&|p| p[9] / p[7]);
+                // ★ THE WINDOW'S LIGHT SPLIT BY WHAT THE PIXEL SHOWS (asked for by the Claude
+                // on Robin's Mac, 2026-12-27). Window light = share x plant light + (1 -
+                // share) x ground light, so a level's excess over the same place drawn as
+                // its own blades divides exactly into (a) a different share of ground
+                // showing, (b) plant pixels brighter, (c) ground pixels brighter (each
+                // taken at the mean of the two pictures' other terms), as shares of the
+                // own-blade window's light. `(plant, ground)` = the sums' places.
+                for (name, (pl, gr)) in [("faced", (16, 17)), ("unfaced", (18, 19))] {
+                    let share = of(&|p| p[15] / p[7]);
+                    let plant = of(&|p| p[pl] / p[15].max(1.0));
+                    let ground = of(&|p| p[gr] / (p[7] - p[15]).max(1.0));
+                    let mean = of(&|p| p[20] / p[7]);
+                    let spread = |v: Vec<f64>| {
+                        let mean = v.iter().sum::<f64>() / v.len() as f64;
+                        let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                            / (v.len() - 1) as f64;
+                        (mean, (var / v.len() as f64).sqrt())
+                    };
+                    let pairs = || over_places[level].iter().zip(&over_places[0]);
+                    let split = |p: &[f64; 21], plant: usize, ground: usize| {
+                        (
+                            p[15] / p[7],
+                            p[plant] / p[15].max(1.0),
+                            p[ground] / (p[7] - p[15]).max(1.0),
+                            (p[plant] + p[ground]) / p[7],
+                        )
+                    };
+                    let against_mean = spread(
+                        over_places[level]
+                            .iter()
+                            .map(|p| (p[pl] + p[gr]) / p[20] - 1.0)
+                            .collect(),
+                    );
+                    let part = |which: usize| {
+                        spread(
+                            pairs()
+                                .map(|(p, own)| {
+                                    let (s, pp, g, _) = split(p, pl, gr);
+                                    let (so, po, go, wo) = split(own, 16, 17);
+                                    [
+                                        (s - so) * ((pp + po) / 2.0 - (g + go) / 2.0),
+                                        (s + so) / 2.0 * (pp - po),
+                                        (1.0 - (s + so) / 2.0) * (g - go),
+                                        (s * pp + (1.0 - s) * g) - wo,
+                                    ][which]
+                                        / wo
+                                })
+                                .collect(),
+                        )
+                    };
+                    let (a, b, c, all) = (part(0), part(1), part(2), part(3));
+                    println!(
+                        "  SPLIT, {name}: plant pixels {:.4} +- {:.4} of the window; their light {:.4} +- {:.4}; the ground pixels' light {:.4} +- {:.4}; the ground's counted mean {:.4} +- {:.4}; the window beside that mean {:+.4} +- {:.4}",
+                        share.0, share.1, plant.0, plant.1, ground.0, ground.1, mean.0, mean.1, against_mean.0, against_mean.1
+                    );
+                    println!(
+                        "    beside the same place as its own blades {:+.4} +- {:.4} = (a) the share of ground showing {:+.4} +- {:.4}, (b) plant pixels brighter {:+.4} +- {:.4}, (c) ground pixels brighter {:+.4} +- {:.4}",
+                        all.0, all.1, a.0, a.1, b.0, b.1, c.0, c.1
+                    );
+                }
                 if level > 0 {
                     // Each place's light beside the same place's with its own blades.
                     let v: Vec<f64> = over_places[level]

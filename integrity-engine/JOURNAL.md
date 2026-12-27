@@ -3,6 +3,36 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (night) — the split: the own blades are drawn darker than the counted look
+
+- **What:** the instrument splits the window's light into plant pixels and ground pixels, per level, two lines, 36 places, faced and unfaced, beside the ground's counted mean.
+- **Verified (RTX 5060 Ti, 640 x 400, one run a line; green band):**
+
+| | 55.7 deg | 71.1 deg |
+|---|---|---|
+| plant pixel, own blades | 2.494 +- 0.018 | 2.572 +- 0.015 |
+| plant pixel, a broad blade unfaced (the counted look) | 2.623 | 2.705 |
+| plant pixel, one for 4 faced | 2.661 +- 0.016 | 2.733 +- 0.007 |
+| plant pixel, one for 16 faced | 2.673 +- 0.024 | 2.784 +- 0.013 |
+| ground pixel | 0.456 | 0.463 |
+| the ground's counted mean | 2.119 | 2.491 |
+| window beside the mean: own blades | -4.8 % +- 1.1 | -2.8 % +- 0.6 |
+| one for 4 | -2.3 % +- 1.3 | +1.5 % +- 0.4 |
+| one for 16 | +2.6 % +- 1.9 | +5.0 % +- 0.7 |
+
+- **Reading:** of a level's excess over own blades, plant pixels brighter carries +6.3 to +8.3 %, of which 5.2 % is there with the facing off: it is the counted look against the own blades' own shading. Ground showing takes 1.8 to 3.6 % off one for 4. Ground pixels do not differ.
+- **Open:** why a pixel of own blades sends 4.9 % less than the counted look. Not placed. No repair.
+
+## 2026-12-27 (evening, state for whoever picks this up) — the rim excess is being split, not repaired
+
+- **Cleared today:** the placement rule against the count's chance law (one rule by code; ground hidden agrees over 36 places); the ground cutting faces; one clump alone (independent sampler = the count at no cover); the two-means question (one quantity); the facing share as the 6 % (it averages 1.01 to 1.03).
+- **Open:** (1) the rim gate's excess for the broad levels; (2) the drawn mean cosine under the counted at every level, 1.6 % at 55.7 deg and 3 to 4 % at 71.1 deg, growing as the line flattens (cancels in the rim gate; to be placed before the conservation work leans on it); (3) the level gate's shortfall.
+- **Invalid runs and why:** three places for a broad level (about 130 blades: chance); the first flatter-line run (sampler clipped, window inside the hand-over).
+- **Held out:** the level counts (branch `not-for-merge/level-counts-wip`); unfaced blades (refused: it removes what tells blades apart).
+- **Decided by the Claude on Robin's Mac, 14:30 her time:** split the window's light by what the pixel shows (share of plant pixels, plant light, ground light, the ground's counted mean), per level, both lines, 36 places, faced and unfaced, so the excess over own blades divides into (a) ground showing, (b) plant pixels brighter, (c) ground pixels brighter. Report only. If crossed faces hiding less ground carries it, the honest repair is a stand-in derived to carry the same hidden ground and mean light as what it replaces, not a table per level. Not to be built yet.
+- **Then:** compiled-assembly sweep and staleness test; the cover product's own definition; the set gate; sizing the shadow count (report before building).
+- **How to run the instrument:** `bash scripts/gates.sh the_drawn_blades_mean_cosine` (about 15 minutes; `BLADES_PITCH=-0.33 BLADES_BUDGET=130000` for the flatter line).
+
 ## 2026-12-27 (evening) — the broad-level disagreement was chance; draw and count agree on ground hidden
 
 - **What:** the instrument run over 36 places with the spread between them, along two lines; three controls (no ground, one pass, one clump alone sampled by independent code); the facing share read from the picture.
