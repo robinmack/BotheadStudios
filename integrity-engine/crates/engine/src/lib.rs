@@ -8753,6 +8753,12 @@ mod app {
     /// largest plants all stand in the last). ★ DECLARED resolution of the re-cut, not a
     /// measured quantity: an eighth of an octave is half the quarter octave a plant fades
     /// over at the set's edge (`plant_weight`).
+    /// ★ DECLARED: the frames a table that replaces one already shown takes to arrive
+    /// (`write_canopy_uniform`): a quarter of a second at thirty frames a second. Held by
+    /// `the_stands_table_is_shown_after_one_patch_a_line` (no pixel steps by more than one
+    /// display level in a frame) and by its second half (the picture it ends on is the
+    /// picture with no frames on the way, to the bit).
+    pub(crate) const CANOPY_EASE_FRAMES: u32 = 8;
     pub(crate) const FLORA_STEPS_AN_OCTAVE: f64 = crate::terra::flora::STEPS_AN_OCTAVE;
     pub(crate) const FLORA_STEPS: usize = 64;
     /// What the window build gets on a frame that is already over the target, ms: it never
@@ -8955,6 +8961,12 @@ mod app {
         /// A gate's control: the stands' count is not carried on (native only).
         canopy_held: bool,
         canopy_lit_for: Option<i32>,
+        /// ★ The stands' table as the device holds it, the table it is on its way to, and
+        /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
+        canopy_look_now: Vec<[f32; 4]>,
+        canopy_look_to: Vec<[f32; 4]>,
+        canopy_ease_left: u32,
+        canopy_ease: bool,
         /// Whether the ground's slope changes the Sun's light on a plant (`slope_beam`); off
         /// only as a gate's control.
         flora_slope_light: bool,
@@ -10168,6 +10180,10 @@ mod app {
                 canopy_spent: (0.0, 0),
                 canopy_held: false,
                 canopy_lit_for: None,
+                canopy_look_now: Vec::new(),
+                canopy_look_to: Vec::new(),
+                canopy_ease_left: 0,
+                canopy_ease: true,
                 flora_slope_light: true,
                 flora_places_spare: None,
                 flora_handed_ms_a_mb: None,
@@ -17444,10 +17460,44 @@ mod app {
                         }
                     }
                 }
+                // ★ A table that replaces one already shown ARRIVES OVER A FEW FRAMES
+                // (`CANOPY_EASE_FRAMES`), every figure of it by the same even steps to where
+                // it ends: a line counted further, or the Sun moved. The first table shown
+                // replaces nothing (no level lit by it was drawn before) and is shown whole.
+                if self.canopy_ease && self.canopy_look_now.len() == look.len() {
+                    self.canopy_look_to = look;
+                    self.canopy_ease_left = CANOPY_EASE_FRAMES;
+                } else {
+                    self.canopy_look_now = look;
+                    self.canopy_ease_left = 0;
+                    self.queue.write_buffer(
+                        &self.appearance.canopy,
+                        CANOPY_HEAD_BYTES as u64,
+                        bytemuck::cast_slice(&self.canopy_look_now),
+                    );
+                }
+            }
+            if !ready {
+                self.canopy_look_now.clear();
+                self.canopy_ease_left = 0;
+            }
+            if self.canopy_ease_left > 0 {
+                let left = self.canopy_ease_left as f32;
+                if self.canopy_ease_left == 1 {
+                    // It ends on the table itself, to the bit.
+                    self.canopy_look_now.clone_from(&self.canopy_look_to);
+                } else {
+                    for (now, to) in self.canopy_look_now.iter_mut().zip(&self.canopy_look_to) {
+                        for c in 0..4 {
+                            now[c] += (to[c] - now[c]) / left;
+                        }
+                    }
+                }
+                self.canopy_ease_left -= 1;
                 self.queue.write_buffer(
                     &self.appearance.canopy,
                     CANOPY_HEAD_BYTES as u64,
-                    bytemuck::cast_slice(&look),
+                    bytemuck::cast_slice(&self.canopy_look_now),
                 );
             }
 
@@ -18968,6 +19018,13 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_canopy_held(&mut self, held: bool) {
             self.canopy_held = held;
+        }
+
+        /// A gate's control: a table that replaces one shown is shown at once, with no
+        /// frames on the way.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_canopy_ease(&mut self, on: bool) {
+            self.canopy_ease = on;
         }
 
         /// A gate's control: every plant its own facets, none its solid. For the gate that
@@ -21269,84 +21326,119 @@ first undrawable member at {:?}",
     /// of the picture moves by more than one display level, so a refined line is taken as
     /// it arrives. (Shown from less than a patch a line, pixels step by many levels: the
     /// gate was seen to fail that way.)
+    ///
+    /// ★ 2026-12-26: a table that replaces one shown arrives over `CANOPY_EASE_FRAMES`
+    /// (a blade shaded by its own facing takes more than the mean share, and a line
+    /// counted further stepped a pixel by 2). The gate runs it as shipped and with no
+    /// frames on the way: the step is held as shipped, and the two come to rest on the
+    /// same picture to the bit.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_stands_table_is_shown_after_one_patch_a_line() {
         let (json, lm, ev, lc) = shipped_earth();
-        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
-        terra
-            .load_world(
-                &json,
-                &lm.data,
-                lm.w as u32,
-                lm.h as u32,
-                &ev.data,
-                ev.w as u32,
-                ev.h as u32,
-                &lc.data,
-                lc.w as u32,
-                lc.h as u32,
-            )
-            .expect("the shipped Earth loads");
-        // A slice a hundred times a browser's, so that the count ends within the gate.
-        terra.set_mesh_slice_ms(100.0 * app::MESH_SLICE_MS);
-        terra.set_alt_bounds(0.05, 8.0e10);
-        // A look: `TABLE_STAND="lat,lon,alt,pitch"` stands somewhere else.
-        let at: Vec<f64> = std::env::var("TABLE_STAND")
-            .ok()
-            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-            .filter(|v: &Vec<f64>| v.len() == 4)
-            .unwrap_or_else(|| vec![53.5, -8.5, 1.7, -0.15]);
-        terra.set_epoch_sun_over_lon(at[1]);
-        terra.set_draw_flora(true);
-        terra.set_flora_budget(200_000);
-        terra.place_camera(at[0], at[1], at[2], 0.0, at[3]);
-        let (w, h) = (640usize, 400usize);
-        // The largest step any one pixel of the lower half takes, in display levels.
-        let step = |now: &[u8], was: &[u8]| {
-            (h / 2..h)
-                .flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
-                .flat_map(|i| i..i + 3)
-                .map(|i| now[i].abs_diff(was[i]))
-                .max()
-                .unwrap_or(0)
-        };
-        let (mut shown_at, mut last, mut worst) = (None, None::<Vec<u8>>, 0u8);
-        let mut frames = 0;
-        loop {
-            terra.render().expect("a frame");
-            frames += 1;
-            let c: Vec<u32> = terra.canopy_count().iter().map(|&x| x as u32).collect();
-            assert!(c[2] > 0, "no kind to count");
-            if c[3] == 1 {
-                if shown_at.is_none() {
-                    println!("the table is shown at frame {frames}: {c:?}");
-                    assert_eq!(c[0], c[2], "shown before every line had a patch: {c:?}");
-                    assert!(
-                        c[1] < c[2] / 2,
-                        "shown only when the lines were sure: {c:?}"
-                    );
-                    shown_at = Some(frames);
+        // With the frames on the way (as shipped), and with none (the control): the
+        // largest step, and the picture each comes to rest on.
+        let run = |ease: bool| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra.set_canopy_ease(ease);
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            // A slice a hundred times a browser's, so that the count ends within the gate.
+            terra.set_mesh_slice_ms(100.0 * app::MESH_SLICE_MS);
+            terra.set_alt_bounds(0.05, 8.0e10);
+            // A look: `TABLE_STAND="lat,lon,alt,pitch"` stands somewhere else.
+            let at: Vec<f64> = std::env::var("TABLE_STAND")
+                .ok()
+                .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+                .filter(|v: &Vec<f64>| v.len() == 4)
+                .unwrap_or_else(|| vec![53.5, -8.5, 1.7, -0.15]);
+            terra.set_epoch_sun_over_lon(at[1]);
+            terra.set_draw_flora(true);
+            terra.set_flora_budget(200_000);
+            terra.place_camera(at[0], at[1], at[2], 0.0, at[3]);
+            let (w, h) = (640usize, 400usize);
+            // The largest step any one pixel of the lower half takes, in display levels.
+            let step = |now: &[u8], was: &[u8]| {
+                (h / 2..h)
+                    .flat_map(|y| (0..w).map(move |x| (y * w + x) * 4))
+                    .flat_map(|i| i..i + 3)
+                    .map(|i| now[i].abs_diff(was[i]))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let (mut shown_at, mut last, mut worst) = (None, None::<Vec<u8>>, 0u8);
+            let mut frames = 0;
+            loop {
+                terra.render().expect("a frame");
+                frames += 1;
+                let c: Vec<u32> = terra.canopy_count().iter().map(|&x| x as u32).collect();
+                assert!(c[2] > 0, "no kind to count");
+                if c[3] == 1 {
+                    if shown_at.is_none() {
+                        println!("the table is shown at frame {frames}: {c:?}");
+                        assert_eq!(c[0], c[2], "shown before every line had a patch: {c:?}");
+                        assert!(
+                            c[1] < c[2] / 2,
+                            "shown only when the lines were sure: {c:?}"
+                        );
+                        shown_at = Some(frames);
+                    }
+                    // The picture from the second frame after the table is shown (the first
+                    // brings in the levels it lights).
+                    let now = terra.frame_pixels().expect("a frame to read");
+                    if let Some(was) = last.as_ref().filter(|_| frames > shown_at.unwrap() + 2) {
+                        worst = worst.max(step(&now, was));
+                    }
+                    last = Some(now);
+                    if c[1] == c[2] {
+                        break;
+                    }
                 }
-                // The picture from the second frame after the table is shown (the first
-                // brings in the levels it lights).
-                let now = terra.frame_pixels().expect("a frame to read");
-                if let Some(was) = last.as_ref().filter(|_| frames > shown_at.unwrap() + 2) {
-                    worst = worst.max(step(&now, was));
-                }
-                last = Some(now);
-                if c[1] == c[2] {
-                    break;
-                }
+                assert!(frames < 20_000, "the count never ended: {c:?}");
             }
-            assert!(frames < 20_000, "the count never ended: {c:?}");
-        }
-        println!(
-            "refined by frame {frames}; no pixel of the lower half moved by more than {worst} of 255 from one frame to the next"
+            println!(
+            "frames on the way {ease}: refined by frame {frames}; no pixel of the lower half moved by more than {worst} of 255 from one frame to the next"
         );
+            // At rest: the same picture twenty frames running.
+            let (mut same, mut rest) = (0, last.unwrap_or_default());
+            while same < 20 {
+                terra.render().expect("a frame");
+                let now = terra.frame_pixels().expect("a frame to read");
+                same = if now == rest { same + 1 } else { 0 };
+                rest = now;
+                frames += 1;
+                assert!(frames < 40_000, "the picture never came to rest");
+            }
+            (worst, rest)
+        };
+        let (worst, eased) = run(true);
+        let (at_once, whole) = run(false);
+        println!("with no frames on the way the largest step is {at_once} of 255");
         assert!(
             worst <= 1,
             "a pixel stepped by {worst} display levels in one frame"
+        );
+        let differ = eased
+            .chunks_exact(4)
+            .zip(whole.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differ, 0,
+            "the picture a table arrives at over frames is not the picture it arrives at at once: {differ} pixels differ"
         );
     }
 
