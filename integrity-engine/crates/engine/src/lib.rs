@@ -8996,6 +8996,8 @@ mod app {
         /// The least mean time between frames finished ever seen (ms): see
         /// `clock::clock_short`.
         device_floor_ms: Option<f64>,
+        /// The frames finished since the floor was last taken: `(ms, how many)`.
+        device_any: (f64, f64),
         /// The last frame given to the device (a native build waits on it).
         #[cfg(not(target_arch = "wasm32"))]
         device_last_given: Option<wgpu::SubmissionIndex>,
@@ -10180,6 +10182,7 @@ mod app {
                 device_busy: (0.0, 0.0),
                 device_clock_short: None,
                 device_floor_ms: None,
+                device_any: (0.0, 0.0),
                 #[cfg(not(target_arch = "wasm32"))]
                 device_last_given: None,
                 frames_withheld: 0,
@@ -14677,6 +14680,18 @@ mod app {
                     }
                 }
                 for (ms, plants) in finished {
+                    // ★ The floor is the least over EVERY frame finished, whatever it held
+                    // (2026-12-26): taken only over frames that drew the whole set it never
+                    // saw a frame that holds next to nothing, and read the settled frame's
+                    // own period (24.46 ms on a display of 144 a second, on Robin's Mac).
+                    // A mean of eight, so that two notices arriving together are not nothing.
+                    self.device_any = (self.device_any.0 + ms, self.device_any.1 + 1.0);
+                    if self.device_any.1 >= 8.0 {
+                        let mean = self.device_any.0 / self.device_any.1;
+                        self.device_floor_ms =
+                            Some(self.device_floor_ms.map_or(mean, |f| f.min(mean)));
+                        self.device_any = (0.0, 0.0);
+                    }
                     if plants > 0 && plants == drawn_now {
                         self.device_busy = (self.device_busy.0 + ms, self.device_busy.1 + 1.0);
                     }

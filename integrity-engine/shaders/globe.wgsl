@@ -657,8 +657,15 @@ fn fs_main(i : VOut) -> @location(0) vec4<f32> {
 fn plant_kept(i : VOut) -> bool {
     let p = floor(i.clip.xy);
     if (i.fade < 1.0) {
-        let even = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
-        if (even >= i.fade) { return false; }
+        // ★ Across the hand-over a PLANT is there or not, by its own draw (2026-12-26). Its
+        // fragments were kept by a noise of the screen's pixels, which is regular: from 10 m
+        // up, where all the grass in view is inside the hand-over's octave, the meadow was a
+        // printed screen of dots (seen on Robin's Mac). The weight is the plant's (`vs_instanced`
+        // gives every vertex of it the same), so the whole plant goes; the ground gives up
+        // that weight of the stand's share, which is the share of its plants that stand.
+        // (A draw of its own: the level's is the turn itself, the solid's another multiple.)
+        let stands = fract(fract(i.foot.w) * 4099.731 + 0.37);
+        if (stands >= i.fade) { return false; }
     }
     if (i.rough < -0.5) {
         // Lit as its stand is counted: until the count is there (it is spread over frames
