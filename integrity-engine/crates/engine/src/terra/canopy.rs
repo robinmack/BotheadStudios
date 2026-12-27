@@ -154,6 +154,8 @@ struct Shown {
     near: f64,
     direct: [f64; 3],
     colour: [f64; 3],
+    /// Its colour at the season's other end ([`Counting::advance_both`]).
+    other: [f64; 3],
     normal: DVec3,
 }
 
@@ -182,6 +184,9 @@ pub struct Counting {
     /// colour × normal.
     summed: usize,
     sums: [Sums; SHARES.len()],
+    /// The same sums with every plant in its colour at the season's other end
+    /// ([`Counting::advance_both`]): hidden, colour, colour × normal and the facings.
+    other: Box<[Sums; SHARES.len()]>,
     /// Patches counted whole so far, and the Sun's light on each one's seen surface under
     /// each of [`probe_suns`] (see [`Counting::sure`]).
     patches: usize,
@@ -391,6 +396,7 @@ impl Counting {
             over: Self::lists(Vec::new(), side * side),
             summed: 0,
             sums: [Sums::default(); SHARES.len()],
+            other: Box::new([Sums::default(); SHARES.len()]),
             patches: 0,
             lights: Vec::new(),
             before: Box::default(),
@@ -505,6 +511,21 @@ impl Counting {
     /// once every plant is counted, one sample of the ground summed. Answers whether any is
     /// left.
     pub fn advance(&mut self, mesh: &Mesh, steps: usize) -> bool {
+        self.advance_both(mesh, mesh, steps)
+    }
+
+    /// ★ **ONE COUNT, BOTH ENDS OF THE SEASON** (docs/46 row 118, 2026-12-26).
+    /// [`advance`](Self::advance) with the same plant in two colours: `mesh` as it is at one
+    /// end of its season and `other`, the same triangles, as it is at the other end
+    /// ([`seen_other`](Self::seen_other)). What hides what is one question for both.
+    ///
+    /// A material part-way turned reflects the straight mix of its two measured spectra
+    /// (`Material::albedo_when_turned`), and a look is a sum of colours each times its own
+    /// geometry, so a stand part-way turned looks the straight mix of the two ends' looks
+    /// (`a_stand_part_way_turned_is_the_mix_of_its_two_ends`). A far place then has its own
+    /// season's look from a count that knows no date.
+    pub fn advance_both(&mut self, mesh: &Mesh, other: &Mesh, steps: usize) -> bool {
+        assert_eq!(mesh.indices.len(), other.indices.len());
         let (v, cell_m, first) = (self.v, self.cell_m, self.first);
         let side = CELLS as usize * SAMPLES_A_CELL;
         let per_m = SAMPLES_A_CELL as f64 / cell_m;
@@ -540,6 +561,7 @@ impl Counting {
                 let tri = &mesh.indices[self.next_tri * 3..self.next_tri * 3 + 3];
                 self.next_tri += 1;
                 let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                let os = [0, 1, 2].map(|i| &other.vertices[tri[i] as usize]);
                 let ps = vs.map(|vx| place(vx.pos));
                 let ns = vs.map(|vx| {
                     turn * DVec3::new(vx.nrm[0] as f64, vx.nrm[1] as f64, vx.nrm[2] as f64)
@@ -613,6 +635,11 @@ impl Counting {
                             near,
                             direct: colour.map(|c| c * lit),
                             colour,
+                            other: [0, 1, 2].map(|c| {
+                                os[0].col[c] as f64 * w[0]
+                                    + os[1].col[c] as f64 * w[1]
+                                    + os[2].col[c] as f64 * w[2]
+                            }),
                             normal,
                         };
                         match known {
@@ -630,7 +657,7 @@ impl Counting {
             let here = &mut self.over[self.summed];
             self.summed += 1;
             here.sort_by(|nearer, farther| nearer.near.total_cmp(&farther.near));
-            for (sums, s) in self.sums.iter_mut().zip(SHARES) {
+            for ((sums, end), s) in self.sums.iter_mut().zip(self.other.iter_mut()).zip(SHARES) {
                 let mut open = 1.0;
                 for shown in here.iter() {
                     // The chance this plant is the one seen: it stands, and none nearer does.
@@ -650,6 +677,18 @@ impl Counting {
                         f.colour[b] += seen * shown.colour[b];
                     }
                     f.normal += shown.normal * (seen * lum);
+                    // The season's other end: the same seen surface in its other colour.
+                    let lum = shown.other[0] + shown.other[1] + shown.other[2];
+                    let f = &mut end.facing[facing_of(shown.normal)];
+                    for b in 0..3 {
+                        end.colour[b] += seen * shown.other[b];
+                        f.colour[b] += seen * shown.other[b];
+                        for a in 0..3 {
+                            end.cn[b][a] += seen * shown.other[b] * n[a];
+                        }
+                    }
+                    f.normal += shown.normal * (seen * lum);
+                    end.hidden += seen;
                     sums.hidden += seen;
                     open *= 1.0 - s;
                 }
@@ -664,10 +703,20 @@ impl Counting {
     /// What is seen at each of [`SHARES`], under no light yet, once nothing is
     /// [`pending`](Self::pending).
     pub fn seen(&self) -> [Seen; SHARES.len()] {
+        self.seen_of(&self.sums)
+    }
+
+    /// [`seen`](Self::seen) with every plant in its colour at the season's other end
+    /// ([`advance_both`](Self::advance_both)).
+    pub fn seen_other(&self) -> [Seen; SHARES.len()] {
+        self.seen_of(&self.other)
+    }
+
+    fn seen_of(&self, of: &[Sums; SHARES.len()]) -> [Seen; SHARES.len()] {
         let samples = (self.over.len() * self.patches.max(1)) as f64;
         let mut at = 0;
         SHARES.map(|s| {
-            let sums = &self.sums[at];
+            let sums = &of[at];
             at += 1;
             let stood_on = if s > 0.0 { s * samples } else { samples };
             let over = sums.hidden.max(1e-300);
@@ -999,6 +1048,67 @@ mod tests {
         assert!(i == 2 && (w - 1.0).abs() < 1e-9 || i == 3 && w.abs() < 1e-9);
     }
 
+    /// A stand half-way through its turn, counted as such, looks the straight mix of the two
+    /// ends one count carries; and the count of both ends is the count of each alone.
+    #[test]
+    fn a_stand_part_way_turned_is_the_mix_of_its_two_ends() {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let cell = a.crown_m2(fol).sqrt();
+            let mesh = |t: f64| a.mesh_resolved(&mats, sides, round, (6, 20), None, t);
+            let (green, half, dead) = (mesh(0.0), mesh(0.5), mesh(1.0));
+            let zi = 6;
+            let mut both = Counting::new(count_toward(zi), cell, DVec3::Y);
+            while both.advance_both(&green, &dead, 4096) {}
+            let mut alone = Counting::new(count_toward(zi), cell, DVec3::Y);
+            while alone.advance(&dead, 4096) {}
+            let mut mid = Counting::new(count_toward(zi), cell, DVec3::Y);
+            while mid.advance(&half, 4096) {}
+            assert_eq!(
+                both.seen_other(),
+                alone.seen(),
+                "{name}: the other end is not its own count"
+            );
+            let (ends, mid) = ((both.seen(), both.seen_other()), mid.seen());
+            let (mut worst, mut apart) = (0.0f64, 0.0f64);
+            for si in 1..SHARES.len() {
+                for deg in SUN_HEIGHTS_DEG {
+                    let h = deg.to_radians();
+                    let sun = DVec3::new(h.cos(), h.sin(), 0.0);
+                    for ai in 0..AZIMUTHS {
+                        let at = |s: &Seen| s.look(sun, table_bearing(ai));
+                        let (g, d, m) = (at(&ends.0[si]), at(&ends.1[si]), at(&mid[si]));
+                        for (m, g, d) in [
+                            (lum(m.direct), lum(g.direct), lum(d.direct)),
+                            (lum(m.colour), lum(g.colour), lum(d.colour)),
+                        ] {
+                            let mix = 0.5 * (g + d);
+                            worst = worst.max((m - mix).abs() / mix.max(1e-12));
+                        }
+                        apart = apart.max((lum(g.colour) - lum(d.colour)).abs() / lum(g.colour));
+                    }
+                }
+            }
+            println!(
+                "{name}: half-turned is the mix of its ends within {worst:.2e}; the ends are {apart:.3} apart"
+            );
+            // The ends differ (or the test says nothing), and the mix is theirs to a part
+            // in ten thousand: far inside what one patch differs from the next.
+            assert!(apart > 0.05, "{name}: the two ends are one colour");
+            assert!(worst < 1e-4, "{name}: off the mix by {worst}");
+        }
+    }
+
     #[test]
     fn a_count_lit_afterwards_is_the_count_lit_as_it_was_made() {
         let mats = crate::materials::load();
@@ -1100,10 +1210,7 @@ mod tests {
                 SUN_HEIGHTS_DEG.len(),
                 SUN_HEIGHTS_DEG.map(|d| format!("{d:?}")).join(", ")
             ),
-            format!(
-                "let per = i32(arrayLength(&canopy_sun)) / {};",
-                SUN_HEIGHTS_DEG.len()
-            ),
+            format!("let per = half / {};", 4 + SUN_HEIGHTS_DEG.len()),
             format!("for (var k = 0; k < {}; k++) {{", SUN_HEIGHTS_DEG.len() - 1),
         ] {
             assert!(shader.contains(&line), "the shader does not hold `{line}`");

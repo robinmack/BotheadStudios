@@ -1002,38 +1002,63 @@ mod app {
         /// By kind, by the Sun's height above the ground's plane (`canopy::BEAM_HEIGHTS`), two
         /// each: the stand's response at each cover fraction (`slope_beam` in the shader).
         beam: [[[f32; 4]; 2 * crate::terra::canopy::BEAM_HEIGHTS]; CANOPY_KINDS],
-        // The looks follow in the buffer (`CANOPY_LOOKS` of them, four `f32` each), written
-        // when they change: by kind, angle from straight down, bearing from the Sun and cover
-        // fraction (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`):
-        // rgb = the seen surface's colour × `max(n·sun, 0)`, a = the ground hidden over the
-        // ground stood on; then for each band xyz = its colour × normal, w = its colour.
+        /// `bare` at the season's other end (every material fully turned).
+        bare_other: [[f32; 4]; CANOPY_CLASSES],
+        /// ★ How far the season has turned, by latitude: every degree from the south pole
+        /// to the north (`CANOPY_SEASON_LATS`, four to a `vec4`). A far place has its own
+        /// season; each pixel mixes the two ends of the looks by its own.
+        season: [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+        // The looks are in their own buffer (`Appearance::canopy_table`).
     }
 
-    /// How many `vec4`s the looks take after `CanopyUniforms` in its buffer, and how many
-    /// bytes come before them: those are written every frame, the looks when they change.
+    /// The latitudes the season is held at: every degree, pole to pole.
+    const CANOPY_SEASON_LATS: usize = 181;
+    /// ★ **THE LOOKS' BUFFER** (`Appearance::canopy_table`, read-only storage): for each end
+    /// of the season (as the plants are with nothing turned, then with everything turned),
+    /// `CANOPY_LOOKS` `vec4`s, by kind, angle from straight down, bearing from the Sun and
+    /// cover fraction (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`):
+    /// a = the ground hidden over the ground stood on (rgb unused); then for each band
+    /// xyz = its colour × normal, w = its colour. Then `CANOPY_SUNS`: each look's direct
+    /// light (rgb = the seen surface's colour × `max(n·sun, 0)`) at each of
+    /// `canopy::SUN_HEIGHTS_DEG`. (It was the tail of the uniform buffer, 62.9 KB of the
+    /// 64 KiB a browser gives one; two ends do not fit there.)
     const CANOPY_LOOKS: usize = CANOPY_KINDS
         * crate::terra::canopy::ZENITHS
         * crate::terra::canopy::AZIMUTHS
         * crate::terra::canopy::SHARES.len()
         * 4;
     const CANOPY_HEAD_BYTES: usize = std::mem::size_of::<CanopyUniforms>();
-    /// How many `vec4`s the looks' direct light takes, by the Sun's height
-    /// (`canopy::SUN_HEIGHTS_DEG`): its own buffer (`Appearance::canopy_sun`).
     const CANOPY_SUNS: usize = CANOPY_LOOKS / 4 * crate::terra::canopy::SUN_HEIGHTS_DEG.len();
+    /// One end of the season in the looks' buffer, `vec4`s.
+    const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS;
+    /// What is seen along one line of the table at each cover, at the season's two ends.
+    type CanopyLine = [[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]; 2];
+
+    /// How far the season has turned at each of `CANOPY_SEASON_LATS` (every degree from the
+    /// south pole), as the canopy's uniform holds it.
+    fn canopy_season_by_latitude(
+        turned: impl Fn(f64) -> f64,
+    ) -> [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)] {
+        let mut out = [[0.0f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)];
+        for i in 0..CANOPY_SEASON_LATS {
+            out[i / 4][i % 4] = turned(i as f64 - 90.0) as f32;
+        }
+        out
+    }
 
     /// **The plants being counted** (`Terra::write_canopy_uniform`): every kind, along each
     /// angle from straight down the table holds, a slice a frame.
     struct CanopyJob {
         key: (i32, usize),
-        /// Each kind's mesh and lattice spacing.
-        kinds: Vec<(crate::mesher::Mesh, f64)>,
+        /// Each kind's mesh at the season's two ends, and its lattice spacing.
+        kinds: Vec<(crate::mesher::Mesh, crate::mesher::Mesh, f64)>,
         /// What is seen so far, by kind and angle.
-        seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
+        seen: Vec<CanopyLine>,
         counting: Option<crate::terra::canopy::Counting>,
         /// ★ Each line's first counted patch (docs/46 row 118): the table is shown as soon
         /// as every line has one, and `seen` then replaces it line by line as each is
         /// counted until it is sure.
-        first: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
+        first: Vec<CanopyLine>,
         /// When the count was begun, and the frames it has been carried through.
         began_s: f64,
         frames: usize,
@@ -1784,8 +1809,8 @@ mod app {
         /// (`CanopyUniforms`): what the ground reads its plants' shares from.
         cover: wgpu::TextureView,
         canopy: wgpu::Buffer,
-        /// The looks' direct light by the Sun's height (read-only storage).
-        canopy_sun: wgpu::Buffer,
+        /// The looks, both ends of the season (read-only storage; `CANOPY_END`).
+        canopy_table: wgpu::Buffer,
         bind: wgpu::BindGroup,
     }
 
@@ -1951,14 +1976,14 @@ mod app {
             let cover = Self::cover_texture(device, queue, None);
             let canopy = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("appearance-canopy"),
-                size: (CANOPY_HEAD_BYTES + 16 * CANOPY_LOOKS) as u64,
+                size: CANOPY_HEAD_BYTES as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             queue.write_buffer(&canopy, 0, bytemuck::bytes_of(&CanopyUniforms::default()));
-            let canopy_sun = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("appearance-canopy-sun"),
-                size: (16 * CANOPY_SUNS) as u64,
+            let canopy_table = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("appearance-canopy-table"),
+                size: (16 * 2 * CANOPY_END) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1973,7 +1998,7 @@ mod app {
                 &samp_patch,
                 &cover,
                 &canopy,
-                &canopy_sun,
+                &canopy_table,
             );
             AppearanceGpu {
                 layout,
@@ -1985,7 +2010,7 @@ mod app {
                 patch,
                 cover,
                 canopy,
-                canopy_sun,
+                canopy_table,
                 bind,
             }
         }
@@ -2001,7 +2026,7 @@ mod app {
             samp_patch: &wgpu::Sampler,
             cover: &wgpu::TextureView,
             canopy: &wgpu::Buffer,
-            canopy_sun: &wgpu::Buffer,
+            canopy_table: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("appearance-bind"),
@@ -2069,7 +2094,7 @@ mod app {
                     },
                     wgpu::BindGroupEntry {
                         binding: 15,
-                        resource: canopy_sun.as_entire_binding(),
+                        resource: canopy_table.as_entire_binding(),
                     },
                 ],
             })
@@ -2088,7 +2113,7 @@ mod app {
                 &self.samp_patch,
                 &self.cover,
                 &self.canopy,
-                &self.canopy_sun,
+                &self.canopy_table,
             );
         }
     }
@@ -2166,6 +2191,40 @@ mod app {
             assert_eq!(std::mem::size_of::<AppearUniforms>(), 80);
         }
 
+        /// The season is held every degree and read between: how far that is from the
+        /// season asked exactly, at a solstice, an equinox and between.
+        #[test]
+        fn the_season_read_between_degrees_is_the_season() {
+            let read = |table: &[[f32; 4]; super::CANOPY_SEASON_LATS.div_ceil(4)], lat: f64| {
+                // `turned_at` in globe.wgsl.
+                let x = (lat + 90.0).clamp(0.0, 180.0);
+                let i = (x.floor() as usize).min(179);
+                let at = |i: usize| table[i / 4][i % 4] as f64;
+                at(i) + (at(i + 1) - at(i)) * (x - i as f64)
+            };
+            let mut worst = (0.0f64, 0.0, 0.0);
+            for epoch in [1_797_811_200.0, 1_773_964_800.0, 1_792_022_400.0] {
+                let exact = |lat: f64| crate::solar::senescence_fraction(lat, epoch);
+                let table = super::canopy_season_by_latitude(exact);
+                for step in 0..=3600 {
+                    let lat = step as f64 * 0.05 - 90.0;
+                    let off = (read(&table, lat) - exact(lat)).abs();
+                    if off > worst.0 {
+                        worst = (off, lat, epoch);
+                    }
+                }
+            }
+            println!(
+                "the season read between degrees is off by at most {:.5} (at {:.2} deg, epoch {})",
+                worst.0, worst.1, worst.2
+            );
+            // A look moves with the season by no more than its two ends are apart, and the
+            // most any kind's are is 1.1 of the greener (the oak's, measured:
+            // `a_stand_part_way_turned_is_the_mix_of_its_two_ends`); so a season read this
+            // near moves no look by what one counted patch differs from the next.
+            assert!(worst.0 * 1.1 < crate::terra::canopy::patch_to_patch());
+        }
+
         #[test]
         fn the_canopy_uniform_matches_its_shader() {
             let rust = offsets!(
@@ -2177,21 +2236,29 @@ mod app {
                 foliage,
                 share,
                 bare,
-                beam
+                beam,
+                bare_other,
+                season
             );
-            let mut rust = rust;
-            rust.push(("look".to_string(), super::CANOPY_HEAD_BYTES));
             let shader = wgsl_offsets(&wgsl_typed(SHADER, "Canopy"));
             assert_eq!(
                 rust, shader,
                 "CanopyUniforms has drifted from globe.wgsl's `Canopy`"
             );
-            assert_eq!(super::CANOPY_HEAD_BYTES, 16 * (4 + 4 + 32 + 32 + 78));
-            assert!(
-                SHADER.contains(&format!("array<vec4<f32>, {}>", super::CANOPY_LOOKS)),
-                "the shader's looks are not {} long",
-                super::CANOPY_LOOKS
+            assert_eq!(
+                super::CANOPY_HEAD_BYTES,
+                16 * (4 + 4 + 32 + 32 + 78 + 32 + 46)
             );
+            // The looks' buffer as the shader reads it: two ends, each the looks (four a
+            // look) and then their direct light at each Sun height.
+            let heights = crate::terra::canopy::SUN_HEIGHTS_DEG.len();
+            assert_eq!(super::CANOPY_END, super::CANOPY_LOOKS / 4 * (4 + heights));
+            for line in [
+                "let half = i32(arrayLength(&canopy_table)) / 2;".to_string(),
+                format!("let per = half / {};", 4 + heights),
+            ] {
+                assert!(SHADER.contains(&line), "the shader does not hold `{line}`");
+            }
         }
     }
 
@@ -8979,7 +9046,7 @@ mod app {
         /// be; and the Sun's height the looks now on the device were lit for
         /// (`write_canopy_uniform`).
         canopy_for: Option<(i32, usize)>,
-        canopy_seen: Vec<[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]>,
+        canopy_seen: Vec<CanopyLine>,
         canopy_job: Option<CanopyJob>,
         /// The room the stands' lines are counted in, kept from one line to the next and
         /// from one count to the next (`Counting::begin_again`).
@@ -8992,6 +9059,10 @@ mod app {
         canopy_lit_for: Option<i32>,
         /// How long the last lighting of the looks took (ms), every Sun height held.
         canopy_lit_ms: f64,
+        /// The season by latitude as the canopy's uniform holds it, and the hour and pin it
+        /// was made for.
+        canopy_season: [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+        canopy_season_for: Option<(i64, Option<u64>)>,
         /// ★ The stands' table as the device holds it, the table it is on its way to, and
         /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
         canopy_look_now: Vec<[f32; 4]>,
@@ -10212,6 +10283,8 @@ mod app {
                 canopy_held: false,
                 canopy_lit_for: None,
                 canopy_lit_ms: 0.0,
+                canopy_season: [[0.0; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+                canopy_season_for: None,
                 canopy_look_now: Vec::new(),
                 canopy_look_to: Vec::new(),
                 canopy_ease_left: 0,
@@ -17306,7 +17379,9 @@ mod app {
             let sunward = (sun - up * sun.dot(up))
                 .try_normalize()
                 .unwrap_or_else(|| up.any_orthonormal_vector());
-            let key = ((turned * 100.0).round() as i32, kinds);
+            // ★ The count knows no date: it carries the season's two ends
+            // (`Counting::advance_both`), and each pixel mixes them by its own place's.
+            let key = (0, kinds);
             if kinds == 0 {
                 self.canopy_job = None;
             } else if self.canopy_for != Some(key)
@@ -17320,7 +17395,8 @@ mod app {
                         .iter()
                         .map(|k| {
                             (
-                                Self::flora_kind_mesh(k, &self.mats, rung, turned),
+                                Self::flora_kind_mesh(k, &self.mats, rung, 0.0),
+                                Self::flora_kind_mesh(k, &self.mats, rung, 1.0),
                                 k.crown_m2.max(1e-12).sqrt(),
                             )
                         })
@@ -17354,7 +17430,7 @@ mod app {
                         job.seen.len()
                     };
                     let (k, zi) = (at / ZENITHS, at % ZENITHS);
-                    let (mesh, cell_m) = &job.kinds[k];
+                    let (mesh, other, cell_m) = &job.kinds[k];
                     if job.counting.is_none() {
                         // In the room of the line before (`Counting::begin_again`).
                         job.counting = Some(match self.canopy_room.take() {
@@ -17377,7 +17453,7 @@ mod app {
                     let count = job.counting.as_mut().expect("the line in hand");
                     // A few steps at a time (a triangle or a sample each, about a
                     // microsecond), so the clock is asked often enough to keep the slice.
-                    let more = count.advance(mesh, 64);
+                    let more = count.advance_both(mesh, other, 64);
                     let t = crate::clock::now_seconds();
                     if t - unit_from > longest.0 {
                         longest = (t - unit_from, "64 steps of a line");
@@ -17388,13 +17464,13 @@ mod app {
                         // One patch is in: its sums are whole until the next one's are
                         // added, which is not within these few steps.
                         if !more || count.patches() >= 1 {
-                            job.first.push(count.seen());
+                            job.first.push([count.seen(), count.seen_other()]);
                             self.canopy_room = job.counting.take();
                             shown_now = job.first.len() == total;
                             ended = true;
                         }
                     } else if !more {
-                        job.seen.push(count.seen());
+                        job.seen.push([count.seen(), count.seen_other()]);
                         self.canopy_room = job.counting.take();
                         ended = true;
                         if until.is_some() {
@@ -17473,12 +17549,17 @@ mod app {
             if ready && self.canopy_lit_for != Some(lit_for) {
                 self.canopy_lit_for = Some(lit_for);
                 let began_s = crate::clock::now_seconds();
-                let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS + CANOPY_SUNS];
-                for (at, seen) in self.canopy_seen.iter().enumerate() {
+                let mut look = vec![[0.0f32; 4]; 2 * CANOPY_END];
+                for (at, end, seen) in self
+                    .canopy_seen
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(at, ends)| [(at, 0, &ends[0]), (at, 1, &ends[1])])
+                {
                     for ai in 0..AZIMUTHS {
                         for (si, seen) in seen.iter().enumerate() {
                             let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
-                            let b = entry * 4;
+                            let b = end * CANOPY_END + entry * 4;
                             let mut l = seen.look(glam::DVec3::X, canopy::table_bearing(ai));
                             look[b] = [0.0, 0.0, 0.0, l.hidden_per_share as f32];
                             for (hi, deg) in canopy::SUN_HEIGHTS_DEG.iter().enumerate() {
@@ -17487,7 +17568,10 @@ mod app {
                                     glam::DVec3::new(h.cos(), h.sin(), 0.0),
                                     canopy::table_bearing(ai),
                                 );
-                                look[CANOPY_LOOKS + hi * (CANOPY_LOOKS / 4) + entry] = [
+                                look[end * CANOPY_END
+                                    + CANOPY_LOOKS
+                                    + hi * (CANOPY_LOOKS / 4)
+                                    + entry] = [
                                     l.direct[0] as f32,
                                     l.direct[1] as f32,
                                     l.direct[2] as f32,
@@ -17507,7 +17591,7 @@ mod app {
                 }
                 self.canopy_lit_ms = (crate::clock::now_seconds() - began_s) * 1000.0;
                 log::info!(
-                    "canopy: the looks lit for {} Sun heights in {:.2} ms",
+                    "canopy: the looks lit at both ends of the season for {} Sun heights in {:.2} ms",
                     canopy::SUN_HEIGHTS_DEG.len(),
                     self.canopy_lit_ms
                 );
@@ -17522,14 +17606,9 @@ mod app {
                     self.canopy_look_now = look;
                     self.canopy_ease_left = 0;
                     self.queue.write_buffer(
-                        &self.appearance.canopy,
-                        CANOPY_HEAD_BYTES as u64,
-                        bytemuck::cast_slice(&self.canopy_look_now[..CANOPY_LOOKS]),
-                    );
-                    self.queue.write_buffer(
-                        &self.appearance.canopy_sun,
+                        &self.appearance.canopy_table,
                         0,
-                        bytemuck::cast_slice(&self.canopy_look_now[CANOPY_LOOKS..]),
+                        bytemuck::cast_slice(&self.canopy_look_now),
                     );
                 }
             }
@@ -17551,14 +17630,9 @@ mod app {
                 }
                 self.canopy_ease_left -= 1;
                 self.queue.write_buffer(
-                    &self.appearance.canopy,
-                    CANOPY_HEAD_BYTES as u64,
-                    bytemuck::cast_slice(&self.canopy_look_now[..CANOPY_LOOKS]),
-                );
-                self.queue.write_buffer(
-                    &self.appearance.canopy_sun,
+                    &self.appearance.canopy_table,
                     0,
-                    bytemuck::cast_slice(&self.canopy_look_now[CANOPY_LOOKS..]),
+                    bytemuck::cast_slice(&self.canopy_look_now),
                 );
             }
 
@@ -17589,10 +17663,14 @@ mod app {
             // straight above (`canopy::BEAM_HEIGHTS`): what a slope does to a plant's light.
             if ready {
                 for k in 0..kinds {
-                    for (si, seen) in self.canopy_seen[k * ZENITHS].iter().enumerate() {
+                    // The eye's season: a response is a sum of light, so the two ends mix.
+                    let [green, dead] = &self.canopy_seen[k * ZENITHS];
+                    for (si, (green, dead)) in green.iter().zip(dead).enumerate() {
                         for h in 0..canopy::BEAM_HEIGHTS {
+                            let at = canopy::beam_height(h);
                             u.beam[k][h * 2 + si / 4][si % 4] =
-                                seen.response(canopy::beam_height(h)) as f32;
+                                (green.response(at) * (1.0 - turned) + dead.response(at) * turned)
+                                    as f32;
                         }
                     }
                 }
@@ -17621,18 +17699,38 @@ mod app {
                 .map(|k| materials::index_of(&self.mats, &k.foliage))
                 .collect();
             for (class, mix) in self.biome_mix.iter().take(CANOPY_CLASSES).enumerate() {
-                let (mut sum, mut share) = ([0.0f32; 3], 0.0f32);
-                for &(m, f) in mix.iter().filter(|(m, _)| !foliage.contains(m)) {
-                    let a = self.mats[m].albedo_when_turned(turned);
-                    for c in 0..3 {
-                        sum[c] += a[c] * f;
+                // At the season's two ends: each pixel mixes them by its own place's.
+                for (end, bare) in [&mut u.bare[class], &mut u.bare_other[class]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (mut sum, mut share) = ([0.0f32; 3], 0.0f32);
+                    for &(m, f) in mix.iter().filter(|(m, _)| !foliage.contains(m)) {
+                        let a = self.mats[m].albedo_when_turned(end as f64);
+                        for c in 0..3 {
+                            sum[c] += a[c] * f;
+                        }
+                        share += f;
                     }
-                    share += f;
-                }
-                if share > 0.0 {
-                    u.bare[class] = [sum[0] / share, sum[1] / share, sum[2] / share, share];
+                    if share > 0.0 {
+                        *bare = [sum[0] / share, sum[1] / share, sum[2] / share, share];
+                    }
                 }
             }
+            // The season by latitude: made again when the hour or the pin changes.
+            let epoch_s = self.celestial_epoch_s();
+            let made_for = (
+                (epoch_s / 3600.0).floor() as i64,
+                self.plant_season_pin.map(f64::to_bits),
+            );
+            if self.canopy_season_for != Some(made_for) {
+                self.canopy_season_for = Some(made_for);
+                self.canopy_season = canopy_season_by_latitude(|lat| {
+                    self.plant_season_pin
+                        .unwrap_or_else(|| crate::solar::senescence_fraction(lat, epoch_s))
+                });
+            }
+            u.season = self.canopy_season;
             self.queue
                 .write_buffer(&self.appearance.canopy, 0, bytemuck::bytes_of(&u));
         }
@@ -18994,7 +19092,10 @@ mod app {
                             " {} line {zi} ({:.1} deg) hides {:.4?};",
                             kind.assembly_id,
                             crate::terra::canopy::table_zenith(zi).to_degrees(),
-                            seen.iter().map(|s| s.hidden_per_share).collect::<Vec<_>>()
+                            seen[0]
+                                .iter()
+                                .map(|s| s.hidden_per_share)
+                                .collect::<Vec<_>>()
                         );
                     }
                 }

@@ -108,23 +108,27 @@ struct Canopy {
     sunward : vec4<f32>,             // xyz = along the ground toward the Sun; w = 1 when the slope does not change a plant's light (a gate's control)
     foliage : array<vec4<f32>, 4>,   // each kind: rgb = its foliage this season, a = its crown's area (m²)
     share   : array<vec4<f32>, 32>,  // by class: xyz = each kind's cover fraction, w = 1 where the class is land
-    // By kind, by angle from straight down (7), by bearing from the Sun's (7), by cover fraction
-    // 0, ¼, ½, ¾, 1 (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`): rgb = the
-    // seen surface's colour × max(n·sun, 0), a = the ground a stand hides over the ground its
-    // crowns stand on; then by band xyz = its colour × normal (Sun axes), w = its colour.
     bare    : array<vec4<f32>, 32>,  // by class: rgb = the mean colour of what is no kind's foliage, w = its share of the ground
     // ★ The stand's response to the Sun by its height above the ground's own plane
     // (`canopy::BEAM_HEIGHTS`: 13 heights, even in angle from straight below to straight
     // above), by kind; two each: the five cover fractions' responses (x y z w, then x).
     beam    : array<vec4<f32>, 78>,
-    look    : array<vec4<f32>, 3780>,
+    bare_other : array<vec4<f32>, 32>,  // `bare` with every material fully turned
+    // ★ How far the season has turned by latitude, every degree from the south pole (four to
+    // a vec4): a far place has its own season (`turned_at`).
+    season  : array<vec4<f32>, 46>,
 };
 @group(1) @binding(14) var<uniform> canopy : Canopy;
-// ★ A look's DIRECT light by the Sun's height above the place (docs/46 row 118, 2026-12-26):
-// `canopy::SUN_HEIGHTS_DEG` heights, each every entry of `canopy.look` (945): rgb = the seen
-// surface's colour × max(n·sun, 0). A far place stands under another Sun than the eye, so
-// each fragment reads between the two heights either side of its own Sun.
-@group(1) @binding(15) var<storage, read> canopy_sun : array<vec4<f32>>;
+// ★ **THE LOOKS** (docs/46 row 118; `CANOPY_END` in the engine). Twice over, for the two ends
+// of the season (nothing turned, everything turned; a stand part-way turned looks their
+// straight mix): by kind, by angle from straight down, by bearing from the Sun's, by cover
+// fraction 0, ¼, ½, ¾, 1 (`canopy::ZENITHS`, `AZIMUTHS`, `SHARES`), four each (`canopy::Look`):
+// a = the ground a stand hides over the ground its crowns stand on; then by band xyz = its
+// colour × normal (Sun axes), w = its colour. Then each look's DIRECT light (rgb = the seen
+// surface's colour × max(n·sun, 0)) at each of `canopy::SUN_HEIGHTS_DEG`: a far place stands
+// under another Sun than the eye, so each fragment reads between the two heights either side
+// of its own Sun.
+@group(1) @binding(15) var<storage, read> canopy_table : array<vec4<f32>>;
 
 struct VOut {
     // Invariant: the plants are drawn twice (depth first, then the colour of what is
@@ -336,7 +340,7 @@ fn cover_shares(lat : f32, lon : f32) -> vec3<f32> {
 // **The ground between the plants at a place**: rgb = the mean colour of what its classes hold
 // that is no kind's foliage, by the same four samples and weights as `cover_shares` and by each
 // class's share of such ground; a = that share (0 where the classes say nothing but plants).
-fn cover_bare(lat : f32, lon : f32) -> vec4<f32> {
+fn cover_bare(lat : f32, lon : f32, turned : f32) -> vec4<f32> {
     let dims = vec2<f32>(canopy.dims.y, canopy.dims.z);
     if (dims.x < 1.0) { return vec4<f32>(0.0); }
     var uu = (lon + 180.0) / 360.0;
@@ -356,7 +360,7 @@ fn cover_bare(lat : f32, lon : f32) -> vec4<f32> {
             let y = clamp(i32(c0.y) + j, 0, h_i - 1);
             let cls = min(textureLoad(cover_class, vec2<i32>(x, y), 0).r, 31u);
             let land = canopy.share[cls].w;
-            let row = canopy.bare[cls];
+            let row = mix(canopy.bare[cls], canopy.bare_other[cls], turned);
             let wx = select(1.0 - t.x, t.x, k == 1);
             let wy = select(1.0 - t.y, t.y, j == 1);
             acc += row.rgb * (wx * wy * land * row.w);
@@ -693,7 +697,7 @@ fn plant_kept(i : VOut) -> bool {
             let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
             // The count's share is of the GROUND hidden along the line of sight; seen square-on
             // that is `down` of it. (What is hidden does not turn on the Sun: beam 1.)
-            let keep = stand_look(kind, 0.0, toward, 1.0, foot_up).a * crown * down / max(outline, 1.0e-9);
+            let keep = stand_look(kind, 0.0, toward, 1.0, foot_up, 0.0).a * crown * down / max(outline, 1.0e-9);
             // The plant's own draw: neighbours must not share it, or where two solids overlap
             // both are dropped together and the stand hides less than its plants do (measured:
             // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
@@ -768,7 +772,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
-        shown = stand_look(kind, share, toward, beam, foot_up).rgb * u.tint.rgb;
+        shown = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))))).rgb * u.tint.rgb;
         // Fewer, broader blades: each its share of that by its own facing (a gate's
         // control turns it off: 256).
         if (i.rough < -1.5 && (u32(u.plants.y) & 256u) == 0u) {
@@ -884,9 +888,18 @@ fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f
     return max(tilted, 0.0) / max(level, 1.0e-6);
 }
 
+// How far the season has turned at a latitude (degrees): `canopy.season`, read between degrees.
+fn turned_at(lat : f32) -> f32 {
+    let x = clamp(lat + 90.0, 0.0, 180.0);
+    let i = min(i32(floor(x)), 179);
+    let a = canopy.season[i / 4][i % 4];
+    let b = canopy.season[(i + 1) / 4][(i + 1) % 4];
+    return mix(a, b, x - f32(i));
+}
+
 // `up` is up at the PLACE the stand is (not at the eye): its Sun's height and bearing are
-// its own.
-fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3<f32>) -> vec4<f32> {
+// its own, and so is its season (`turned`: `turned_at` its latitude).
+fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3<f32>, turned : f32) -> vec4<f32> {
     let sun = normalize(u.light_dir.xyz);
     let sun_up = clamp(dot(sun, up), -1.0, 1.0);
     let sun_flat = sun - up * sun_up;
@@ -896,8 +909,10 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     let ez = cross(ex, up);
     // The Sun's height here, between the heights held (`canopy::sun_height_read`).
     let sun_deg = clamp(degrees(asin(sun_up)), 0.0, 90.0);
-    // How many looks a height holds: the table over its heights.
-    let per = i32(arrayLength(&canopy_sun)) / 7;
+    // One end of the season's share of the table, and how many looks it holds (four each,
+    // then their direct light at each height).
+    let half = i32(arrayLength(&canopy_table)) / 2;
+    let per = half / 11;
     var h0 = 0;
     var hw = 0.0;
     for (var k = 0; k < 6; k++) {
@@ -947,17 +962,23 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
         let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
-        let lit = mix(canopy_sun[h0 * per + b / 4], canopy_sun[(h0 + 1) * per + b / 4], hw);
-        let direct = vec4<f32>(lit.rgb, canopy.look[b].a);
-        let r = canopy.look[b + 1];
-        let g = canopy.look[b + 2];
-        let bl = canopy.look[b + 3];
-        let sky = vec3<f32>(
-            max(0.0, r.w * u.sky_ambient.x + dot(r.xyz, gr)),
-            max(0.0, g.w * u.sky_ambient.y + dot(g.xyz, gg)),
-            max(0.0, bl.w * u.sky_ambient.z + dot(bl.xyz, gb)),
-        );
-        out += wz * wa * ws * vec4<f32>(direct.rgb * SUN_GAIN * beam + sky, direct.a);
+        for (var e = 0; e < 2; e++) {
+            let we = select(1.0 - turned, turned, e == 1);
+            if (we <= 0.0) { continue; }
+            let base = e * half;
+            let suns = base + 4 * per + b / 4;
+            let lit = mix(canopy_table[suns + h0 * per], canopy_table[suns + (h0 + 1) * per], hw);
+            let hid = canopy_table[base + b].a;
+            let r = canopy_table[base + b + 1];
+            let g = canopy_table[base + b + 2];
+            let bl = canopy_table[base + b + 3];
+            let sky = vec3<f32>(
+                max(0.0, r.w * u.sky_ambient.x + dot(r.xyz, gr)),
+                max(0.0, g.w * u.sky_ambient.y + dot(g.xyz, gg)),
+                max(0.0, bl.w * u.sky_ambient.z + dot(bl.xyz, gb)),
+            );
+            out += we * wz * wa * ws * vec4<f32>(lit.rgb * SUN_GAIN * beam + sky, hid);
+        }
     }
     return out;
 }
@@ -1025,12 +1046,13 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
         var beamed = 0.0;
         let toward = normalize(i.wpos);
+        let turned = turned_at(g.lat);
         for (var k = 0; k < kinds; k++) {
             // A gate's control: this kind's share left out of the mean (`set_flora_mean_without`).
             let share = shares[k] * select(1.0, 0.0, (u32(u.plants.y) & (8u << u32(k))) != 0u);
             if (share <= 0.0) { continue; }
             let beam = slope_beam(k, share, g.slope, i.wpos);
-            let look = stand_look(k, share, toward, beam, up);
+            let look = stand_look(k, share, toward, beam, up, turned);
             let hides = clamp(share * look.a, 0.0, 1.0) * open;
             hidden += hides;
             beamed += hides * beam;
@@ -1046,7 +1068,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             // kind's foliage (`cover_bare`). Where they hold nothing but plants, the texel's
             // mean is all there is to say of it.
             var bare = g.albedo;
-            let between_plants = cover_bare(g.lat, g.lon);
+            let between_plants = cover_bare(g.lat, g.lon, turned);
             if (between_plants.a > 0.0) {
                 bare = between_plants.rgb;
             }
