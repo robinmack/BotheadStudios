@@ -1094,6 +1094,17 @@ mod tests {
             ),
             format!("let z0 = min(i32(floor(zf)), {});", ZENITHS - 2),
             format!("(kind * {ZENITHS} + z0 + dz) * {AZIMUTHS} + a0 + da"),
+            // The Sun heights a look's direct light is held at, and the read between them.
+            format!(
+                "const SUN_HEIGHTS_DEG = array<f32, {}>({});",
+                SUN_HEIGHTS_DEG.len(),
+                SUN_HEIGHTS_DEG.map(|d| format!("{d:?}")).join(", ")
+            ),
+            format!(
+                "let per = i32(arrayLength(&canopy_sun)) / {};",
+                SUN_HEIGHTS_DEG.len()
+            ),
+            format!("for (var k = 0; k < {}; k++) {{", SUN_HEIGHTS_DEG.len() - 1),
         ] {
             assert!(shader.contains(&line), "the shader does not hold `{line}`");
         }

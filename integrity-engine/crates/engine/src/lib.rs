@@ -1017,6 +1017,9 @@ mod app {
         * crate::terra::canopy::SHARES.len()
         * 4;
     const CANOPY_HEAD_BYTES: usize = std::mem::size_of::<CanopyUniforms>();
+    /// How many `vec4`s the looks' direct light takes, by the Sun's height
+    /// (`canopy::SUN_HEIGHTS_DEG`): its own buffer (`Appearance::canopy_sun`).
+    const CANOPY_SUNS: usize = CANOPY_LOOKS / 4 * crate::terra::canopy::SUN_HEIGHTS_DEG.len();
 
     /// **The plants being counted** (`Terra::write_canopy_uniform`): every kind, along each
     /// angle from straight down the table holds, a slice a frame.
@@ -1781,6 +1784,8 @@ mod app {
         /// (`CanopyUniforms`): what the ground reads its plants' shares from.
         cover: wgpu::TextureView,
         canopy: wgpu::Buffer,
+        /// The looks' direct light by the Sun's height (read-only storage).
+        canopy_sun: wgpu::Buffer,
         bind: wgpu::BindGroup,
     }
 
@@ -1898,6 +1903,16 @@ mod app {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 15,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let samp_globe = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1941,6 +1956,12 @@ mod app {
                 mapped_at_creation: false,
             });
             queue.write_buffer(&canopy, 0, bytemuck::bytes_of(&CanopyUniforms::default()));
+            let canopy_sun = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("appearance-canopy-sun"),
+                size: (16 * CANOPY_SUNS) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let bind = Self::make_bind(
                 device,
                 &layout,
@@ -1952,6 +1973,7 @@ mod app {
                 &samp_patch,
                 &cover,
                 &canopy,
+                &canopy_sun,
             );
             AppearanceGpu {
                 layout,
@@ -1963,6 +1985,7 @@ mod app {
                 patch,
                 cover,
                 canopy,
+                canopy_sun,
                 bind,
             }
         }
@@ -1978,6 +2001,7 @@ mod app {
             samp_patch: &wgpu::Sampler,
             cover: &wgpu::TextureView,
             canopy: &wgpu::Buffer,
+            canopy_sun: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("appearance-bind"),
@@ -2043,6 +2067,10 @@ mod app {
                         binding: 14,
                         resource: canopy.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: canopy_sun.as_entire_binding(),
+                    },
                 ],
             })
         }
@@ -2060,6 +2088,7 @@ mod app {
                 &self.samp_patch,
                 &self.cover,
                 &self.canopy,
+                &self.canopy_sun,
             );
         }
     }
@@ -8961,6 +8990,8 @@ mod app {
         /// A gate's control: the stands' count is not carried on (native only).
         canopy_held: bool,
         canopy_lit_for: Option<i32>,
+        /// How long the last lighting of the looks took (ms), every Sun height held.
+        canopy_lit_ms: f64,
         /// ★ The stands' table as the device holds it, the table it is on its way to, and
         /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
         canopy_look_now: Vec<[f32; 4]>,
@@ -10180,6 +10211,7 @@ mod app {
                 canopy_spent: (0.0, 0),
                 canopy_held: false,
                 canopy_lit_for: None,
+                canopy_lit_ms: 0.0,
                 canopy_look_now: Vec::new(),
                 canopy_look_to: Vec::new(),
                 canopy_ease_left: 0,
@@ -17432,23 +17464,36 @@ mod app {
                 }
             }
             let ready = self.canopy_for.is_some_and(|k| k.1 == kinds) && kinds > 0;
-            // The looks under this Sun: every kind, angle, bearing and cover fraction.
-            let lit_for = (height.to_degrees() * 10.0).round() as i32;
+            // ★ The looks, every kind, angle, bearing and cover fraction, LIT FOR EVERY SUN
+            // HEIGHT HELD (`canopy::SUN_HEIGHTS_DEG`), once for a count: a far place stands
+            // under another Sun than the eye, and each pixel reads at its own (docs/46 row
+            // 118). Only the direct light turns on the Sun; it follows the rest, a height
+            // after another. Nothing is lit again as the Sun moves.
+            let lit_for = 0;
             if ready && self.canopy_lit_for != Some(lit_for) {
                 self.canopy_lit_for = Some(lit_for);
-                let sun_l = glam::DVec3::new(height.cos(), height.sin(), 0.0);
-                let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS];
+                let began_s = crate::clock::now_seconds();
+                let mut look = vec![[0.0f32; 4]; CANOPY_LOOKS + CANOPY_SUNS];
                 for (at, seen) in self.canopy_seen.iter().enumerate() {
                     for ai in 0..AZIMUTHS {
                         for (si, seen) in seen.iter().enumerate() {
-                            let l = seen.look(sun_l, canopy::table_bearing(ai));
-                            let b = ((at * AZIMUTHS + ai) * SHARES.len() + si) * 4;
-                            look[b] = [
-                                l.direct[0] as f32,
-                                l.direct[1] as f32,
-                                l.direct[2] as f32,
-                                l.hidden_per_share as f32,
-                            ];
+                            let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
+                            let b = entry * 4;
+                            let mut l = seen.look(glam::DVec3::X, canopy::table_bearing(ai));
+                            look[b] = [0.0, 0.0, 0.0, l.hidden_per_share as f32];
+                            for (hi, deg) in canopy::SUN_HEIGHTS_DEG.iter().enumerate() {
+                                let h = deg.to_radians();
+                                l = seen.look(
+                                    glam::DVec3::new(h.cos(), h.sin(), 0.0),
+                                    canopy::table_bearing(ai),
+                                );
+                                look[CANOPY_LOOKS + hi * (CANOPY_LOOKS / 4) + entry] = [
+                                    l.direct[0] as f32,
+                                    l.direct[1] as f32,
+                                    l.direct[2] as f32,
+                                    0.0,
+                                ];
+                            }
                             for band in 0..3 {
                                 look[b + 1 + band] = [
                                     l.colour_normal[band][0] as f32,
@@ -17460,9 +17505,15 @@ mod app {
                         }
                     }
                 }
+                self.canopy_lit_ms = (crate::clock::now_seconds() - began_s) * 1000.0;
+                log::info!(
+                    "canopy: the looks lit for {} Sun heights in {:.2} ms",
+                    canopy::SUN_HEIGHTS_DEG.len(),
+                    self.canopy_lit_ms
+                );
                 // ★ A table that replaces one already shown ARRIVES OVER A FEW FRAMES
                 // (`CANOPY_EASE_FRAMES`), every figure of it by the same even steps to where
-                // it ends: a line counted further, or the Sun moved. The first table shown
+                // it ends: a line counted further. The first table shown
                 // replaces nothing (no level lit by it was drawn before) and is shown whole.
                 if self.canopy_ease && self.canopy_look_now.len() == look.len() {
                     self.canopy_look_to = look;
@@ -17473,7 +17524,12 @@ mod app {
                     self.queue.write_buffer(
                         &self.appearance.canopy,
                         CANOPY_HEAD_BYTES as u64,
-                        bytemuck::cast_slice(&self.canopy_look_now),
+                        bytemuck::cast_slice(&self.canopy_look_now[..CANOPY_LOOKS]),
+                    );
+                    self.queue.write_buffer(
+                        &self.appearance.canopy_sun,
+                        0,
+                        bytemuck::cast_slice(&self.canopy_look_now[CANOPY_LOOKS..]),
                     );
                 }
             }
@@ -17497,7 +17553,12 @@ mod app {
                 self.queue.write_buffer(
                     &self.appearance.canopy,
                     CANOPY_HEAD_BYTES as u64,
-                    bytemuck::cast_slice(&self.canopy_look_now),
+                    bytemuck::cast_slice(&self.canopy_look_now[..CANOPY_LOOKS]),
+                );
+                self.queue.write_buffer(
+                    &self.appearance.canopy_sun,
+                    0,
+                    bytemuck::cast_slice(&self.canopy_look_now[CANOPY_LOOKS..]),
                 );
             }
 

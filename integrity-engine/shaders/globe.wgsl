@@ -120,6 +120,11 @@ struct Canopy {
     look    : array<vec4<f32>, 3780>,
 };
 @group(1) @binding(14) var<uniform> canopy : Canopy;
+// ★ A look's DIRECT light by the Sun's height above the place (docs/46 row 118, 2026-12-26):
+// `canopy::SUN_HEIGHTS_DEG` heights, each every entry of `canopy.look` (945): rgb = the seen
+// surface's colour × max(n·sun, 0). A far place stands under another Sun than the eye, so
+// each fragment reads between the two heights either side of its own Sun.
+@group(1) @binding(15) var<storage, read> canopy_sun : array<vec4<f32>>;
 
 struct VOut {
     // Invariant: the plants are drawn twice (depth first, then the colour of what is
@@ -688,7 +693,7 @@ fn plant_kept(i : VOut) -> bool {
             let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
             // The count's share is of the GROUND hidden along the line of sight; seen square-on
             // that is `down` of it. (What is hidden does not turn on the Sun: beam 1.)
-            let keep = stand_look(kind, 0.0, toward, 1.0).a * crown * down / max(outline, 1.0e-9);
+            let keep = stand_look(kind, 0.0, toward, 1.0, foot_up).a * crown * down / max(outline, 1.0e-9);
             // The plant's own draw: neighbours must not share it, or where two solids overlap
             // both are dropped together and the stand hides less than its plants do (measured:
             // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
@@ -763,7 +768,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
-        shown = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
+        shown = stand_look(kind, share, toward, beam, foot_up).rgb * u.tint.rgb;
         // Fewer, broader blades: each its share of that by its own facing (a gate's
         // control turns it off: 256).
         if (i.rough < -1.5 && (u32(u.plants.y) & 256u) == 0u) {
@@ -862,6 +867,9 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // ends in a line where the Sun's centre sets, where the ground's fades to nothing. What
 // would end it gradually is the plants' shadows on one another at a low Sun, which the
 // count does not hold: recorded open (docs/46 row 118).
+// `canopy::SUN_HEIGHTS_DEG` (a test holds the two to each other).
+const SUN_HEIGHTS_DEG = array<f32, 7>(0.0, 7.3, 22.9, 46.0, 70.9, 89.8, 90.0);
+
 fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f32 {
     let up = normalize(wpos + ap.eye.xyz);
     if (dot(up, normalize(u.light_dir.xyz)) <= 0.0) { return 0.0; }
@@ -876,10 +884,28 @@ fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f
     return max(tilted, 0.0) / max(level, 1.0e-6);
 }
 
-fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f32> {
-    let up = canopy.up.xyz;
-    let ex = canopy.sunward.xyz;
+// `up` is up at the PLACE the stand is (not at the eye): its Sun's height and bearing are
+// its own.
+fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3<f32>) -> vec4<f32> {
+    let sun = normalize(u.light_dir.xyz);
+    let sun_up = clamp(dot(sun, up), -1.0, 1.0);
+    let sun_flat = sun - up * sun_up;
+    // Along the ground toward the Sun; with the Sun straight overhead any bearing serves.
+    var ex = normalize(cross(up, vec3<f32>(0.0, 1.0, 0.0)));
+    if (dot(sun_flat, sun_flat) > 1.0e-12) { ex = normalize(sun_flat); }
     let ez = cross(ex, up);
+    // The Sun's height here, between the heights held (`canopy::sun_height_read`).
+    let sun_deg = clamp(degrees(asin(sun_up)), 0.0, 90.0);
+    // How many looks a height holds: the table over its heights.
+    let per = i32(arrayLength(&canopy_sun)) / 7;
+    var h0 = 0;
+    var hw = 0.0;
+    for (var k = 0; k < 6; k++) {
+        if (sun_deg >= SUN_HEIGHTS_DEG[k]) {
+            h0 = k;
+            hw = clamp((sun_deg - SUN_HEIGHTS_DEG[k]) / (SUN_HEIGHTS_DEG[k + 1] - SUN_HEIGHTS_DEG[k]), 0.0, 1.0);
+        }
+    }
     let down = clamp(dot(toward, up), -1.0, 1.0);
     let zenith = min(acos(clamp(-down, -1.0, 1.0)), canopy.up.w);
     let flat = toward - up * down;
@@ -921,7 +947,8 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32) -> vec4<f
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
         let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
-        let direct = canopy.look[b];
+        let lit = mix(canopy_sun[h0 * per + b / 4], canopy_sun[(h0 + 1) * per + b / 4], hw);
+        let direct = vec4<f32>(lit.rgb, canopy.look[b].a);
         let r = canopy.look[b + 1];
         let g = canopy.look[b + 2];
         let bl = canopy.look[b + 3];
@@ -1003,7 +1030,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             let share = shares[k] * select(1.0, 0.0, (u32(u.plants.y) & (8u << u32(k))) != 0u);
             if (share <= 0.0) { continue; }
             let beam = slope_beam(k, share, g.slope, i.wpos);
-            let look = stand_look(k, share, toward, beam);
+            let look = stand_look(k, share, toward, beam, up);
             let hides = clamp(share * look.a, 0.0, 1.0) * open;
             hidden += hides;
             beamed += hides * beam;
