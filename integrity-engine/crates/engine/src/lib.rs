@@ -20960,6 +20960,139 @@ first undrawable member at {:?}",
         }
     }
 
+    /// ★ **ACROSS THE PLANTS' RIM THE GROUND IS ONE BRIGHTNESS** (docs/46 row 118; the gate
+    /// the Claude on Robin's Mac asked for, 2026-12-26: "both sides of the rim in one frame,
+    /// from under the eye outward"). Over the inland grass at eye height the plants are
+    /// drawn out to a rim that lies inside the picture, and past it the ground carries
+    /// them as the stand's mean. The same frame is drawn again with no plant its own
+    /// geometry, the ground carrying every one. Band by band of distance along the ground,
+    /// from the picture's nearest row outward, the two are compared: inside the rim that
+    /// is plants against their mean (the level law, where it is hardest: each blade many
+    /// pixels), past it they are the same ground. A step in the first picture at the rim
+    /// is a band inside it that differs from the second.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn across_the_plants_rim_the_ground_is_one_brightness() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        let mut failed = Vec::new();
+        for (alt, pitch, budget) in [(1.7f64, -0.6f64, 20_000usize), (1.7, -0.15, 130_000)] {
+            let mut terra = pollster::block_on(app::Terra::headless(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            // Kind by kind, as the level gate compares: the cover here holds a small share
+            // of trees, which the mean spreads over every pixel and the picture holds as a
+            // few whole trees or none (their rim is a kilometre off, not this one). The
+            // grass is the last kind; the others are left out of the mean in both frames.
+            terra.set_flora_mean_without(0b011);
+            terra.place_camera(53.5, -8.5, alt, 0.0, pitch);
+            let rest = |terra: &mut app::Terra| {
+                let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+                while same < 20 {
+                    terra.render().expect("a frame");
+                    let px = terra.frame_pixels().expect("a frame to read");
+                    same = if !terra.flora_pending() && px == last {
+                        same + 1
+                    } else {
+                        0
+                    };
+                    last = px;
+                    frames += 1;
+                    assert!(frames < 20_000, "the picture never came to rest");
+                }
+                last
+            };
+            terra.set_flora_budget(budget);
+            let plants = rest(&mut terra);
+            let (n, cut) = (terra.flora_count(), terra.flora_cut());
+            let tall = terra.flora_kind_heights();
+            // The rim of the kind that stands here: where a plant is as tall as the cut.
+            let rim = tall.last().copied().unwrap_or(0.0) / cut[1].max(1e-12);
+            // No plant its own geometry: one is held, at no share of its own.
+            terra.set_flora_budget(1);
+            let mean = rest(&mut terra);
+            // How far along the ground a row of the picture looks (level ground).
+            let fov = crate::terra::fly_camera::DEFAULT_FOV_Y;
+            let off_at = |y: usize| {
+                let below = -pitch + ((y as f64 + 0.5) / h as f64 - 0.5) * fov;
+                (below > 1e-3).then(|| alt / below.tan())
+            };
+            let band = |px: &[u8], from: usize, to: usize| {
+                let mut sum = [0.0f64; 3];
+                for y in from..to {
+                    for x in 0..w {
+                        for (c, s) in sum.iter_mut().enumerate() {
+                            *s += f64::from(px[(y * w + x) * 4 + c]);
+                        }
+                    }
+                }
+                sum.map(|s| s / ((to - from) * w) as f64)
+            };
+            println!(
+                "eye {alt} m, pitch {pitch}: {n} plants, heights {tall:?}, the rim {rim:.1} m off; bound {bound:.4}"
+            );
+            // Bands of twenty rows, the nearest first, as far as four rims off.
+            let (mut inside, mut outside) = (0, 0);
+            let mut y = h;
+            while y >= 20 {
+                let (from, to) = (y - 20, y);
+                y -= 20;
+                let (Some(near), Some(far)) = (off_at(to - 1), off_at(from)) else {
+                    break;
+                };
+                if near > 4.0 * rim {
+                    break;
+                }
+                let (a, b) = (band(&plants, from, to), band(&mean, from, to));
+                let off = (0..3)
+                    .map(|c| (a[c] / b[c].max(1e-9) - 1.0).abs())
+                    .fold(0.0f64, f64::max);
+                let side = if far <= rim {
+                    inside += 1;
+                    "inside"
+                } else if near >= rim {
+                    outside += 1;
+                    "past"
+                } else {
+                    "ON THE RIM"
+                };
+                println!(
+                    "   {near:>6.1} to {far:>6.1} m ({side}): plants {a:.1?} | their mean {b:.1?} | off {off:.4}"
+                );
+                if off > bound {
+                    failed.push(format!(
+                        "eye {alt} m pitch {pitch}, {near:.1} to {far:.1} m ({side}): off {off:.4}"
+                    ));
+                }
+            }
+            assert!(
+                inside > 0 && outside > 0,
+                "the rim ({rim:.1} m) is not inside the picture: {inside} bands inside it, {outside} past"
+            );
+        }
+        assert!(
+            failed.is_empty(),
+            "the ground is not one brightness across the rim (bound {bound:.4}): {failed:#?}"
+        );
+    }
+
     /// ★ **BROAD BLADES ARE TOLD APART, AND STILL SUM TO THE COUNTED LIGHT** (docs/46 row
     /// 118; asked for by the Claude on Robin's Mac, 2026-12-26). Fewer, broader blades
     /// were each drawn in the stand's one counted colour: a stand of them was a sheet.
