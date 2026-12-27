@@ -24647,11 +24647,17 @@ first undrawable member at {:?}",
         // host alone it asked the device for a 9.6 GB buffer and was refused (the device
         // does not say how much memory it has: recorded open). The subject here is the
         // drawing, so both ways are given this gate's own number, as
-        // `a_set_handed_over_in_pieces_is_the_set_handed_over_at_once` is.
+        // `a_set_handed_over_in_pieces_is_the_set_handed_over_at_once` is. (2026-12-27: a
+        // clump of bent blades is four times the vertices. Of the 100,000 asked the host's
+        // memory allowed the one mesh 82,845, so the two ways held different sets; and at
+        // 82,335 the device refused the one mesh's buffer at 40 m. The number is now a
+        // quarter of what it was, the same bytes of one mesh as before the bend, and no
+        // more than what the host's memory allows.)
         terra.set_flora_instanced(false);
         let may_hold = terra.set_flora_host_memory(0);
         println!("memory allows the one mesh {may_hold:.0} plants");
-        terra.set_flora_budget(100_000);
+        let both = 25_000.min(may_hold as usize);
+        terra.set_flora_budget(both);
         // And every plant the set holds is drawn whole, both ways: an instance fades over
         // the octave above the set's cut and the one mesh does not, which no tree here
         // showed (they stand far above the cut) and grass from 8 m does (seen: the placed

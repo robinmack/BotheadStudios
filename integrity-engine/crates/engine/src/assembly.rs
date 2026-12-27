@@ -421,6 +421,19 @@ pub enum Arrangement {
         at_m: [f64; 3],
         #[serde(default = "along_x")]
         along: [f64; 3],
+        /// **How the member stands bent** (docs/46 row 118): its length along its own axis
+        /// (its `y`) is cut into as many equal lengths as there are angles here, and each
+        /// length leans by its angle (degrees) from that axis, toward the member's own `x`,
+        /// each beginning where the last ended. The matter is the member's own: the same
+        /// lengths, breadths and volume, standing as measured. Empty: straight. Said only
+        /// of a slab whose length runs along the member's axis (a leaf); any other part
+        /// stays as it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bend_deg: Vec<f64>,
+        /// The member turned about its own axis by this (degrees) before it is leaned
+        /// along `along`: which way a bent member bends.
+        #[serde(default, skip_serializing_if = "turn_is_none")]
+        turn_deg: f64,
     },
     /// **A PILE.** The members fill `within`, at positions and attitudes derived from the group's own
     /// index — the same rule `terra::flora::scatter` uses for a meadow, one level down: nothing is
@@ -442,6 +455,39 @@ pub struct Contained {
     #[serde(default = "one_member")]
     pub count: u64,
     pub arrangement: Arrangement,
+}
+
+fn turn_is_none(t: &f64) -> bool {
+    *t == 0.0
+}
+
+/// A member's part as the lengths it stands in when the member is bent by `bend_deg`
+/// ([`Arrangement::At`]): each a place, an attitude and a shape in the member's frame.
+fn bent_pieces(p: &Part, bend_deg: &[f64]) -> Vec<(glam::DVec3, glam::DQuat, Shape)> {
+    let q = p.orientation();
+    let at = glam::DVec3::from(p.at_m);
+    let whole = vec![(at, q, p.shape.clone())];
+    let Shape::Slab { x, y, z } = p.shape else {
+        return whole;
+    };
+    if bend_deg.is_empty() || (q * glam::DVec3::X).dot(glam::DVec3::Y) < 1.0 - 1e-9 {
+        return whole;
+    }
+    let n = bend_deg.len() as f64;
+    let len = x / n;
+    // The path of the member's axis, from the part's own lower end.
+    let mut from = glam::DVec3::new(0.0, at.y - x * 0.5, 0.0);
+    let aside = glam::DVec3::new(at.x, 0.0, at.z);
+    bend_deg
+        .iter()
+        .map(|deg| {
+            let lean = glam::DQuat::from_rotation_z(-deg.to_radians());
+            let dir = lean * glam::DVec3::Y;
+            let mid = from + dir * (len * 0.5) + lean * aside;
+            from += dir * len;
+            (mid, lean * q, Shape::Slab { x: len, y, z })
+        })
+        .collect()
 }
 
 fn one_member() -> u64 {
@@ -533,7 +579,7 @@ impl PileRule<'_> {
     /// Where member `i` sits and how it lies, in the container's own frame — derived, not stored.
     pub fn placement_of(&self, i: u64) -> crate::instance::Placement {
         let at = match &self.group.arrangement {
-            Arrangement::At { at_m, along } => {
+            Arrangement::At { at_m, along, .. } => {
                 let up = glam::DVec3::from(*along).normalize_or(glam::DVec3::Y);
                 return crate::instance::Placement {
                     at_m: glam::DVec3::from(*at_m),
@@ -605,6 +651,9 @@ pub struct Assembly {
     /// numbers nobody can trace is the same defect as a material without `sources`.
     #[serde(default)]
     pub notes: String,
+    /// The stand this kind was measured in, where it has one ([`Stand`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand: Option<Stand>,
     /// **Precomputed bulk quantities — a CACHE of [`Assembly::derive`], never a declaration.**
     ///
     /// Robin (2026-08-03): *"While mass will emerge, since we can pre-calculate the mass we should do
@@ -618,6 +667,17 @@ pub struct Assembly {
     /// [`Assembly::verify_cache`] is what keeps it honest.
     #[serde(default)]
     pub derived: Option<Derived>,
+}
+
+/// **The stand a kind is measured in** (docs/46 row 118): the leaf area over a unit of
+/// ground of a full stand of it, one side of each leaf counted, as measured, with where
+/// the measurement is published. A sward's plants reach through one another, so the ground
+/// one plant stands for is not its own outline: it is its leaf area over this
+/// ([`Assembly::crown_m2`]).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Stand {
+    pub leaf_area_index: f64,
+    pub source: String,
 }
 
 /// Bulk quantities computed from the parts. Cached to save the runtime the work, and checkable against
@@ -880,6 +940,39 @@ impl Assembly {
     /// own place and attitude. **`Pile` members SUMMARISE** — 304,781 blades become the one part their
     /// rule implies (`Contained::as_part`), because that is what a pile is when nobody is counting.
     /// The choice is the arrangement's, not the caller's.
+    /// Which member each of [`resolved_parts`](Self::resolved_parts) belongs to, in their
+    /// order: a part of the assembly's own is its own member; the parts a contained member
+    /// resolves to (a bent blade's lengths) share one.
+    pub fn resolved_member_of(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = (0..self.parts.len()).collect();
+        let mut next = self.parts.len();
+        for c in &self.contains {
+            let Some(member) = compiled::by_id(&c.of) else {
+                continue;
+            };
+            match &c.arrangement {
+                Arrangement::At { bend_deg, .. } => {
+                    for p in member.resolved_parts() {
+                        let n = if bend_deg.is_empty() {
+                            1
+                        } else {
+                            bent_pieces(&p, bend_deg).len()
+                        };
+                        out.extend(std::iter::repeat_n(next, n));
+                    }
+                    next += 1;
+                }
+                Arrangement::Pile { .. } => {
+                    if c.as_part(&member).is_some() {
+                        out.push(next);
+                        next += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn resolved_parts(&self) -> Vec<Part> {
         let mut out = self.parts.clone();
         for c in &self.contains {
@@ -887,10 +980,39 @@ impl Assembly {
                 continue;
             };
             match &c.arrangement {
-                Arrangement::At { at_m, along } => {
+                Arrangement::At {
+                    at_m,
+                    along,
+                    bend_deg,
+                    turn_deg,
+                } => {
                     let up = glam::DVec3::from(*along).normalize_or(glam::DVec3::Y);
-                    let rot = glam::DQuat::from_rotation_arc(glam::DVec3::Y, up);
+                    let rot = glam::DQuat::from_rotation_arc(glam::DVec3::Y, up)
+                        * glam::DQuat::from_rotation_y(turn_deg.to_radians());
                     let base = glam::DVec3::from(*at_m);
+                    if !bend_deg.is_empty() {
+                        for p in member.resolved_parts() {
+                            for (mid, q, shape) in bent_pieces(&p, bend_deg) {
+                                let at = base + rot * mid;
+                                // The whole attitude, said as a part says it: which way its
+                                // length runs, and its roll about that.
+                                let q = rot * q;
+                                let dir = q * glam::DVec3::X;
+                                let arc = glam::DQuat::from_rotation_arc(glam::DVec3::X, dir);
+                                let broad = q * glam::DVec3::Z;
+                                let roll = (-broad.dot(arc * glam::DVec3::Y))
+                                    .atan2(broad.dot(arc * glam::DVec3::Z));
+                                out.push(Part {
+                                    at_m: [at.x, at.y, at.z],
+                                    along: [dir.x, dir.y, dir.z],
+                                    roll_rad: roll,
+                                    shape,
+                                    ..p.clone()
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     for p in member.resolved_parts() {
                         let at = base + rot * glam::DVec3::from(p.at_m);
                         let dir = rot * glam::DVec3::from(p.along).normalize_or(glam::DVec3::X);
@@ -984,7 +1106,26 @@ impl Assembly {
     ///
     /// ★ It is the outermost boundary of the outermost matching component, taken HORIZONTALLY —
     /// Robin's rule for where an assembly ends, asked about the ground instead of about space.
+    ///
+    /// ★ Where the kind's stand is measured by its leaf area ([`Stand`]), the ground one
+    /// plant stands for is its own leaf area (the broad face of each of its slabs) over
+    /// the measured leaf area index. Its outline would count as its own the ground of
+    /// every neighbour its leaves reach over.
     pub fn crown_m2(&self, material: &str) -> f64 {
+        if let Some(stand) = &self.stand {
+            let leaf: f64 = self
+                .resolved_parts()
+                .iter()
+                .filter(|p| p.material == material)
+                .map(|p| match p.shape {
+                    Shape::Slab { x, y, z } => x * y * z / x.min(y).min(z),
+                    _ => 0.0,
+                })
+                .sum();
+            if leaf > 0.0 && stand.leaf_area_index > 0.0 {
+                return leaf / stand.leaf_area_index;
+            }
+        }
         let r = self
             .resolved_parts()
             .iter()
@@ -1223,9 +1364,10 @@ impl Assembly {
         self.mesh_resolved(mats, segments, (12, 20), (segments, 20), integrity, turned)
     }
 
-    /// ★ **THE SAME PLANT IN FEWER, BROADER BLADES** (docs/46 row 118): of the parts that
-    /// are slabs, one in every `one_in` is kept and made `one_in` times as broad across
-    /// both its short sides, about its own middle; every other part is as
+    /// ★ **THE SAME PLANT IN FEWER, BROADER BLADES** (docs/46 row 118): of the members
+    /// that hold slabs (a blade, standing in however many lengths it is bent into), the
+    /// middle one of every run of `one_in` is kept, as it stands, and each of its slabs
+    /// made `one_in` times as broad across both its short sides, about its own middle; every other part is as
     /// [`mesh_resolved`](Self::mesh_resolved) makes it. The plant keeps its height, its
     /// spread and the area its blades show, in a mesh a fraction the size, for a plant
     /// whose own blades are under a pixel broad while it is many pixels tall. A kept
@@ -1245,12 +1387,26 @@ impl Assembly {
             vertices: Vec::new(),
             indices: Vec::new(),
         };
-        let mut slabs = 0usize;
+        // Whole members are kept or left out (a bent blade is all its lengths): of the
+        // members that hold a slab, the middle one of every run of `one_in`.
+        let member_of = self.resolved_member_of();
+        let mut slab_members: Vec<usize> = Vec::new();
+        for (pi, part) in parts.iter().enumerate() {
+            if matches!(part.shape, Shape::Slab { .. })
+                && slab_members.last() != Some(&member_of[pi])
+            {
+                slab_members.push(member_of[pi]);
+            }
+        }
+        let one_in = one_in.max(1);
         for (pi, part) in parts.iter().enumerate() {
             let slab = matches!(part.shape, Shape::Slab { .. });
             if slab {
-                slabs += 1;
-                if (slabs - 1) % one_in.max(1) != 0 {
+                let nth = slab_members
+                    .iter()
+                    .position(|&m| m == member_of[pi])
+                    .expect("a slab's member");
+                if nth % one_in != one_in / 2 {
                     continue;
                 }
             }
@@ -1830,44 +1986,69 @@ mod tests {
         };
         let tall =
             |m: &crate::mesher::Mesh| m.vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
-        // A blade's two ends grow with the square of its breadth where everything else
-        // grows with it: the area they add is the bound, an end over a thin side (the
-        // broad side over the long one), times how much broader.
-        let thin = tuft
-            .resolved_parts()
+        // Each blade's own mesh: all its lengths.
+        let parts = tuft.resolved_parts();
+        let member_of = tuft.resolved_member_of();
+        assert_eq!(member_of.len(), parts.len());
+        let blades: Vec<crate::mesher::Mesh> = (0..tuft.contains.len())
+            .map(|b| {
+                let only: Vec<f64> = member_of
+                    .iter()
+                    .map(|&m| if m == b { 1.0 } else { 0.0 })
+                    .collect();
+                tuft.mesh_resolved(&mats, 6, (12, 20), (6, 20), Some(&only), 0.0)
+            })
+            .collect();
+        let tops: Vec<f32> = blades.iter().map(tall).collect();
+        // What a kept slab's two ends add: they grow with the square of how much broader
+        // it is where its sides grow with it. An end is the slab's two short sides.
+        let end_m2 = parts
             .iter()
             .filter_map(|p| match p.shape {
-                Shape::Slab { x, y, z } => {
-                    let mut s = [x, y, z];
-                    s.sort_by(f64::total_cmp);
-                    Some(s[1] / s[2])
-                }
+                Shape::Slab { x, y, z } => Some(x * y * z / x.max(y).max(z)),
                 _ => None,
             })
             .fold(0.0, f64::max);
+        let lengths = parts.len() / blades.len();
         for one_in in [4usize, 16] {
             let m = tuft.mesh_fewer_broader(&mats, 6, (12, 20), (6, 20), 0.0, one_in);
             assert!(m.vertices.len() * one_in <= own.vertices.len() + 24 * one_in);
-            assert!((tall(&m) - tall(&own)).abs() < 0.02 * tall(&own));
-            let bound = thin * one_in as f64;
+            // The kept blades are the plant's own, standing as they stood.
+            let (low, high) = tops
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+            assert!(tall(&m) >= low && tall(&m) <= high * 1.0001, "{}", tall(&m));
+            let kept = blades.len() / one_in;
             for zen in [0.0f32, 30.0, 60.0, 85.0] {
                 let (mut a, mut b) = (0.0, 0.0);
+                let mut each = vec![0.0f64; blades.len()];
                 for turn in 0..64 {
                     let az = turn as f32 / 64.0 * std::f32::consts::TAU;
                     let (s, c) = zen.to_radians().sin_cos();
                     let to = glam::Vec3::new(s * az.cos(), c, s * az.sin());
                     a += shown(&m, to);
                     b += shown(&own, to);
+                    for (e, blade) in each.iter_mut().zip(&blades) {
+                        *e += shown(blade, to);
+                    }
                 }
+                // The bound: what is left to which blades were kept (one blade's shown
+                // area differs from the next by a deviation; the mean of `kept` of the
+                // plant's blades, taken without putting any back, differs from the mean
+                // of all by that over the root of `kept`, less as more are kept), and
+                // the ends, each of which can face the eye whole.
+                let n = each.len() as f64;
+                let mean = each.iter().sum::<f64>() / n;
+                let dev = (each.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+                let chance =
+                    dev / mean / (kept as f64).sqrt() * ((n - kept as f64) / (n - 1.0)).sqrt();
+                let ends = (kept * lengths * 2 * 64) as f64 * end_m2 * (one_in * one_in) as f64 / b;
+                let bound = chance + ends;
                 println!(
-                    "one blade for {one_in}, {zen} deg from above: shows {:.4} of its own blades' area (bound {bound:.3})",
+                    "one blade for {one_in}, {zen} deg from above: shows {:.4} of its own blades' area (bound {bound:.3}: chance {chance:.3}, ends {ends:.3})",
                     a / b
                 );
-                // ★ OPEN, from straight above: what a blade shows there is its lean, and
-                // one blade in sixteen does not lean as the sixteen do. Printed, not held.
-                if zen > 0.0 {
-                    assert!((a / b - 1.0).abs() < bound, "{}", a / b);
-                }
+                assert!((a / b - 1.0).abs() < bound, "{}", a / b);
             }
         }
     }
@@ -1942,6 +2123,7 @@ mod tests {
     fn an_assemblys_mass_and_balance_come_from_its_parts() {
         let mats = mats();
         let a = Assembly {
+            stand: None,
             contains: Vec::new(),
             id: "t".into(),
             name: "t".into(),
@@ -2006,6 +2188,7 @@ mod tests {
     fn an_assembly_summarises_to_a_material_mixture() {
         let mats = mats();
         let a = Assembly {
+            stand: None,
             contains: Vec::new(),
             id: "t".into(),
             name: "t".into(),
@@ -2671,6 +2854,7 @@ mod reach_tests {
             [0.0, 12.0, 0.0],
         );
         let ship = Assembly {
+            stand: None,
             contains: Vec::new(),
             id: "ship".into(),
             name: "ship".into(),
@@ -2706,6 +2890,7 @@ mod reach_tests {
         // An assembly with nothing in it reaches nowhere. Not an error — it is not there.
         assert_eq!(
             Assembly {
+                stand: None,
                 parts: vec![],
                 ..ship
             }
@@ -2790,7 +2975,8 @@ mod placement_tests {
         assert!(clump.parts.is_empty(), "a clump has no matter of its own");
         assert_eq!(clump.contains.len(), 32, "it IS its blades");
         let resolved = clump.resolved_parts();
-        assert_eq!(resolved.len(), 32, "a clump is blades, not one column");
+        // Each blade stands in four lengths (its `bend_deg`): the same matter.
+        assert_eq!(resolved.len(), 32 * 4, "a clump is blades, not one column");
 
         // What the single cylinder held: envelope × packing.
         let cylinder_matter = std::f64::consts::PI * 0.06f64.powi(2) * 0.35 * 0.002_571_43;
@@ -2805,13 +2991,16 @@ mod placement_tests {
 
         // The crown it reports is the crown it was defined with — the leaf-area derivation divided by
         // this same radius, so the two cannot be allowed to drift apart.
-        let want = std::f64::consts::PI * 0.06f64 * 0.06;
+        // (2026-12-27) The ground a clump stands for is its leaf area over its measured
+        // stand's leaf area index (`Stand`), not its outline: bent as measured its leaves
+        // reach over its neighbours' ground.
+        let want = 32.0 * 0.35 * 0.0030292 / 2.1;
         let crown = clump.crown_m2("grass");
         // 0.5% of AREA is 0.25% of radius — 0.08 mm on a 60 mm crown. That is the authored file's own
         // 9-decimal rounding, not slack in the physics: the splay was solved against R exactly.
         assert!(
             (crown - want).abs() / want < 5e-3,
-            "a 0.12 m clump covers {want:.5} m² of ground, reports {crown:.5}"
+            "a clump stands for {want:.5} m² of ground, reports {crown:.5}"
         );
         // ★ The trap this replaced: a 0.35 m blade read as a 0.35 m radius would claim 0.385 m².
         assert!(crown < 0.05, "a blade's LENGTH is not the clump's radius");
@@ -3101,6 +3290,7 @@ mod meet_tests {
         // here rather than by editing the bale, because a bale has no parts of its own any more: it is
         // a pile of blades (docs/71), which is the whole point.
         let rock = Assembly {
+            stand: None,
             id: "solid-boulder".to_string(),
             name: "Solid boulder".to_string(),
             parts: vec![Part {
@@ -3787,6 +3977,72 @@ mod season_tests {
             tuft.mesh(&mats, 6).vertices[0].col,
             summer.vertices[0].col,
             "`mesh` must stay bit-identical to the old flat-albedo behaviour"
+        );
+    }
+    /// A clump of one blade, bent as `bend` says and turned by `turn`.
+    fn one_bent_blade(bend: &str, turn: f64) -> Assembly {
+        Assembly::from_json(&format!(
+            r#"{{"id":"t","name":"t","parts":[],"connections":[],"contains":[{{"of":"grass-blade","count":1,
+            "arrangement":{{"kind":"at","at_m":[0,0,0],"along":[0,1,0],"bend_deg":{bend},"turn_deg":{turn}}}}}]}}"#
+        ))
+        .expect("a clump of one blade")
+    }
+
+    /// ★ **A BENT MEMBER IS THE SAME MATTER, STANDING AS IT IS SAID TO** (docs/46 row 118).
+    /// Bent into four lengths, a blade has its own volume; each length leans from the
+    /// blade's axis by its own angle, toward the blade's thin side; each begins where the
+    /// last ended; and its breadth stays level, across the bend.
+    #[test]
+    fn a_bent_member_is_the_same_matter_standing_as_said() {
+        let straight = one_bent_blade("[]", 0.0).resolved_parts();
+        let bend = [5.0f64, 20.0, 45.0, 80.0];
+        let bent = one_bent_blade("[5,20,45,80]", 0.0).resolved_parts();
+        assert_eq!(bent.len(), straight.len() * bend.len());
+        let vol = |ps: &[Part]| ps.iter().map(|p| p.shape.volume_m3()).sum::<f64>();
+        assert!((vol(&bent) / vol(&straight) - 1.0).abs() < 1e-12);
+        // The first part's four lengths, in order.
+        let rib: Vec<&Part> = bent.iter().filter(|p| p.name == straight[0].name).collect();
+        assert_eq!(rib.len(), bend.len());
+        let mut end = glam::DVec3::ZERO;
+        for (p, deg) in rib.iter().zip(bend) {
+            let Shape::Slab { x, .. } = p.shape else {
+                panic!("a slab");
+            };
+            let dir = glam::DVec3::from(p.along);
+            let b = deg.to_radians();
+            assert!(
+                (dir - glam::DVec3::new(b.sin(), b.cos(), 0.0)).length() < 1e-9,
+                "{dir:?}"
+            );
+            let from = glam::DVec3::from(p.at_m) - dir * (x * 0.5);
+            assert!(
+                (from - end).length() < 1e-9,
+                "begins {from:?}, the last ended {end:?}"
+            );
+            end = from + dir * x;
+            let broad = p.orientation() * glam::DVec3::Z;
+            assert!(
+                (broad.dot(glam::DVec3::Z).abs() - 1.0).abs() < 1e-9,
+                "breadth {broad:?}"
+            );
+        }
+        // Turned a quarter, it bends a quarter round.
+        let turned = one_bent_blade("[5,20,45,80]", 90.0).resolved_parts();
+        let tip = turned
+            .iter()
+            .filter(|p| p.name == straight[0].name)
+            .last()
+            .expect("a tip");
+        let dir = glam::DVec3::from(tip.along);
+        let b = 80f64.to_radians();
+        assert!(
+            (dir - glam::DVec3::new(0.0, b.cos(), -b.sin())).length() < 1e-9,
+            "{dir:?}"
+        );
+        let broad = tip.orientation() * glam::DVec3::Z;
+        assert!(
+            broad.dot(glam::DVec3::X).abs() > 1.0 - 1e-9,
+            "breadth {broad:?}"
         );
     }
 }

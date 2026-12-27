@@ -3,6 +3,15 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (evening) — the grass blades stand as measured
+
+- **What:** each blade of the grass clump stands in four lengths at inclinations from a measured sward (Shibayama 2001, Fig. 2, read off the chart; values and reading error in `scripts/make_grass_tuft.py`). A kind with a measured stand stands for its leaf area over the cited leaf area index (2.1). `bend_deg`, `turn_deg` and `stand` are new in the assembly data. Fewer, broader blades keep whole blades.
+- **Why:** counted from above the old stand hid 0.17 of its ground; the cited stand hides about 0.6.
+- **Verified:** a full stand hides 0.640 from straight above; 824 tests pass; the browser host compiles; the level gate passes.
+- **Failing:** the rim gate for one blade for 4 (+6.9 to +7.6%, bound 4.72%), not placed; one pixel between one pass and two (a blade at the ground's depth); the set gate; the conservation gate (as committed).
+- **Cost:** a clump is four times the triangles; the settled set at one pose fell from 384,222 plants to 68,468 and the rim from 30 m to 15 m.
+- **Surprise:** the one-mesh gate's reference could no longer be held by the device and was resized to the same bytes. The compiled assemblies are stale against their sources.
+
 ## 2026-12-27 (afternoon) — the conservation gate, committed failing
 
 - **What:** `a_stand_sends_up_no_more_light_than_falls_on_its_ground`: over the counted lines of sight a stand sends up no more light per unit of level ground than the Sun puts on that ground. No device needed; runs with the gates.

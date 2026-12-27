@@ -1418,6 +1418,94 @@ mod tests {
         }
     }
 
+    /// ★ **THE GRASS STAND IS ITS MEASURED STAND, SEEN FROM ABOVE** (docs/46 row 118;
+    /// asked for by the Claude on Robin's Mac, 2026-12-27). The measurement: Shibayama
+    /// 2001 (Grassland Science 47(3): 303-306), a perennial ryegrass stand of leaf area
+    /// index 2.1 whose leaf area lies by inclination as its Fig. 2 shows (read off the
+    /// chart, about a point of share a class: `scripts/make_grass_tuft.py`). Two things
+    /// follow from it and are held:
+    ///
+    /// 1. the leaf area a unit of ground has over it, seen from straight above, is the
+    ///    index times the mean cosine of the inclinations. The clump's own mesh, over the
+    ///    ground a clump stands for, shows that;
+    /// 2. what such a stand hides lies between what its leaves hide placed at random
+    ///    (`1 - exp(-that area)`: each point of ground is under each leaf by chance) and
+    ///    what they hide if none overlaps another (that area itself). Where its leaves
+    ///    stood the paper does not say. The counted stand at full cover is between.
+    ///
+    /// Each within what one counted patch differs from the next (`patch_to_patch`).
+    #[test]
+    fn the_grass_stand_is_its_measured_stand_from_above() {
+        const READ: [(f64, f64); 18] = [
+            (0.0, 1.5),
+            (5.0, 1.2),
+            (10.0, 1.8),
+            (15.0, 2.0),
+            (20.0, 1.2),
+            (25.0, 1.7),
+            (30.0, 2.8),
+            (35.0, 3.0),
+            (40.0, 3.2),
+            (45.0, 4.7),
+            (50.0, 5.7),
+            (55.0, 7.0),
+            (60.0, 8.2),
+            (65.0, 10.3),
+            (70.0, 11.5),
+            (75.0, 14.5),
+            (80.0, 10.3),
+            (85.0, 4.3),
+        ];
+        // The mean cosine of the inclination, even within a class.
+        let total: f64 = READ.iter().map(|r| r.1).sum();
+        let width = 5f64.to_radians();
+        let mean_cos: f64 = READ
+            .iter()
+            .map(|&(low, share)| {
+                let lo = low.to_radians();
+                share * ((lo + width).sin() - lo.sin()) / width
+            })
+            .sum::<f64>()
+            / total;
+        let a = crate::assembly::compiled::parse(crate::assembly::compiled::GRASS_TUFT);
+        let index = a.stand.as_ref().expect("a measured stand").leaf_area_index;
+        assert_eq!(index, 2.1);
+        let over = index * mean_cos;
+        let mats = crate::materials::load();
+        let (round, sides) = crate::terra::flora::rung_cut(3);
+        let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+        let ground = a.crown_m2("grass");
+        let shown: f64 = mesh
+            .indices
+            .chunks(3)
+            .map(|t| {
+                let p = |i: usize| glam::Vec3::from(mesh.vertices[t[i] as usize].pos);
+                f64::from(((p(1) - p(0)).cross(p(2) - p(0)) * 0.5).y.max(0.0))
+            })
+            .sum::<f64>()
+            / ground;
+        let mut count = Counting::new(count_toward(0), ground.sqrt(), DVec3::Y);
+        while count.advance(&mesh, 4096) {}
+        let hides = count.seen()[SHARES.len() - 1].hidden_per_share;
+        let (random, apart) = (1.0 - (-over).exp(), over.min(1.0));
+        println!(
+            "measured: leaf area index {index}, mean cosine {mean_cos:.4}, so {over:.4} of leaf over a unit of ground from above; the clump shows {shown:.4}; a full stand hides {hides:.4} (leaves at random {random:.4}, none overlapping {apart:.4})"
+        );
+        let chance = patch_to_patch();
+        assert!(
+            (shown / over - 1.0).abs() <= chance,
+            "{shown} against {over}"
+        );
+        assert!(
+            hides >= random * (1.0 - chance) && hides <= apart * (1.0 + chance),
+            "{hides} outside {random}..{apart}"
+        );
+    }
+
+    /// The grass clump as it stood before its blades were bent as measured: 32 straight
+    /// blades, splayed a little.
+    const SPLAYED_CLUMP: &str = include_str!("testdata/splayed-clump.json");
+
     #[test]
     fn a_count_goes_on_until_the_suns_light_on_it_is_sure() {
         let mats = crate::materials::load();
@@ -1428,8 +1516,11 @@ mod tests {
                 "broadleaf_foliage",
             ),
             ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            // Straight blades a little off upright: from above the Sun's light on them is
+            // on thin slivers, and the count takes longer to be sure of it.
+            ("splayed", SPLAYED_CLUMP, "grass"),
         ] {
-            let a = crate::assembly::compiled::parse(txt);
+            let a = crate::assembly::Assembly::from_json(txt).expect("an assembly");
             let (round, sides) = crate::terra::flora::rung_cut(3);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
@@ -1460,10 +1551,13 @@ mod tests {
                 "{name}: from straight above a stand hides, of the ground its crowns stand on, {:.4?} at cover {SHARES:?}",
                 counts[0].seen().map(|s| s.hidden_per_share)
             );
-            if name == "oak" {
-                assert!(patches.iter().all(|&p| p == 2), "an oak took {patches:?}");
+            if name == "splayed" {
+                assert!(
+                    patches.iter().all(|&p| p > 2),
+                    "splayed blades took {patches:?}"
+                );
             } else {
-                assert!(patches.iter().all(|&p| p > 2), "a tuft took {patches:?}");
+                assert!(patches.iter().all(|&p| p == 2), "{name} took {patches:?}");
             }
             let allowed = patch_to_patch() * (1.0 + 2.0 / (2.0f64 * 11.0).sqrt());
             for up in [13.0f64, 9.0] {
