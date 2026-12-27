@@ -339,11 +339,14 @@ impl StarField {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stars"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/stars.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/stars.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -531,11 +534,14 @@ impl SkyVeil {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/sky.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/sky.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });

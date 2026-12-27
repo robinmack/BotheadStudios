@@ -7530,10 +7530,11 @@ mod app {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("space-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/space.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(include_str!("../../../shaders/space.wgsl")),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -7639,12 +7640,15 @@ mod app {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("globe-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/surface_normal.wgsl"),
-                    include_str!("../../../shaders/globe.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/surface_normal.wgsl"),
+                        include_str!("../../../shaders/globe.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -7754,12 +7758,15 @@ mod app {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ground-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/surface_normal.wgsl"),
-                    include_str!("../../../shaders/globe.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/surface_normal.wgsl"),
+                        include_str!("../../../shaders/globe.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -9924,6 +9931,24 @@ mod app {
         /// answer to *where does the finished frame go* differs (`renderer::Target`).
         #[cfg(not(target_arch = "wasm32"))]
         pub async fn headless(width: u32, height: u32) -> Result<Terra, JsValue> {
+            // sRGB, to match what a browser swapchain picks — the shaders are written for it.
+            Self::headless_in(width, height, wgpu::TextureFormat::Rgba8UnormSrgb).await
+        }
+
+        /// [`headless`](Self::headless) drawing a frame of LIGHT: the same shaders with the
+        /// display's curve left off (`renderer::LIGHT_FORMAT`), read by
+        /// [`frame_light`](Self::frame_light). A gate's instrument.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub async fn headless_light(width: u32, height: u32) -> Result<Terra, JsValue> {
+            Self::headless_in(width, height, crate::renderer::LIGHT_FORMAT).await
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn headless_in(
+            width: u32,
+            height: u32,
+            format: wgpu::TextureFormat,
+        ) -> Result<Terra, JsValue> {
             // ★ A device gate does not start outside a memory-capped scope (docs/46 row
             // 118: one took 120 GB and the session with it). Tests only; CI has no device.
             #[cfg(all(test, target_os = "linux"))]
@@ -9944,13 +9969,7 @@ mod app {
                 .request_device(&wgpu::DeviceDescriptor::default(), None)
                 .await
                 .map_err(|e| JsValue::from_str(&format!("request_device failed: {e}")))?;
-            // sRGB, to match what a browser swapchain picks — the shaders are written for it.
-            let target = crate::renderer::Target::offscreen(
-                &device,
-                width,
-                height,
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-            );
+            let target = crate::renderer::Target::offscreen(&device, width, height, format);
             drop(device);
             Terra::create_on(instance, target, width.max(1), height.max(1)).await
         }
@@ -19468,7 +19487,22 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn frame_pixels(&self) -> Option<Vec<u8>> {
             let tex = self.surface.texture()?;
-            Some(crate::renderer::read_frame(&self.device, &self.queue, tex))
+            // A frame of light holds no display codes (`frame_light` reads it).
+            (tex.format() != crate::renderer::LIGHT_FORMAT)
+                .then(|| crate::renderer::read_frame(&self.device, &self.queue, tex))
+        }
+
+        /// The frame as LIGHT, four numbers a pixel (red, green, blue, alpha): of a scene made
+        /// by [`headless_light`](Self::headless_light), and `None` of any other.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn frame_light(&self) -> Option<Vec<f32>> {
+            let tex = self.surface.texture()?;
+            (tex.format() == crate::renderer::LIGHT_FORMAT).then(|| {
+                crate::renderer::read_frame_light(&self.device, &self.queue, tex)
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            })
         }
 
         /// How many plants this world remembers something about — divergences from the rule, which is
@@ -21143,6 +21177,10 @@ first undrawable member at {:?}",
         };
         // Pooled by drawn level: plants, and the difference times plants by channel.
         let mut by_level = [(0.0f64, [0.0f64; 3]); 4];
+        // The same read as light (every band that holds drawn plants, a pixel at the
+        // display's limit or not), and by level where the codes gave a figure too.
+        let mut pooled_light = (0.0f64, [0.0f64; 3]);
+        let mut by_level_light = [[0.0f64; 3]; 4];
         // The display's code undone: the light a pixel was drawn from, or none at the
         // display's limit.
         let light_of = |px: &[u8]| -> Option<[f64; 3]> {
@@ -21170,30 +21208,41 @@ first undrawable member at {:?}",
                     }
             })
         };
-        let mut terra =
-            pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
-        terra
-            .load_world(
-                &json,
-                &lm.data,
-                lm.w as u32,
-                lm.h as u32,
-                &ev.data,
-                ev.w as u32,
-                ev.h as u32,
-                &lc.data,
-                lc.w as u32,
-                lc.h as u32,
-            )
-            .expect("the shipped Earth loads");
-        terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(-8.5);
-        terra.set_draw_flora(true);
-        // Kind by kind, as the level gate compares: the cover here holds a small share
-        // of trees, which the mean spreads over every pixel and the picture holds as a
-        // few whole trees or none (their rim is a kilometre off, not this one). The
-        // grass is the last kind; the others are left out of the mean in both frames.
-        terra.set_flora_mean_without(0b011);
+        // Two scenes set up alike: the shipped picture, and the same picture as a frame of
+        // light (`renderer::LIGHT_FORMAT`: the same shaders, the display's curve left off).
+        let stood_up = |light: bool| -> app::Terra {
+            let mut terra = if light {
+                pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            } else {
+                pollster::block_on(app::Terra::headless(w as u32, h as u32))
+            }
+            .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            // Kind by kind, as the level gate compares: the cover here holds a small share
+            // of trees, which the mean spreads over every pixel and the picture holds as a
+            // few whole trees or none (their rim is a kilometre off, not this one). The
+            // grass is the last kind; the others are left out of the mean in both frames.
+            terra.set_flora_mean_without(0b011);
+            terra
+        };
+        let mut terra = stood_up(false);
+        let mut lit = stood_up(true);
         let fov = crate::terra::fly_camera::DEFAULT_FOV_Y;
         let half = (fov / 2.0).tan();
         let mut failed = Vec::new();
@@ -21261,6 +21310,42 @@ first undrawable member at {:?}",
                 // No plant its own geometry: one is held, at no share of its own.
                 terra.set_flora_budget(1);
                 let mean = rest(&mut terra);
+                // The same two frames as light.
+                let rest_light = |lit: &mut app::Terra| {
+                    let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+                    while same < 20 {
+                        lit.render().expect("a frame");
+                        let px = lit.frame_light().expect("a frame of light");
+                        same = if !lit.flora_pending() && px == last {
+                            same + 1
+                        } else {
+                            0
+                        };
+                        last = px;
+                        frames += 1;
+                        assert!(frames < 20_000, "the frame of light never came to rest");
+                    }
+                    last
+                };
+                lit.place_camera(lat, lon, alt, 0.0, pitch);
+                lit.set_flora_budget(budget);
+                for _ in 0..40 {
+                    lit.render().expect("a frame");
+                }
+                lit.finish_appearance();
+                let plants_light = rest_light(&mut lit);
+                assert_eq!(lit.flora_count(), n, "the two scenes hold one set");
+                lit.set_flora_budget(1);
+                let mean_light = rest_light(&mut lit);
+                let band_light = |px: &[f32], from: usize, to: usize| -> [f64; 3] {
+                    let mut sum = [0.0f64; 3];
+                    for p in px[from * w * 4..to * w * 4].chunks_exact(4) {
+                        for c in 0..3 {
+                            sum[c] += f64::from(p[c]);
+                        }
+                    }
+                    sum.map(|s| s / ((to - from) * w) as f64)
+                };
                 // How far along level ground a row of the picture looks, and the row a
                 // point of that ground is drawn on (the camera looks north, `pitch` down).
                 let down = -pitch;
@@ -21341,6 +21426,21 @@ first undrawable member at {:?}",
                     };
                     let at =
                         format!("({lat}, {lon}) pitch {pitch}, {near:.1} to {far:.1} m ({side})");
+                    let (la, lb) = (
+                        band_light(&plants_light, from, to),
+                        band_light(&mean_light, from, to),
+                    );
+                    let as_light = [0, 1, 2].map(|c| la[c] / lb[c].max(1e-12) - 1.0);
+                    if side != "past" {
+                        let stood: usize = standing[from..to].iter().sum();
+                        pooled_light.0 += stood as f64;
+                        for c in 0..3 {
+                            pooled_light.1[c] += as_light[c] * stood as f64;
+                        }
+                    }
+                    println!(
+                        "   {near:>6.1} to {far:>6.1} m ({side}): READ AS LIGHT {as_light:+.4?}"
+                    );
                     let (Some(a), Some(b)) = (band(&plants, from, to), band(&mean, from, to))
                     else {
                         // A pixel at the display's limit: its light is not known. Past
@@ -21430,6 +21530,7 @@ first undrawable member at {:?}",
                             by_level[level].0 += stood as f64 * share;
                             for c in 0..3 {
                                 by_level[level].1[c] += diff[c] * stood as f64 * share;
+                                by_level_light[level][c] += as_light[c] * stood as f64 * share;
                             }
                         }
                     }
@@ -21450,6 +21551,11 @@ first undrawable member at {:?}",
                 "pooled over {pooled_n} plants the plants' light is off their mean's by {pooled:+.5?} (the level law {level_law:.4})"
             ));
         }
+        println!(
+            "pooled, read as light: {} plants, {:+.5?}",
+            pooled_light.0,
+            pooled_light.1.map(|s| s / pooled_light.0.max(1.0))
+        );
         let names = ["its own blades", "one blade for 4", "one for 16", "solids"];
         for (level, (n, sum)) in by_level.into_iter().enumerate() {
             if n < 1.0 {
@@ -21464,8 +21570,9 @@ first undrawable member at {:?}",
                 level_law
             };
             println!(
-                "pooled, {}: {n:.0} plants, light {off:+.5?}, bound {bound:.4}",
-                names[level]
+                "pooled, {}: {n:.0} plants, light {off:+.5?}, bound {bound:.4}; READ AS LIGHT {:+.5?}",
+                names[level],
+                by_level_light[level].map(|s| s / n)
             );
             if off.iter().any(|d| d.abs() > bound) {
                 failed.push(format!(
@@ -21478,6 +21585,129 @@ first undrawable member at {:?}",
             failed.is_empty(),
             "the ground is not one brightness across the rim: {failed:#?}"
         );
+    }
+
+    /// ★ **A FRAME OF LIGHT, PUT THROUGH THE CURVE, IS THE SHIPPED FRAME** (docs/46 row 118;
+    /// the condition the Claude on Robin's Mac set on the instrument, 2026-12-27). The gates
+    /// that judge light read a frame drawn by the shipped shaders with the display's curve
+    /// left off (`renderer::LIGHT_FORMAT`). This holds that frame to the shipped one: each
+    /// pixel's light through the engine's own curve (`blackbody::tonemap`) and the display's
+    /// code, against the shipped code, within one code. Over grass at eye height with the
+    /// plants' rim in the picture, and from 400 km.
+    ///
+    /// A pixel may miss where the shipped picture BLENDS: a plant handed to the ground over
+    /// its octave is blended by its share, and the shipped frame blends display codes where
+    /// the frame of light blends light. Those are counted and placed by row, not excused:
+    /// the gate holds their number to the pixels plants are drawn on, and holds every
+    /// other pixel to one code.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_frame_of_light_through_the_curve_is_the_shipped_frame() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let stood_up = |light: bool| -> app::Terra {
+            let mut terra = if light {
+                pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            } else {
+                pollster::block_on(app::Terra::headless(w as u32, h as u32))
+            }
+            .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            terra
+        };
+        let (mut shipped, mut lit) = (stood_up(false), stood_up(true));
+        let code = |light: f64| {
+            let m = light.clamp(0.0, 1.0);
+            255.0
+                * if m <= 0.0031308 {
+                    m * 12.92
+                } else {
+                    1.055 * m.powf(1.0 / 2.4) - 0.055
+                }
+        };
+        for (alt, pitch, budget) in [(1.7, -0.15, 130_000usize), (4.0e5, -1.5, 0)] {
+            let mut frames = Vec::new();
+            for terra in [&mut shipped, &mut lit] {
+                terra.place_camera(53.5, -8.5, alt, 0.0, pitch);
+                terra.set_flora_budget(budget);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                let mut waited = 0;
+                while terra.flora_pending() || waited < 60 {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 20_000, "the picture never came to rest");
+                }
+                frames.push((
+                    terra.flora_count(),
+                    terra.frame_pixels(),
+                    terra.frame_light(),
+                ));
+            }
+            let (n, codes, _) = &frames[0];
+            let (n_light, _, light) = &frames[1];
+            assert_eq!(n, n_light, "the two scenes hold one set");
+            let (codes, light) = (
+                codes.as_ref().expect("codes"),
+                light.as_ref().expect("light"),
+            );
+            // The same scene with no plant drawn: where the two differ a plant is drawn.
+            shipped.set_draw_flora(false);
+            for _ in 0..3 {
+                shipped.render().expect("a frame");
+            }
+            let bare = shipped.frame_pixels().expect("codes");
+            shipped.set_draw_flora(true);
+            let (mut miss, mut miss_on_plants, mut worst, mut plants) =
+                (0usize, 0usize, 0.0f64, 0usize);
+            let mut rows = vec![0usize; h];
+            for i in 0..w * h {
+                let l = [0, 1, 2].map(|c| f64::from(light[i * 4 + c]));
+                let mapped = crate::blackbody::tonemap(l);
+                let off = (0..3)
+                    .map(|c| (code(mapped[c]) - f64::from(codes[i * 4 + c])).abs())
+                    .fold(0.0f64, f64::max);
+                let plant = codes[i * 4..i * 4 + 4] != bare[i * 4..i * 4 + 4];
+                plants += usize::from(plant);
+                worst = worst.max(off);
+                if off > 1.0 {
+                    miss += 1;
+                    miss_on_plants += usize::from(plant);
+                    rows[i / w] += 1;
+                }
+            }
+            let (first, last) = (
+                rows.iter().position(|&r| r > 0),
+                rows.iter().rposition(|&r| r > 0),
+            );
+            println!(
+                "eye {alt} m: {n} plants; of {} pixels {miss} miss by more than one code (worst {worst:.2} codes), {miss_on_plants} of them among the {plants} pixels plants are drawn on; rows {first:?} to {last:?} of {h}",
+                w * h
+            );
+            assert_eq!(
+                miss - miss_on_plants,
+                0,
+                "pixels with no plant drawn on them miss by more than one code at {alt} m"
+            );
+        }
     }
 
     /// ★ **BROAD BLADES ARE TOLD APART, AND STILL SUM TO THE COUNTED LIGHT** (docs/46 row

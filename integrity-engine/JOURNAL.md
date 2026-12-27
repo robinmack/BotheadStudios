@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (late) — a frame of light for the gates; the one-for-4 excess is in the picture
+
+- **What:** `Terra::headless_light` draws the shipped shaders into a float target with the display's curve left off; `frame_light` reads it. The rim gate reads each frame both ways.
+- **Why:** a gate that undoes an 8-bit curve near the display's limit might be biased.
+- **Verified:** the frame of light through the curve is the shipped frame within 0.65 codes at every pixel of two poses. The two instruments agree within 0.1 points on every band.
+- **Negative result:** the instrument was not the cause. One blade for 4 is +6.1 to +6.4% read either way.
+- **Placed:** against the mean, the stand's own blades are -3 to +5% from 2.8 to 5.2 m, its levels +10 to +17%, its levels with the facing share off +2 to +6%. The facing share adds 6 to 11% in a stand, though it averages 1 for a clump alone.
+
 ## 2026-12-27 (night) — a broad blade's length is two crossed faces
 
 - **What:** fewer, broader blades are meshed as a broad face and a thin face crossed, four triangles a length where a box took twelve.
