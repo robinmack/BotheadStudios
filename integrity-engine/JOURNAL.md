@@ -3,6 +3,76 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-26 — the state of branch `plants-to-a-pixel` (draft PR #209, head de2912e): what is built, what each gate holds, what is open (row 118)
+
+**Not merged; no full chain run on any head.** Written before a long session's context is
+summarised, so that the branch can be picked up from here. Decisions are the Claude's on
+Robin's Mac, under her delegation.
+
+**What is built.**
+- **Levels of a plant.** A kind with a part that is not round (a grass tuft) is drawn as its
+  own blades, as one broader blade for four, as one for sixteen, then as a solid
+  (`flora::level_for`, `Assembly::mesh_fewer_broader`). The level is chosen when the set is
+  BUILT, from the build's eye. The coarser levels are lit as the stand is counted
+  (`stand_look` in `shaders/globe.wgsl`), in one flat colour a blade.
+- **The stands' table** (`terra/canopy.rs`, `write_canopy_uniform`): counted over frames,
+  shown as soon as every line has one patch, each line replaced as it is counted until
+  sure, with no ease (measured: no pixel steps more than 1 of 255). The next line is
+  counted in the room of the last (`Counting::begin_again`). No level lit by the table is
+  drawn before the table is there.
+- **The plants are drawn twice** (`PlantPass`): depth alone, then colour at equal depth; one
+  shader function (`plant_kept`) throws fragments away in both. Natively the plants' pass
+  fell to a fifth (19,000 plants 2.8 ms, 76,560 5.0 ms, 300,000 9.5 ms at 1600 by 1000).
+- **The step rule** (`clock::Recut`): a set is cut or opened one step at a time by timed
+  readings of the plants' own pass; nothing kept between sets. A set is made again when
+  the eye moved, the eye's height changed by a quarter octave (the height rule, kept for
+  now), the cut asked for rose a quarter octave, or there is time for one step more.
+- **Looks from a browser's console:** `flora_budget_terms()`, `flora_drawn_by_level()`,
+  `canopy_count()`, `flora_cost_ms()`.
+
+**What each gate holds** (all eleven pass at de2912e; `bash scripts/gates.sh <name>`):
+- `a_stand_as_plants_and_as_its_mean_are_one_brightness`: seven stands, kind by kind,
+  plants against the mean within 4.72 %.
+- `the_plants_in_two_passes_are_the_picture_in_one`: two passes are the single pass to the
+  bit but where two plant fragments lie at one depth (tallied).
+- `no_plant_is_drawn_before_its_light_is_known`: no black pixel with the count held back.
+- `the_stands_table_is_shown_after_one_patch_a_line`: shown early, refined without a step.
+- `a_set_does_not_depend_on_the_way_to_it`: fresh against from 100 m, counts, levels and
+  pictures. `a_set_cut_small_finds_its_way_back`: from 2,000 and from 1,000,000 plants.
+  `a_settled_set_stays_settled`: judged by the rule's own readings; a cut under the
+  settled set only where they are over the bound, and the set must come back.
+  `a_small_set_does_not_shrink_itself`; the band, the meadow and the one-mesh gates.
+
+**Open, in the order to be worked.**
+1. The second half of the middle level: the level chosen from the eye each frame by both
+   sizes (the plant's and its narrowest part's), the ground's take-back following the level
+   drawn; withdraw the height rule if that makes it redundant. Gates wanted: no plant
+   drawn as a chance-kept solid while taller than about two pixels; the eye-height level
+   window from under the eye.
+2. The picture at eye height on Robin's Mac is a flat bright sheet with brown tears:
+   (a) when the table arrives the whole ground jumps in brightness and loses its mottling:
+   the mean must carry the cover's own variation; say which picture is right for a Sun 13
+   degrees up; (b) a blade shaded by its own facing, summing to the counted light;
+   (c) black specks and brown tears. A lead: 1,455 pixels at eye height hold two plant
+   fragments at exactly one depth, so which face shows is draw order.
+3. A bound on patches for each line of the count, derived from what a patch is, and a
+   line that stops at it reported (the last two of 27 lines took over a minute on the Mac).
+4. A device with no pass timing: fall back to the frames actually given (today the set
+   stays its first size and the console says so).
+5. Owed: the one-plant measurement for blades darker than the mean (back faces; which
+   bearing each side passes for cover); how long a descent's last 300 m takes to settle;
+   what the height rule costs on a descent; the meadow gate at 34 to 51 m; one-for-sixteen
+   seen from straight above (0.885 of the area); CHANGELOG, docs/73 section 2b; Robin's
+   list (a faint oak tint over open grassland, two table misses, the ratio's lower bound
+   under 120 Hz); the PR's body; the full chain under the cap; recorded descents; stills
+   against live; close #199.
+
+**Open observations, not being chased.** On Robin's Mac the two passes did not make plants
+cheaper (0.000303 ms a plant before and after, on a clock that steps by 65,536 ns): a GPU
+that sorts hidden surfaces itself may pay for the throw-away, not the air. The device's
+own 1.6 times slowdown in one settled run of three is unexplained, and the gate's
+allowance for it has not yet been exercised.
+
 ## 2026-12-25 (night) — grass in the browser for the first time: it does not meet its mean, and the picture stops (row 118)
 
 **What.** The cap now belongs to the repo (`scripts/capped.sh`, `scripts/gates.sh`,
