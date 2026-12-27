@@ -9094,6 +9094,8 @@ mod app {
         /// cosine to the Sun, 2 the line of sight and the Sun).
         flora_level_only: Option<usize>,
         flora_reports: u8,
+        /// An instrument's control: the ground is not drawn (it cuts nothing off a plant).
+        ground_unseen: bool,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// The set's cut by the device's own timings, a step at a time (`clock::Recut`).
@@ -10369,6 +10371,7 @@ mod app {
                 flora_solids: true,
                 flora_level_only: None,
                 flora_reports: 0,
+                ground_unseen: false,
                 device_plants_ms_last: 0.0,
                 flora_stepper: crate::clock::Recut::begin(FLORA_STEPS, 0),
                 flora_built_eye: glam::DVec3::ZERO,
@@ -15345,7 +15348,10 @@ mod app {
                         // appearance pyramid at group 1 says what colour and how rough, per pixel.
                         pass.set_pipeline(&self.ground_pipeline);
                         pass.set_bind_group(1, &self.appearance.bind, &[]);
-                        draw(&mut pass, uni, gpu);
+                        // (An instrument's control leaves the ground out of the picture.)
+                        if !self.ground_unseen {
+                            draw(&mut pass, uni, gpu);
+                        }
                     }
                     // **The cannon**, standing where it was emplaced. Its geometry came from its
                     // assembly and its uniform was written in `build_segment` beside the surface it
@@ -18049,7 +18055,7 @@ mod app {
                 + if self.flora_facing { 0.0 } else { 256.0 }
                 + if self.far_ground_counted { 0.0 } else { 512.0 }
                 + if self.ground_shows_dry { 1024.0 } else { 0.0 }
-                + [0.0, 2048.0, 4096.0][usize::from(self.flora_reports.min(2))];
+                + [0.0, 2048.0, 4096.0, 8192.0][usize::from(self.flora_reports.min(3))];
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19446,10 +19452,19 @@ mod app {
         /// An instrument's control: what the plants' pixels hold in a frame of light. 0 the
         /// light; 1 `[cosine between the face seen and the Sun, 1 on a broad blade's thin
         /// face, 1, the kind's cover fraction at the plant's foot]`; 2 `[the line of sight's angle from straight down, its bearing from
-        /// the Sun, 1, the Sun's height]`, radians. The ground is nothing in 1 and 2.
+        /// the Sun, 1, the Sun's height]`, radians; 3 on a broad blade `[its share of the
+        /// counted light by its facing, the Sun's light over the sky's, 1, 1]`. The ground is
+        /// nothing in 1, 2 and 3.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_reports(&mut self, what: u8) {
             self.flora_reports = what;
+        }
+
+        /// An instrument's control: the ground is left out of the picture, so that what a
+        /// plant shows is not cut off where the ground stands in front of it.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_ground_unseen(&mut self, unseen: bool) {
+            self.ground_unseen = unseen;
         }
 
         /// A gate's control: the set held and its share given up by the ground, no plant drawn.
@@ -21199,6 +21214,18 @@ first undrawable member at {:?}",
         let a = crate::assembly::compiled::parse(crate::assembly::compiled::GRASS_TUFT);
         let cell = a.crown_m2("grass").sqrt();
         let places = [(53.500, -8.500), (53.504, -8.500), (53.500, -8.506)];
+        // The set's size: the rim gate's at its first pose. A flatter line looks further
+        // out and wants a larger set (`BLADES_BUDGET`), or its window stands in the
+        // hand-over, where a share of the clumps is not drawn and the ground carries them.
+        let budget: usize = std::env::var("BLADES_BUDGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        // The rim gate's first pose; `BLADES_PITCH` looks along another line (radians).
+        let pitch: f64 = std::env::var("BLADES_PITCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-0.6);
         let stood_up = |w: usize, h: usize| -> app::Terra {
             let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
                 .expect("headless Terra");
@@ -21242,12 +21269,16 @@ first undrawable member at {:?}",
         // picture size: `[plant pixels, thin pixels, sum of cosines, sum on thin faces,
         // angle from straight down, bearing from the Sun, Sun height (sums over plant
         // pixels), pixels in the window, the window's light by band]`.
-        let drawn = |w: usize, h: usize| -> Vec<[f64; 12]> {
+        let drawn = |w: usize,
+                     h: usize,
+                     ground: bool,
+                     places: &[(f64, f64)]|
+         -> Vec<Vec<[f64; 15]>> {
             let mut terra = stood_up(w, h);
-            let mut by_level = vec![[0.0f64; 12]; 3];
-            for (lat, lon) in places {
-                terra.place_camera(lat, lon, 1.7, 0.0, -0.6);
-                terra.set_flora_budget(20_000);
+            let mut by_level = vec![Vec::new(); 3];
+            for &(lat, lon) in places {
+                terra.place_camera(lat, lon, 1.7, 0.0, pitch);
+                terra.set_flora_budget(budget);
                 terra.set_flora_level_only(-1);
                 terra.set_flora_reports(0);
                 for _ in 0..40 {
@@ -21255,17 +21286,41 @@ first undrawable member at {:?}",
                 }
                 terra.finish_appearance();
                 rest(&mut terra);
+                if (lat, lon) == places[0] {
+                    let tall = terra.flora_kind_heights();
+                    println!(
+                            "  the set at {w} x {h}: {} plants; the rim of the last kind {:.1} m out (the hand-over is the octave inside it)",
+                            terra.flora_count(),
+                            tall.last().copied().unwrap_or(0.0) / terra.flora_cut()[1].max(1e-12)
+                        );
+                }
                 let window: Vec<usize> = (h * 7 / 16..h * 9 / 16)
                     .flat_map(|y| (w * 7 / 16..w * 9 / 16).map(move |x| (y * w + x) * 4))
                     .collect();
-                for (level, sums) in by_level.iter_mut().enumerate() {
+                for (level, of_level) in by_level.iter_mut().enumerate() {
+                    let mut sums = [0.0f64; 15];
                     terra.set_flora_level_only(level as i32);
                     terra.set_flora_reports(0);
                     let light = rest(&mut terra);
+                    terra.set_ground_unseen(!ground);
                     terra.set_flora_reports(1);
                     let cosines = rest(&mut terra);
                     terra.set_flora_reports(2);
                     let lines = rest(&mut terra);
+                    // And each broad blade's share of the counted light, as the
+                    // picture gives it (many places only).
+                    if places.len() > 3 && level > 0 {
+                        terra.set_flora_reports(3);
+                        let shares = rest(&mut terra);
+                        for &i in &window {
+                            if shares[i + 2] == 1.0 && cosines[i + 2] == 1.0 {
+                                sums[12] += 1.0;
+                                sums[13] += f64::from(shares[i]);
+                                sums[14] += f64::from(shares[i + 1]);
+                            }
+                        }
+                    }
+                    terra.set_ground_unseen(false);
                     for &i in &window {
                         sums[7] += 1.0;
                         for c in 0..3 {
@@ -21284,12 +21339,41 @@ first undrawable member at {:?}",
                         sums[6] += f64::from(lines[i + 3]);
                         sums[11] += f64::from(cosines[i + 3]);
                     }
+                    of_level.push(sums);
                 }
             }
             by_level
         };
-        let small = drawn(640, 400);
-        let large = drawn(1280, 800);
+        let pooled = |by: Vec<Vec<[f64; 15]>>| -> Vec<[f64; 15]> {
+            by.iter()
+                .map(|places| {
+                    let mut sum = [0.0f64; 15];
+                    for p in places {
+                        for (s, v) in sum.iter_mut().zip(p) {
+                            *s += v;
+                        }
+                    }
+                    sum
+                })
+                .collect()
+        };
+        // ★ MANY PLACES (2026-12-27): the window holds about twenty clumps a place, which
+        // at one blade for 16 is forty broad blades, so three places say little about a
+        // broad level. Thirty-six places 130 to 220 m apart, and the spread between them.
+        let many: Vec<(f64, f64)> = (0..36)
+            .map(|i| {
+                (
+                    53.496 + 0.002 * (i / 6) as f64,
+                    -8.510 + 0.002 * (i % 6) as f64,
+                )
+            })
+            .collect();
+        let over_places = drawn(640, 400, true, &many);
+        let small = pooled(drawn(640, 400, true, &places));
+        let large = pooled(drawn(1280, 800, true, &places));
+        // The same with the ground left out of the picture: a face the ground stands in
+        // front of is then seen.
+        let bare = pooled(drawn(640, 400, false, &places));
         let (sectors, sides) = crate::terra::flora::rung_cut(0);
         for (level, s) in small.iter().enumerate() {
             let l = &large[level];
@@ -21302,7 +21386,11 @@ first undrawable member at {:?}",
                 sun_up.to_degrees(),
                 s[11] / s[0]
             );
-            for (name, d) in [("640 x 400", s), ("1280 x 800", l)] {
+            for (name, d) in [
+                ("640 x 400", s),
+                ("1280 x 800", l),
+                ("640 x 400 with no ground drawn", &bare[level]),
+            ] {
                 println!(
                     "  DRAWN at {name}: {} plant pixels of {} ({:.4}); mean cosine {:.4}; thin faces {:.4} of the plant pixels, their mean cosine {:.4}, the broad faces' {:.4}; the window's light [{:.5}, {:.5}, {:.5}]",
                     d[0],
@@ -21315,6 +21403,44 @@ first undrawable member at {:?}",
                     d[8] / d[7],
                     d[9] / d[7],
                     d[10] / d[7]
+                );
+            }
+            {
+                // A mean over the places and one deviation of that mean, each place
+                // weighted alike.
+                let of = |f: &dyn Fn(&[f64; 15]) -> f64| {
+                    let v: Vec<f64> = over_places[level].iter().map(f).collect();
+                    let mean = v.iter().sum::<f64>() / v.len() as f64;
+                    let var =
+                        v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                    (mean, (var / v.len() as f64).sqrt())
+                };
+                let hid = of(&|p| p[0] / p[7]);
+                let cosine = of(&|p| p[2] / p[0].max(1.0));
+                let thin = of(&|p| p[1] / p[0].max(1.0));
+                let cover = of(&|p| p[11] / p[0].max(1.0));
+                let light = of(&|p| p[9] / p[7]);
+                if level > 0 {
+                    // Each place's light beside the same place's with its own blades.
+                    let v: Vec<f64> = over_places[level]
+                        .iter()
+                        .zip(&over_places[0])
+                        .map(|(p, own)| (p[9] / p[7]) / (own[9] / own[7]) - 1.0)
+                        .collect();
+                    let mean = v.iter().sum::<f64>() / v.len() as f64;
+                    let var =
+                        v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                    let share = of(&|p| p[13] / p[12].max(1.0));
+                    let sun_to_sky = of(&|p| p[14] / p[12].max(1.0));
+                    println!(
+                        "  THE SHARE BY FACING, as the picture gives it: mean {:.4} +- {:.4} over the broad blades' pixels (Sun over sky {:.3}); the window's light beside the same place's with its own blades {:+.4} +- {:.4}",
+                        share.0, share.1, sun_to_sky.0, mean, (var / v.len() as f64).sqrt()
+                    );
+                }
+                println!(
+                    "  DRAWN OVER {} PLACES: ground hidden {:.4} +- {:.4}; mean cosine {:.4} +- {:.4}; thin faces {:.4} +- {:.4}; the cover fraction {:.4} +- {:.4}; the window's light (green) {:.4} +- {:.4}",
+                    over_places[level].len(),
+                    hid.0, hid.1, cosine.0, cosine.1, thin.0, thin.1, cover.0, cover.1, light.0, light.1
                 );
             }
             // The same mesh, its thin faces red and every other face green.
@@ -21346,6 +21472,118 @@ first undrawable member at {:?}",
             let patches: Vec<_> = (0..12i64)
                 .map(|p| canopy::looks_from(&mesh, cell, toward, sun, (13 * (p % 4), 13 * (p / 4))))
                 .collect();
+            // ★ A third reading that shares no code with the count or the draw: ONE CLUMP
+            // ALONE, its triangles let fall along the line of sight onto level ground and
+            // sampled every millimetre, the nearest surface kept, over 72 turns. The
+            // ground it hides (m2) and the mean cosine of what it shows. A count at no
+            // cover is one clump alone: its ground hidden over its share is this area,
+            // times the mean square of a clump's size, over a cell.
+            let alone = {
+                let (slant, mm) = (zenith.tan(), 0.001f64);
+                let (mut hid, mut cosines, mut thin) = (0.0f64, 0.0f64, 0.0f64);
+                let turns = 72;
+                for t in 0..turns {
+                    let (sin, cos) = (t as f64 / turns as f64 * std::f64::consts::TAU).sin_cos();
+                    let turned = |v: [f32; 3]| {
+                        let v = glam::DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+                        glam::DVec3::new(v.x * cos + v.z * sin, v.y, -v.x * sin + v.z * cos)
+                    };
+                    // Sample -> (how near, cosine, thin).
+                    // 1.6 m across, and longer by the tallest blade's fall along the line.
+                    let (side, half) = (1600usize, 0.8f64);
+                    let long = side + (slant * 0.5 / mm) as usize;
+                    let mut nearest = vec![(f64::INFINITY, 0.0f32, false); side * long];
+                    for tri in mesh.indices.chunks(3) {
+                        let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                        let ps = vs.map(|v| turned(v.pos));
+                        let open = vs[0].rough < -1.5;
+                        let mut n = if open {
+                            turned(vs[0].nrm)
+                        } else {
+                            (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero()
+                        };
+                        if n.dot(toward) > 0.0 {
+                            if !open {
+                                continue;
+                            }
+                            n = -n;
+                        }
+                        let gs = ps.map(|p| ((p.x + slant * p.y + half) / mm, (p.z + half) / mm));
+                        let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
+                            - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
+                        if area.abs() < 1e-9 {
+                            continue;
+                        }
+                        let lo = |f: fn(&(f64, f64)) -> f64| {
+                            gs.iter()
+                                .map(f)
+                                .fold(f64::INFINITY, f64::min)
+                                .floor()
+                                .max(0.0) as usize
+                        };
+                        let hi = |f: fn(&(f64, f64)) -> f64, most: usize| {
+                            (gs.iter().map(f).fold(0.0, f64::max).ceil() as usize).min(most - 1)
+                        };
+                        // Nothing may fall off the samples: the area would be short.
+                        assert!(
+                            gs.iter().all(|g| g.0 > 0.0
+                                && g.0 < long as f64
+                                && g.1 > 0.0
+                                && g.1 < side as f64),
+                            "a blade falls outside the samples"
+                        );
+                        for iz in lo(|g| g.1)..=hi(|g| g.1, side) {
+                            for ix in lo(|g| g.0)..=hi(|g| g.0, long) {
+                                let (x, z) = (ix as f64 + 0.5, iz as f64 + 0.5);
+                                let edge = |a: (f64, f64), b: (f64, f64)| {
+                                    ((b.0 - a.0) * (z - a.1) - (x - a.0) * (b.1 - a.1)) / area
+                                };
+                                let w =
+                                    [edge(gs[1], gs[2]), edge(gs[2], gs[0]), edge(gs[0], gs[1])];
+                                if w.iter().any(|&w| w < 0.0) {
+                                    continue;
+                                }
+                                let near = (ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2]).dot(toward);
+                                let here = &mut nearest[iz * long + ix];
+                                if near < here.0 {
+                                    *here =
+                                        (near, n.dot(sun).max(0.0) as f32, vs[0].rough < -2.125);
+                                }
+                            }
+                        }
+                    }
+                    for &(near, c, th) in &nearest {
+                        if near.is_finite() {
+                            hid += mm * mm / turns as f64;
+                            cosines += f64::from(c);
+                            thin += f64::from(u8::from(th));
+                        }
+                    }
+                }
+                let n = hid / (mm * mm) * turns as f64;
+                (hid, cosines / n, thin / n)
+            };
+            let at_none = {
+                let v: Vec<f64> = patches.iter().map(|l| l[0].hidden_per_share).collect();
+                v.iter().sum::<f64>() / v.len() as f64
+            };
+            let none_cos = {
+                let v: Vec<f64> = patches
+                    .iter()
+                    .map(|l| (l[0].direct[0] + l[0].direct[1]) / (l[0].colour[0] + l[0].colour[1]))
+                    .collect();
+                v.iter().sum::<f64>() / v.len() as f64
+            };
+            println!(
+                "  ONE CLUMP ALONE, sampled: hides {:.6} m2 of ground, which over a cell ({:.6} m2) and by the mean square of a clump's size is {:.4}; the count at no cover says {:.4}. Mean cosine {:.4} (the count at no cover {:.4}); thin faces {:.4} of what it shows",
+                alone.0,
+                cell * cell,
+                alone.0 * (1.0 + 1.0 / 48.0) / (cell * cell),
+                at_none,
+                alone.1,
+                none_cos,
+                alone.2
+            );
             for (si, share) in canopy::SHARES.iter().enumerate().skip(1) {
                 let of = |f: &dyn Fn(&canopy::Look) -> f64| {
                     let v: Vec<f64> = patches.iter().map(|l| f(&l[si])).collect();

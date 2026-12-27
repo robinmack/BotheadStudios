@@ -853,6 +853,10 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         shown = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))))).rgb * u.tint.rgb;
         // Fewer, broader blades: each its share of that by its own facing (a gate's
         // control turns it off: 256).
+        // An instrument's control (8192): the pixel holds the broad blade's share itself.
+        if (i.rough < -1.5 && (u32(u.plants.y) & 8192u) != 0u) {
+            return vec4<f32>(facing_share(normalize(i.normal), foot_up, toward, max(sun_to_sky, 0.0)), max(sun_to_sky, 0.0), 1.0, 1.0);
+        }
         if (i.rough < -1.5 && (u32(u.plants.y) & 256u) == 0u) {
             shown *= facing_share(normalize(i.normal), foot_up, toward, max(sun_to_sky, 0.0));
         }
@@ -1218,7 +1222,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
-    if ((u32(u.plants.y) & 6144u) != 0u) {
+    if ((u32(u.plants.y) & 14336u) != 0u) {
         return vec4<f32>(0.0);
     }
     return seen(i, reflected);

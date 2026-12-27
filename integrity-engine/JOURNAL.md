@@ -3,6 +3,15 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (evening) — the broad-level disagreement was chance; draw and count agree on ground hidden
+
+- **What:** the instrument run over 36 places with the spread between them, along two lines; three controls (no ground, one pass, one clump alone sampled by independent code); the facing share read from the picture.
+- **Why:** three places gave 3 to 7 % between draw and count for the broad levels. The cosine pictures showed why that says little: about twenty clumps a place in the window.
+- **Verified (RTX 5060 Ti, 640 x 400, one run a line):** ground hidden agrees within 1.3 % at every level on both lines (table in docs/46 row 118). The single-clump sampler agrees with the count at no cover within 1 %. Facing share 1.01 to 1.03.
+- **A wrong run, kept out:** my first flatter-line run was invalid twice over: the sampler clipped a clump's fall (it now refuses to), and a 20,000 set put the window inside the hand-over (rim 8.2 m; the run now takes a larger set and prints the rim).
+- **Open:** drawn mean cosine under the counted by 1.6 % (55.7 deg) and 3 to 4 % (71.1 deg) at every level alike. Not placed.
+- **Paired by place, the window's light beside the same place as own blades:** one for 4 +2.9 % +- 1.3 and +4.5 % +- 0.7; one for 16 +7.9 % +- 1.8 and +8.1 % +- 1.0 (the two lines).
+
 ## 2026-12-27 (afternoon) — an instrument puts the draw and the count on one quantity
 
 - **What:** `the_drawn_blades_mean_cosine_beside_the_counted_one`. Two native controls: every clump at one level, and plant pixels that report their cosine to the Sun (or the line of sight and Sun) in place of light.
