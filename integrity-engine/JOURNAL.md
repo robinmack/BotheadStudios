@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (night) — a broad blade's length is two crossed faces
+
+- **What:** fewer, broader blades are meshed as a broad face and a thin face crossed, four triangles a length where a box took twelve.
+- **Why:** bent blades cost four times the triangles; the rim at one pose had halved.
+- **Verified:** shows 0.995 to 1.007 of its own blades' area from 0 to 85 degrees; the settled set at the set gate's pose is 188,912 plants and 25 m (68,468 and 15 m with boxes; 384,222 and 30 m before the bend); 824 tests pass.
+- **Failing:** the level gate (5.32% against 4.72% on grass at 1.28 px), the rim gate for one blade for 4 (+6.2 to +6.4%), two pixels between one pass and two, the set gate, the conservation gate.
+- **Surprise:** the boxes' ends grew with the square of the breadth and were hiding part of a shortfall at the far level. A facing share restated from the count measured no better and was removed.
+
 ## 2026-12-27 (evening) — the grass blades stand as measured
 
 - **What:** each blade of the grass clump stands in four lengths at inclinations from a measured sward (Shibayama 2001, Fig. 2, read off the chart; values and reading error in `scripts/make_grass_tuft.py`). A kind with a measured stand stands for its leaf area over the cited leaf area index (2.1). `bend_deg`, `turn_deg` and `stand` are new in the assembly data. Fewer, broader blades keep whole blades.

@@ -1443,17 +1443,37 @@ impl Assembly {
                         })
                         .collect();
                     long.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    // Broader across both its short sides, so that the broad faces and
-                    // the thin ones each show what the blades they stand for showed.
-                    for v in m.vertices.iter_mut() {
-                        let mut p = glam::Vec3::from(v.pos);
-                        for &(_, across) in &long[..2] {
-                            let d = (glam::Vec3::from(v.pos) - mid).dot(across);
-                            p += across * d * (one_in as f32 - 1.0);
+                    // ★ TWO CROSSED FACES (2026-12-27, docs/46 row 118). The slab was
+                    // made broader across both its short sides as a box: twelve triangles,
+                    // of which a far level needs four. The plants are drawn with no face
+                    // thrown away, so one face seen from either side shows what a box's
+                    // two opposite sides show; the box's ends, at the largest a broad level
+                    // is drawn, are under a pixel thick and are left out
+                    // (`flora::level_for`'s own rule: a part under a pixel is not drawn as
+                    // itself; the test of these levels holds the figure). What is left is the broad face and the thin one, crossed
+                    // through the slab's middle: the same area as the box from every side
+                    // but for the ends. (Carrying the thin side in the breadth as one face
+                    // was tried: 10.5 % too much from straight above, where a bent blade's
+                    // broad faces look and its thin ones do not.)
+                    let (thin, across, along) = (long[0], long[1], long[2]);
+                    let n = one_in as f32;
+                    let first = m.vertices[0];
+                    let mut faces = Vec::with_capacity(8);
+                    for (wide, normal) in [(across, thin.1), (thin, across.1)] {
+                        for (l, b) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                            faces.push(crate::mesher::Vertex {
+                                pos: (mid
+                                    + along.1 * (l * along.0 / 2.0)
+                                    + wide.1 * (b * wide.0 * n / 2.0))
+                                    .to_array(),
+                                nrm: normal.to_array(),
+                                rough: -2.0,
+                                ..first
+                            });
                         }
-                        v.pos = p.to_array();
-                        v.rough = -2.0;
                     }
+                    m.vertices = faces;
+                    m.indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
                 }
             }
             let base = out.vertices.len() as u32;
@@ -1980,7 +2000,12 @@ mod tests {
                 .map(|t| {
                     let p = |i: usize| glam::Vec3::from(m.vertices[t[i] as usize].pos);
                     let n = (p(1) - p(0)).cross(p(2) - p(0)) * 0.5;
-                    f64::from(n.dot(to).max(0.0))
+                    // A broad blade is one face, seen from either side.
+                    if m.vertices[t[0] as usize].rough < -1.5 {
+                        f64::from(n.dot(to).abs())
+                    } else {
+                        f64::from(n.dot(to).max(0.0))
+                    }
                 })
                 .sum()
         };
@@ -2000,19 +2025,48 @@ mod tests {
             })
             .collect();
         let tops: Vec<f32> = blades.iter().map(tall).collect();
-        // What a kept slab's two ends add: they grow with the square of how much broader
-        // it is where its sides grow with it. An end is the slab's two short sides.
-        let end_m2 = parts
+        // What the ends left out showed: a slab's two short sides, each of which can face
+        // the eye whole, over what its two long sides show at their least (edge-on to one,
+        // the other whole).
+        let ends = parts
             .iter()
             .filter_map(|p| match p.shape {
-                Shape::Slab { x, y, z } => Some(x * y * z / x.max(y).max(z)),
+                Shape::Slab { x, y, z } => {
+                    let mut s = [x, y, z];
+                    s.sort_by(f64::total_cmp);
+                    Some(s[0] * s[1] / (s[0] * s[2]))
+                }
                 _ => None,
             })
             .fold(0.0, f64::max);
-        let lengths = parts.len() / blades.len();
-        for one_in in [4usize, 16] {
+        // A slab's thin side over its breadth.
+        let thin_of_breadth = parts
+            .iter()
+            .filter_map(|p| match p.shape {
+                Shape::Slab { x, y, z } => {
+                    let mut s = [x, y, z];
+                    s.sort_by(f64::total_cmp);
+                    Some(s[0] / s[1])
+                }
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        let mut finer = 1usize;
+        for one_in in crate::terra::flora::BLADES_FOR_ONE {
             let m = tuft.mesh_fewer_broader(&mats, 6, (12, 20), (6, 20), 0.0, one_in);
             assert!(m.vertices.len() * one_in <= own.vertices.len() + 24 * one_in);
+            // Four triangles a length: the broad face and the thin one.
+            assert_eq!(m.indices.len() / 3, parts.len() / one_in * 4);
+            // The largest this level is drawn: the level finer is drawn always once its
+            // blade is two pixels broad (`flora::level_for`). This level's blade is then
+            // `one_in / finer` times that broad, and its thin side this many pixels: under
+            // one, which is why an end is not drawn.
+            let thin_px = 2.0 * (one_in / finer) as f64 * thin_of_breadth;
+            assert!(
+                thin_px < 1.0,
+                "one for {one_in}: a thin side of {thin_px} px"
+            );
+            finer = one_in;
             // The kept blades are the plant's own, standing as they stood.
             let (low, high) = tops
                 .iter()
@@ -2036,16 +2090,15 @@ mod tests {
                 // area differs from the next by a deviation; the mean of `kept` of the
                 // plant's blades, taken without putting any back, differs from the mean
                 // of all by that over the root of `kept`, less as more are kept), and
-                // the ends, each of which can face the eye whole.
+                // the ends left out.
                 let n = each.len() as f64;
                 let mean = each.iter().sum::<f64>() / n;
                 let dev = (each.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
                 let chance =
                     dev / mean / (kept as f64).sqrt() * ((n - kept as f64) / (n - 1.0)).sqrt();
-                let ends = (kept * lengths * 2 * 64) as f64 * end_m2 * (one_in * one_in) as f64 / b;
                 let bound = chance + ends;
                 println!(
-                    "one blade for {one_in}, {zen} deg from above: shows {:.4} of its own blades' area (bound {bound:.3}: chance {chance:.3}, ends {ends:.3})",
+                    "one blade for {one_in}, {zen} deg from above: shows {:.4} of its own blades' area (bound {bound:.3}: chance {chance:.3}, ends {ends:.4})",
                     a / b
                 );
                 assert!((a / b - 1.0).abs() < bound, "{}", a / b);
