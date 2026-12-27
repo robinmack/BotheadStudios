@@ -9089,6 +9089,11 @@ mod app {
         /// A gate's control: whether a plant whose parts are under a pixel is drawn as its
         /// solid (`flora::level_for`). Off, every plant is its own facets.
         flora_solids: bool,
+        /// An instrument's controls (native gates): every plant with blades drawn at this
+        /// level, and what the plants' pixels report in place of light (0 light, 1 their
+        /// cosine to the Sun, 2 the line of sight and the Sun).
+        flora_level_only: Option<usize>,
+        flora_reports: u8,
         /// The plants' pass as the device last said it, ms.
         device_plants_ms_last: f64,
         /// The set's cut by the device's own timings, a step at a time (`clock::Recut`).
@@ -10362,6 +10367,8 @@ mod app {
                 flora_mean_without: 0,
                 look_view: None,
                 flora_solids: true,
+                flora_level_only: None,
+                flora_reports: 0,
                 device_plants_ms_last: 0.0,
                 flora_stepper: crate::clock::Recut::begin(FLORA_STEPS, 0),
                 flora_built_eye: glam::DVec3::ZERO,
@@ -17957,8 +17964,22 @@ mod app {
         /// This frame's draws of the plants (`flora::Buckets::runs`).
         fn flora_runs(&self) -> Vec<crate::terra::flora::Run> {
             let (alt, moved, px) = self.flora_eye_now();
-            self.flora_buckets
-                .runs(alt, moved, px, self.flora_steps_cut, 0.0)
+            let mut runs = self
+                .flora_buckets
+                .runs(alt, moved, px, self.flora_steps_cut, 0.0);
+            // An instrument's control: every plant that has blades at one level.
+            if let Some(level) = self.flora_level_only {
+                for run in &mut runs {
+                    if self
+                        .flora_kinds
+                        .get(run.kind)
+                        .is_some_and(|k| k.part_m.is_some())
+                    {
+                        run.level = level;
+                    }
+                }
+            }
+            runs
         }
 
         /// A gate's look: the plants by kind then level, of those the eye hands to
@@ -18027,7 +18048,8 @@ mod app {
                 + 8.0 * self.flora_mean_without as f32
                 + if self.flora_facing { 0.0 } else { 256.0 }
                 + if self.far_ground_counted { 0.0 } else { 512.0 }
-                + if self.ground_shows_dry { 1024.0 } else { 0.0 };
+                + if self.ground_shows_dry { 1024.0 } else { 0.0 }
+                + [0.0, 2048.0, 4096.0][usize::from(self.flora_reports.min(2))];
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19412,6 +19434,22 @@ mod app {
 
         pub fn set_flora_facing(&mut self, on: bool) {
             self.flora_facing = on;
+        }
+
+        /// An instrument's control: every plant that has blades is drawn at `level` (0 its
+        /// own blades, then `flora::BLADES_FOR_ONE` in turn); under zero, each at its own.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_level_only(&mut self, level: i32) {
+            self.flora_level_only = usize::try_from(level).ok();
+        }
+
+        /// An instrument's control: what the plants' pixels hold in a frame of light. 0 the
+        /// light; 1 `[cosine between the face seen and the Sun, 1 on a broad blade's thin
+        /// face, 1, the kind's cover fraction at the plant's foot]`; 2 `[the line of sight's angle from straight down, its bearing from
+        /// the Sun, 1, the Sun's height]`, radians. The ground is nothing in 1 and 2.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_reports(&mut self, what: u8) {
+            self.flora_reports = what;
         }
 
         /// A gate's control: the set held and its share given up by the ground, no plant drawn.
@@ -21139,6 +21177,192 @@ first undrawable member at {:?}",
                         "from {from} m to {to} m the pictures differ: {kept_picture:.1?} against {fresh_picture:.1?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// ★ **AN INSTRUMENT, NOT A GATE: THE DRAWN BLADES' MEAN COSINE TO THE SUN BESIDE THE
+    /// SAME MESH COUNTED** (docs/46 row 118, 2026-12-27; asked for by the Claude on Robin's
+    /// Mac). The rim gate's stand at its first pose, every clump drawn at one level in
+    /// turn (its own blades, one blade for 4, one for 16). From a frame of light in which
+    /// each plant pixel holds its own cosine: the mean over the pixels of a window at the
+    /// picture's middle, and the share of them that are a broad blade's thin face. Beside
+    /// it the same mesh counted along the window's own line of sight under the same Sun
+    /// with no table between (`canopy::looks_from`, twelve patches), the thin faces told
+    /// apart by a colour. And the window's light at twice the picture's size.
+    #[test]
+    #[ignore = "needs a real GPU adapter"]
+    fn the_drawn_blades_mean_cosine_beside_the_counted_one() {
+        use crate::terra::canopy;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mats = crate::materials::load();
+        let a = crate::assembly::compiled::parse(crate::assembly::compiled::GRASS_TUFT);
+        let cell = a.crown_m2("grass").sqrt();
+        let places = [(53.500, -8.500), (53.504, -8.500), (53.500, -8.506)];
+        let stood_up = |w: usize, h: usize| -> app::Terra {
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            terra.set_flora_mean_without(0b011);
+            terra
+        };
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        // What a window at the middle of each place's picture holds, by level, at one
+        // picture size: `[plant pixels, thin pixels, sum of cosines, sum on thin faces,
+        // angle from straight down, bearing from the Sun, Sun height (sums over plant
+        // pixels), pixels in the window, the window's light by band]`.
+        let drawn = |w: usize, h: usize| -> Vec<[f64; 12]> {
+            let mut terra = stood_up(w, h);
+            let mut by_level = vec![[0.0f64; 12]; 3];
+            for (lat, lon) in places {
+                terra.place_camera(lat, lon, 1.7, 0.0, -0.6);
+                terra.set_flora_budget(20_000);
+                terra.set_flora_level_only(-1);
+                terra.set_flora_reports(0);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                rest(&mut terra);
+                let window: Vec<usize> = (h * 7 / 16..h * 9 / 16)
+                    .flat_map(|y| (w * 7 / 16..w * 9 / 16).map(move |x| (y * w + x) * 4))
+                    .collect();
+                for (level, sums) in by_level.iter_mut().enumerate() {
+                    terra.set_flora_level_only(level as i32);
+                    terra.set_flora_reports(0);
+                    let light = rest(&mut terra);
+                    terra.set_flora_reports(1);
+                    let cosines = rest(&mut terra);
+                    terra.set_flora_reports(2);
+                    let lines = rest(&mut terra);
+                    for &i in &window {
+                        sums[7] += 1.0;
+                        for c in 0..3 {
+                            sums[8 + c] += f64::from(light[i + c]);
+                        }
+                        if cosines[i + 2] != 1.0 || lines[i + 2] != 1.0 {
+                            continue;
+                        }
+                        let thin = f64::from(cosines[i + 1]);
+                        sums[0] += 1.0;
+                        sums[1] += thin;
+                        sums[2] += f64::from(cosines[i]);
+                        sums[3] += thin * f64::from(cosines[i]);
+                        sums[4] += f64::from(lines[i]);
+                        sums[5] += f64::from(lines[i + 1]);
+                        sums[6] += f64::from(lines[i + 3]);
+                        sums[11] += f64::from(cosines[i + 3]);
+                    }
+                }
+            }
+            by_level
+        };
+        let small = drawn(640, 400);
+        let large = drawn(1280, 800);
+        let (sectors, sides) = crate::terra::flora::rung_cut(0);
+        for (level, s) in small.iter().enumerate() {
+            let l = &large[level];
+            assert!(s[0] > 100.0, "no plant pixels at level {level}");
+            let (zenith, bearing, sun_up) = (s[4] / s[0], s[5] / s[0], s[6] / s[0]);
+            println!(
+                "LEVEL {level}: the line of sight {:.2} deg from straight down, {:.2} deg from the Sun's bearing, Sun {:.2} deg up; the grass's cover fraction there {:.4}",
+                zenith.to_degrees(),
+                bearing.to_degrees(),
+                sun_up.to_degrees(),
+                s[11] / s[0]
+            );
+            for (name, d) in [("640 x 400", s), ("1280 x 800", l)] {
+                println!(
+                    "  DRAWN at {name}: {} plant pixels of {} ({:.4}); mean cosine {:.4}; thin faces {:.4} of the plant pixels, their mean cosine {:.4}, the broad faces' {:.4}; the window's light [{:.5}, {:.5}, {:.5}]",
+                    d[0],
+                    d[7],
+                    d[0] / d[7],
+                    d[2] / d[0],
+                    d[1] / d[0],
+                    d[3] / d[1].max(1e-12),
+                    (d[2] - d[3]) / (d[0] - d[1]).max(1e-12),
+                    d[8] / d[7],
+                    d[9] / d[7],
+                    d[10] / d[7]
+                );
+            }
+            // The same mesh, its thin faces red and every other face green.
+            let mut mesh = if level == 0 {
+                a.mesh_resolved(&mats, sides, sectors, (sides, sectors.1), None, 0.0)
+            } else {
+                a.mesh_fewer_broader(
+                    &mats,
+                    sides,
+                    sectors,
+                    (sides, sectors.1),
+                    0.0,
+                    crate::terra::flora::BLADES_FOR_ONE[level - 1],
+                )
+            };
+            for v in &mut mesh.vertices {
+                v.col = if v.rough < -2.125 {
+                    [1.0, 0.0, 0.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+            }
+            let toward = glam::DVec3::new(zenith.sin(), -zenith.cos(), 0.0);
+            let sun = glam::DVec3::new(
+                sun_up.cos() * bearing.cos(),
+                sun_up.sin(),
+                sun_up.cos() * bearing.sin(),
+            );
+            let patches: Vec<_> = (0..12i64)
+                .map(|p| canopy::looks_from(&mesh, cell, toward, sun, (13 * (p % 4), 13 * (p / 4))))
+                .collect();
+            for (si, share) in canopy::SHARES.iter().enumerate().skip(1) {
+                let of = |f: &dyn Fn(&canopy::Look) -> f64| {
+                    let v: Vec<f64> = patches.iter().map(|l| f(&l[si])).collect();
+                    let mean = v.iter().sum::<f64>() / v.len() as f64;
+                    let var =
+                        v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                    (mean, (var / v.len() as f64).sqrt())
+                };
+                let all = of(&|l| (l.direct[0] + l.direct[1]) / (l.colour[0] + l.colour[1]));
+                let thin = of(&|l| l.colour[0] / (l.colour[0] + l.colour[1]));
+                let thin_cos = of(&|l| l.direct[0] / l.colour[0].max(1e-12));
+                let broad_cos = of(&|l| l.direct[1] / l.colour[1].max(1e-12));
+                let hid = of(&|l| l.hidden_per_share * share);
+                println!(
+                    "  COUNTED at cover {share}: mean cosine {:.4} +- {:.4}; thin faces {:.4} +- {:.4} of what is seen, their mean cosine {:.4}, the broad faces' {:.4}; the ground hidden {:.4}",
+                    all.0, all.1, thin.0, thin.1, thin_cos.0, broad_cos.0, hid.0
+                );
             }
         }
     }
@@ -22918,6 +23142,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             // drawn is seen in one pass as in two (the single pass compares `LessEqual`).
             // Until then the gate let the tied pixels differ, and a blade lying at exactly
             // the ground's depth, which is one fragment and no tie among plants, failed it.
+            // WHICH SIDE WAS CHANGED: the single pass, which is this gate's control and is
+            // not shipped. The two passes, which are the shipped picture, were left as they
+            // were: to make the ground win a tie in them, the second pass would have to
+            // know which pixels a plant won in the first, which takes a stencil, and the
+            // depth format (`Depth32Float`) has none.
             assert_eq!(
                 differing, 0,
                 "{differing} pixels differ at {alt} m between one pass and two ({not_tied} where one fragment lies at the depth seen)"

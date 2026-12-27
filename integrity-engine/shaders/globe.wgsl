@@ -817,6 +817,23 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     let g = ground_look_at(i.foot.xyz, fp, false);
     let kind = i32(i.foot.w);
     let share = cover_shares(g.lat, g.lon, g.lod)[kind];
+    // An instrument's controls (native gates only), written past the air and the display's
+    // curve. 2048: the cosine between the face seen and the Sun, whether the face is a
+    // broad blade's thin one, 1, and the kind's cover fraction at the plant's foot. 4096: the line of sight's angle from straight down,
+    // its bearing from the Sun, 1, and the Sun's height, radians.
+    if ((u32(u.plants.y) & 6144u) != 0u) {
+        let toward = normalize(i.wpos);
+        let up = normalize(i.foot.xyz + ap.eye.xyz);
+        let l = normalize(u.light_dir.xyz);
+        if ((u32(u.plants.y) & 2048u) != 0u) {
+            let n = normalize(i.normal);
+            let seen_face = select(n, -n, dot(n, toward) > 0.0);
+            return vec4<f32>(max(dot(seen_face, l), 0.0), select(0.0, 1.0, i.rough < -2.125), 1.0, share);
+        }
+        let flat = normalize(toward - up * dot(toward, up));
+        let sunward = normalize(l - up * dot(l, up));
+        return vec4<f32>(acos(clamp(-dot(toward, up), -1.0, 1.0)), acos(clamp(dot(flat, sunward), -1.0, 1.0)), 1.0, asin(clamp(dot(l, up), -1.0, 1.0)));
+    }
     let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
     let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
     // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
@@ -1199,6 +1216,10 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // the display's curve (bit 1024).
     if ((u32(u.plants.y) & 1024u) != 0u) {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
+    }
+    // The instrument's frames (`plant_shown`): the ground is nothing in them.
+    if ((u32(u.plants.y) & 6144u) != 0u) {
+        return vec4<f32>(0.0);
     }
     return seen(i, reflected);
 }

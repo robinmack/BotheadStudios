@@ -624,6 +624,16 @@ impl Counting {
                         }
                         let normal =
                             (ns[0] * w[0] + ns[1] * w[1] + ns[2] * w[2]).normalize_or(DVec3::Y);
+                        // ★ An open face (a broad blade's, `Assembly::mesh_fewer_broader`;
+                        // its vertices say so by a roughness under -1.5) is seen from
+                        // either side: the face seen is the one turned to the eye. A
+                        // closed mesh is left as it was. (2026-12-27: no shipped count
+                        // holds an open face; this is for the instrument that counts one.)
+                        let normal = if vs[0].rough < -1.5 && normal.dot(v) > 0.0 {
+                            -normal
+                        } else {
+                            normal
+                        };
                         let colour = [0, 1, 2].map(|c| {
                             vs[0].col[c] as f64 * w[0]
                                 + vs[1].col[c] as f64 * w[1]
@@ -763,7 +773,7 @@ pub fn looks(mesh: &Mesh, cell_m: f64, toward_ground: DVec3, sun: DVec3) -> [Loo
 }
 
 /// [`looks`] of the patch whose first cell is `first` of the lattice.
-fn looks_from(
+pub(crate) fn looks_from(
     mesh: &Mesh,
     cell_m: f64,
     toward_ground: DVec3,

@@ -1459,7 +1459,11 @@ impl Assembly {
                     let n = one_in as f32;
                     let first = m.vertices[0];
                     let mut faces = Vec::with_capacity(8);
-                    for (wide, normal) in [(across, thin.1), (thin, across.1)] {
+                    // The broad face, then the thin one, which says which it is by its
+                    // roughness (-2.25; an instrument's mark, the picture does not read it).
+                    for (wide, normal, mark) in
+                        [(across, thin.1, -2.0f32), (thin, across.1, -2.25f32)]
+                    {
                         for (l, b) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                             faces.push(crate::mesher::Vertex {
                                 pos: (mid
@@ -1467,7 +1471,7 @@ impl Assembly {
                                     + wide.1 * (b * wide.0 * n / 2.0))
                                     .to_array(),
                                 nrm: normal.to_array(),
-                                rough: -2.0,
+                                rough: mark,
                                 ..first
                             });
                         }

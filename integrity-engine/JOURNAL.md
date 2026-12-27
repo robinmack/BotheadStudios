@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (afternoon) — an instrument puts the draw and the count on one quantity
+
+- **What:** `the_drawn_blades_mean_cosine_beside_the_counted_one`. Two native controls: every clump at one level, and plant pixels that report their cosine to the Sun (or the line of sight and Sun) in place of light.
+- **Why:** the level counts did not close the rim excess and the cause given for it was not confirmed.
+- **Verified (RTX 5060 Ti, three places pooled, about 9,000 plant pixels a level at 640 x 400, twelve counted patches):**
+
+| level | drawn mean cosine | counted (cover 0.777) | drawn ground hidden | counted | thin faces drawn | counted |
+|---|---|---|---|---|---|---|
+| own blades | 0.618 | 0.623 | 0.774 | 0.768 | none | none |
+| one for 4 | 0.640 | 0.619 | 0.756 | 0.738 | 4.8 % | 5.6 % |
+| one for 16 | 0.590 | 0.629 | 0.707 | 0.757 | 6.3 % | 5.3 % |
+
+- At 1280 x 800 the drawn cosines are 0.619, 0.641, 0.588 and the window's light moves by 0.1 to 0.3 %: faces under a pixel keep their light.
+- The window's light by level (green band): own 1.972, one for 4 2.162 (+9.6 %), one for 16 1.902 (-3.6 %).
+- **Not placed:** why draw and count differ for the broad meshes when they agree for own blades. Both build the mesh with the same call.
+- Fast suite 825 passed; the rim gate's figures are unchanged by the instrument (+6.2 %, +1.7 %).
+
 ## 2026-12-27 (later) — the level counts were built and did not close the gap; not committed
 
 - **What:** each kind's broad levels (one blade for 4, one for 16) were counted as stands of their own, by view and Sun as the table is, and a broad blade's share of the Sun's part became its own cosine over its own level's counted mean. The count was made to turn an open face's normal to the eye. Built, measured, kept as a patch outside the tree; the head is unchanged.
