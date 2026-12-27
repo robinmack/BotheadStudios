@@ -22185,6 +22185,8 @@ first undrawable member at {:?}",
             summer: [f64; 3],
             /// Pixels that are NOT plants and changed between those two frames — must be ~none.
             outside_changed: usize,
+            /// The pixels no plant shows in that were judged: sky, and ground.
+            judged: [usize; 2],
         }
 
         let (json, lm, ev, lc) = shipped_earth();
@@ -22205,12 +22207,12 @@ first undrawable member at {:?}",
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
 
-        let measure = |terra: &mut app::Terra, epoch: f64| -> Season {
+        let measure = |terra: &mut app::Terra, epoch: f64, (lat, lon): (f64, f64)| -> Season {
             terra.set_epoch(epoch);
             // Local noon on THAT date (the solver stays near the pinned epoch), so the Sun is up on
             // both dates and each pair below shares one Sun exactly.
-            terra.set_epoch_sun_over_lon(LON);
-            terra.place_camera(LAT, LON, 1.6, 0.0, -0.25);
+            terra.set_epoch_sun_over_lon(lon);
+            terra.place_camera(lat, lon, 1.6, 0.0, -0.25);
             terra.pin_plant_season(None);
             terra.set_draw_flora(true);
             for _ in 0..4 {
@@ -22222,24 +22224,32 @@ first undrawable member at {:?}",
             terra.finish_appearance();
             terra.render().expect("a frame");
             let model = terra.frame_pixels().expect("the frame is readable");
-            let turned = terra.senescence_at(LAT);
-            let sun_deg = terra.sun_elevation_deg(LAT, LON);
-            assert!(terra.flora_count() > 0, "no plants resolved");
+            let turned = terra.senescence_at(lat);
+            let sun_deg = terra.sun_elevation_deg(lat, lon);
             terra.pin_plant_season(Some(0.0));
             for _ in 0..3 {
                 terra.render().expect("a summer frame");
             }
             let summer = terra.frame_pixels().expect("the summer frame is readable");
+            // ★ The frame without plants is taken with the season NOT held, as the model's
+            // frame is (2026-12-27). Taken under the pin, a pin that reached the light moved
+            // this frame too: the pixels it moved then differed from the model's, were no
+            // longer "pixels no plant shows in", and went unjudged. Shown once in a scratch
+            // build, the Sun made to stand thirty degrees on while the season is held: the
+            // gate fails now, on 274,205 pixels of ground where no kind has a share. (A pin
+            // that moves no pixel by more than two levels is under what this gate reads:
+            // the Sun three degrees on at noon moved it 0.09 degrees and passed.)
             terra.set_draw_flora(false);
+            terra.pin_plant_season(None);
             for _ in 0..2 {
                 terra.render().expect("a control frame");
             }
             let bare = terra.frame_pixels().expect("the control frame is readable");
             terra.set_draw_flora(true);
-            terra.pin_plant_season(None);
 
             let mut mask_px = 0usize;
             let mut outside_changed = 0usize;
+            let mut judged = [0usize; 2];
             let mut acc_model = [0.0f64; 3];
             let mut acc_summer = [0.0f64; 3];
             for p in 0..(W * H) as usize {
@@ -22268,7 +22278,15 @@ first undrawable member at {:?}",
                         acc_model[c] += model[i + c] as f64;
                         acc_summer[c] += summer[i + c] as f64;
                     }
-                } else if moved > 2 && (0..3).all(|c| model[i + c] == bare[i + c]) {
+                } else if (0..3).all(|c| model[i + c] == bare[i + c]) {
+                    // Sky or ground, by the row: level ground's horizon at this pitch.
+                    let below = 0.25
+                        + (((p / W as usize) as f64 + 0.5) / H as f64 - 0.5)
+                            * crate::terra::fly_camera::DEFAULT_FOV_Y;
+                    judged[usize::from(below > 0.0)] += 1;
+                    if moved <= 2 {
+                        continue;
+                    }
                     // ★ A pixel NO PLANT SHOWS IN is one the frame with plants and the frame
                     // without hold alike, to the level (2026-12-26, docs/46 row 118). It was
                     // any pixel within 8 levels of the bare frame: but ground past the plants'
@@ -22288,11 +22306,60 @@ first undrawable member at {:?}",
                 model: [acc_model[0] / n, acc_model[1] / n, acc_model[2] / n],
                 summer: [acc_summer[0] / n, acc_summer[1] / n, acc_summer[2] / n],
                 outside_changed,
+                judged,
             }
         };
 
-        let dec = measure(&mut terra, DECEMBER);
-        let jun = measure(&mut terra, JUNE);
+        // ★ **THE CONTROL HAS GROUND IN IT** (asked for by the Claude on Robin's Mac,
+        // 2026-12-27). Where every kind's share of the cover is something, the ground in the
+        // picture carries plants in its mean and only the sky is left to judge. So the
+        // control is also taken at a place where the cover gives NO kind any share: there
+        // every ground pixel is one no plant shows in, and none may move with the pin.
+        // The places are told apart by the plants' share of the cover, nothing else.
+        const BARE: (f64, f64) = (23.0, 10.0);
+        let share_at = |terra: &app::Terra, (lat, lon): (f64, f64)| -> f64 {
+            terra.flora_kinds_a_m2(lat, lon).iter().sum()
+        };
+        assert!(
+            share_at(&terra, (LAT, LON)) > 0.0,
+            "no kind has a share where the plants are measured"
+        );
+        assert_eq!(
+            share_at(&terra, BARE),
+            0.0,
+            "a kind has a share at the control's bare place"
+        );
+        let dec = measure(&mut terra, DECEMBER, (LAT, LON));
+        let jun = measure(&mut terra, JUNE, (LAT, LON));
+        assert!(terra.flora_count() > 0, "no plants resolved");
+        let bare = measure(&mut terra, DECEMBER, BARE);
+        println!(
+            "pixels no plant shows in, judged (sky / ground): december {:?}, june {:?}, where no kind has a share {:?}; moved there {}",
+            dec.judged, jun.judged, bare.judged, bare.outside_changed
+        );
+        // The floors, declared: a tenth of the picture is judged at every pose (a control
+        // that judges nothing passes anything), and at the bare place a tenth of it is
+        // ground no plant shows in.
+        for (name, s) in [
+            ("december", &dec),
+            ("june", &jun),
+            ("the bare place", &bare),
+        ] {
+            assert!(
+                (s.judged[0] + s.judged[1]) * 10 >= (W * H) as usize,
+                "{name}: the control judged {:?} pixels (sky, ground): under a tenth of the picture",
+                s.judged
+            );
+        }
+        assert!(
+            bare.judged[1] * 10 >= (W * H) as usize,
+            "the control judged {} ground pixels: under a tenth of the picture",
+            bare.judged[1]
+        );
+        assert_eq!(
+            bare.outside_changed, 0,
+            "holding the plants' season moved ground where no kind has a share"
+        );
         for (name, s) in [("december", &dec), ("june", &jun)] {
             println!(
                 "{name}: turned {:.3} · sun {:.1}° · {} plant px · model R{:.1} G{:.1} B{:.1} · held at \
