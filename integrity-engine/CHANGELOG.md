@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** standing under trees, the ground beneath distant crowns is no longer drawn black.
+
 - **Changed:** grass blades lean as measured in a real sward (Shibayama 2001) where they stood near upright, and a clump stands for the ground its leaf area covers at the measured leaf area index. Seen from above, a full stand of grass now hides about two thirds of the soil where it hid a sixth. A clump costs four times the triangles, so fewer are drawn at a given frame time.
 
 - **Fixed:** along coasts and lakes seen from hundreds of kilometres up, the plants' look ended in squares one terrain sample wide. Whether ground is under the liquid is now read smoothly at the pixel's footprint, like the colour beside it.

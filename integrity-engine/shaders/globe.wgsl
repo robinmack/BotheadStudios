@@ -1044,6 +1044,54 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     return out;
 }
 
+// <ground-between>
+// ★ **WHAT A PIXEL OF GROUND SHOWS BETWEEN THE PLANTS THAT ARE DRAWN** (docs/46 row 118,
+// 2026-12-27; decided by the Claude on Robin's Mac). Kind by kind the count says what share
+// of the ground a stand hides along this line of sight; of that, the share whose plants are
+// drawn as geometry (`w`) is not this pixel's to show, and the rest is shown as the stand's
+// counted look. What the pixel shows is the mean of what is left to it: the open ground and
+// the crowns it carries, by their shares.
+//
+// The shares left are summed as they are found (`open + carried`), not taken as one less
+// what was drawn: so each weight is a share of their own sum, between 0 and 1 whatever the
+// count says. Where NOTHING is left (the count says every line of sight ends on a plant
+// that is drawn) the pixel is still being drawn, so it is seeing ground the count did not
+// allow for: an eye under the crowns looking along the ground. It shows the ground. That
+// is the limit along `w = 1` for every cover under 1. (It was `(open * ground + crowns) /
+// max(1 - drawn, 0.001)`: nothing over a floor, black, under far crowns from 5 m in forest.)
+struct Between {
+    open : f32,                // the share of the ground no kind hides
+    carried : f32,             // the share hidden by plants the ground carries as their look
+    crowns : vec3<f32>,        // their looks, by their shares
+}
+
+fn between_none() -> Between {
+    var b : Between;
+    b.open = 1.0;
+    b.carried = 0.0;
+    b.crowns = vec3<f32>(0.0);
+    return b;
+}
+
+// One more kind: `hides` of the ground along this line of sight where it stands alone
+// (0 to 1), `w` of its plants drawn as geometry (0 to 1), and its counted look.
+fn between_with(b : Between, hides : f32, w : f32, look : vec3<f32>) -> Between {
+    var o = b;
+    let h = clamp(hides, 0.0, 1.0);
+    let mine = h * b.open * (1.0 - clamp(w, 0.0, 1.0));
+    o.carried = b.carried + mine;
+    o.crowns = b.crowns + mine * look;
+    o.open = b.open * (1.0 - h);
+    return o;
+}
+
+fn between_shown(b : Between, ground : vec3<f32>) -> vec3<f32> {
+    let left = b.open + b.carried;
+    if (left <= 0.0) { return ground; }
+    return (b.open * ground + b.crowns) / left;
+}
+// </ground-between>
+
 @fragment
 fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     let g = ground_look(i.wpos);
@@ -1106,10 +1154,8 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && g.dry > 0.0) {
         let wet_or_dry = flat;
         let shares = cover_shares(g.lat, g.lon, g.lod);
-        var open = 1.0;         // the ground no kind hides
+        var left = between_none();  // what is left to this pixel (`between_shown`)
         var stood = 0.0;        // the ground crowns stand on
-        var drawn = 0.0;        // hidden by plants that are geometry
-        var crowns = vec3<f32>(0.0);
         var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
         var beamed = 0.0;
         let toward = normalize(i.wpos);
@@ -1120,15 +1166,14 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             if (share <= 0.0) { continue; }
             let beam = slope_beam(k, share, g.slope, i.wpos);
             let look = stand_look(k, share, toward, beam, up, turned);
-            let hides = clamp(share * look.a, 0.0, 1.0) * open;
+            let hides = clamp(share * look.a, 0.0, 1.0) * left.open;
             hidden += hides;
             beamed += hides * beam;
             let w = plant_weight(canopy.height[k], i.wpos);
-            drawn += hides * w;
             // A gate's control (as in `fs_plant`): the plants the ground carries send no light.
-            crowns += hides * (1.0 - w) * look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
+            let sends = look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
+            left = between_with(left, share * look.a, w, sends);
             stood += share;
-            open *= 1.0 - clamp(share * look.a, 0.0, 1.0);
         }
         if (stood > 0.0) {
             // The ground between the plants: what the cover's classes hold here that is no
@@ -1139,7 +1184,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             if (between_plants.a > 0.0) {
                 bare = between_plants.rgb;
             }
-            let between = (open * bare * light + crowns) / max(1.0 - drawn, 1.0e-3);
+            let between = between_shown(left, bare * light);
             reflected = between;
             if ((u32(u.plants.y) & 512u) != 0u) {
                 // As it was: the texel's colour, its plants' share lit as plants on a slope.

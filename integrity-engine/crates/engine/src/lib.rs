@@ -7627,6 +7627,9 @@ mod app {
         Seen,
         /// A gate's: `Seen`, counting the fragments at the seen depth (`fs_plant_tally`).
         Tally,
+        /// The plants that have vertices of their own (not instances), in one pass: at
+        /// equal depth the later drawn is seen, as for every plant.
+        Own,
     }
 
     fn build_globe_pipeline_for(
@@ -7706,9 +7709,24 @@ mod app {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: matches!(plants, PlantPass::One | PlantPass::Depth),
+                depth_write_enabled: matches!(
+                    plants,
+                    PlantPass::One | PlantPass::Depth | PlantPass::Own
+                ),
                 depth_compare: if matches!(plants, PlantPass::Seen | PlantPass::Tally) {
                     wgpu::CompareFunction::Equal
+                } else if instanced.is_some() && plants == PlantPass::One
+                    || plants == PlantPass::Own
+                {
+                    // ★ A plant's fragment at exactly the depth already there is SEEN, in
+                    // one pass as in two (2026-12-27, docs/46 row 118). In two passes the
+                    // second draws every kept fragment at the depth the first left, so a
+                    // blade lying at exactly the ground's depth was drawn, and of two
+                    // plant fragments at one depth the later; in one pass with `Less` the
+                    // ground and the earlier won. One rule now: at equal depth the later
+                    // drawn is seen. (The two-pass picture, which is the shipped one, is
+                    // unchanged by it.)
+                    wgpu::CompareFunction::LessEqual
                 } else {
                     wgpu::CompareFunction::Less
                 },
@@ -7724,7 +7742,7 @@ mod app {
                 module: &shader,
                 entry_point: Some(match (instanced.is_some(), plants) {
                     (false, _) => "fs_main",
-                    (true, PlantPass::One) => "fs_plant",
+                    (true, PlantPass::One | PlantPass::Own) => "fs_plant",
                     (true, PlantPass::Depth) => "fs_plant_depth",
                     (true, PlantPass::Seen) => "fs_plant_seen",
                     (true, PlantPass::Tally) => "fs_plant_tally",
@@ -8987,6 +9005,8 @@ mod app {
         /// The plants' two passes (`PlantPass`), and a gate's control that draws them in one.
         flora_depth_pipeline: wgpu::RenderPipeline,
         flora_seen_pipeline: wgpu::RenderPipeline,
+        /// The plants with vertices of their own (`PlantPass::Own`).
+        flora_own_pipeline: wgpu::RenderPipeline,
         flora_one_pass: bool,
         flora_tally_pipeline: Option<wgpu::RenderPipeline>,
         flora_tally: bool,
@@ -10080,6 +10100,14 @@ mod app {
             let flora_pipeline = plants_pipeline(PlantPass::One);
             let flora_depth_pipeline = plants_pipeline(PlantPass::Depth);
             let flora_seen_pipeline = plants_pipeline(PlantPass::Seen);
+            let flora_own_pipeline = build_globe_pipeline_for(
+                &device,
+                &bind_layout,
+                config.format,
+                wgpu::BlendState::REPLACE,
+                None,
+                PlantPass::Own,
+            );
             // A gate's tally of the fragments at the seen depth: each halves its pixel.
             let flora_tally_pipeline = (!cfg!(target_arch = "wasm32")).then(|| {
                 build_globe_pipeline_for(
@@ -10294,6 +10322,7 @@ mod app {
                 flora_pipeline,
                 flora_depth_pipeline,
                 flora_seen_pipeline,
+                flora_own_pipeline,
                 flora_one_pass: false,
                 flora_tally_pipeline,
                 flora_tally: false,
@@ -15411,7 +15440,7 @@ mod app {
                         }
                         // And the plants with vertices of their own.
                         if gpu.index_count > 0 {
-                            pass.set_pipeline(&self.globe_pipeline);
+                            pass.set_pipeline(&self.flora_own_pipeline);
                             draw(&mut pass, uni, gpu);
                         }
                     }
@@ -21587,6 +21616,157 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **WHAT THE GROUND SHOWS BETWEEN DRAWN PLANTS IS A MEAN OF WHAT IS THERE** (docs/46
+    /// row 118; the condition the Claude on Robin's Mac set, 2026-12-27). Under far crowns
+    /// from 5 m in forest the ground was black: the count said the crowns hid all of it, the
+    /// crowns were geometry, and the ground's share and the crowns' were both nothing over a
+    /// floor. The shader's own functions (`between_with`, `between_shown`, taken from
+    /// `globe.wgsl` as they stand) are run on the device for three kinds, each hiding 0,
+    /// 1/4 .. 1 of the ground and drawn as geometry in 0, 1/4 .. 1 of its plants: 15,625
+    /// cases. No kind is named: the three are told apart only by their looks (2, 3 and 4,
+    /// over a ground of 1). Every answer is finite and lies between the least and the most
+    /// of what is there; with every plant drawn it is the ground; with none drawn and the
+    /// first kind hiding everything it is that kind's look. The rule as it was is run
+    /// beside it and must be caught: nothing, where every kind hides all and is all drawn.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn what_the_ground_shows_between_drawn_plants_is_a_mean_of_what_is_there() {
+        let globe = include_str!("../../../shaders/globe.wgsl");
+        let (from, to) = (
+            globe.find("// <ground-between>").expect("the marker"),
+            globe.find("// </ground-between>").expect("the marker"),
+        );
+        let rule = &globe[from..to];
+        let source = format!(
+            "{rule}
+@vertex
+fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4<f32> {{
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}}
+@fragment
+fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
+    var hi = u32(p.x);
+    var wi = u32(p.y);
+    var b = between_none();
+    // As it was.
+    var open = 1.0;
+    var drawn = 0.0;
+    var crowns = 0.0;
+    for (var k = 0u; k < 3u; k++) {{
+        let h = f32(hi % 5u) / 4.0;
+        let w = f32(wi % 5u) / 4.0;
+        hi = hi / 5u;
+        wi = wi / 5u;
+        let look = f32(k) + 2.0;
+        b = between_with(b, h, w, vec3<f32>(look));
+        let hides = h * open;
+        drawn += hides * w;
+        crowns += hides * (1.0 - w) * look;
+        open *= 1.0 - h;
+    }}
+    let was = (open * 1.0 + crowns) / max(1.0 - drawn, 1.0e-3);
+    return vec4<f32>(between_shown(b, vec3<f32>(1.0)).xy, was, 1.0);
+}}
+"
+        );
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .expect("a GPU adapter");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+                .expect("a device");
+        let side = 125u32;
+        let target =
+            crate::renderer::Target::offscreen(&device, side, side, crate::renderer::LIGHT_FORMAT);
+        let tex = target.texture().expect("an offscreen target");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ground-between"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ground-between"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(crate::renderer::LIGHT_FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ground-between"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(std::iter::once(enc.finish()));
+        let px = crate::renderer::read_frame_light(&device, &queue, tex);
+        assert_eq!(px.len(), (side * side) as usize);
+        let (mut least, mut most, mut was_caught) = (f32::MAX, f32::MIN, false);
+        for (i, p) in px.iter().enumerate() {
+            let (mut hi, mut wi) = (i as u32 % side, i as u32 / side);
+            let (mut h, mut w) = ([0u32; 3], [0u32; 3]);
+            for k in 0..3 {
+                (h[k], w[k]) = (hi % 5, wi % 5);
+                hi /= 5;
+                wi /= 5;
+            }
+            let at = format!("hides {h:?}/4, drawn {w:?}/4");
+            assert!(p[0].is_finite() && p[0] == p[1], "{at}: {p:?}");
+            // A mean of the ground (1) and the looks (2, 3, 4).
+            assert!((1.0..=4.0).contains(&p[0]), "{at}: {}", p[0]);
+            // Every plant of every kind that hides anything drawn: the ground.
+            if (0..3).all(|k| w[k] == 4 || h[k] == 0) {
+                assert_eq!(p[0], 1.0, "{at}");
+            }
+            // The first kind hides everything and none of it is drawn: its look.
+            if h[0] == 4 && w[0] == 0 {
+                assert_eq!(p[0], 2.0, "{at}");
+            }
+            least = least.min(p[0]);
+            most = most.max(p[0]);
+            was_caught |= !(1.0..=4.0).contains(&p[2]);
+            if h == [4; 3] && w == [4; 3] {
+                assert_eq!(p[2], 0.0, "as it was, {at}: {}", p[2]);
+            }
+        }
+        println!(
+            "{} cases: what the ground shows lies from {least} to {most}; the rule as it was is caught: {was_caught}",
+            px.len()
+        );
+        assert!(was_caught, "the rule as it was passes this gate");
+    }
+
     /// ★ **A FRAME OF LIGHT, PUT THROUGH THE CURVE, IS THE SHIPPED FRAME** (docs/46 row 118;
     /// the condition the Claude on Robin's Mac set on the instrument, 2026-12-27). The gates
     /// that judge light read a frame drawn by the shipped shaders with the display's curve
@@ -22734,9 +22914,13 @@ first undrawable member at {:?}",
                 terra.flora_drawn_count()
             );
             assert!(plants > 1_000, "only {plants} pixels of plants at {alt} m");
+            // ★ 2026-12-27: no pixel may differ, tied or not. At equal depth the later
+            // drawn is seen in one pass as in two (the single pass compares `LessEqual`).
+            // Until then the gate let the tied pixels differ, and a blade lying at exactly
+            // the ground's depth, which is one fragment and no tie among plants, failed it.
             assert_eq!(
-                not_tied, 0,
-                "{not_tied} pixels differ at {alt} m where one fragment lies at the depth seen"
+                differing, 0,
+                "{differing} pixels differ at {alt} m between one pass and two ({not_tied} where one fragment lies at the depth seen)"
             );
         }
     }

@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (late) — the ground under drawn crowns has a limit; equal depth resolves one way
+
+- **What:** the ground between drawn plants is a mean of what is left to it, and the ground itself where nothing is left. The single plant pass and the placed plant mesh compare `LessEqual`.
+- **Why:** black ground under far crowns from 5 m in forest; one pixel (then two) differing between one pass and two.
+- **Verified:** the forest still at 5 m shows ground under the far crowns. The new device gate holds 15,625 cases and catches the old rule. One pass and two give the same picture to the bit at three poses; the instanced and placed meshes differ on 0, 0 and 56 pixels. 825 tests pass.
+- **Not changed:** the shipped two passes, so no timing was taken.
+
+## 2026-12-27 (late, state for whoever picks this up) — the facing share is to be normalised by each level's own count
+
+- **Decided** (the Claude on Robin's Mac, about 11:55, under Robin's delegation): count each level's own mesh for its mean cosine to the Sun and normalise each broad blade's facing share by that. Drawing the levels unfaced was refused.
+- **Why:** a stand of 8 broad blades shows the eye more Sun-turned face than a stand of 32 narrow ones. Read as light against the mean from 2.8 to 5.2 m at three places: own blades -3 to +5%, levels +10 to +17%, levels unfaced +2 to +6%. The share averages 1 for a clump alone.
+- **Conditions:** (1) counted by view and Sun as the table is, and the rim gate shown with the Sun behind the eye and ahead of it; (2) one code path for every level and kind, the own-blade level being the figure already counted; (3) table bytes and count time before and after, and what it adds to first paint on a slow device; (4) the three-way draw again at the same three places, the levels within the level law of the own blades; (5) the within-one-code gate made to fail once on purpose.
+- **Known trap:** the count takes the nearest facet's vertex normal and does not turn it to the eye, which is right for closed meshes only; the crossed faces are open.
+- **The level gate's shortfall** (plants 3.6 to 5.3% under their mean at a Sun 8.9 degrees up, 0.5% at twilight): to be run as light after the level counts, and where the Sun stands against the view in that gate is to be stated.
+- **Order:** the one-pixel fix and the forest ground's limit with its gate; the level counts; the level and slope gates read as light; the set gate, the compiled-assembly sweep and its test, the cover product's guide; then the shadow count sized (as one table with the level counts if one count gives both), reported before building.
+
 ## 2026-12-27 (late) — a frame of light for the gates; the one-for-4 excess is in the picture
 
 - **What:** `Terra::headless_light` draws the shipped shaders into a float target with the display's curve left off; `frame_light` reads it. The rim gate reads each frame both ways.
