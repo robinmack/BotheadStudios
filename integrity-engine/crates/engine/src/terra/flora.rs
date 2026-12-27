@@ -690,6 +690,36 @@ mod bucket_tests {
         assert!(same * 10 > all * 8);
     }
 
+    /// ★ **NO PLANT IS A CHANCE-KEPT SOLID WHILE IT IS TALLER THAN ABOUT TWO PIXELS**, counted
+    /// (asked for by the Claude on Robin's Mac, 2026-12-26). A kind with a part that is not
+    /// round is its solid only once the plant itself is under two pixels by its own draw;
+    /// a bucket's plants are within a sixteenth of an octave of its middle, so none drawn
+    /// as the solid is taller than two pixels and that sixteenth. From every height.
+    #[test]
+    fn no_plant_is_its_solid_while_taller_than_two_pixels() {
+        let b = grass_and_oak();
+        let px = 0.9 / 1000.0;
+        let last = RUNG_SECTORS.len() - 1;
+        let (mut solids, mut tallest) = (0usize, 0.0f64);
+        for alt in [2.0, 3.7, 30.0, 100.0, 400.0] {
+            for &(kind, scale, own, d) in &plants(200_000) {
+                if kind != 0 {
+                    continue;
+                }
+                if b.level(b.at(kind, scale, own, d), alt, 0.0, px) == last {
+                    solids += 1;
+                    tallest = tallest.max(0.6 * scale / (d * d + alt * alt).sqrt() / px);
+                }
+            }
+        }
+        println!("{solids} plants drawn as solids; the tallest is {tallest:.3} px");
+        assert!(solids > 10_000, "the test looked at {solids} solids");
+        assert!(
+            tallest <= 2.0 * 2f64.powf(1.0 / Buckets::AN_OCTAVE),
+            "{tallest} px"
+        );
+    }
+
     /// Every plant not cut away is in exactly one run; no run is empty; and a row's level
     /// is one run a level.
     #[test]
