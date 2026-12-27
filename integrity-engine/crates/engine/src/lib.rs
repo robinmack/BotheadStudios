@@ -8998,6 +8998,8 @@ mod app {
         device_floor_ms: Option<f64>,
         /// The frames finished since the floor was last taken: `(ms, how many)`.
         device_any: (f64, f64),
+        /// The shortest any frame's passes have taken by the device's clock (ms).
+        device_all_least: Option<f64>,
         /// The last frame given to the device (a native build waits on it).
         #[cfg(not(target_arch = "wasm32"))]
         device_last_given: Option<wgpu::SubmissionIndex>,
@@ -10183,6 +10185,7 @@ mod app {
                 device_clock_short: None,
                 device_floor_ms: None,
                 device_any: (0.0, 0.0),
+                device_all_least: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 device_last_given: None,
                 frames_withheld: 0,
@@ -14672,6 +14675,11 @@ mod app {
                     .map(|mut f| std::mem::take(&mut f.took))
                     .unwrap_or_default();
                 for &(all, ms, plants, recut) in &said {
+                    // The shortest any frame's passes have taken (`clock::floor_with`).
+                    if all > 0.0 {
+                        self.device_all_least =
+                            Some(self.device_all_least.map_or(all, |l| l.min(all)));
+                    }
                     // Only a frame that drew the whole set says what a plant of it costs.
                     let _ = recut;
                     if plants > 0 && plants == drawn_now {
@@ -14688,8 +14696,11 @@ mod app {
                     self.device_any = (self.device_any.0 + ms, self.device_any.1 + 1.0);
                     if self.device_any.1 >= 8.0 {
                         let mean = self.device_any.0 / self.device_any.1;
-                        self.device_floor_ms =
-                            Some(self.device_floor_ms.map_or(mean, |f| f.min(mean)));
+                        self.device_floor_ms = crate::clock::floor_with(
+                            self.device_floor_ms,
+                            mean,
+                            self.device_all_least.unwrap_or(0.0),
+                        );
                         self.device_any = (0.0, 0.0);
                     }
                     if plants > 0 && plants == drawn_now {

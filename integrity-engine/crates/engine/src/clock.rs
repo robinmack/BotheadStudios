@@ -381,6 +381,37 @@ pub fn clock_short(finished_ms: f64, floor_ms: f64, by_clock_ms: f64) -> f64 {
     (finished_ms - floor_ms).max(by_clock_ms) / by_clock_ms
 }
 
+/// ★ **THE FLOOR, TAKEN FROM A FEW FRAMES FINISHED** (docs/46 row 118, 2026-12-26): the least
+/// mean time between frames finished, over every frame whatever it held. A mean under what
+/// the passes' own clock gave the shortest frame is not a time a frame took: the device
+/// cannot finish a frame in less than its passes take, so those notices came in a bunch
+/// after a wait (a browser drawing a frame a second gave eight together: a floor of 0 ms,
+/// which makes every frame's wait for the display look like work). Such a mean is left out.
+pub fn floor_with(floor_ms: Option<f64>, mean_ms: f64, least_by_clock_ms: f64) -> Option<f64> {
+    if mean_ms < least_by_clock_ms || mean_ms <= 0.0 {
+        return floor_ms;
+    }
+    Some(floor_ms.map_or(mean_ms, |f| f.min(mean_ms)))
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor_with;
+
+    #[test]
+    fn notices_that_came_in_a_bunch_are_not_the_floor() {
+        // A display of 144 a second, frames whose passes take 1.7 ms.
+        let mut floor = None;
+        for mean in [25.0, 6.9, 0.0, 0.4, 7.1] {
+            floor = floor_with(floor, mean, 1.7);
+        }
+        assert_eq!(floor, Some(6.9));
+        // Nothing known of the passes yet: any time a frame could have taken counts.
+        assert_eq!(floor_with(None, 3.0, 0.0), Some(3.0));
+        assert_eq!(floor_with(None, 0.0, 0.0), None);
+    }
+}
+
 /// **How many bytes the host says a program may still take**, or `None` where it does not
 /// say. On Linux the kernel's own estimate of what can be given without swapping
 /// (`MemAvailable`); in a browser what is left of the 4 GiB a 32-bit WebAssembly memory can
