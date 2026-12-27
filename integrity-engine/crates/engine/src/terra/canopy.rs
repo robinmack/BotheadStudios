@@ -303,6 +303,36 @@ impl Seen {
     }
 }
 
+/// ★ **THE SUN HEIGHTS A LOOK'S DIRECT LIGHT IS HELD AT** (docs/46 row 118, 2026-12-26;
+/// degrees above the place's horizon). A look was lit for one Sun, the eye's; a far place
+/// under another Sun has another light, so the Sun's height is a dimension of what the
+/// device holds, and each pixel reads between the two heights either side of its own.
+/// Only the direct light turns on the Sun ([`Look::direct`]); under the horizon there is
+/// none.
+///
+/// DERIVED, not chosen: the fewest heights, each the farthest from the last, at which the
+/// read between two (even in the angle) is within what one counted patch differs from the
+/// next ([`patch_to_patch`]) of the look lit exactly, over every line of the table (every
+/// kind, line of sight, cover and bearing), a look counting as no less than what a level
+/// sheet of its own mean colour sends under that Sun. (Held to a dark look's own light
+/// the heights chased lines that see nothing but unlit sides: 24 of them.) The test
+/// `the_sun_heights_are_the_fewest_that_hold_every_look` finds them again from the count.
+pub const SUN_HEIGHTS_DEG: [f64; 7] = [0.0, 7.3, 22.9, 46.0, 70.9, 89.8, 90.0];
+
+/// A look's direct light under a Sun `height` radians up, read between the heights held:
+/// `(the lower height's index, how far to the next)`.
+pub fn sun_height_read(height: f64) -> (usize, f64) {
+    let deg = height.to_degrees().clamp(0.0, 90.0);
+    let i = SUN_HEIGHTS_DEG
+        .windows(2)
+        .position(|w| deg <= w[1])
+        .unwrap_or(SUN_HEIGHTS_DEG.len() - 2);
+    (
+        i,
+        (deg - SUN_HEIGHTS_DEG[i]) / (SUN_HEIGHTS_DEG[i + 1] - SUN_HEIGHTS_DEG[i]),
+    )
+}
+
 /// ★ **A STAND ON A SLOPE IS LIT AS THE SAME STAND ON LEVEL GROUND UNDER A SUN AT THE HEIGHT
 /// THE SLOPE SEES IT** (docs/73 §2b, docs/46 row 118; decided by the Claude on Robin's Mac
 /// under her delegation, 2026-12-25). The Sun's light on what stands on a slope, as geometry
@@ -879,6 +909,96 @@ mod tests {
     /// and its colour are the same sums, exactly. And looking from another bearing is the
     /// same surface turned with the eye: turn the Sun with it and the light is the same
     /// number, and the colour × normal turns as a vector does.
+    /// The heights are found again from the count: every line of the table lit at every
+    /// eighth of a degree, and from each height the farthest next one at which every
+    /// look read between the two is within the bound. (Counts every line: slow unless
+    /// built for release.)
+    #[test]
+    #[ignore = "counts the whole table: run with --release"]
+    fn the_sun_heights_are_the_fewest_that_hold_every_look() {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        let fine: Vec<f64> = (0..=720).map(|i| (i as f64 / 8.0).to_radians()).collect();
+        let (mut lines, mut sheet): (Vec<Vec<f64>>, Vec<f64>) = (Vec::new(), Vec::new());
+        let began = std::time::Instant::now();
+        let mut lit = std::time::Duration::ZERO;
+        for (txt, fol) in [
+            (
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            (crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            for zi in 0..ZENITHS {
+                let mut count = Counting::new(count_toward(zi), cell, DVec3::Y);
+                while count.advance(&mesh, 4096) {}
+                let seen = count.seen();
+                let t = std::time::Instant::now();
+                for one in seen.iter().skip(1) {
+                    for ai in 0..AZIMUTHS {
+                        sheet.push(lum(one.colour));
+                        lines.push(
+                            fine.iter()
+                                .map(|&h| {
+                                    lum(one
+                                        .look(DVec3::new(h.cos(), h.sin(), 0.0), table_bearing(ai))
+                                        .direct)
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                lit += t.elapsed();
+            }
+        }
+        let looks = lines.len() * fine.len();
+        println!(
+            "{} lines, {looks} looks lit in {:.3} s ({:.2} microseconds a look); counts and all {:.1} s",
+            lines.len(),
+            lit.as_secs_f64(),
+            lit.as_secs_f64() * 1e6 / looks as f64,
+            began.elapsed().as_secs_f64()
+        );
+        let bound = patch_to_patch();
+        // Whether every look read between heights `from` and `to` is within the bound.
+        let holds = |from: usize, to: usize| {
+            lines.iter().zip(&sheet).all(|(l, &flat)| {
+                (from + 1..to).all(|m| {
+                    let w = (fine[m] - fine[from]) / (fine[to] - fine[from]);
+                    let read = l[from] + (l[to] - l[from]) * w;
+                    (read - l[m]).abs() <= bound * l[m].max(flat * fine[m].sin())
+                })
+            })
+        };
+        let mut at = vec![0usize];
+        while *at.last().unwrap() < fine.len() - 1 {
+            let from = *at.last().unwrap();
+            let to = (from + 1..fine.len())
+                .take_while(|&to| holds(from, to))
+                .last()
+                .unwrap_or(from + 1);
+            at.push(to);
+        }
+        let found: Vec<f64> = at
+            .iter()
+            .map(|&i| (fine[i].to_degrees() * 10.0).round() / 10.0)
+            .collect();
+        println!("the heights found: {found:?}");
+        assert_eq!(found, SUN_HEIGHTS_DEG.to_vec());
+        // And the read's own arithmetic lands on them.
+        assert_eq!(sun_height_read(0.0), (0, 0.0));
+        let (i, w) = sun_height_read(46.0f64.to_radians());
+        assert!(i == 2 && (w - 1.0).abs() < 1e-9 || i == 3 && w.abs() < 1e-9);
+    }
+
     #[test]
     fn a_count_lit_afterwards_is_the_count_lit_as_it_was_made() {
         let mats = crate::materials::load();
