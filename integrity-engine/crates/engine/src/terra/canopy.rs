@@ -783,9 +783,15 @@ fn looks_from(
 /// that deviation over the root of their number. Overlap only shares it out.
 /// `one_patch_stands_for_the_stand` holds twelve patches to it.
 pub fn patch_to_patch() -> f64 {
+    plant_to_plant() / CELLS as f64
+}
+
+/// The same for one plant: the mean over `n` of them varies by this over the root of `n`
+/// (a gate's band holds its own number of plants).
+pub fn plant_to_plant() -> f64 {
     let mean = 1.0 + 1.0 / 48.0;
     let var = (1.25f64.powi(5) - 0.75f64.powi(5)) / 2.5 - mean * mean;
-    var.sqrt() / mean / CELLS as f64
+    var.sqrt() / mean
 }
 
 /// **One level of the cover's means** (docs/46 row 118, 2026-12-27; docs/73 §8 rule 3): what

@@ -19170,6 +19170,36 @@ mod app {
             out
         }
 
+        /// A gate's look: the plants of one kind standing within `radius_m` of a place by the
+        /// rule the drawn set is made by (`flora::scatter`), each as metres east and north of
+        /// the place, one after the other.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn stand_feet(&self, lat: f64, lon: f64, radius_m: f64, kind: usize) -> Vec<f64> {
+            let biome_mix = &self.biome_mix;
+            let landcover = self.landcover.as_ref();
+            let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
+            crate::terra::flora::scatter(
+                m_per_deg,
+                lat,
+                lon,
+                radius_m,
+                &self.flora_kinds,
+                &self.mats,
+                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
+                radius_m,
+                10_000_000,
+            )
+            .iter()
+            .filter(|s| s.kind == kind && s.dist_m <= radius_m)
+            .flat_map(|s| {
+                [
+                    (s.lon_deg - lon) * m_per_deg * lat.to_radians().cos(),
+                    (s.lat_deg - lat) * m_per_deg,
+                ]
+            })
+            .collect()
+        }
+
         /// A gate's look: how far from straight down the last frame's pixel `(x, y)` of a
         /// `w` by `h` picture looks, degrees (the vertical is the eye's, as the stand's
         /// mean reads it).
@@ -21028,128 +21058,318 @@ first undrawable member at {:?}",
     /// geometry, the ground carrying every one. Band by band of distance along the ground,
     /// from the picture's nearest row outward, the two are compared: inside the rim that
     /// is plants against their mean (the level law, where it is hardest: each blade many
-    /// pixels), past it they are the same ground. A step in the first picture at the rim
-    /// is a band inside it that differs from the second.
+    /// pixels), past it they are the same ground.
+    ///
+    /// ★ **WHAT IS JUDGED IS SCENE LIGHT** (decided 2026-12-27). The law is that a level
+    /// agrees with the integral of the level below, and an integral is taken in light. The
+    /// picture holds display codes: light through the tone curve (`tonemap.wgsl`: Reinhard
+    /// on luminance) and the sRGB code, pixel by pixel. That curve bends downward, so
+    /// pixels that differ, mapped one by one, average darker than their mean mapped once:
+    /// near the eye, where a blade is many pixels (a band's pixels spread by half their
+    /// mean and more), the codes averaged gave plants 4.5 to 8.4 % under their mean while
+    /// their light was level with it. The gate undoes the code and the curve at each pixel
+    /// of the SHIPPED picture (no switch in the engine; a pixel at the display's limit has
+    /// no known light and fails the gate) and compares the means of light. Four holds:
+    ///
+    /// 1. **Each band** to twice what chance leaves a stand of its own number of plants
+    ///    (`canopy::plant_to_plant` over the root of that number: the plants standing in
+    ///    the band by the rule the drawn set is made by, projected into the picture).
+    /// 2. **Pooled**, so that scatter cannot hide a bias: over every band that holds drawn
+    ///    plants, at both poses and at six places with no plant in common, the mean
+    ///    difference weighted by plants, held to the same derivation at the pooled number.
+    /// 3. **The shipped picture**: what the display's codes should differ by if the plants
+    ///    sent exactly their mean's light (each band's own pixels, scaled to the mean's
+    ///    light, through the engine's own curve) against what they do differ by, held to
+    ///    the band's bound.
+    /// 4. The rim is inside the picture: bands on both sides.
+    ///
+    /// The other level gates (`a_stand_as_plants_and_as_its_mean_are_one_brightness` and
+    /// those of its family) judge display codes averaged, as this one did. The same
+    /// arithmetic acts on them at their own spreads: in this gate's bands on and past the
+    /// rim, where a plant is a pixel or less (spread under a fifth of the mean), codes and
+    /// light differ by the same amount to 0.1 %.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn across_the_plants_rim_the_ground_is_one_brightness() {
         let (json, lm, ev, lc) = shipped_earth();
         let (w, h) = (640usize, 400usize);
-        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
-        let mut failed = Vec::new();
-        for (alt, pitch, budget) in [(1.7f64, -0.6f64, 20_000usize), (1.7, -0.15, 130_000)] {
-            let mut terra = pollster::block_on(app::Terra::headless(w as u32, h as u32))
-                .expect("headless Terra");
-            terra
-                .load_world(
-                    &json,
-                    &lm.data,
-                    lm.w as u32,
-                    lm.h as u32,
-                    &ev.data,
-                    ev.w as u32,
-                    ev.h as u32,
-                    &lc.data,
-                    lc.w as u32,
-                    lc.h as u32,
-                )
-                .expect("the shipped Earth loads");
-            terra.set_alt_bounds(0.05, 8.0e10);
-            terra.set_epoch_sun_over_lon(-8.5);
-            terra.set_draw_flora(true);
-            // Kind by kind, as the level gate compares: the cover here holds a small share
-            // of trees, which the mean spreads over every pixel and the picture holds as a
-            // few whole trees or none (their rim is a kilometre off, not this one). The
-            // grass is the last kind; the others are left out of the mean in both frames.
-            terra.set_flora_mean_without(0b011);
-            terra.place_camera(53.5, -8.5, alt, 0.0, pitch);
-            let rest = |terra: &mut app::Terra| {
-                let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
-                while same < 20 {
-                    terra.render().expect("a frame");
-                    let px = terra.frame_pixels().expect("a frame to read");
-                    same = if !terra.flora_pending() && px == last {
-                        same + 1
-                    } else {
-                        0
-                    };
-                    last = px;
-                    frames += 1;
-                    assert!(frames < 20_000, "the picture never came to rest");
+        // Twice one deviation of the mean over `n` plants.
+        let bound_for = |n: f64| 2.0 * crate::terra::canopy::plant_to_plant() / n.max(1.0).sqrt();
+        // The display's code undone: the light a pixel was drawn from, or none at the
+        // display's limit.
+        let light_of = |px: &[u8]| -> Option<[f64; 3]> {
+            let m = [0, 1, 2].map(|c| {
+                let v = f64::from(px[c]) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
                 }
-                last
-            };
-            terra.set_flora_budget(budget);
-            let plants = rest(&mut terra);
-            let (n, cut) = (terra.flora_count(), terra.flora_cut());
-            let tall = terra.flora_kind_heights();
-            // The rim of the kind that stands here: where a plant is as tall as the cut.
-            let rim = tall.last().copied().unwrap_or(0.0) / cut[1].max(1e-12);
-            // No plant its own geometry: one is held, at no share of its own.
-            terra.set_flora_budget(1);
-            let mean = rest(&mut terra);
-            // How far along the ground a row of the picture looks (level ground).
-            let fov = crate::terra::fly_camera::DEFAULT_FOV_Y;
-            let off_at = |y: usize| {
-                let below = -pitch + ((y as f64 + 0.5) / h as f64 - 0.5) * fov;
-                (below > 1e-3).then(|| alt / below.tan())
-            };
-            let band = |px: &[u8], from: usize, to: usize| {
-                let mut sum = [0.0f64; 3];
-                for y in from..to {
-                    for x in 0..w {
-                        for (c, s) in sum.iter_mut().enumerate() {
-                            *s += f64::from(px[(y * w + x) * 4 + c]);
+            });
+            let l = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+            (px[..3].iter().all(|&v| v < 255) && l < 0.995).then(|| m.map(|v| v / (1.0 - l)))
+        };
+        // And done again (`tonemap.wgsl`, then the sRGB code), as codes of 255.
+        let code_of = |light: [f64; 3]| -> [f64; 3] {
+            let l = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+            light.map(|v| {
+                let m = (v / (1.0 + l)).min(1.0);
+                255.0
+                    * if m <= 0.0031308 {
+                        m * 12.92
+                    } else {
+                        1.055 * m.powf(1.0 / 2.4) - 0.055
+                    }
+            })
+        };
+        let mut terra =
+            pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        // Kind by kind, as the level gate compares: the cover here holds a small share
+        // of trees, which the mean spreads over every pixel and the picture holds as a
+        // few whole trees or none (their rim is a kilometre off, not this one). The
+        // grass is the last kind; the others are left out of the mean in both frames.
+        terra.set_flora_mean_without(0b011);
+        let fov = crate::terra::fly_camera::DEFAULT_FOV_Y;
+        let half = (fov / 2.0).tan();
+        let mut failed = Vec::new();
+        // Pooled over the bands that hold drawn plants: plants, and the difference times
+        // plants by channel.
+        let (mut pooled_n, mut pooled) = (0.0f64, [0.0f64; 3]);
+        // Six places with no plant in common (each some hundreds of metres from the last),
+        // three at each pose.
+        let poses = [
+            (
+                -0.6f64,
+                20_000usize,
+                [(53.500, -8.500), (53.504, -8.500), (53.500, -8.506)],
+            ),
+            (
+                -0.15,
+                130_000,
+                [(53.496, -8.500), (53.500, -8.494), (53.504, -8.506)],
+            ),
+        ];
+        let alt = 1.7f64;
+        for (pitch, budget, places) in poses {
+            for (lat, lon) in places {
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                let rest = |terra: &mut app::Terra| {
+                    let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+                    while same < 20 {
+                        terra.render().expect("a frame");
+                        let px = terra.frame_pixels().expect("a frame to read");
+                        same = if !terra.flora_pending() && px == last {
+                            same + 1
+                        } else {
+                            0
+                        };
+                        last = px;
+                        frames += 1;
+                        assert!(frames < 20_000, "the picture never came to rest");
+                    }
+                    last
+                };
+                terra.set_flora_budget(budget);
+                let plants = rest(&mut terra);
+                let (n, cut) = (terra.flora_count(), terra.flora_cut());
+                let tall = terra.flora_kind_heights();
+                let grass = tall.len() - 1;
+                // The rim of the kind that stands here: where a plant is as tall as the cut.
+                let rim = tall.last().copied().unwrap_or(0.0) / cut[1].max(1e-12);
+                // No plant its own geometry: one is held, at no share of its own.
+                terra.set_flora_budget(1);
+                let mean = rest(&mut terra);
+                // How far along level ground a row of the picture looks, and the row a
+                // point of that ground is drawn on (the camera looks north, `pitch` down).
+                let down = -pitch;
+                let off_at = |y: f64| {
+                    let below = down + ((y / h as f64 - 0.5) * 2.0 * half).atan();
+                    (below > 1e-3).then(|| alt / below.tan())
+                };
+                // The plants standing in each row of the picture, out to four rims.
+                let mut standing = vec![0usize; h];
+                for foot in terra
+                    .stand_feet(lat, lon, 4.0 * rim.max(1.0), grass)
+                    .chunks_exact(2)
+                {
+                    let (east, north) = (foot[0], foot[1]);
+                    let depth = north * down.cos() + alt * down.sin();
+                    if depth <= 0.0 {
+                        continue;
+                    }
+                    let row = (0.5
+                        + 0.5 * (alt * down.cos() - north * down.sin()) / (depth * half))
+                        * h as f64;
+                    let across = east / (depth * half * w as f64 / h as f64);
+                    if across.abs() <= 1.0 && row >= 0.0 && (row as usize) < h {
+                        standing[row as usize] += 1;
+                    }
+                }
+                // A band: the mean of light and of codes, and how far light spreads.
+                struct Band {
+                    light: [f64; 3],
+                    code: [f64; 3],
+                    spread: f64,
+                    lights: Vec<[f64; 3]>,
+                }
+                let band = |px: &[u8], from: usize, to: usize| -> Option<Band> {
+                    let (mut light, mut code, mut sq) = ([0.0f64; 3], [0.0f64; 3], 0.0f64);
+                    let mut lights = Vec::with_capacity((to - from) * w);
+                    for p in px[from * w * 4..to * w * 4].chunks_exact(4) {
+                        let l = light_of(p)?;
+                        for c in 0..3 {
+                            light[c] += l[c];
+                            code[c] += f64::from(p[c]);
+                        }
+                        sq += l[1] * l[1];
+                        lights.push(l);
+                    }
+                    let n = lights.len() as f64;
+                    let light = light.map(|s| s / n);
+                    Some(Band {
+                        light,
+                        code: code.map(|s| s / n),
+                        spread: (sq / n - light[1] * light[1]).max(0.0).sqrt() / light[1],
+                        lights,
+                    })
+                };
+                println!(
+                    "({lat}, {lon}) eye {alt} m, pitch {pitch}: {n} plants, the rim {rim:.1} m off"
+                );
+                // Bands of twenty rows, the nearest first, as far as four rims off.
+                let (mut inside, mut outside) = (0, 0);
+                let mut y = h;
+                while y >= 20 {
+                    let (from, to) = (y - 20, y);
+                    y -= 20;
+                    let (Some(near), Some(far)) = (off_at(to as f64), off_at(from as f64)) else {
+                        break;
+                    };
+                    if near > 4.0 * rim {
+                        break;
+                    }
+                    let side = if far <= rim {
+                        inside += 1;
+                        "inside"
+                    } else if near >= rim {
+                        outside += 1;
+                        "past"
+                    } else {
+                        "ON THE RIM"
+                    };
+                    let at =
+                        format!("({lat}, {lon}) pitch {pitch}, {near:.1} to {far:.1} m ({side})");
+                    let (Some(a), Some(b)) = (band(&plants, from, to), band(&mean, from, to))
+                    else {
+                        // A pixel at the display's limit: its light is not known. Past
+                        // the rim the two frames are the same ground, and their codes
+                        // are held as they are; where plants are drawn the band fails.
+                        let code = |px: &[u8]| {
+                            let mut sum = [0.0f64; 3];
+                            for p in px[from * w * 4..to * w * 4].chunks_exact(4) {
+                                for c in 0..3 {
+                                    sum[c] += f64::from(p[c]);
+                                }
+                            }
+                            sum
+                        };
+                        let (ca, cb) = (code(&plants), code(&mean));
+                        let off = (0..3)
+                            .map(|c| (ca[c] / cb[c].max(1e-9) - 1.0).abs())
+                            .fold(0.0f64, f64::max);
+                        println!(
+                            "   {near:>6.1} to {far:>6.1} m ({side}): pixels at the display's limit; codes off {off:.4}"
+                        );
+                        if side != "past"
+                            || off > bound_for(standing[from..to].iter().sum::<usize>() as f64)
+                        {
+                            failed.push(format!(
+                                "{at}: a pixel at the display's limit, its light is not known; codes off {off:.4}"
+                            ));
+                        }
+                        continue;
+                    };
+                    let stood: usize = standing[from..to].iter().sum();
+                    let bound = bound_for(stood as f64);
+                    let diff = [0, 1, 2].map(|c| a.light[c] / b.light[c].max(1e-12) - 1.0);
+                    let off = diff.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+                    // The codes the plants' own pixels would average had they sent their
+                    // mean's light, and the codes they do average, each against the mean's.
+                    let mut as_mean = [0.0f64; 3];
+                    for l in &a.lights {
+                        let c =
+                            code_of([0, 1, 2].map(|c| l[c] * b.light[c] / a.light[c].max(1e-12)));
+                        for k in 0..3 {
+                            as_mean[k] += c[k];
+                        }
+                    }
+                    let owed =
+                        [0, 1, 2].map(|c| as_mean[c] / a.lights.len() as f64 / b.code[c] - 1.0);
+                    let shown = [0, 1, 2].map(|c| a.code[c] / b.code[c] - 1.0);
+                    let unowed = (0..3)
+                        .map(|c| (shown[c] - owed[c]).abs())
+                        .fold(0.0f64, f64::max);
+                    println!(
+                        "   {near:>6.1} to {far:>6.1} m ({side}), {stood} plants, bound {bound:.4}: light {diff:+.4?} (spread {:.2} against {:.2}) | codes {shown:+.4?}, owed to the curve {owed:+.4?}",
+                        a.spread, b.spread
+                    );
+                    if stood == 0 && side != "past" {
+                        failed.push(format!("{at}: no plant stands in the band"));
+                    }
+                    if off > bound {
+                        failed.push(format!(
+                            "{at}: light off {off:.4}, bound {bound:.4} at {stood} plants"
+                        ));
+                    }
+                    if unowed > bound {
+                        failed.push(format!(
+                            "{at}: the codes differ by {unowed:.4} more than the curve accounts for (bound {bound:.4})"
+                        ));
+                    }
+                    if side != "past" {
+                        pooled_n += stood as f64;
+                        for c in 0..3 {
+                            pooled[c] += diff[c] * stood as f64;
                         }
                     }
                 }
-                sum.map(|s| s / ((to - from) * w) as f64)
-            };
-            println!(
-                "eye {alt} m, pitch {pitch}: {n} plants, heights {tall:?}, the rim {rim:.1} m off; bound {bound:.4}"
-            );
-            // Bands of twenty rows, the nearest first, as far as four rims off.
-            let (mut inside, mut outside) = (0, 0);
-            let mut y = h;
-            while y >= 20 {
-                let (from, to) = (y - 20, y);
-                y -= 20;
-                let (Some(near), Some(far)) = (off_at(to - 1), off_at(from)) else {
-                    break;
-                };
-                if near > 4.0 * rim {
-                    break;
-                }
-                let (a, b) = (band(&plants, from, to), band(&mean, from, to));
-                let off = (0..3)
-                    .map(|c| (a[c] / b[c].max(1e-9) - 1.0).abs())
-                    .fold(0.0f64, f64::max);
-                let side = if far <= rim {
-                    inside += 1;
-                    "inside"
-                } else if near >= rim {
-                    outside += 1;
-                    "past"
-                } else {
-                    "ON THE RIM"
-                };
-                println!(
-                    "   {near:>6.1} to {far:>6.1} m ({side}): plants {a:.1?} | their mean {b:.1?} | off {off:.4}"
-                );
-                if off > bound {
+                if inside == 0 || outside == 0 {
                     failed.push(format!(
-                        "eye {alt} m pitch {pitch}, {near:.1} to {far:.1} m ({side}): off {off:.4}"
+                        "({lat}, {lon}) pitch {pitch}: the rim ({rim:.1} m) is not inside the picture: {inside} bands inside it, {outside} past"
                     ));
                 }
             }
-            assert!(
-                inside > 0 && outside > 0,
-                "the rim ({rim:.1} m) is not inside the picture: {inside} bands inside it, {outside} past"
-            );
+        }
+        let pooled = pooled.map(|s| s / pooled_n.max(1.0));
+        let bound = bound_for(pooled_n);
+        println!(
+            "pooled over the bands that hold drawn plants: {pooled_n} plants, light {pooled:+.5?}, bound {bound:.5}"
+        );
+        if pooled.iter().any(|d| d.abs() > bound) {
+            failed.push(format!(
+                "pooled over {pooled_n} plants the plants' light is off their mean's by {pooled:+.5?} (bound {bound:.5})"
+            ));
         }
         assert!(
             failed.is_empty(),
-            "the ground is not one brightness across the rim (bound {bound:.4}): {failed:#?}"
+            "the ground is not one brightness across the rim: {failed:#?}"
         );
     }
 
