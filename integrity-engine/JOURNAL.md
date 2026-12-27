@@ -3,6 +3,13 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (later) — the season gate's conditions, the near eye measured, the cover at the footprint
+
+- Season gate: control taken where no kind has a share as well, floors declared, the plant-free frame no longer under the pin (a blind spot the leak test found). A leak of 30° of Sun fails it.
+- Near the eye the rim gate's failure is the display law acting on resolved pixels, not light: in scene light plants and mean agree to within what 25 plants leave to chance. Not restated; a decision.
+- Orbit speckle: the cover is read as means by level at the footprint (`canopy::cover_levels`). The lilac stays: a grass stand at cover ÷ crown shows a tenth of the ground as grass from above. Robin's.
+- `test.sh --fast` runs the wasm check.
+
 ## 2026-12-27 — the far ground built and looked at: two faults found by looking (row 118)
 
 **Branch `plants-to-a-pixel`, draft PR #209. Not a merge candidate. Not deployed.** The

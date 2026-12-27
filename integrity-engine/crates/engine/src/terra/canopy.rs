@@ -788,6 +788,91 @@ pub fn patch_to_patch() -> f64 {
     var.sqrt() / mean / CELLS as f64
 }
 
+/// **One level of the cover's means** (docs/46 row 118, 2026-12-27; docs/73 §8 rule 3): what
+/// the ground reads of its plants at a pixel's FOOTPRINT. Three values a texel, each a sum
+/// over the classes its footprint holds, weighted so that a mean of texels is the mean of the
+/// ground they cover:
+///
+/// 0. each kind's cover fraction times whether the class is land (xyz), and that (w);
+/// 1. the colour of what the class holds that is no kind's foliage, times its share of such
+///    ground times land (rgb), and that share times land (a), at one end of the season;
+/// 2. the same at the other end.
+///
+/// Read at level 0 between four samples this is `Terra::cover_mixture`'s arithmetic, which
+/// the plants are scattered from. It was the only read: a pixel a hundred samples wide took
+/// the four around its centre, and from orbit the land was speckled.
+pub struct CoverLevel {
+    pub w: usize,
+    pub h: usize,
+    pub means: [Vec<[f32; 4]>; 3],
+}
+
+/// The levels, from the cover's own samples down to one texel: each texel the mean of the
+/// (up to) four below it. `share`, `bare` and `bare_other` are by class
+/// (`CanopyUniforms`); a class past their end reads as their last.
+pub fn cover_levels(
+    classes: &[u8],
+    w: usize,
+    h: usize,
+    share: &[[f32; 4]],
+    bare: &[[f32; 4]],
+    bare_other: &[[f32; 4]],
+) -> Vec<CoverLevel> {
+    let mut first = CoverLevel {
+        w,
+        h,
+        means: [
+            Vec::with_capacity(w * h),
+            Vec::with_capacity(w * h),
+            Vec::with_capacity(w * h),
+        ],
+    };
+    for &class in &classes[..w * h] {
+        let c = usize::from(class).min(share.len().saturating_sub(1));
+        let (s, land) = (share[c], share[c][3]);
+        first.means[0].push([s[0] * land, s[1] * land, s[2] * land, land]);
+        for (to, b) in [(1, bare[c]), (2, bare_other[c])] {
+            let weight = land * b[3];
+            first.means[to].push([b[0] * weight, b[1] * weight, b[2] * weight, weight]);
+        }
+    }
+    let mut levels = vec![first];
+    loop {
+        let below = levels.last().expect("a level");
+        if below.w == 1 && below.h == 1 {
+            return levels;
+        }
+        let (nw, nh) = ((below.w / 2).max(1), (below.h / 2).max(1));
+        let halved = |from: &Vec<[f32; 4]>| {
+            let mut out = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [0.0f32; 4];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let at =
+                            (2 * y + dy).min(below.h - 1) * below.w + (2 * x + dx).min(below.w - 1);
+                        for c in 0..4 {
+                            sum[c] += from[at][c];
+                        }
+                    }
+                    out.push(sum.map(|v| v / 4.0));
+                }
+            }
+            out
+        };
+        let next = CoverLevel {
+            w: nw,
+            h: nh,
+            means: [
+                halved(&below.means[0]),
+                halved(&below.means[1]),
+                halved(&below.means[2]),
+            ],
+        };
+        levels.push(next);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,6 +1515,92 @@ mod tests {
                 all[0][si].hidden_per_share
             );
             assert!(hidden < patch_to_patch() && light < patch_to_patch());
+        }
+    }
+
+    /// Two classes of land and one of liquid, on a raster 8 by 4.
+    fn a_small_cover() -> (Vec<u8>, [[f32; 4]; 3], [[f32; 4]; 3], [[f32; 4]; 3]) {
+        let classes: Vec<u8> = (0..32)
+            .map(|i| [0u8, 1, 1, 2][(i * 7 + i / 8) % 4])
+            .collect();
+        (
+            classes,
+            // class 0: grass 0.8; class 1: trees 0.6 over grass 0.3; class 2: liquid.
+            [[0.0, 0.0, 0.8, 1.0], [0.6, 0.0, 0.3, 1.0], [0.0; 4]],
+            [[0.4, 0.3, 0.2, 0.2], [0.2, 0.2, 0.2, 0.1], [0.0; 4]],
+            [[0.5, 0.3, 0.2, 0.2], [0.2, 0.2, 0.3, 0.1], [0.0; 4]],
+        )
+    }
+
+    #[test]
+    fn each_level_of_the_cover_is_the_mean_of_the_level_below() {
+        // The level law (docs/73 §8 rule 3), for what the ground reads of its plants.
+        let (classes, share, bare, other) = a_small_cover();
+        let levels = cover_levels(&classes, 8, 4, &share, &bare, &other);
+        assert_eq!(
+            levels.iter().map(|l| (l.w, l.h)).collect::<Vec<_>>(),
+            [(8, 4), (4, 2), (2, 1), (1, 1)]
+        );
+        // Every level holds the whole raster's sums: its mean is the first level's mean.
+        for which in 0..3 {
+            let mean = |l: &CoverLevel| {
+                let mut sum = [0.0f64; 4];
+                for t in &l.means[which] {
+                    for c in 0..4 {
+                        sum[c] += f64::from(t[c]);
+                    }
+                }
+                sum.map(|s| s / l.means[which].len() as f64)
+            };
+            let first = mean(&levels[0]);
+            for l in &levels[1..] {
+                let here = mean(l);
+                for c in 0..4 {
+                    assert!(
+                        (here[c] - first[c]).abs() < 1e-6,
+                        "value {which}, level {} wide: {here:?} against {first:?}",
+                        l.w
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cover_over_a_footprint_is_the_cover_of_its_land() {
+        // Over the whole raster: each kind's fraction is its mean over the samples that are
+        // land (liquid holds no plants and does not thin them), and the ground between the
+        // plants is its classes' own colours by how much of such ground each holds.
+        let (classes, share, bare, other) = a_small_cover();
+        let levels = cover_levels(&classes, 8, 4, &share, &bare, &other);
+        let top = levels.last().expect("a level");
+        let n = |c: u8| classes.iter().filter(|&&k| k == c).count() as f32;
+        let land = n(0) + n(1);
+        let s = top.means[0][0];
+        assert!((s[3] - land / 32.0).abs() < 1e-6);
+        assert!((s[2] / s[3] - (0.8 * n(0) + 0.3 * n(1)) / land).abs() < 1e-6);
+        assert!((s[0] / s[3] - 0.6 * n(1) / land).abs() < 1e-6);
+        for (which, rows) in [(1, bare), (2, other)] {
+            let b = top.means[which][0];
+            let weight = 0.2 * n(0) + 0.1 * n(1);
+            assert!(
+                (b[3] / s[3] - weight / land).abs() < 1e-6,
+                "the share of bare ground"
+            );
+            for c in 0..3 {
+                let colour = (rows[0][c] * 0.2 * n(0) + rows[1][c] * 0.1 * n(1)) / weight;
+                assert!(
+                    (b[c] / b[3] - colour).abs() < 1e-6,
+                    "end {which}, channel {c}"
+                );
+            }
+        }
+        // One class throughout reads as that class at every level.
+        let levels = cover_levels(&[1u8; 32], 8, 4, &share, &bare, &other);
+        for l in &levels {
+            assert!(l.means[0]
+                .iter()
+                .all(|t| (t[0] - 0.6).abs() < 1e-6 && t[3] == 1.0));
         }
     }
 }

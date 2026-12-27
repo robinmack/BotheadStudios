@@ -1807,7 +1807,7 @@ mod app {
         /// (`Terra::far_field_arriving`); a placeholder otherwise.
         globe_before: PyramidGpu,
         patch: PyramidGpu,
-        /// The land cover's class at each of its samples, and the plants' tables
+        /// The cover's means by level (`canopy::cover_levels`) and the plants' tables
         /// (`CanopyUniforms`): what the ground reads its plants' shares from.
         cover: wgpu::TextureView,
         canopy: wgpu::Buffer,
@@ -1817,62 +1817,73 @@ mod app {
     }
 
     impl AppearanceGpu {
-        /// The land cover's classes as a texture of whole numbers, one a sample; with no land
-        /// cover, one sample of class 0.
+        /// The cover's means by level (`canopy::cover_levels`) as one texture of three layers,
+        /// in half floats: a colour times a small share wants more than eight bits.
         fn cover_texture(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
-            cover: Option<&crate::terra::raster::Raster>,
+            levels: &[crate::terra::canopy::CoverLevel],
         ) -> wgpu::TextureView {
-            let (w, h, classes): (u32, u32, Vec<u8>) = match cover {
-                Some(r) => (
-                    r.w as u32,
-                    r.h as u32,
-                    r.data.chunks_exact(r.chans).map(|t| t[0]).collect(),
-                ),
-                None => (1, 1, vec![0]),
-            };
             let size = wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
+                width: levels[0].w as u32,
+                height: levels[0].h as u32,
+                depth_or_array_layers: 3,
             };
             let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("appearance-cover-classes"),
+                label: Some("appearance-cover-means"),
                 size,
-                mip_level_count: 1,
+                mip_level_count: levels.len() as u32,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
+                format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &classes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w),
-                    rows_per_image: Some(h),
-                },
-                size,
-            );
-            tex.create_view(&wgpu::TextureViewDescriptor::default())
+            for (mip, level) in levels.iter().enumerate() {
+                for (layer, means) in level.means.iter().enumerate() {
+                    let halves: Vec<[u16; 4]> = means
+                        .iter()
+                        .map(|t| t.map(crate::terra::pyramid::f16_bits))
+                        .collect();
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: mip as u32,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        bytemuck::cast_slice(&halves),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(level.w as u32 * 8),
+                            rows_per_image: Some(level.h as u32),
+                        },
+                        wgpu::Extent3d {
+                            width: level.w as u32,
+                            height: level.h as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
         }
 
-        /// Take a body's land cover (or none).
+        /// Take the cover's means by level.
         fn set_cover(
             &mut self,
             device: &wgpu::Device,
             queue: &wgpu::Queue,
-            cover: Option<&crate::terra::raster::Raster>,
+            levels: &[crate::terra::canopy::CoverLevel],
         ) {
-            self.cover = Self::cover_texture(device, queue, cover);
+            self.cover = Self::cover_texture(device, queue, levels);
             self.rebind(device);
         }
 
@@ -1919,7 +1930,16 @@ mod app {
                     tex(10, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(11, wgpu::TextureSampleType::Float { filterable: true }),
                     tex(12, wgpu::TextureSampleType::Uint),
-                    tex(13, wgpu::TextureSampleType::Uint),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 13,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                     wgpu::BindGroupLayoutEntry {
                         binding: 14,
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1975,7 +1995,18 @@ mod app {
             let globe = PyramidGpu::placeholder(device, queue);
             let globe_before = PyramidGpu::placeholder(device, queue);
             let patch = PyramidGpu::placeholder(device, queue);
-            let cover = Self::cover_texture(device, queue, None);
+            let cover = Self::cover_texture(
+                device,
+                queue,
+                &crate::terra::canopy::cover_levels(
+                    &[0],
+                    1,
+                    1,
+                    &[[0.0; 4]],
+                    &[[0.0; 4]],
+                    &[[0.0; 4]],
+                ),
+            );
             let canopy = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("appearance-canopy"),
                 size: CANOPY_HEAD_BYTES as u64,
@@ -9068,6 +9099,9 @@ mod app {
         /// was made for.
         canopy_season: [[f32; 4]; CANOPY_SEASON_VEC4S],
         canopy_season_for: Option<(i64, Option<u64>)>,
+        /// The by-class tables the cover's means on the device were made from (share, bare
+        /// ground at the season's two ends): made again when they or the cover change.
+        cover_made_for: Option<Box<[[[f32; 4]; CANOPY_CLASSES]; 3]>>,
         /// ★ The stands' table as the device holds it, the table it is on its way to, and
         /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
         canopy_look_now: Vec<[f32; 4]>,
@@ -10293,6 +10327,7 @@ mod app {
                 canopy_lit_ms: 0.0,
                 canopy_season: [[0.0; 4]; CANOPY_SEASON_VEC4S],
                 canopy_season_for: None,
+                cover_made_for: None,
                 canopy_look_now: Vec::new(),
                 canopy_look_to: Vec::new(),
                 canopy_ease_left: 0,
@@ -10495,8 +10530,8 @@ mod app {
             self.landmask = mk(landmask, lm_w, lm_h);
             self.elevation = mk(elevation, ev_w, ev_h);
             self.landcover = mk(landcover, lc_w, lc_h);
-            self.appearance
-                .set_cover(&self.device, &self.queue, self.landcover.as_ref());
+            // The cover's means are made with the plants' tables (`write_canopy_uniform`).
+            self.cover_made_for = None;
             self.canopy_for = None;
             self.canopy_job = None;
             self.canopy_lit_for = None;
@@ -17724,6 +17759,29 @@ mod app {
                         *bare = [sum[0] / share, sum[1] / share, sum[2] / share, share];
                     }
                 }
+            }
+            // The cover's means by level, from these tables: what a pixel reads of its plants
+            // over its own footprint (`canopy::cover_levels`).
+            let tables = [u.share, u.bare, u.bare_other];
+            if self.cover_made_for.as_deref() != Some(&tables) {
+                let began = crate::clock::now_seconds();
+                let levels = match &self.landcover {
+                    Some(r) => {
+                        let classes: Vec<u8> = r.data.chunks_exact(r.chans).map(|t| t[0]).collect();
+                        canopy::cover_levels(&classes, r.w, r.h, &u.share, &u.bare, &u.bare_other)
+                    }
+                    None => canopy::cover_levels(&[0], 1, 1, &[[0.0; 4]], &[[0.0; 4]], &[[0.0; 4]]),
+                };
+                self.appearance
+                    .set_cover(&self.device, &self.queue, &levels);
+                self.cover_made_for = Some(Box::new(tables));
+                log::info!(
+                    "cover: its means made at {} levels from {} by {} in {:.1} ms",
+                    levels.len(),
+                    levels[0].w,
+                    levels[0].h,
+                    (crate::clock::now_seconds() - began) * 1000.0
+                );
             }
             // The season by latitude: made again when the hour or the pin changes.
             let epoch_s = self.celestial_epoch_s();

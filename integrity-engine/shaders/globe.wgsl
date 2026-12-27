@@ -96,11 +96,15 @@ struct Appear {
 @group(1) @binding(11) var gb_slope : texture_2d<f32>;
 @group(1) @binding(12) var gb_mat   : texture_2d<u32>;
 // ★ THE PLANTS TOO SMALL TO DRAW (docs/73 §2b rung 3, docs/46 row 118;
-// `Terra::write_canopy_uniform`). The land cover's class at each of its samples, and by class each
-// kind of plant's cover fraction: the table the plants themselves are scattered from
-// (`Terra::cover_mixture`), read here between the same four samples by the same weights, so the
-// ground's share of a kind is the density its instances stand at.
-@group(1) @binding(13) var cover_class : texture_2d<u32>;
+// `Terra::write_canopy_uniform`). What the land cover says of the plants, as means by level
+// (`canopy::cover_levels`): layer 0 = each kind's cover fraction times land (xyz) and land (w);
+// layers 1 and 2 = the ground between the plants at the season's two ends, its colour times its
+// share (rgb) and its share (a). At the first level, between samples, it is the table the
+// plants themselves are scattered from (`Terra::cover_mixture`), so the ground's share of a kind
+// is the density its instances stand at; over a wider footprint it is the mean over the
+// footprint. (It was the class of the four samples around the pixel's centre at every distance:
+// from orbit, speckle.)
+@group(1) @binding(13) var cover_mean : texture_2d_array<f32>;
 struct Canopy {
     dims    : vec4<f32>,             // x = kinds of plant (0 until their looks are counted), y = the land cover's width (samples), z = its height, w = the liquid's material + 1
     height  : vec4<f32>,             // each kind's height (m)
@@ -266,6 +270,8 @@ struct GroundLook {
     // and the window's own texel at the level read, metres (0 where it does not answer).
     window : f32,
     window_texel_m : f32,
+    // The far field's level at this footprint (0 where the footprint is under a texel of it).
+    lod : f32,
     // Where on the body this is (degrees).
     lat : f32,
     lon : f32,
@@ -304,72 +310,35 @@ fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) ->
                  + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), level));
 }
 
-// **Each kind of plant's cover fraction at a place** (xyz, by kind): the classes of the four
-// land-cover samples around it through the table, by `Raster::samples_around`'s weights over the
-// samples that are land. `Terra::cover_mixture` is the same arithmetic on the CPU, and the plants
-// are scattered from that.
-fn cover_shares(lat : f32, lon : f32) -> vec3<f32> {
-    let dims = vec2<f32>(canopy.dims.y, canopy.dims.z);
-    if (dims.x < 1.0) { return vec3<f32>(0.0); }
-    var uu = (lon + 180.0) / 360.0;
-    uu = uu - floor(uu);
-    let vv = clamp((90.0 - lat) / 180.0, 0.0, 1.0);
-    let c = vec2<f32>(uu, vv) * dims - vec2<f32>(0.5);
-    let c0 = floor(c);
-    let t = c - c0;
-    let w_i = i32(dims.x);
-    let h_i = i32(dims.y);
-    var acc = vec3<f32>(0.0);
-    var total = 0.0;
-    for (var j = 0; j < 2; j++) {
-        for (var k = 0; k < 2; k++) {
-            let x = ((i32(c0.x) + k) % w_i + w_i) % w_i;
-            let y = clamp(i32(c0.y) + j, 0, h_i - 1);
-            let cls = min(textureLoad(cover_class, vec2<i32>(x, y), 0).r, 31u);
-            let row = canopy.share[cls];
-            let wx = select(1.0 - t.x, t.x, k == 1);
-            let wy = select(1.0 - t.y, t.y, j == 1);
-            acc += row.xyz * (wx * wy * row.w);
-            total += wx * wy * row.w;
-        }
-    }
-    if (total <= 0.0) { return vec3<f32>(0.0); }
-    return acc / total;
+// One of the cover's means (`cover_mean`'s layers) at a place, over a footprint of `lod` levels
+// of the cover's own samples. The cover lies on the far field's grid, so the level is the far
+// field's (`GroundLook.lod`).
+fn cover_read(layer : i32, lat : f32, lon : f32, lod : f32) -> vec4<f32> {
+    let uv = vec2<f32>((lon + 180.0) / 360.0, clamp((90.0 - lat) / 180.0, 0.0, 1.0));
+    return textureSampleLevel(cover_mean, samp_g, uv, layer, lod);
+}
+
+// **Each kind of plant's cover fraction at a place** (xyz, by kind), over the pixel's footprint:
+// the mean over the land in it. Between four samples (lod 0) it is `Raster::samples_around`'s
+// weights over the samples that are land: `Terra::cover_mixture`'s arithmetic on the CPU, which
+// the plants are scattered from.
+fn cover_shares(lat : f32, lon : f32, lod : f32) -> vec3<f32> {
+    if (canopy.dims.y < 1.0) { return vec3<f32>(0.0); }
+    let s = cover_read(0, lat, lon, lod);
+    if (s.w <= 0.0) { return vec3<f32>(0.0); }
+    return s.xyz / s.w;
 }
 
 // **The ground between the plants at a place**: rgb = the mean colour of what its classes hold
-// that is no kind's foliage, by the same four samples and weights as `cover_shares` and by each
-// class's share of such ground; a = that share (0 where the classes say nothing but plants).
-fn cover_bare(lat : f32, lon : f32, turned : f32) -> vec4<f32> {
-    let dims = vec2<f32>(canopy.dims.y, canopy.dims.z);
-    if (dims.x < 1.0) { return vec4<f32>(0.0); }
-    var uu = (lon + 180.0) / 360.0;
-    uu = uu - floor(uu);
-    let vv = clamp((90.0 - lat) / 180.0, 0.0, 1.0);
-    let c = vec2<f32>(uu, vv) * dims - vec2<f32>(0.5);
-    let c0 = floor(c);
-    let t = c - c0;
-    let w_i = i32(dims.x);
-    let h_i = i32(dims.y);
-    var acc = vec3<f32>(0.0);
-    var share = 0.0;
-    var total = 0.0;
-    for (var j = 0; j < 2; j++) {
-        for (var k = 0; k < 2; k++) {
-            let x = ((i32(c0.x) + k) % w_i + w_i) % w_i;
-            let y = clamp(i32(c0.y) + j, 0, h_i - 1);
-            let cls = min(textureLoad(cover_class, vec2<i32>(x, y), 0).r, 31u);
-            let land = canopy.share[cls].w;
-            let row = mix(canopy.bare[cls], canopy.bare_other[cls], turned);
-            let wx = select(1.0 - t.x, t.x, k == 1);
-            let wy = select(1.0 - t.y, t.y, j == 1);
-            acc += row.rgb * (wx * wy * land * row.w);
-            share += wx * wy * land * row.w;
-            total += wx * wy * land;
-        }
-    }
-    if (share <= 0.0 || total <= 0.0) { return vec4<f32>(0.0); }
-    return vec4<f32>(acc / share, share / total);
+// that is no kind's foliage, by each class's share of such ground; a = that share (0 where the
+// classes say nothing but plants). Over the same footprint as `cover_shares`.
+fn cover_bare(lat : f32, lon : f32, turned : f32, lod : f32) -> vec4<f32> {
+    if (canopy.dims.y < 1.0) { return vec4<f32>(0.0); }
+    let land = cover_read(0, lat, lon, lod).w;
+    // The share of such ground is the same at both ends of the season, so the two mix as sums.
+    let b = mix(cover_read(1, lat, lon, lod), cover_read(2, lat, lon, lod), turned);
+    if (b.a <= 0.0 || land <= 0.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(b.rgb / b.a, b.a / land);
 }
 
 // ★★★ **THE PYRAMID, READ AT THE FOOTPRINT THIS PIXEL SEES** (docs/73 §2a). The fragment recovers
@@ -440,6 +409,7 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32) -> GroundLook {
     out.window_texel_m = 0.0;
     out.lat = lat;
     out.lon = lon;
+    out.lod = max(lod_g_raw, 0.0);
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -755,7 +725,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         * ap.eye.w;
     let g = ground_look_at(i.foot.xyz, fp);
     let kind = i32(i.foot.w);
-    let share = cover_shares(g.lat, g.lon)[kind];
+    let share = cover_shares(g.lat, g.lon, g.lod)[kind];
     let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
     let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
     // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
@@ -1043,7 +1013,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // Nothing grows under a liquid (`Terra::plant_mixture_at`).
     let dry = f32(g.mat) + 1.0 != canopy.dims.w;
     if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && dry) {
-        let shares = cover_shares(g.lat, g.lon);
+        let shares = cover_shares(g.lat, g.lon, g.lod);
         var open = 1.0;         // the ground no kind hides
         var stood = 0.0;        // the ground crowns stand on
         var drawn = 0.0;        // hidden by plants that are geometry
@@ -1073,7 +1043,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             // kind's foliage (`cover_bare`). Where they hold nothing but plants, the texel's
             // mean is all there is to say of it.
             var bare = g.albedo;
-            let between_plants = cover_bare(g.lat, g.lon, turned);
+            let between_plants = cover_bare(g.lat, g.lon, turned, g.lod);
             if (between_plants.a > 0.0) {
                 bare = between_plants.rgb;
             }
