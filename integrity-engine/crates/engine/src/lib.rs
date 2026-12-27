@@ -10301,9 +10301,12 @@ mod app {
                 flora_unseen: false,
                 flora_dark: false,
                 flora_facing: true,
-                // (A look: `FAR_GROUND_AS_IT_WAS=1` starts with the far ground as it was, so
-                // that any gate or still can be made old against new from one build.)
-                far_ground_counted: std::env::var_os("FAR_GROUND_AS_IT_WAS").is_none(),
+                // ★ The far ground is AS IT WAS until its counted look holds the shadow of one
+                // plant on another, its cover is settled and its table ships with the build
+                // (decided 2026-12-27; docs/46 row 118). `FAR_GROUND_COUNTED=1` starts with
+                // the counted look, so that any gate or still can be made one against the
+                // other from one build.
+                far_ground_counted: std::env::var_os("FAR_GROUND_COUNTED").is_some(),
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
@@ -21186,7 +21189,14 @@ first undrawable member at {:?}",
                     }
                     last
                 };
+                // The detail window stands, as it does in a browser by the time a picture
+                // is at rest: inside it the ground carries its plants as their counted look
+                // whichever way the far ground is shown.
                 terra.set_flora_budget(budget);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
                 let plants = rest(&mut terra);
                 let (n, cut) = (terra.flora_count(), terra.flora_cut());
                 let tall = terra.flora_kind_heights();
