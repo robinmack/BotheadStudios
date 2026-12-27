@@ -17828,6 +17828,16 @@ mod app {
                 .collect()
         }
 
+        /// The breadth of each kind's narrowest part that is not round, m (0 where it has
+        /// none): what `flora::level_for` draws a plant's level by.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_kind_parts_m(&self) -> Vec<f64> {
+            self.flora_kinds
+                .iter()
+                .map(|k| k.part_m.unwrap_or(0.0))
+                .collect()
+        }
+
         /// How tall each kind stands, m.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_kind_heights(&self) -> Vec<f64> {
@@ -21074,30 +21084,48 @@ first undrawable member at {:?}",
     /// of the SHIPPED picture (no switch in the engine; a pixel at the display's limit has
     /// no known light and fails the gate) and compares the means of light. Four holds:
     ///
-    /// 1. **Each band** to twice what chance leaves a stand of its own number of plants
-    ///    (`canopy::plant_to_plant` over the root of that number: the plants standing in
-    ///    the band by the rule the drawn set is made by, projected into the picture).
-    /// 2. **Pooled**, so that scatter cannot hide a bias: over every band that holds drawn
-    ///    plants, at both poses and at six places with no plant in common, the mean
-    ///    difference weighted by plants, held to the same derivation at the pooled number.
+    /// 1. **Each band** to two sources that do not know of each other, added as such
+    ///    (the root of the sum of their squares): twice what chance leaves a stand of its
+    ///    own number of plants (`canopy::plant_to_plant` over the root of that number: the
+    ///    plants standing in the band by the rule the drawn set is made by, projected into
+    ///    the picture), and what the level law allows between a drawn level and the
+    ///    counted look (twice `patch_to_patch`). Chance is which plants stand in the band;
+    ///    the level's disagreement is how its mesh is made: neither reads the other.
+    /// 2. **Pooled by drawn level**, so that scatter cannot hide a bias nor one level's
+    ///    cancel another's: over every band that holds drawn plants, at both poses and at
+    ///    six places with no plant in common, the mean difference weighted by the plants
+    ///    of each level (a band's plants are shared among the levels by
+    ///    `flora::level_for` at the band's middle: the levels change over across an octave
+    ///    by each plant's own draw). Chance is nearly nothing there, so each level is held
+    ///    to the level law alone; the plants' own blades, which the other levels answer
+    ///    to, to `patch_to_patch` itself.
     /// 3. **The shipped picture**: what the display's codes should differ by if the plants
     ///    sent exactly their mean's light (each band's own pixels, scaled to the mean's
     ///    light, through the engine's own curve) against what they do differ by, held to
     ///    the band's bound.
     /// 4. The rim is inside the picture: bands on both sides.
     ///
-    /// The other level gates (`a_stand_as_plants_and_as_its_mean_are_one_brightness` and
-    /// those of its family) judge display codes averaged, as this one did. The same
-    /// arithmetic acts on them at their own spreads: in this gate's bands on and past the
-    /// rim, where a plant is a pixel or less (spread under a fifth of the mean), codes and
-    /// light differ by the same amount to 0.1 %.
+    /// A band with a pixel at the display's limit has no known light (sunlit grass at noon
+    /// reaches code 255 at this exposure: ledgered, the exposure is not moved for it): past
+    /// the rim it is held by its codes under the band's bound.
+    ///
+    /// The level gate and the slope gate (`a_stand_as_plants_and_as_its_mean_are_one_brightness`,
+    /// `a_stand_on_a_slope_is_its_plants_and_its_mean_alike`) judge light too, by the same
+    /// undoing; this gate judged display codes until 2026-12-27 and was the one that did.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn across_the_plants_rim_the_ground_is_one_brightness() {
         let (json, lm, ev, lc) = shipped_earth();
         let (w, h) = (640usize, 400usize);
-        // Twice one deviation of the mean over `n` plants.
-        let bound_for = |n: f64| 2.0 * crate::terra::canopy::plant_to_plant() / n.max(1.0).sqrt();
+        // A band's bound: twice one deviation of the mean over its `n` plants, and what
+        // the level law allows a drawn level, as two sources that do not know of each other.
+        let level_law = 2.0 * crate::terra::canopy::patch_to_patch();
+        let bound_for = |n: f64| {
+            let chance = 2.0 * crate::terra::canopy::plant_to_plant() / n.max(1.0).sqrt();
+            (chance * chance + level_law * level_law).sqrt()
+        };
+        // Pooled by drawn level: plants, and the difference times plants by channel.
+        let mut by_level = [(0.0f64, [0.0f64; 3]); 4];
         // The display's code undone: the light a pixel was drawn from, or none at the
         // display's limit.
         let light_of = |px: &[u8]| -> Option<[f64; 3]> {
@@ -21157,20 +21185,29 @@ first undrawable member at {:?}",
         let (mut pooled_n, mut pooled) = (0.0f64, [0.0f64; 3]);
         // Six places with no plant in common (each some hundreds of metres from the last),
         // three at each pose.
+        //
+        // ★ NOT JUDGED HERE: plants drawn as their own blades, the level every other
+        // answers to. At this picture's size a blade is a pixel broad only within a metre
+        // of the eye, and from eye height none stands in a band. A look from an eye 0.5 m
+        // up (2026-12-27, three places) is no measurement: its near bands hold one to six
+        // plants, each taller in the picture than a band, and came out 20 to 30 % over
+        // their mean at two places and 11 to 22 % under at the third; 139 such plants
+        // pooled, 8 to 12 % over. It wants thousands of them, which is hundreds of places.
         let poses = [
             (
+                1.7f64,
                 -0.6f64,
                 20_000usize,
                 [(53.500, -8.500), (53.504, -8.500), (53.500, -8.506)],
             ),
             (
+                1.7,
                 -0.15,
                 130_000,
                 [(53.496, -8.500), (53.500, -8.494), (53.504, -8.506)],
             ),
         ];
-        let alt = 1.7f64;
-        for (pitch, budget, places) in poses {
+        for (alt, pitch, budget, places) in poses {
             for (lat, lon) in places {
                 terra.place_camera(lat, lon, alt, 0.0, pitch);
                 let rest = |terra: &mut app::Terra| {
@@ -21201,6 +21238,7 @@ first undrawable member at {:?}",
                 let (n, cut) = (terra.flora_count(), terra.flora_cut());
                 let tall = terra.flora_kind_heights();
                 let grass = tall.len() - 1;
+                let parts = terra.flora_kind_parts_m();
                 // The rim of the kind that stands here: where a plant is as tall as the cut.
                 let rim = tall.last().copied().unwrap_or(0.0) / cut[1].max(1e-12);
                 // No plant its own geometry: one is held, at no share of its own.
@@ -21358,6 +21396,25 @@ first undrawable member at {:?}",
                         for c in 0..3 {
                             pooled[c] += diff[c] * stood as f64;
                         }
+                        // The band's plants by the level each is drawn at: across an
+                        // octave of its part's size in pixels a plant changes level by
+                        // its own draw, even in 0..1 (`flora::level_for`).
+                        let slant = (alt * alt + near * far).sqrt();
+                        let seen = 1.0 / (slant * cut[2].max(1e-12));
+                        let (px, px_tall) = (parts[grass] * seen, tall[grass] * seen);
+                        let upto = |px: f64| px.max(1e-300).log2().clamp(0.0, 1.0);
+                        let own = upto(px);
+                        let four = upto(px * 4.0).max(own);
+                        let sixteen = upto(px * 16.0).max(upto(px_tall)).max(four);
+                        for (level, share) in [own, four - own, sixteen - four, 1.0 - sixteen]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            by_level[level].0 += stood as f64 * share;
+                            for c in 0..3 {
+                                by_level[level].1[c] += diff[c] * stood as f64 * share;
+                            }
+                        }
                     }
                 }
                 if inside == 0 || outside == 0 {
@@ -21368,14 +21425,37 @@ first undrawable member at {:?}",
             }
         }
         let pooled = pooled.map(|s| s / pooled_n.max(1.0));
-        let bound = bound_for(pooled_n);
         println!(
-            "pooled over the bands that hold drawn plants: {pooled_n} plants, light {pooled:+.5?}, bound {bound:.5}"
+            "pooled over the bands that hold drawn plants: {pooled_n} plants, light {pooled:+.5?}"
         );
-        if pooled.iter().any(|d| d.abs() > bound) {
+        if pooled.iter().any(|d| d.abs() > level_law) {
             failed.push(format!(
-                "pooled over {pooled_n} plants the plants' light is off their mean's by {pooled:+.5?} (bound {bound:.5})"
+                "pooled over {pooled_n} plants the plants' light is off their mean's by {pooled:+.5?} (the level law {level_law:.4})"
             ));
+        }
+        let names = ["its own blades", "one blade for 4", "one for 16", "solids"];
+        for (level, (n, sum)) in by_level.into_iter().enumerate() {
+            if n < 1.0 {
+                println!("pooled, {}: none stand in a band: NOT JUDGED", names[level]);
+                continue;
+            }
+            let off = sum.map(|s| s / n);
+            // The plants' own blades are what the other levels answer to.
+            let bound = if level == 0 {
+                level_law / 2.0
+            } else {
+                level_law
+            };
+            println!(
+                "pooled, {}: {n:.0} plants, light {off:+.5?}, bound {bound:.4}",
+                names[level]
+            );
+            if off.iter().any(|d| d.abs() > bound) {
+                failed.push(format!(
+                    "pooled over {n:.0} plants drawn as {}, their light is off their mean's by {off:+.5?} (bound {bound:.4})",
+                    names[level]
+                ));
+            }
         }
         assert!(
             failed.is_empty(),
