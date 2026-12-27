@@ -3,6 +3,56 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 — the far ground built and looked at: two faults found by looking (row 118)
+
+**Branch `plants-to-a-pixel`, draft PR #209. Not a merge candidate. Not deployed.** The
+far-ground piece is five commits of its own (66924b8 the Sun heights, 0fa8475 the Sun's
+height as a table dimension, b1ca0cd the season's two ends, f4215af the far ground, and the
+fix after it for the browser build), plus the rim gate (9a3171a, failing, declared).
+
+**Built.** (1) A look's direct light is held at seven Sun heights, derived (0, 7.3, 22.9,
+46.0, 70.9, 89.8, 90 degrees: the fewest at which a read between two is within the count's
+patch-to-patch bound of the look lit exactly, over all 756 lines with plants), and read at
+each place's own up and Sun. A look takes 1.37 microseconds natively; nothing is lit again
+as the Sun moves. (The 24 heights first measured, with a cluster at 75 to 90 degrees, were
+my criterion's artefact: a bound held to the light of looks that are nearly dark.) (2) THE
+SEASON WAS THE SAME FAULT AS THE SUN: the far texel is made with each latitude's season, the
+table was counted for the eye's. One count now carries the plants at both ends of their
+season; a stand part-way turned is the straight mix of the two (tested: within 8.5e-7), and
+each place mixes by its own latitude's. The count knows no date. (3) The looks left the
+uniform buffer (64 KiB in a browser) for a read-only storage buffer, 333 KB. (4) Beyond the
+detail window the ground is the same sum as inside it.
+
+**Measured.** Level, table and blade gates pass (level gate's largest 0.0314 of 0.0472).
+Sixteen far-view gates old against new from one build (`FAR_GROUND_AS_IT_WAS=1`): the same
+fifteen pass. The rim gate: across the rim the two sides agree to 2 % (with the far ground
+as it was and no window standing, 9 to 26 %); it FAILS in the nearest 2.5 m, where drawn
+blades are 4.5 to 8.4 % darker than their mean (open; the bound stays).
+
+**What the stills showed (26 poses, old against new, served beside the branch build).**
+Where a detail window stands, the old picture ALREADY showed the counted look inside it, so
+most poses are the same to the level: the piece changes what lies outside the window (the
+globe from orbit, the horizon from low down, and any view before its window lands). Bare
+ground and the Moon did not move. Two faults, found by looking, neither fitted around:
+
+1. **From orbit the land is speckled and its colours shift** (Brazil's savanna turns lilac
+   with white specks). The plants' cover and the bare ground between them are read from
+   the cover raster a sample at a time, with no regard for the ground a pixel covers; the
+   texel's colour was read from a pyramid at the pixel's footprint. The far ground must
+   read its cover at the footprint too. OPEN, mine to fix before this piece is judged.
+2. **At twilight the land outshines its sky.** Over the inland grass with the Sun 0.6
+   degrees up, the ground at the horizon is brighter than the sky above it (luminance 204
+   against 159 of 255); the near ground was already so before this piece. The counted look
+   lights every seen surface that faces the Sun; it holds no shadow of one plant on
+   another, which at a grazing Sun is nearly all of a stand. The drawn plants hold none
+   either, so the two agree and the level gate passes. MISSING PHYSICS, not a dial: for
+   Mac-Claude's decision.
+
+**Also open.** A slope's effect on a stand's light is still the eye's season's. The browser
+build of b1ca0cd..9a3171a did not compile (a uniform array of a size the browser's
+`bytemuck` does not hold); fixed in the commit after. The browser's time to light the table
+is not measured.
+
 ## 2026-12-26 (late) — the far ground as the integral of the stand: design and order, before it is built (row 118)
 
 **Not built. Branch `plants-to-a-pixel`, head b2fd499.** Decided by the Claude on Robin's Mac

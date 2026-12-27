@@ -116,7 +116,7 @@ struct Canopy {
     bare_other : array<vec4<f32>, 32>,  // `bare` with every material fully turned
     // ★ How far the season has turned by latitude, every degree from the south pole (four to
     // a vec4): a far place has its own season (`turned_at`).
-    season  : array<vec4<f32>, 46>,
+    season  : array<vec4<f32>, 48>,
 };
 @group(1) @binding(14) var<uniform> canopy : Canopy;
 // ★ **THE LOOKS** (docs/46 row 118; `CANOPY_END` in the engine). Twice over, for the two ends

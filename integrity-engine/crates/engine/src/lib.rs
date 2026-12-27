@@ -1007,12 +1007,16 @@ mod app {
         /// ★ How far the season has turned, by latitude: every degree from the south pole
         /// to the north (`CANOPY_SEASON_LATS`, four to a `vec4`). A far place has its own
         /// season; each pixel mixes the two ends of the looks by its own.
-        season: [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+        season: [[f32; 4]; CANOPY_SEASON_VEC4S],
         // The looks are in their own buffer (`Appearance::canopy_table`).
     }
 
     /// The latitudes the season is held at: every degree, pole to pole.
     const CANOPY_SEASON_LATS: usize = 181;
+    /// The `vec4`s they are held in, four latitudes each: 46 would do, and the browser
+    /// build's `bytemuck` holds no array of 46 (it does of 48).
+    const CANOPY_SEASON_VEC4S: usize = 48;
+    const _: () = assert!(CANOPY_SEASON_VEC4S * 4 >= CANOPY_SEASON_LATS);
     /// ★ **THE LOOKS' BUFFER** (`Appearance::canopy_table`, read-only storage): for each end
     /// of the season (as the plants are with nothing turned, then with everything turned),
     /// `CANOPY_LOOKS` `vec4`s, by kind, angle from straight down, bearing from the Sun and
@@ -1036,10 +1040,8 @@ mod app {
 
     /// How far the season has turned at each of `CANOPY_SEASON_LATS` (every degree from the
     /// south pole), as the canopy's uniform holds it.
-    fn canopy_season_by_latitude(
-        turned: impl Fn(f64) -> f64,
-    ) -> [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)] {
-        let mut out = [[0.0f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)];
+    fn canopy_season_by_latitude(turned: impl Fn(f64) -> f64) -> [[f32; 4]; CANOPY_SEASON_VEC4S] {
+        let mut out = [[0.0f32; 4]; CANOPY_SEASON_VEC4S];
         for i in 0..CANOPY_SEASON_LATS {
             out[i / 4][i % 4] = turned(i as f64 - 90.0) as f32;
         }
@@ -2195,7 +2197,7 @@ mod app {
         /// season asked exactly, at a solstice, an equinox and between.
         #[test]
         fn the_season_read_between_degrees_is_the_season() {
-            let read = |table: &[[f32; 4]; super::CANOPY_SEASON_LATS.div_ceil(4)], lat: f64| {
+            let read = |table: &[[f32; 4]; super::CANOPY_SEASON_VEC4S], lat: f64| {
                 // `turned_at` in globe.wgsl.
                 let x = (lat + 90.0).clamp(0.0, 180.0);
                 let i = (x.floor() as usize).min(179);
@@ -2247,7 +2249,7 @@ mod app {
             );
             assert_eq!(
                 super::CANOPY_HEAD_BYTES,
-                16 * (4 + 4 + 32 + 32 + 78 + 32 + 46)
+                16 * (4 + 4 + 32 + 32 + 78 + 32 + 48)
             );
             // The looks' buffer as the shader reads it: two ends, each the looks (four a
             // look) and then their direct light at each Sun height.
@@ -9064,7 +9066,7 @@ mod app {
         canopy_lit_ms: f64,
         /// The season by latitude as the canopy's uniform holds it, and the hour and pin it
         /// was made for.
-        canopy_season: [[f32; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+        canopy_season: [[f32; 4]; CANOPY_SEASON_VEC4S],
         canopy_season_for: Option<(i64, Option<u64>)>,
         /// ★ The stands' table as the device holds it, the table it is on its way to, and
         /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
@@ -10289,7 +10291,7 @@ mod app {
                 canopy_held: false,
                 canopy_lit_for: None,
                 canopy_lit_ms: 0.0,
-                canopy_season: [[0.0; 4]; CANOPY_SEASON_LATS.div_ceil(4)],
+                canopy_season: [[0.0; 4]; CANOPY_SEASON_VEC4S],
                 canopy_season_for: None,
                 canopy_look_now: Vec::new(),
                 canopy_look_to: Vec::new(),
