@@ -701,6 +701,36 @@ fn plant_kept(i : VOut) -> bool {
     return true;
 }
 
+// ★ **A BROAD BLADE'S SHARE OF THE COUNTED LIGHT, BY ITS OWN FACING** (docs/46 row 118,
+// 2026-12-26; asked for by the Claude on Robin's Mac: a stand of broad blades in the
+// stand's one counted colour is a sheet). The count says what the stand sends this way,
+// which is a mean over its blades. A blade facing the Sun sends more of it and a blade
+// edge-on to the Sun less: as `sun_to_sky * |n.l| + 1`, a leaf lit on either face (it
+// passes light as it reflects it), under a sky that lights every facing alike
+// (★ DECLARED: a leaf's two faces alike, and the sky's light not by facing).
+//
+// So that the blades still SUM to the counted light, a blade's figure is taken over the
+// mean of that figure across every turn a plant can stand at (a plant's turn is drawn even
+// about the vertical), each turn weighted by how broad the blade then looks to the eye,
+// `|n.toward|`, since a blade seen edge-on fills no pixels. Sixteen turns.
+fn facing_share(n : vec3<f32>, up : vec3<f32>, toward : vec3<f32>, sun_to_sky : f32) -> f32 {
+    let l = normalize(u.light_dir.xyz);
+    let e = clamp(dot(n, up), -1.0, 1.0);
+    let c = sqrt(max(1.0 - e * e, 0.0));
+    let east = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), up));
+    let north = cross(up, east);
+    var broad = 0.0;
+    var lit = 0.0;
+    for (var k = 0; k < 16; k++) {
+        let a = (f32(k) + 0.5) * 0.39269908169872414;
+        let nk = up * e + (east * cos(a) + north * sin(a)) * c;
+        let looks = abs(dot(nk, toward));
+        broad += looks;
+        lit += looks * (sun_to_sky * abs(dot(nk, l)) + 1.0);
+    }
+    return (sun_to_sky * abs(dot(n, l)) + 1.0) * broad / max(lit, 1.0e-6);
+}
+
 fn plant_shown(i : VOut) -> vec4<f32> {
     // The ground one pixel sees at the plant's foot (metres): the angle a pixel spans, at the
     // foot's distance, over how steeply the eye looks at the ground there. That is the
@@ -722,11 +752,23 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
     // roughness under zero) is lit as the stand's own counted look, the mean's.
     var shown = own;
+    // The Sun's light over the sky's on a level leaf of this material, then per unit of
+    // facing (read out here: a texture may not be sampled inside the branch below).
+    let level_leaf = lit_parts(i, i.mat, 0.0, foot_up);
+    let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let sun_to_sky = dot(level_leaf.sun, lum) * beam
+        / max(dot(foot_up, normalize(u.light_dir.xyz)), 1.0e-3)
+        / max(dot(level_leaf.sky, lum), 1.0e-6);
     if (i.rough < -0.5) {
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
         shown = stand_look(kind, share, toward, beam).rgb * u.tint.rgb;
+        // Fewer, broader blades: each its share of that by its own facing (a gate's
+        // control turns it off: 256).
+        if (i.rough < -1.5 && (u32(u.plants.y) & 256u) == 0u) {
+            shown *= facing_share(normalize(i.normal), foot_up, toward, max(sun_to_sky, 0.0));
+        }
     }
     return seen(i, select(shown, vec3<f32>(0.0), dark));
 }

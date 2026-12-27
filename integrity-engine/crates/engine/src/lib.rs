@@ -8908,6 +8908,8 @@ mod app {
         flora_unseen: bool,
         /// A gate's control: every plant drawn sends no light.
         flora_dark: bool,
+        /// A gate's control: broad blades shaded by their own facing (`facing_share`).
+        flora_facing: bool,
         /// How far along the ground from the eye the nearest plant of each kind in the
         /// set stands, m (infinite where the set holds none).
         flora_nearest_m: Vec<f64>,
@@ -10145,6 +10147,7 @@ mod app {
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
+                flora_facing: true,
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
@@ -17682,7 +17685,8 @@ mod app {
             // stand none of whose plants was held).
             let flags = (if self.flora_fade { 0.0 } else { 2.0 })
                 + if self.flora_dark { 4.0 } else { 0.0 }
-                + 8.0 * self.flora_mean_without as f32;
+                + 8.0 * self.flora_mean_without as f32
+                + if self.flora_facing { 0.0 } else { 256.0 };
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19001,6 +19005,13 @@ mod app {
 
         pub fn set_flora_dark(&mut self, dark: bool) {
             self.flora_dark = dark;
+        }
+
+        /// A gate's control: broad blades each in the stand's one counted colour, not
+        /// shaded by their own facing.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_facing(&mut self, on: bool) {
+            self.flora_facing = on;
         }
 
         /// A gate's control: the set held and its share given up by the ground, no plant drawn.
@@ -20715,6 +20726,99 @@ first undrawable member at {:?}",
                 }
             }
         }
+    }
+
+    /// ★ **BROAD BLADES ARE TOLD APART, AND STILL SUM TO THE COUNTED LIGHT** (docs/46 row
+    /// 118; asked for by the Claude on Robin's Mac, 2026-12-26). Fewer, broader blades
+    /// were each drawn in the stand's one counted colour: a stand of them was a sheet.
+    /// Each now takes its share of the counted light by its own facing (`facing_share` in
+    /// `globe.wgsl`), over the mean across every turn a plant can stand at. At eye height
+    /// over the inland grass, against the same picture with every blade in the one colour:
+    /// the nearest rows and the rows above are the same brightness within the bound the
+    /// level gate holds a stand to, and the plants' pixels are no longer of one value.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn broad_blades_are_told_apart_and_sum_to_the_counted_light() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let mut terra =
+            pollster::block_on(app::Terra::headless(w as u32, h as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_budget(300_000);
+        terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.15);
+        let mut rest = |terra: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                terra.render().expect("a frame");
+                let px = terra.frame_pixels().expect("a frame to read");
+                same = if !terra.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        // The rows the plants fill (the lowest quarter): the mean by band, and how far
+        // the pixels' brightness spreads about its own mean.
+        let look = |px: &[u8]| {
+            let (mut sum, mut lum, mut lum2, mut n) = ([0.0f64; 3], 0.0f64, 0.0f64, 0.0f64);
+            for y in h * 3 / 4..h {
+                for x in 0..w {
+                    let q = &px[(y * w + x) * 4..];
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += f64::from(q[c]);
+                    }
+                    let l = 0.2126 * f64::from(q[0])
+                        + 0.7152 * f64::from(q[1])
+                        + 0.0722 * f64::from(q[2]);
+                    lum += l;
+                    lum2 += l * l;
+                    n += 1.0;
+                }
+            }
+            (
+                sum.map(|s| s / n),
+                (lum2 / n - (lum / n).powi(2)).max(0.0).sqrt(),
+            )
+        };
+        let (shaded, spread) = look(&rest(&mut terra));
+        terra.set_flora_facing(false);
+        let (one_colour, sheet) = look(&rest(&mut terra));
+        println!(
+            "by level {:?}; each blade by its facing {shaded:.1?}, spread {spread:.2} of 255; every blade one colour {one_colour:.1?}, spread {sheet:.2}",
+            terra.flora_drawn_by_level()
+        );
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        for c in 0..3 {
+            assert!(
+                (shaded[c] - one_colour[c]).abs() <= bound * one_colour[c].max(1.0),
+                "blades shaded by their facing do not sum to the counted light: {shaded:.1?} against {one_colour:.1?}"
+            );
+        }
+        assert!(
+            spread > sheet,
+            "the blades are no more told apart ({spread:.2}) than in one colour ({sheet:.2})"
+        );
     }
 
     /// ★ **THE SET AT A POSE DOES NOT DEPEND ON THE WAY TO IT** (docs/46 row 118; found on
