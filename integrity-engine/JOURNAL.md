@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the rim gate over 36 places a pose; where the gates stand
+
+The rim gate takes 36 places a pose and prints the spread between places; bounds unchanged. One blade for 4 is +6.3 to +6.6 % over its mean pooled (29,339 plants) and +7.08 % +- 0.23 place by place: a real excess, not three places' chance. One for 16 is inside its bound (+1.9 % pooled). Level gate 5.34 % against 4.72 %; the settled-set gate passes; conservation fails at Sun 0 by design. The count's and the grain's repairs moved none of these: broad levels are lit by the table they are compared with.
+
 ## 2026-12-28 — the grain holds its unit mean at every level
 
 The colour's levels are computed unrounded and held as half floats; the shader and the materials are unchanged. New gate `every_level_of_every_material_holds_the_grains_mean` (38 materials, every level over the 1 x 1 level within one part in a thousand): worst 13.6 % before, 0.065 % after. With the count's repair, own blades beside the counted look are -0.39 % +- 0.74 and +0.40 % +- 0.63 at the two columns run (-4.9 % and +9.4 % this morning). Cost: the colour array doubles to 106 MB for 38 materials. Near pictures brighten by up to 10 to 13 codes; far ones do not change. Owed: a still of another body (the native Moon picture is flat). The grain's physical scale is ledgered as an open design question for Robin, not built.

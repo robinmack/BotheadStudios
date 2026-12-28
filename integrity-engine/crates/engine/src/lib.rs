@@ -22310,7 +22310,7 @@ first undrawable member at {:?}",
     ///    the level's disagreement is how its mesh is made: neither reads the other.
     /// 2. **Pooled by drawn level**, so that scatter cannot hide a bias nor one level's
     ///    cancel another's: over every band that holds drawn plants, at both poses and at
-    ///    six places with no plant in common, the mean difference weighted by the plants
+    ///    thirty-six places a pose with no plant in common, the mean difference weighted by the plants
     ///    of each level (a band's plants are shared among the levels by
     ///    `flora::level_for` at the band's middle: the levels change over across an octave
     ///    by each plant's own draw). Chance is nearly nothing there, so each level is held
@@ -22415,8 +22415,12 @@ first undrawable member at {:?}",
         // Pooled over the bands that hold drawn plants: plants, and the difference times
         // plants by channel.
         let (mut pooled_n, mut pooled) = (0.0f64, [0.0f64; 3]);
-        // Six places with no plant in common (each some hundreds of metres from the last),
-        // three at each pose.
+        // ★ THIRTY-SIX PLACES A POSE (2026-12-28; the three-places note). A window at one
+        // pose holds some hundreds of plants of a level, and three places pooled gave a
+        // figure with no spread to read it by. Thirty-six places 130 to 220 m apart at each
+        // pose, the second pose's set 65 and 110 m off the first's, so no plant is in two;
+        // each level's figure is printed pooled, and as the mean of the places' own
+        // figures with the spread between them.
         //
         // ★ NOT JUDGED HERE: plants drawn as their own blades, the level every other
         // answers to. At this picture's size a blade is a pixel broad only within a metre
@@ -22425,22 +22429,25 @@ first undrawable member at {:?}",
         // plants, each taller in the picture than a band, and came out 20 to 30 % over
         // their mean at two places and 11 to 22 % under at the third; 139 such plants
         // pooled, 8 to 12 % over. It wants thousands of them, which is hundreds of places.
+        let places_at = |off: f64| -> Vec<(f64, f64)> {
+            (0..36)
+                .map(|i| {
+                    (
+                        53.496 + off + 0.002 * (i / 6) as f64,
+                        -8.510 + off + 0.002 * (i % 6) as f64,
+                    )
+                })
+                .collect()
+        };
         let poses = [
-            (
-                1.7f64,
-                -0.6f64,
-                20_000usize,
-                [(53.500, -8.500), (53.504, -8.500), (53.500, -8.506)],
-            ),
-            (
-                1.7,
-                -0.15,
-                130_000,
-                [(53.496, -8.500), (53.500, -8.494), (53.504, -8.506)],
-            ),
+            (1.7f64, -0.6f64, 20_000usize, places_at(0.0)),
+            (1.7, -0.15, 130_000, places_at(0.001)),
         ];
+        // Each place's own figure by level: plants, and the difference times plants.
+        let mut by_place: Vec<[(f64, [f64; 3]); 4]> = Vec::new();
         for (alt, pitch, budget, places) in poses {
             for (lat, lon) in places {
+                let levels_before = by_level;
                 terra.place_camera(lat, lon, alt, 0.0, pitch);
                 let rest = |terra: &mut app::Terra| {
                     let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
@@ -22701,6 +22708,12 @@ first undrawable member at {:?}",
                         }
                     }
                 }
+                by_place.push(std::array::from_fn(|l| {
+                    (
+                        by_level[l].0 - levels_before[l].0,
+                        std::array::from_fn(|c| by_level[l].1[c] - levels_before[l].1[c]),
+                    )
+                }));
                 if inside == 0 || outside == 0 {
                     failed.push(format!(
                         "({lat}, {lon}) pitch {pitch}: the rim ({rim:.1} m) is not inside the picture: {inside} bands inside it, {outside} past"
@@ -22740,6 +22753,23 @@ first undrawable member at {:?}",
                 names[level],
                 by_level_light[level].map(|s| s / n)
             );
+            // The places' own figures (those that hold a plant of the level) and the spread
+            // between them.
+            let own: Vec<f64> = by_place
+                .iter()
+                .filter(|p| p[level].0 >= 1.0)
+                .map(|p| p[level].1[1] / p[level].0)
+                .collect();
+            if own.len() > 1 {
+                let m = own.iter().sum::<f64>() / own.len() as f64;
+                let var = own.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (own.len() - 1) as f64;
+                println!(
+                    "   place by place (green), {} places: {m:+.5} +- {:.5} (one place from another {:.5})",
+                    own.len(),
+                    (var / own.len() as f64).sqrt(),
+                    var.sqrt()
+                );
+            }
             if off.iter().any(|d| d.abs() > bound) {
                 failed.push(format!(
                     "pooled over {n:.0} plants drawn as {}, their light is off their mean's by {off:+.5?} (bound {bound:.4})",
