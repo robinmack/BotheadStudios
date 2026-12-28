@@ -22558,6 +22558,159 @@ first undrawable member at {:?}",
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
+    /// ★ **INSTRUMENT, NOT A GATE: WHY A PLANT'S OWN BLADES, EVERY PLANT WHOLE, READ OVER THE
+    /// MEAN FARTHER OFF** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's
+    /// Mac). With no hand-over at all, own blades read +3.3 to +4.1 % over the ground's
+    /// counted mean 3.8 to 6.2 m off and +1.6 % at 2.5 to 3.5 m, while agreeing with the
+    /// counted look at the middle of the picture. One control each, by band of ground, 36
+    /// places, every plant whole, as own blades and as one blade for 4: the band's light
+    /// over the mean's; the share of pixels showing a plant beside what the count says the
+    /// stand hides there (the ground's own frame); a plant pixel's own light, the Sun's
+    /// part and the sky's, beside the counted look at the same pixels; and the grain those
+    /// pixels take. Changes nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn why_own_blades_drawn_whole_read_over_the_mean_farther_off() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let half = (crate::terra::fly_camera::DEFAULT_FOV_Y / 2.0).tan();
+        let (alt, pitch) = (1.7f64, -0.6f64);
+        let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            .expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_mean_without(0b011);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        let bands = [
+            (1.2f64, 1.7f64),
+            (2.5, 3.5),
+            (3.8, 4.4),
+            (4.4, 5.2),
+            (5.2, 6.2),
+        ];
+        let off = |y: usize| {
+            let below = -pitch + (((y as f64 + 0.5) / h as f64 - 0.5) * 2.0 * half).atan();
+            (below > 1e-3).then(|| alt / below.tan())
+        };
+        // By level, by band, by place: [light over the mean's less one, plant pixels' share,
+        // the count's hidden share, own light over the counted look's on plant pixels less
+        // one, the grain on plant pixels, a plant pixel's light, a ground pixel's, the mean's].
+        let mut all = vec![vec![Vec::<[f64; 8]>::new(); bands.len()]; 2];
+        for i in 0..36 {
+            let (lat, lon) = (
+                53.496 + 0.002 * (i / 6) as f64,
+                -8.510 + 0.002 * (i % 6) as f64,
+            );
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            terra.set_flora_budget(20_000);
+            terra.set_flora_level_only(-1);
+            terra.set_flora_fade(true);
+            terra.set_flora_reports(0);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            rest(&mut terra);
+            terra.set_flora_budget(1);
+            let mean = rest(&mut terra);
+            terra.set_flora_budget(20_000);
+            rest(&mut terra);
+            terra.set_flora_fade(false);
+            for (l, level) in [0i32, 1].into_iter().enumerate() {
+                terra.set_flora_level_only(level);
+                let mut shot = |what: u8| {
+                    terra.set_flora_reports(what);
+                    rest(&mut terra)
+                };
+                let (lit, marks, own, counted, grain, ground) =
+                    (shot(0), shot(1), shot(4), shot(5), shot(8), shot(9));
+                terra.set_flora_reports(0);
+                for (b, &(near, far)) in bands.iter().enumerate() {
+                    let (mut n, mut sum, mut of_mean, mut hid) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    let (mut plants, mut on_plants, mut mine, mut theirs, mut gr) =
+                        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for y in 0..h {
+                        if off(y).filter(|d| (near..far).contains(d)).is_none() {
+                            continue;
+                        }
+                        for x in 0..w {
+                            let at = (y * w + x) * 4;
+                            n += 1.0;
+                            sum += f64::from(lit[at + 1]);
+                            of_mean += f64::from(mean[at + 1]);
+                            hid += f64::from(ground[at + 1]);
+                            if marks[at + 2] == 1.0 {
+                                plants += 1.0;
+                                on_plants += f64::from(lit[at + 1]);
+                                mine += f64::from(own[at]) + f64::from(own[at + 1]);
+                                theirs += f64::from(counted[at]) + f64::from(counted[at + 1]);
+                                gr += f64::from(grain[at + 1]);
+                            }
+                        }
+                    }
+                    all[l][b].push([
+                        sum / of_mean.max(1e-12) - 1.0,
+                        plants / n.max(1.0),
+                        hid / n.max(1.0),
+                        mine / theirs.max(1e-12) - 1.0,
+                        gr / plants.max(1.0),
+                        on_plants / plants.max(1.0),
+                        (sum - on_plants) / (n - plants).max(1.0),
+                        of_mean / n.max(1.0),
+                    ]);
+                }
+            }
+            terra.set_flora_fade(true);
+        }
+        terra.set_flora_level_only(-1);
+        for (l, name) in ["its own blades", "one blade for 4"].iter().enumerate() {
+            for (b, &(near, far)) in bands.iter().enumerate() {
+                let of = |k: usize| {
+                    let v: Vec<f64> = all[l][b].iter().map(|p| p[k]).collect();
+                    let m = v.iter().sum::<f64>() / v.len() as f64;
+                    let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                    (m, (var / v.len() as f64).sqrt())
+                };
+                let (o, p, hd, lt, gr, pp, gp, mn) =
+                    (of(0), of(1), of(2), of(3), of(4), of(5), of(6), of(7));
+                println!(
+                    "{name}, every plant whole, ground {near} to {far} m off: {:+.4} +- {:.4} over the mean | plant pixels {:.4} +- {:.4} of the band, the count says the stand hides {:.4} +- {:.4} | a plant pixel's own light over the counted look's {:+.4} +- {:.4} | grain {:.4} +- {:.4} | a plant pixel {:.4}, a ground pixel {:.4}, the mean's {:.4}",
+                    o.0, o.1, p.0, p.1, hd.0, hd.1, lt.0, lt.1, gr.0, gr.1, pp.0, gp.0, mn.0
+                );
+            }
+        }
+    }
+
     /// ★ **INSTRUMENT, NOT A GATE: WHICH SIDE OF THE HAND-OVER CARRIES THE EXCESS INSIDE THE
     /// RIM** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Across
     /// the octave inside the rim a plant stands with the chance its weight gives and the
