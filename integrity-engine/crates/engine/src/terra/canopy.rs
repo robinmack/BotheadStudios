@@ -26,44 +26,50 @@ pub const SHARES: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 const CELLS: i64 = 12;
 const SAMPLES_A_CELL: usize = 8;
 
-/// No eye is taken as lower than this sine above the ground's plane: below it the stand hides
-/// all the ground anyway and the work grows without bound.
-pub const LOWEST_EYE_SINE: f64 = 0.2;
+/// ★ **THE LINES OF SIGHT A KIND'S LOOK IS HELD AT** (docs/46 row 118, 2026-12-28; decided
+/// by the Claude on Robin's Mac; degrees from straight down), by [`AZIMUTHS`] bearings
+/// from the Sun's, even over the half turn (the other half is its mirror image: a stand's
+/// plants are turned at random). Between two the look is read by straight lines in the
+/// tangent ([`read_between`]).
+///
+/// DERIVED, not chosen, by the criterion that gave [`SUN_HEIGHTS_DEG`]: the fewest lines,
+/// each the farthest from the last, at which the read between two is within what one
+/// counted patch differs from the next ([`patch_to_patch`]) of the count made along the
+/// line itself, over every kind the table holds, for what a stand hides (the plant alone
+/// and every cover) and for its light (its colour, and its direct light under four Suns
+/// from three bearings, a look counting as no less than a level sheet of its own colour).
+/// The test `the_lines_of_sight_are_the_fewest_that_hold_every_look` finds them again.
+/// (There were nine, even to 78.5 degrees with the first step cut in three, and the table
+/// held past the last: an eye at standing height looks along 75 to 88 degrees, where a
+/// quarter cover of grass hides 0.94 to 1.00 of its ground and the table said 0.71.)
+///
+/// ★ THE LAST LINE, AND THE HORIZON. A line stays inside a stand for the stand's height
+/// times the tangent of its angle, and the patch repeats, so the count along any line
+/// short of the horizon is finite work, growing as that tangent (a line at 89 degrees is
+/// some twenty times the work of one straight down). Along the horizon itself a line
+/// never leaves the stand and a stand of any cover hides all its ground: that is reasoned,
+/// not counted. Counted at 89 degrees, a quarter cover of every kind already hides 1.0000
+/// of its ground, so there the count has reached that limit for every cover the table
+/// holds, and from there to the horizon the table is held ([`Counting`] turns a flatter
+/// line up to it). DECLARED, what that leaves out: a plant alone hides ground without
+/// limit as the line flattens, so a stand thinner than a quarter cover is under-read in
+/// that last degree; and the light is held as counted at 89.
+pub const ZENITHS_DEG: [f64; 15] = [
+    0.0, 8.0, 12.0, 18.0, 23.0, 30.0, 41.0, 52.0, 63.0, 74.0, 80.0, 84.0, 87.0, 88.0, 89.0,
+];
 
-/// Lines of sight a kind's look is worked out along (docs/46 row 118): [`ZENITHS`] angles
-/// from straight down, even from 0 to the lowest eye ([`widest_zenith`]), by [`AZIMUTHS`]
-/// bearings from the Sun's, even over the half turn (the other half is its mirror image: a
-/// stand's plants are turned at random). Between them the look is read by straight lines.
-pub const ZENITHS: usize = 9;
-
-/// The even steps the widest line of sight is reached in; the first of them is cut again
-/// into [`FIRST_STEP_CUT`].
-pub const ZENITH_STEPS: usize = 6;
-
-/// ★ How many lines the first step from straight down is cut into (docs/46 row 118,
-/// 2026-12-26). A stand of upright blades hides the same ground from straight above as
-/// from a few degrees off it, then more in proportion to the angle: counted, a tuft hides
-/// 0.176, 0.179, 0.191, 0.245, 0.317 and 0.393 of its crowns' ground at 0, 1.6, 3.3, 6.5,
-/// 9.8 and 13.1 degrees, and beyond that goes straight to within 2 %. Read by a straight
-/// line across the whole first step that is 21 % too much at a quarter of it, which the
-/// level gate measured as a mean hiding 0.335 where its plants hide 0.321. Cut in three
-/// the same read is within 4 %.
-pub const FIRST_STEP_CUT: usize = 3;
+/// How many lines of sight the table holds.
+pub const ZENITHS: usize = ZENITHS_DEG.len();
 
 /// The table's `zi`-th angle from straight down, radians.
 pub fn table_zenith(zi: usize) -> f64 {
-    let step = widest_zenith() / ZENITH_STEPS as f64;
-    if zi <= FIRST_STEP_CUT {
-        step * zi as f64 / FIRST_STEP_CUT as f64
-    } else {
-        step * (zi + 1 - FIRST_STEP_CUT) as f64
-    }
+    ZENITHS_DEG[zi].to_radians()
 }
 pub const AZIMUTHS: usize = 7;
 
 /// The line of sight furthest from straight down the table holds, radians.
 pub fn widest_zenith() -> f64 {
-    LOWEST_EYE_SINE.acos()
+    table_zenith(ZENITHS - 1)
 }
 
 /// ★ **Where between two of the table's lines an angle from the vertical is read** (docs/46
@@ -379,11 +385,12 @@ impl Counting {
     /// [`Counting::new`] of the patch whose first cell is `first` of the lattice: other
     /// plants of the same stand.
     fn from(toward_ground: DVec3, cell_m: f64, sun: DVec3, first: (i64, i64)) -> Self {
+        // A line flatter than the table's last is counted along the last ([`ZENITHS_DEG`]).
         let mut v = toward_ground.normalize_or(DVec3::NEG_Y);
-        if v.y > -LOWEST_EYE_SINE {
+        let lowest = widest_zenith().cos();
+        if v.y > -lowest {
             let flat = DVec3::new(v.x, 0.0, v.z).normalize_or_zero();
-            v = flat * (1.0 - LOWEST_EYE_SINE * LOWEST_EYE_SINE).sqrt()
-                - DVec3::Y * LOWEST_EYE_SINE;
+            v = flat * (1.0 - lowest * lowest).sqrt() - DVec3::Y * lowest;
         }
         let side = CELLS as usize * SAMPLES_A_CELL;
         Self {
@@ -1292,27 +1299,27 @@ mod tests {
     /// than [`patch_to_patch`], where one PATCH was 2.9 to 5.8 % from another. The spread of
     /// twelve is itself a draw, sure to one part in `√(2·11)`: two of those are allowed. An
     /// oak is sure after the fewest a spread can be measured on.
-    /// The table's angles rise from straight down to the widest, the first even step cut
-    /// in [`FIRST_STEP_CUT`], and the shader reads the table at the same angles.
+    /// The table's angles rise from straight down to the widest, and the shader reads the
+    /// table at the same angles.
     #[test]
     fn the_tables_angles_are_the_shaders() {
-        assert_eq!(ZENITHS, ZENITH_STEPS + FIRST_STEP_CUT);
         assert_eq!(table_zenith(0), 0.0);
         assert!((table_zenith(ZENITHS - 1) - widest_zenith()).abs() < 1e-12);
-        let step = widest_zenith() / ZENITH_STEPS as f64;
-        assert!((table_zenith(FIRST_STEP_CUT) - step).abs() < 1e-12);
+        assert!(widest_zenith() < std::f64::consts::FRAC_PI_2);
         for zi in 1..ZENITHS {
             assert!(table_zenith(zi) > table_zenith(zi - 1));
         }
         // The shader's place in the table for an angle, as it is written there.
         let shader = include_str!("../../../../shaders/globe.wgsl");
         for line in [
-            format!("let even = zenith / canopy.up.w * {ZENITH_STEPS}.0;"),
             format!(
-                "let zf = select(even + {}.0, even * {FIRST_STEP_CUT}.0, even < 1.0);",
-                FIRST_STEP_CUT - 1
+                "const ZENITHS_DEG = array<f32, {}>({});",
+                ZENITHS,
+                ZENITHS_DEG.map(|d| format!("{d:?}")).join(", ")
             ),
-            format!("let z0 = min(i32(floor(zf)), {});", ZENITHS - 2),
+            format!("for (var k = 1; k < {}; k++) {{", ZENITHS - 1),
+            "if (zenith >= radians(ZENITHS_DEG[k])) { z0 = k; }".to_string(),
+            "let zenith = min(acos(clamp(-down, -1.0, 1.0)), canopy.up.w);".to_string(),
             format!("(kind * {ZENITHS} + z0 + dz) * {AZIMUTHS} + a0 + da"),
             // The Sun heights a look's direct light is held at, and the read between them.
             format!(
@@ -1325,20 +1332,6 @@ mod tests {
         ] {
             assert!(shader.contains(&line), "the shader does not hold `{line}`");
         }
-        let place = |z: f64| {
-            let even = z / widest_zenith() * ZENITH_STEPS as f64;
-            if even < 1.0 {
-                even * FIRST_STEP_CUT as f64
-            } else {
-                even + (FIRST_STEP_CUT - 1) as f64
-            }
-        };
-        for zi in 0..ZENITHS {
-            assert!(
-                (place(table_zenith(zi)) - zi as f64).abs() < 1e-9,
-                "line {zi}"
-            );
-        }
     }
 
     /// ★ **THE TABLE READ BETWEEN ITS LINES, AGAINST DIRECT COUNTS AT ANGLES IT DOES NOT
@@ -1347,19 +1340,13 @@ mod tests {
     /// and the last toward the horizon included. The bound is the count's own chance error
     /// ([`patch_to_patch`]): a read finer than that cannot be told from the count.
     ///
-    /// Held: a plant alone beyond the first even step, where reading by the angle itself
-    /// was up to 14 % over; a stand everywhere beyond the first step from the vertical.
-    /// OPEN, measured and printed here, held only to what a straight read by the angle
-    /// gives: a tuft within the first step from the vertical (5.0 % over at 1.6 degrees:
-    /// upright blades hide the same ground from straight above as from a little off it,
-    /// which no straight line between two lines 4.4 degrees apart follows), and an oak
-    /// alone between 13 and 26 degrees (3.8 % over at 18: its crown hides its own side
-    /// until then). Nine lines are all the table's uniform holds in a browser.
+    /// Held everywhere since the lines are placed by the criterion ([`ZENITHS_DEG`]); on
+    /// the nine even lines a tuft within the first step from the vertical (5.0 % over) and
+    /// an oak alone between 13 and 26 degrees (3.8 % over) were open.
     #[test]
     fn the_table_read_between_its_lines_is_the_count() {
         let mats = crate::materials::load();
         let bound = patch_to_patch();
-        let first = table_zenith(FIRST_STEP_CUT);
         let mut worst = (0.0f64, String::new());
         for (name, txt, fol) in [
             ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
@@ -1410,17 +1397,8 @@ mod tests {
                         if miss > worst.0 {
                             worst = (miss, what.clone());
                         }
-                        let alone = si == 0;
-                        if (alone && z > first) || (!alone && z > table_zenith(1)) {
-                            let open =
-                                name == "oak" && alone && z < table_zenith(FIRST_STEP_CUT + 1);
-                            if !open {
-                                assert!(miss <= bound, "{what}; bound {:.2} %", bound * 100.0);
-                            }
-                        }
-                        // Nowhere is the read by tangent worse than the count's error
-                        // beyond what the straight read by the angle already was.
-                        assert!(miss <= was.max(bound), "{what}");
+                        assert!(miss <= bound, "{what}; bound {:.2} %", bound * 100.0);
+                        let _ = was;
                     }
                 }
             }
@@ -1429,7 +1407,7 @@ mod tests {
         // And the shader reads the same way.
         let shader = include_str!("../../../../shaders/globe.wgsl");
         for line in [
-            "let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);",
+            "let za = radians(ZENITHS_DEG[z0]);",
             "let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);",
             "let wz = select(1.0 - tz, tz, dz == 1);",
         ] {
@@ -1812,6 +1790,353 @@ mod tests {
             .collect()
     }
 
+    /// ★ **THE TABLE READ AT ANY LINE OF SIGHT IS THE COUNT MADE AT THAT LINE** (docs/46 row
+    /// 118, 2026-12-28; decided by the Claude on Robin's Mac). For the grass clump and the
+    /// oak, on the mesh the count stands on: at every degree from straight down to 88, what
+    /// the table says a stand hides at covers a quarter to whole, read between its lines
+    /// as the device reads it ([`read_between`]), is within what one counted patch differs
+    /// from the next ([`patch_to_patch`]) of the count made along that very line; and so is
+    /// its light (its colour, and its direct light under a Sun 22.9 and 46 degrees up from
+    /// the eye's side and from behind), a look counting as no less than a level sheet of
+    /// its own colour. Both are the mean of the same eight patches, so that what is judged
+    /// is the read between lines and not one patch against another. (Seen failing on the
+    /// nine lines that stopped at 78.5 degrees: see the ledger.)
+    #[test]
+    #[ignore = "counts ninety lines of two kinds: minutes"]
+    fn the_table_read_at_any_line_is_the_count_at_that_line() {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
+        let bound = patch_to_patch();
+        let mut worst = Vec::new();
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            // `(hides, light and its floor)` by cover then light, along a line `z` from
+            // straight down.
+            const PATCHES: usize = 8;
+            let along = |z: f64| {
+                let toward = DVec3::new(
+                    z.sin() * COUNT_BEARING.cos(),
+                    -z.cos(),
+                    z.sin() * COUNT_BEARING.sin(),
+                );
+                let mut out = vec![(0.0f64, 0.0f64); (SHARES.len() - 1) * 6];
+                for patch in 0..PATCHES {
+                    let mut count =
+                        Counting::from(toward, cell, DVec3::Y, (patch as i64 * CELLS, 0));
+                    while count.patches() == 0 {
+                        count.advance(&mesh, 4096);
+                    }
+                    for (si, one) in count.seen().iter().enumerate().skip(1) {
+                        let o = &mut out[(si - 1) * 6..si * 6];
+                        let h = (SHARES[si] * one.hidden_per_share).min(1.0);
+                        let flat = lum(one.colour);
+                        let mut put = |k: usize, v: f64, floor: f64| {
+                            o[k].0 += v / PATCHES as f64;
+                            o[k].1 += floor / PATCHES as f64;
+                        };
+                        put(0, h, h);
+                        put(1, flat, flat);
+                        let mut k = 2;
+                        for sun_deg in [22.9f64, 46.0] {
+                            let up = sun_deg.to_radians();
+                            for ai in [0, AZIMUTHS - 1] {
+                                let d = lum(one
+                                    .look(DVec3::new(up.cos(), up.sin(), 0.0), table_bearing(ai))
+                                    .direct);
+                                put(k, d, d.max(flat * up.sin()));
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let table: Vec<_> = (0..ZENITHS).map(|zi| along(table_zenith(zi))).collect();
+            for deg in 0..=88usize {
+                let z = (deg as f64).to_radians();
+                let (zi, w) = read_between(z);
+                let there = along(z);
+                for (k, t) in there.iter().enumerate() {
+                    let read = table[zi][k].0 + (table[zi + 1][k].0 - table[zi][k].0) * w;
+                    let off = (read - t.0) / t.1;
+                    if off.abs() > bound {
+                        worst.push((off.abs(), format!(
+                            "{name} at {deg} deg, cover {}, {}: the table reads {read:.4}, the count there {:.4} ({:+.2} %)",
+                            SHARES[k / 6 + 1],
+                            ["what it hides", "its colour", "Sun 22.9 near", "Sun 22.9 far", "Sun 46 near", "Sun 46 far"][k % 6],
+                            t.0,
+                            off * 100.0
+                        )));
+                    }
+                }
+            }
+        }
+        worst.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for (_, line) in worst.iter().take(12) {
+            println!("{line}");
+        }
+        assert!(
+            worst.is_empty(),
+            "{} reads of the table are farther than {:.2} % from the count made at the line",
+            worst.len(),
+            bound * 100.0
+        );
+    }
+
+    /// What the lines of sight are held to, counted along every degree from straight down
+    /// to 89 with nothing held: by degree, `(what a stand hides at each cover, the lone
+    /// plant's by its own ground; each light and the floor it is held against)`, of the
+    /// three kinds the table holds on the mesh the count stands on, the mean of `patches`
+    /// patches of each stand (one patch's own roughness from degree to degree is about the
+    /// bound itself). And the seconds one patch took, by kind and degree.
+    #[allow(clippy::type_complexity)]
+    fn by_the_degree(patches: usize) -> (Vec<Vec<f64>>, Vec<Vec<(f64, f64)>>, Vec<Vec<f64>>) {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
+        let (mut hides, mut lights, mut took) =
+            (vec![Vec::new(); 90], vec![Vec::new(); 90], Vec::new());
+        for (txt, fol) in [
+            (
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            (crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let mut secs = Vec::new();
+            for deg in 0..90usize {
+                let z = (deg as f64).to_radians();
+                let toward = DVec3::new(
+                    z.sin() * COUNT_BEARING.cos(),
+                    -z.cos(),
+                    z.sin() * COUNT_BEARING.sin(),
+                );
+                let t = std::time::Instant::now();
+                let mut h = vec![0.0f64; SHARES.len()];
+                let mut l = Vec::<(f64, f64)>::new();
+                for patch in 0..patches {
+                    let mut count =
+                        Counting::from(toward, cell, DVec3::Y, (patch as i64 * CELLS, 0));
+                    while count.patches() == 0 {
+                        count.advance(&mesh, 4096);
+                    }
+                    if patch == 0 {
+                        secs.push(t.elapsed().as_secs_f64());
+                    }
+                    let mut k = 0;
+                    let mut put = |l: &mut Vec<(f64, f64)>, v: (f64, f64)| {
+                        if patch == 0 {
+                            l.push((0.0, 0.0));
+                        }
+                        l[k].0 += v.0 / patches as f64;
+                        l[k].1 += v.1 / patches as f64;
+                        k += 1;
+                    };
+                    for (si, one) in count.seen().iter().enumerate() {
+                        h[si] += if si == 0 {
+                            one.hidden_per_share
+                        } else {
+                            (SHARES[si] * one.hidden_per_share).min(1.0)
+                        } / patches as f64;
+                        let flat = lum(one.colour);
+                        put(&mut l, (flat, flat));
+                        for sun_deg in [7.3f64, 22.9, 46.0, 70.9] {
+                            let up = sun_deg.to_radians();
+                            for ai in [0, AZIMUTHS / 2, AZIMUTHS - 1] {
+                                let d = lum(one
+                                    .look(DVec3::new(up.cos(), up.sin(), 0.0), table_bearing(ai))
+                                    .direct);
+                                put(&mut l, (d, d.max(flat * up.sin())));
+                            }
+                        }
+                    }
+                }
+                hides[deg].extend(h);
+                lights[deg].extend(l);
+            }
+            took.push(secs);
+        }
+        (hides, lights, took)
+    }
+
+    /// The fewest of the degrees, each the farthest from the last, at which what is read
+    /// between two (by the tangent of the angle, or by the angle) is within what one
+    /// counted patch differs from the next of what is counted at the degree itself.
+    fn fewest_lines(
+        hides: &[Vec<f64>],
+        lights: &[Vec<(f64, f64)>],
+        tangent: bool,
+        with: (bool, bool),
+    ) -> Vec<usize> {
+        let bound = patch_to_patch();
+        let x = |i: usize| {
+            let z = (i as f64).to_radians();
+            if tangent {
+                z.tan()
+            } else {
+                z
+            }
+        };
+        let holds = |from: usize, to: usize| {
+            (from + 1..to).all(|m| {
+                let w = (x(m) - x(from)) / (x(to) - x(from));
+                (!with.0
+                    || (0..hides[m].len()).all(|k| {
+                        let read = hides[from][k] + (hides[to][k] - hides[from][k]) * w;
+                        (read - hides[m][k]).abs() <= bound * hides[m][k]
+                    }))
+                    && (!with.1
+                        || (0..lights[m].len()).all(|k| {
+                            let read =
+                                lights[from][k].0 + (lights[to][k].0 - lights[from][k].0) * w;
+                            (read - lights[m][k].0).abs() <= bound * lights[m][k].1
+                        }))
+            })
+        };
+        let mut at = vec![0usize];
+        while *at.last().unwrap() < hides.len() - 1 {
+            let from = *at.last().unwrap();
+            let to = (from + 1..hides.len())
+                .take_while(|&to| holds(from, to))
+                .last()
+                .unwrap_or(from + 1);
+            at.push(to);
+        }
+        at
+    }
+
+    /// ★ **THE LINES OF SIGHT ARE THE FEWEST THAT HOLD EVERY LOOK** ([`ZENITHS_DEG`]): found
+    /// again from the count, every degree from straight down to 89, the mean of eight
+    /// patches of each kind's stand.
+    #[test]
+    #[ignore = "counts ninety lines of three kinds eight times: minutes"]
+    fn the_lines_of_sight_are_the_fewest_that_hold_every_look() {
+        let (hides, lights, _) = by_the_degree(8);
+        let found: Vec<f64> = fewest_lines(&hides, &lights, true, (true, true))
+            .iter()
+            .map(|&d| d as f64)
+            .collect();
+        println!("{found:?}");
+        assert_eq!(found, ZENITHS_DEG.to_vec());
+        // Read by the angle itself the same criterion asks for more lines.
+        assert!(fewest_lines(&hides, &lights, false, (true, true)).len() > found.len());
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: WHAT COUNTING THE TABLE COSTS** (docs/46 row 118,
+    /// 2026-12-28): each kind's count along every line the table holds, as the engine makes
+    /// it (to a sure mean), by the clock, with the patches it took; and the part of it
+    /// that the lines past 78.5 degrees are. Run with `--release` for the figure a build
+    /// that ships would give natively.
+    #[test]
+    #[ignore = "an instrument: by the clock"]
+    fn what_counting_the_table_costs() {
+        let mats = crate::materials::load();
+        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                "spruce",
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let (mut all, mut flat, mut patches) = (0.0, 0.0, Vec::new());
+            for zi in 0..ZENITHS {
+                let t = std::time::Instant::now();
+                let mut count = Counting::new(count_toward(zi), cell, DVec3::Y);
+                while count.advance_both(&mesh, &mesh, 4096) {}
+                let took = t.elapsed().as_secs_f64();
+                all += took;
+                if ZENITHS_DEG[zi] > 78.5 {
+                    flat += took;
+                }
+                patches.push(count.patches());
+            }
+            println!(
+                "{name}: {ZENITHS} lines at both ends of the season counted in {all:.2} s, of which the lines past 78.5 deg {flat:.2} s; patches by line {patches:?}"
+            );
+        }
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: WHERE THE DERIVED CRITERION PUTS THE TABLE'S LINES OF
+    /// SIGHT, AND WHAT COUNTING THEM COSTS** (docs/46 row 118, 2026-12-28; asked for by the
+    /// Claude on Robin's Mac before the lines are moved). The criterion that gave the Sun
+    /// heights, held for what a stand hides (the lone plant and every cover) and for its
+    /// light (its colour, and its direct light under four Suns and three bearings, a look
+    /// counting as no less than a level sheet of its own colour), read by the tangent and
+    /// by the angle, from one patch and from the mean of eight. Changes nothing.
+    #[test]
+    #[ignore = "an instrument: minutes of counting"]
+    fn where_the_criterion_puts_the_lines_of_sight() {
+        for patches in [1usize, 8] {
+            let (hides, lights, took) = by_the_degree(patches);
+            if patches == 1 {
+                for (name, t) in ["oak", "spruce", "tuft"].iter().zip(&took) {
+                    println!(
+                        "{name}: a line's patch takes {:.3} s straight down, {:.3} at 45, {:.3} at 65, {:.3} at 78, {:.3} at 85, {:.3} at 88, {:.3} at 89 deg",
+                        t[0], t[45], t[65], t[78], t[85], t[88], t[89]
+                    );
+                }
+            }
+            for (k, name) in ["oak", "spruce", "tuft"].iter().enumerate() {
+                let c = k * SHARES.len();
+                println!(
+                    "{patches} patches, {name}: the lone plant hides {:.3} / {:.3} / {:.3} / {:.3} of its own ground at 0 / 45 / 78 / 89 deg; a quarter cover hides {:.4} / {:.4} / {:.4} / {:.4} at 80 / 85 / 87 / 89",
+                    hides[0][c], hides[45][c], hides[78][c], hides[89][c],
+                    hides[80][c + 1], hides[85][c + 1], hides[87][c + 1], hides[89][c + 1]
+                );
+            }
+            for (how, tangent) in [("the tangent", true), ("the angle", false)] {
+                for (what, with) in [
+                    ("hiding", (true, false)),
+                    ("light", (false, true)),
+                    ("both", (true, true)),
+                ] {
+                    let at = fewest_lines(&hides, &lights, tangent, with);
+                    println!(
+                        "{patches} patches, read by {how}, held for {what}: {} lines {:?}; one patch of each: oak {:.2} s, spruce {:.2} s, tuft {:.2} s",
+                        at.len(),
+                        at,
+                        at.iter().map(|&i| took[0][i]).sum::<f64>(),
+                        at.iter().map(|&i| took[1][i]).sum::<f64>(),
+                        at.iter().map(|&i| took[2][i]).sum::<f64>()
+                    );
+                }
+            }
+        }
+    }
+
     /// ★ **INSTRUMENT, NOT A GATE: THE TABLE BESIDE THE COUNT MADE AT THE EXACT LINE AND AT
     /// THE EXACT COVER** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's
     /// Mac). A stand's look is counted along nine lines of sight and at five covers, and read
@@ -1915,9 +2240,9 @@ mod tests {
                 }
                 println!("{line}");
             }
-            // The cover axis under a quarter, at two of the table's own lines.
+            // The cover axis under a quarter, at some of the table's own lines.
             let little = [0.05, 0.1, 0.15, 0.2, 0.25];
-            for zi in [6usize, 7, 8] {
+            for zi in [6usize, 9, 10, 11, 12, 14] {
                 let by_rays =
                     a_patch_by_rays_at(&mesh, cell, toward(table_zenith(zi)), DVec3::Y, &little);
                 let mut line = format!(

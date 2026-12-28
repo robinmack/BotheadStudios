@@ -997,6 +997,11 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // count does not hold: recorded open (docs/46 row 118).
 // `canopy::SUN_HEIGHTS_DEG` (a test holds the two to each other).
 const SUN_HEIGHTS_DEG = array<f32, 7>(0.0, 7.3, 22.9, 46.0, 70.9, 89.8, 90.0);
+// The lines of sight a look is held at, degrees from straight down: `canopy::ZENITHS_DEG`
+// (a test holds the two to each other). Derived there, out to the last line counted;
+// from it to the horizon the table is held (a stand of any cover it holds hides all its
+// ground by then).
+const ZENITHS_DEG = array<f32, 15>(0.0, 8.0, 12.0, 18.0, 23.0, 30.0, 41.0, 52.0, 63.0, 74.0, 80.0, 84.0, 87.0, 88.0, 89.0);
 
 fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f32 {
     let up = normalize(wpos + ap.eye.xyz);
@@ -1056,19 +1061,19 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
         // The far half of the turn is the near half's mirror image.
         if (dot(flat, ez) < 0.0) { side = -1.0; }
     }
-    // The table's angles (`canopy::table_zenith`): six even steps, the first cut in three.
-    let even = zenith / canopy.up.w * 6.0;
-    let zf = select(even + 2.0, even * 3.0, even < 1.0);
+    // The table's lines either side of this one (`canopy::table_zenith`).
+    var z0 = 0;
+    for (var k = 1; k < 14; k++) {
+        if (zenith >= radians(ZENITHS_DEG[k])) { z0 = k; }
+    }
     let af = bearing / 3.14159265358979 * 6.0;
     let sf = clamp(share, 0.0, 1.0) * 4.0;
-    let z0 = min(i32(floor(zf)), 7);
     // ★ Between two lines the table is read by the TANGENT of the angle from the vertical
     // (`canopy::read_between`): a plant alone hides its crown's ground and its side's,
     // which goes as the tangent, so its counted figures lie on a straight line in it.
-    // Read by the angle itself a lone plant between 65 and 78 degrees came out 14 % over.
-    let step = canopy.up.w / 6.0;
-    let za = select(step * (f32(z0) - 2.0), step * f32(z0) / 3.0, z0 <= 3);
-    let zb = select(step * (f32(z0) - 1.0), step * f32(z0 + 1) / 3.0, z0 + 1 <= 3);
+    // Read by the angle itself the same criterion asks for more lines.
+    let za = radians(ZENITHS_DEG[z0]);
+    let zb = radians(ZENITHS_DEG[z0 + 1]);
     let tz = clamp((tan(zenith) - tan(za)) / (tan(zb) - tan(za)), 0.0, 1.0);
     let a0 = min(i32(floor(af)), 5);
     let s0 = min(i32(floor(sf)), 3);
@@ -1085,7 +1090,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
         let wz = select(1.0 - tz, tz, dz == 1);
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
-        let b = ((((kind * 9 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
+        let b = ((((kind * 15 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
         for (var e = 0; e < 2; e++) {
             let we = select(1.0 - turned, turned, e == 1);
             if (we <= 0.0) { continue; }

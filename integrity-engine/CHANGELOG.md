@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** the plants' counted table stopped at 78.5 degrees from straight down and was held beyond, so from standing height (lines of 75 to 88 degrees) a thin stand was taken to hide far less ground than it does. Its lines of sight are now placed by the same derived criterion as its Sun heights, fifteen of them out to 89 degrees.
 - **Fixed:** a band of grass a few metres from the eye, where drawn plants give way to the ground's own picture of them, was up to 5% too bright; the ground now asks the counted stand how much the plants still drawn hide. About half of that excess is gone; the rest is recorded as open.
 
 - **Fixed:** grass a few metres off was up to 9% too bright where it changes from one level of detail to the next, because which level a plant took was decided by which way it was turned.

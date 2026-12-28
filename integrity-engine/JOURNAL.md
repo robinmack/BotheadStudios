@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the table's lines of sight are derived, out to 89 degrees
+
+Fifteen lines (0, 8, 12, 18, 23, 30, 41, 52, 63, 74, 80, 84, 87, 88, 89 degrees from straight down) where there were nine to 78.5, by the criterion that gave the Sun heights, for hiding and light, over three kinds; the clamp is gone from shader and count, and from 89 degrees to the horizon the table is held, where a quarter cover already hides everything. The table is 554 KB; counting it natively takes 4.4 s (oak), 8.0 s (grass), 23.8 s (spruce); the frame costs 0.1 to 0.2 ms more. The new gate (table against the count at every degree to 88) failed 235 reads on the old lines and none on the new. The rim's single bands fall from 36 to 19. The hand-over's gate still fails, and its flat line has turned from +34 to -22 points: the cover axis under a quarter reads a thin stand as hiding up to 17 points (grass) or 28 (oak) too much at 84 to 87 degrees. Reading that axis in -ln(1 - hidden) fits the rays to three places; not built, the Mac decides.
+
 ## 2026-12-28 — the order from here (04:05, head c07d294)
 
 A: the table's lines by the derived criterion out to the horizon, the clamp removed in shader and count together (report, then build if under 2 MB and a minute; gate: table within 2.36 % of the exact count from straight down to 88 degrees). B: the count stands on the finest mesh; then report how far coarser oak levels hide more. C: the ground sums the weight along the line of sight inside the stand's height; the hand-over's gate weighs by kind and stands higher. D: the light half of own blades over the mean, rerun after A. Then gates, the 5206 preview on the head, stills, report; then the cut set's size, the sweep, the three-part blade, the set gate, the shadow count. Every open item is listed in docs/46 row 118 under this date.
