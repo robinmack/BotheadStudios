@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** on this branch a browser refused the ground's shader (a native device did not): an instrument's frame returned from inside a branch on per-pixel data, leaving the texture samples after it in non-uniform control flow.
 - **Fixed:** where plants thin out toward the rim, the ground asked how many were drawn at the ground point itself; on a flat line of sight the plants in front of a point stand nearer the eye than it. The ground now sums the plants' weight along the stretch of the line of sight that lies inside the stand's height.
 - **Fixed:** the plants' counted table stopped at 78.5 degrees from straight down and was held beyond, so from standing height (lines of 75 to 88 degrees) a thin stand was taken to hide far less ground than it does. Its lines of sight are now placed by the same derived criterion as its Sun heights, fifteen of them out to 89 degrees.
 - **Fixed:** a band of grass a few metres from the eye, where drawn plants give way to the ground's own picture of them, was up to 5% too bright; the ground now asks the counted stand how much the plants still drawn hide. About half of that excess is gone; the rest is recorded as open.

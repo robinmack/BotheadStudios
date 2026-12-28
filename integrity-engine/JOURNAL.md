@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the page drew nothing in a browser; the flat lines' cost
+
+Photographing the 5206 preview found that a browser had refused the shader since cb05748: an instrument's frame returned from inside a branch on the pixel's own data, after which a browser's WGSL forbids texture samples. Native devices accept it and no gate saw it. Repaired (the return moved after the branch); a gate that parses the shader by a browser's rules before a push is owed. The same look found the count now takes fourteen times the work (28.3 s natively against about 2), nearly all of it the six lines past 78.5 degrees, spent 2.5 ms a frame: minutes of dark ground in a browser before the table lands. Not repaired; the Mac decides.
+
 ## 2026-12-28 — own blades whole on the new table; a band at the horizon
 
 Own blades drawn whole now read -0.6 to +2.0 % over the mean (were up to +4.1): the hides half is closed by the table's lines, the light half is halved (+1.0 to +1.4 % a plant pixel, about 0.5 of it the grain). Looking at the stills found a band of bare ground along the horizon at eye height that the old picture does not have: at 89 degrees and flatter the table says the grassland's few oaks hide all the far ground, the summed weight finds drawn oaks in front, and the ground gives everything up. The eye stands inside the oak stand's height, where the line of sight passes trunks and not crowns; the table has no answer for an eye within a stand. Not repaired; the Mac decides. Every open item is in docs/46 row 118 under this date.

@@ -1244,6 +1244,11 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     let kinds = i32(canopy.dims.x);
     // Nothing grows under a liquid (`Terra::plant_mixture_at`): the plants' look is the look
     // of the footprint's dry share, and what is under the liquid stays the texel's colour.
+    // The instrument's frame (524288), filled in below. ★ It is RETURNED AFTER the branch and
+    // not inside it: a return under a condition that turns on the pixel's own data makes all
+    // that follows non-uniform control flow, where a browser's WGSL forbids sampling a
+    // texture (the page drew nothing from cb05748 until this; a native device accepts it).
+    var asked = vec4<f32>(0.0);
     if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && g.dry > 0.0) {
         let wet_or_dry = flat;
         let shares = cover_shares(g.lat, g.lon, g.lod);
@@ -1286,9 +1291,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         // An instrument's frame (524288; the plants are not drawn in it): the share of the
         // ground the mixture takes the drawn plants to hide, what the stand hides whole, a
         // half, and the plants' weight here.
-        if ((u32(u.plants.y) & 524288u) != 0u) {
-            return vec4<f32>(left.drawn, hidden, 0.5, weighed / max(hidden, 1.0e-6));
-        }
+        asked = vec4<f32>(left.drawn, hidden, 0.5, weighed / max(hidden, 1.0e-6));
         if (stood > 0.0) {
             // The ground between the plants: what the cover's classes hold here that is no
             // kind's foliage (`cover_bare`). Where they hold nothing but plants, the texel's
@@ -1308,6 +1311,9 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             }
         }
         reflected = mix(wet_or_dry, reflected, g.dry);
+    }
+    if ((u32(u.plants.y) & 524288u) != 0u) {
+        return asked;
     }
     // A gate's control: the picture is the dry share itself, written past the air and
     // the display's curve (bit 1024).
