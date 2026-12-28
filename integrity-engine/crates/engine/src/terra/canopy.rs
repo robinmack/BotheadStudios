@@ -1645,6 +1645,17 @@ mod tests {
     /// ground point. Then the count's chance law. For each of [`SHARES`]: the ground hidden
     /// per share, the Sun's light on what is seen and its colour (bands summed).
     fn a_patch_by_rays(mesh: &Mesh, cell: f64, toward: DVec3, sun: DVec3) -> Vec<[f64; 3]> {
+        a_patch_by_rays_at(mesh, cell, toward, sun, &SHARES)
+    }
+
+    /// [`a_patch_by_rays`] at any covers.
+    fn a_patch_by_rays_at(
+        mesh: &Mesh,
+        cell: f64,
+        toward: DVec3,
+        sun: DVec3,
+        shares: &[f64],
+    ) -> Vec<[f64; 3]> {
         let v = toward.normalize();
         let across = CELLS as f64 * cell;
         let side = CELLS as usize * SAMPLES_A_CELL;
@@ -1703,7 +1714,7 @@ mod tests {
             })
             .collect();
         let copies = (reach / across).ceil() as i64 + 1;
-        let mut sums = [[0.0f64; 3]; SHARES.len()];
+        let mut sums = vec![[0.0f64; 3]; shares.len()];
         let mut seen: Vec<(f64, f64, f64)> = Vec::new();
         for iz in 0..side {
             for ix in 0..side {
@@ -1779,7 +1790,7 @@ mod tests {
                     seen.extend(best);
                 }
                 seen.sort_by(|a, b| b.0.total_cmp(&a.0));
-                for (sum, s) in sums.iter_mut().zip(SHARES) {
+                for (sum, &s) in sums.iter_mut().zip(shares) {
                     let mut open = 1.0;
                     for shown in &seen {
                         let chance = if s > 0.0 { s * open } else { 1.0 };
@@ -1793,12 +1804,138 @@ mod tests {
         }
         let samples = (side * side) as f64;
         sums.iter()
-            .zip(SHARES)
-            .map(|(sum, s)| {
+            .zip(shares)
+            .map(|(sum, &s)| {
                 let stood_on = if s > 0.0 { s * samples } else { samples };
                 [sum[0] / stood_on, sum[1] / sum[0], sum[2] / sum[0]]
             })
             .collect()
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: THE TABLE BESIDE THE COUNT MADE AT THE EXACT LINE AND AT
+    /// THE EXACT COVER** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's
+    /// Mac). A stand's look is counted along nine lines of sight and at five covers, and read
+    /// between them; past the last line (78.5 degrees from straight down) the last line's
+    /// figures are held. An eye at 1.7 m looks at 75 to 88 degrees over most of what it sees,
+    /// and the hand-over asks for covers under a quarter. For the grass clump and the oak,
+    /// on the mesh the shipped count stands on and on one patch: what the stand hides,
+    /// counted at the exact line, beside the table read as the shader reads it; and at two
+    /// of the table's own lines, what a stand of little cover hides, by rays, beside the
+    /// table read between no cover and a quarter. Changes nothing.
+    #[test]
+    #[ignore = "an instrument: minutes of counting"]
+    fn the_table_beside_the_count_at_the_exact_line_and_cover() {
+        let mats = crate::materials::load();
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) =
+                crate::terra::flora::rung_cut(crate::terra::flora::RUNG_SECTORS.len() - 1);
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let toward = |z: f64| {
+                DVec3::new(
+                    z.sin() * COUNT_BEARING.cos(),
+                    -z.cos(),
+                    z.sin() * COUNT_BEARING.sin(),
+                )
+            };
+            let counted = |z: f64| {
+                let mut count = Counting::from(toward(z), cell, DVec3::Y, (0, 0));
+                while count.patches() == 0 {
+                    count.advance(&mesh, 64);
+                }
+                count.looks().map(|l| l.hidden_per_share)
+            };
+            let table: Vec<[f64; SHARES.len()]> =
+                (0..ZENITHS).map(|zi| counted(table_zenith(zi))).collect();
+            for deg in [45.0f64, 60.0, 71.0, 74.0, 78.46, 82.0, 85.0, 88.0] {
+                let z = deg.to_radians();
+                let (zi, t) = read_between(z);
+                // Past its last line the count itself looks along its last line; there
+                // the stand is read by rays, which look along any.
+                let exact: [f64; SHARES.len()] = if z > widest_zenith() + 1e-9 {
+                    let r = a_patch_by_rays(&mesh, cell, toward(z), DVec3::Y);
+                    std::array::from_fn(|i| r[i][0])
+                } else {
+                    counted(z)
+                };
+                let mut line = format!(
+                    "{name}, {deg} deg from straight down (read {:.2} of the way from line {zi} at {:.1} deg{}):",
+                    t,
+                    table_zenith(zi).to_degrees(),
+                    if z > widest_zenith() { ", HELD at the last line; the stand by rays" } else { "" }
+                );
+                for si in 1..SHARES.len() {
+                    let read =
+                        table[zi][si] + (table[(zi + 1).min(ZENITHS - 1)][si] - table[zi][si]) * t;
+                    let (he, hr) = (
+                        (SHARES[si] * exact[si]).min(1.0),
+                        (SHARES[si] * read).min(1.0),
+                    );
+                    line += &format!(
+                        " cover {}: hides {:.4} counted, {:.4} read ({:+.2} points)",
+                        SHARES[si],
+                        he,
+                        hr,
+                        (hr - he) * 100.0
+                    );
+                }
+                println!("{line}");
+            }
+            // The mesh a plant is drawn as, rung by rung, beside the one the count stands on
+            // (the last rung): what a stand of each hides, counted.
+            for rung in 0..crate::terra::flora::RUNG_SECTORS.len() {
+                let (round, sides) = crate::terra::flora::rung_cut(rung);
+                let drawn = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+                let mut line = format!(
+                    "{name}, a stand of rung {rung} ({} triangles):",
+                    drawn.indices.len() / 3
+                );
+                for deg in [0.0f64, 39.2, 56.0, 65.4] {
+                    let mut count =
+                        Counting::from(toward(deg.to_radians()), cell, DVec3::Y, (0, 0));
+                    while count.patches() == 0 {
+                        count.advance(&drawn, 64);
+                    }
+                    let l = count.looks();
+                    line += &format!(
+                        " {deg} deg: hides {:.4} / {:.4} / {:.4} at cover 0.25 / 0.5 / 1;",
+                        0.25 * l[1].hidden_per_share,
+                        (0.5 * l[2].hidden_per_share).min(1.0),
+                        l[4].hidden_per_share.min(1.0)
+                    );
+                }
+                println!("{line}");
+            }
+            // The cover axis under a quarter, at two of the table's own lines.
+            let little = [0.05, 0.1, 0.15, 0.2, 0.25];
+            for zi in [6usize, 7, 8] {
+                let by_rays =
+                    a_patch_by_rays_at(&mesh, cell, toward(table_zenith(zi)), DVec3::Y, &little);
+                let mut line = format!(
+                    "{name}, line {zi} at {:.1} deg, little cover:",
+                    table_zenith(zi).to_degrees()
+                );
+                for (s, r) in little.iter().zip(&by_rays) {
+                    let read = table[zi][0] + (table[zi][1] - table[zi][0]) * s / 0.25;
+                    line += &format!(
+                        " cover {s}: hides {:.4} by rays, {:.4} read ({:+.2} points)",
+                        (s * r[0]).min(1.0),
+                        (s * read).min(1.0),
+                        ((s * read).min(1.0) - (s * r[0]).min(1.0)) * 100.0
+                    );
+                }
+                println!("{line}");
+            }
+        }
     }
 
     /// ★ **A COUNT IS ITS STAND SEEN WITH NO WRAP** (docs/46 row 118, 2026-12-28). The count

@@ -22783,6 +22783,136 @@ first undrawable member at {:?}",
         }
     }
 
+    /// ★ **INSTRUMENT, NOT A GATE: WHOLE OAKS BESIDE THE COUNT** (docs/46 row 118,
+    /// 2026-12-28; asked for by the Claude on Robin's Mac). An oak stand from 100 m, every
+    /// plant of the set drawn whole and the set large enough to hold the picture's, the
+    /// grass left out of the ground's mean: over the pixels whose ground the set holds, the
+    /// share that show a drawn plant beside the share the count says the stand hides there,
+    /// by the count's own figure in fifths; and the levels the oaks are drawn at. Changes
+    /// nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn whole_oaks_beside_the_count() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        for (name, alt, pitch) in [
+            ("a steep line from 100 m", 100.0, -0.6),
+            ("a flat line from 100 m", 100.0, -0.15),
+            ("a steep line from 30 m", 30.0, -0.6),
+        ] {
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-1.2);
+            terra.set_draw_flora(true);
+            // The grass (the third kind) is left out of the mean, and not drawn whole.
+            terra.set_flora_mean_without(0b100);
+            let mut fifths = vec![Vec::<[f64; 3]>::new(); 5];
+            for i in 0..6 {
+                let (lat, lon) = (
+                    51.496 + 0.004 * (i / 3) as f64,
+                    -1.210 + 0.004 * (i % 3) as f64,
+                );
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                terra.set_flora_budget(600_000);
+                terra.set_flora_fade(true);
+                terra.set_flora_reports(0);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                rest(&mut terra);
+                terra.set_flora_fade(false);
+                terra.set_flora_reports(1);
+                let marks = rest(&mut terra);
+                terra.set_flora_reports(9);
+                let ground = rest(&mut terra);
+                terra.set_flora_reports(0);
+                if i == 0 {
+                    println!(
+                        "{name}: plants drawn by kind {:?}; handed by kind then level {:?}",
+                        terra.flora_drawn_by_kind(),
+                        terra.flora_handed_by_level()
+                    );
+                }
+                let mut by = [[0.0f64; 3]; 5];
+                let mut held = 0.0;
+                for at in (0..w * h * 4).step_by(4) {
+                    // Ground the set holds, every plant whole: weight one.
+                    if ground[at + 2] != 0.5 || ground[at + 3] < 0.999 {
+                        continue;
+                    }
+                    held += 1.0;
+                    let says = f64::from(ground[at + 1]);
+                    let f = &mut by[((says * 5.0) as usize).min(4)];
+                    f[0] += 1.0;
+                    f[1] += f64::from(u8::from(marks[at + 2] == 1.0));
+                    f[2] += says;
+                }
+                if i == 0 {
+                    println!(
+                        "{name}: {held:.0} of {} pixels are ground the set holds whole",
+                        w * h
+                    );
+                }
+                for (k, f) in by.iter().enumerate() {
+                    if f[0] >= 2_000.0 {
+                        fifths[k].push([f[0], f[1] / f[0], f[2] / f[0]]);
+                    }
+                }
+            }
+            for (k, v) in fifths.iter().enumerate() {
+                if v.len() < 3 {
+                    continue;
+                }
+                let n = v.len() as f64;
+                let mean = |j: usize| v.iter().map(|p| p[j]).sum::<f64>() / n;
+                let off: Vec<f64> = v.iter().map(|p| p[1] - p[2]).collect();
+                let m = off.iter().sum::<f64>() / n;
+                let se = (off.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+                println!(
+                    "{name}, the count says the stand hides {:.1} to {:.1}: whole oaks show on {:.4} of the pixels, the count says {:.4}: {m:+.4} +- {se:.4} over {} places ({:.0} pixels a place)",
+                    k as f64 / 5.0,
+                    (k + 1) as f64 / 5.0,
+                    mean(1),
+                    mean(2),
+                    v.len(),
+                    mean(0)
+                );
+            }
+        }
+    }
+
     /// ★ **INSTRUMENT, NOT A GATE: WHICH SIDE OF THE HAND-OVER CARRIES THE EXCESS INSIDE THE
     /// RIM** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Across
     /// the octave inside the rim a plant stands with the chance its weight gives and the

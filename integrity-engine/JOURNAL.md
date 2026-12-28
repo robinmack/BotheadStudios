@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the table beside the count at the exact line and cover
+
+Report only. Past 78.5 degrees from straight down the table is held (and the count itself turns flatter lines up to its last): a whole stand loses under 2 points of what it hides, a thin one 10 to 28, and thin stands are what the hand-over asks for. Between 65.4 and 78.5 degrees the read between lines is 1 to 3.6 points under the exact count, which is the hides half of own blades reading over the mean. The cover axis under a quarter is within half a point except at the last line. The oak's count stands on the coarsest rung, which hides 3 to 7 points more from a slant than the finer rungs drawn near. The hand-over gate's oak scenes held no hand-over (a weight summed over kinds); owed.
+
 ## 2026-12-28 — the instance carries the plant's own draw
 
 `PlantPlace` is seven numbers (28 bytes): the shader's two chances (who stands across the hand-over, which fragments of a solid are kept) are made of the plant's own draw, not of its turn. A gate holds the shader's text to that and the chances to independence of turn, size, place, the level's draw and each other. Native cost by the wall clock: +0.04 ms at 299,829 plants (16.68 to 16.72 ms), nothing separable at 90,000. The rim gate and the hand-over's gate fail as before.
