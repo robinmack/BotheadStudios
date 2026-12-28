@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — thin covers read in -ln(1 - hidden); an eye inside a stand measured
+
+**What:** the table's cover axis is read in -ln(1 - hidden) a unit of cover, in `canopy::hidden_at` and the shader alike, with a gate over grass, oak and spruce on every line at covers 0.05 to 0.2. `Counting::below` and an instrument measure what a stand hides from an eye inside it; nothing is built on that yet.
+
+**Verified:** the gate failed on the straight read (57 reads) and holds on the new one except 12 reads straight down that were the ray helper's own fault (mended; 0, 9 and 52 degrees rerun and pass; the whole run not repeated). Hand-over on the flat grass line -13.9..-0.5 points before, -3.2..+0.5 after; it and the rim gate still fail (docs/46 row 118 has every figure). Fast suite and browser gate pass.
+
 ## 2026-12-28 — a browser's verdict on the shaders is part of the suite
 
 `scripts/browser-gate.sh`, run by `scripts/test.sh` on every whole run: the built page in a real browser; any shader or validation message, or a frame of one colour, fails. Seen failing on the shader that drew nothing (116 messages, a black frame); its first empty-frame test was fooled by the page's status panel and was corrected by looking at the frame.

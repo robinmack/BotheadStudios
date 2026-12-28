@@ -1016,6 +1016,7 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // would end it gradually is the plants' shadows on one another at a low Sun, which the
 // count does not hold: recorded open (docs/46 row 118).
 // `canopy::SUN_HEIGHTS_DEG` (a test holds the two to each other).
+const OPEN_FLOOR = 0.00010850694444444444;
 const SUN_HEIGHTS_DEG = array<f32, 8>(0.0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90.0);
 // The lines of sight a look is held at, degrees from straight down: `canopy::ZENITHS_DEG`
 // (a test holds the two to each other). Derived there, out to the last line counted;
@@ -1103,6 +1104,9 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     let gg = vec3<f32>(dot(u.sky_grad_g.xyz, ex), dot(u.sky_grad_g.xyz, up), side * dot(u.sky_grad_g.xyz, ez));
     let gb = vec3<f32>(dot(u.sky_grad_b.xyz, ex), dot(u.sky_grad_b.xyz, up), side * dot(u.sky_grad_b.xyz, ez));
     var out = vec4<f32>(0.0);
+    // What is hidden a unit of cover at the cover held below this one, and at the one above.
+    var hid_lo = 0.0;
+    var hid_hi = 0.0;
     for (var n = 0; n < 8; n++) {
         let dz = n & 1;
         let da = (n >> 1) & 1;
@@ -1126,9 +1130,24 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
                 max(0.0, g.w * u.sky_ambient.y + dot(g.xyz, gg)),
                 max(0.0, bl.w * u.sky_ambient.z + dot(bl.xyz, gb)),
             );
-            out += we * wz * wa * ws * vec4<f32>(lit.rgb * SUN_GAIN * beam + sky, hid);
+            out += we * wz * wa * ws * vec4<f32>(lit.rgb * SUN_GAIN * beam + sky, 0.0);
+            if (ds == 1) { hid_hi += we * wz * wa * hid; } else { hid_lo += we * wz * wa * hid; }
         }
     }
+    // ★ BETWEEN TWO COVERS THE HIDING IS READ IN -ln(1 - hidden) A UNIT OF COVER
+    // (`canopy::hidden_at`; docs/46 row 118, 2026-12-28): plants standing independently
+    // leave open the product of what each leaves open, so that is what adds as plants are
+    // added. A coordinate for reading between counted points: at a cover held the read is
+    // the count. `OPEN_FLOOR` is the least open ground the count can tell from none (one
+    // sample of its patch, `canopy::open_floor`).
+    let s_lo = f32(s0) * 0.25;
+    let s_hi = s_lo + 0.25;
+    let d_alone = hid_lo;
+    let d_lo = -log(max(1.0 - s_lo * hid_lo, OPEN_FLOOR)) / max(s_lo, 1.0e-6);
+    let d_hi = -log(max(1.0 - s_hi * hid_hi, OPEN_FLOOR)) / s_hi;
+    let depth = mix(select(d_lo, d_alone, s0 == 0), d_hi, sf - f32(s0));
+    let cover = clamp(share, 0.0, 1.0);
+    out.a = select(depth, (1.0 - exp(-cover * depth)) / max(cover, 1.0e-6), cover > 1.0e-6);
     return out;
 }
 

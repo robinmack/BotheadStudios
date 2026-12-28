@@ -80,6 +80,41 @@ pub fn widest_zenith() -> f64 {
     table_zenith(ZENITHS - 1)
 }
 
+/// The least share of a patch's ground the count can call open: one of its samples. A cover
+/// that leaves less than this open reads as hiding all of it ([`hidden_at`]).
+pub fn open_floor() -> f64 {
+    1.0 / ((CELLS as usize * SAMPLES_A_CELL) as f64).powi(2)
+}
+
+/// ★ **What a stand hides at a cover between two the table holds** (docs/46 row 118,
+/// 2026-12-28; decided by the Claude on Robin's Mac): the share of its ground hidden at
+/// cover `share`, from the hidden-per-share counted at each of [`SHARES`] along one line.
+/// Read straight between two covers NOT in what is hidden but in `-ln(1 - hidden)` a unit
+/// of cover: plants that stand independently of one another leave open the product of
+/// what each leaves open, so that quantity is what adds as plants are added. It is a
+/// coordinate for reading between counted points, not a law: at each cover held the read
+/// is the count. (Read straight in what is hidden, a thin stand at 84 to 87 degrees was
+/// taken to hide 3 to 28 points more than it does: each plant alone hides 9 to 50 times
+/// its own ground there, and the straight read lets none hide another.) `globe.wgsl`
+/// reads the same way.
+pub fn hidden_at(per_share: [f64; SHARES.len()], share: f64) -> f64 {
+    let share = share.clamp(0.0, 1.0);
+    let i = (0..SHARES.len() - 1)
+        .rev()
+        .find(|&i| SHARES[i] <= share)
+        .unwrap_or(0);
+    // `-ln(open)` a unit of cover at a cover held; at none, a plant alone: what it hides.
+    let depth = |i: usize| {
+        if SHARES[i] <= 0.0 {
+            per_share[i]
+        } else {
+            -(1.0 - SHARES[i] * per_share[i]).max(open_floor()).ln() / SHARES[i]
+        }
+    };
+    let w = (share - SHARES[i]) / (SHARES[i + 1] - SHARES[i]);
+    1.0 - (-share * (depth(i) + (depth(i + 1) - depth(i)) * w)).exp()
+}
+
 /// ★ **Where between two of the table's lines an angle from the vertical is read** (docs/46
 /// row 118, decided 2026-12-26): the line below it and how far toward the next, by the
 /// TANGENT of the angle. A plant alone hides the ground under its crown and the ground
@@ -207,6 +242,10 @@ pub struct Counting {
     lights: Vec<[f64; PROBES]>,
     /// The sums as they stood before this patch.
     before: Box<Sums>,
+    /// Only what stands no higher than this over the ground is counted (m; infinite: all of
+    /// it). An eye inside a stand looks along lines that never rise above the eye, so they
+    /// meet only the part of the stand below it ([`Counting::below`]).
+    below: f64,
 }
 
 /// The Suns a count tries its patches under, to learn how much of its answer is chance: the
@@ -417,7 +456,15 @@ impl Counting {
             patches: 0,
             lights: Vec::new(),
             before: Box::default(),
+            below: f64::INFINITY,
         }
+    }
+
+    /// The same count of the slab of the stand between the ground and `height_m` over it:
+    /// what an eye at that height, inside the stand, can have in its line of sight.
+    pub fn below(mut self, height_m: f64) -> Self {
+        self.below = height_m;
+        self
     }
 
     /// `side²` empty lists, made of `kept`'s where it has them: their room is kept.
@@ -636,6 +683,9 @@ impl Counting {
                         // line is not, by the patch's length for each edge crossed, and a
                         // top that fell across an edge lost to every lower surface there
                         // (`a_count_is_its_stand_seen_with_no_wrap`).
+                        if p.y > self.below {
+                            continue;
+                        }
                         let near = p.y / v.y;
                         let here = &mut self.over[iz.rem_euclid(side as i64) as usize * side
                             + ix.rem_euclid(side as i64) as usize];
@@ -1347,6 +1397,10 @@ mod tests {
                 ZENITHS_DEG.map(|d| format!("{d:?}")).join(", ")
             ),
             format!("for (var k = 1; k < {}; k++) {{", ZENITHS - 1),
+            // The cover axis is read as `hidden_at` reads it.
+            format!("const OPEN_FLOOR = {:?};", open_floor()),
+            "let d_hi = -log(max(1.0 - s_hi * hid_hi, OPEN_FLOOR)) / s_hi;".to_string(),
+            "out.a = select(depth, (1.0 - exp(-cover * depth)) / max(cover, 1.0e-6), cover > 1.0e-6);".to_string(),
             "if (zenith >= radians(ZENITHS_DEG[k])) { z0 = k; }".to_string(),
             "let zenith = min(acos(clamp(-down, -1.0, 1.0)), canopy.up.w);".to_string(),
             format!("(kind * {ZENITHS} + z0 + dz) * {AZIMUTHS} + a0 + da"),
@@ -1666,7 +1720,8 @@ mod tests {
         let v = toward.normalize();
         let across = CELLS as f64 * cell;
         let side = CELLS as usize * SAMPLES_A_CELL;
-        let e1 = v.cross(DVec3::Y).normalize();
+        // Straight down there is no sideways to the line: any level axis will do.
+        let e1 = v.cross(DVec3::Y).try_normalize().unwrap_or(DVec3::X);
         let e2 = e1.cross(v);
         struct Stood {
             pts: Vec<DVec3>,
@@ -1923,6 +1978,77 @@ mod tests {
         );
     }
 
+    /// ★ **THE TABLE READ AT A THIN COVER IS THE STAND AT THAT COVER** (docs/46 row 118,
+    /// 2026-12-28; the condition the Claude on Robin's Mac set on reading the cover axis in
+    /// `-ln(1 - hidden)`). Grass, oak and spruce, the count's mesh, every line the table
+    /// holds: at covers 0.05, 0.1, 0.15 and 0.2 what the table says the stand hides
+    /// ([`hidden_at`], between the plant alone and a quarter cover) is within
+    /// [`patch_to_patch`] of the same patch thinned to that cover and seen by rays. No
+    /// number here belongs to a kind.
+    #[test]
+    #[ignore = "rays through three stands along every line: over an hour"]
+    fn the_table_read_at_a_thin_cover_is_the_stand_at_that_cover() {
+        let mats = crate::materials::load();
+        let bound = patch_to_patch();
+        let thin = [0.05, 0.1, 0.15, 0.2];
+        let mut failed = Vec::new();
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                "spruce",
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let mut worst = (0.0f64, String::new());
+            // An instrument's convenience: only these lines (the whole takes over an hour,
+            // nearly all of it rays along the flattest lines).
+            let only: Option<Vec<usize>> = std::env::var("THIN_LINES")
+                .ok()
+                .map(|l| l.split(',').filter_map(|i| i.parse().ok()).collect());
+            for zi in (0..ZENITHS).filter(|zi| only.as_ref().is_none_or(|o| o.contains(zi))) {
+                let mut count = Counting::from(count_toward(zi), cell, DVec3::Y, (0, 0));
+                while count.patches() == 0 {
+                    count.advance(&mesh, 4096);
+                }
+                let per_share = count.seen().map(|one| one.hidden_per_share);
+                let by_rays = a_patch_by_rays_at(&mesh, cell, count_toward(zi), DVec3::Y, &thin);
+                for (s, r) in thin.iter().zip(&by_rays) {
+                    let (read, there) = (hidden_at(per_share, *s), (s * r[0]).min(1.0));
+                    let off = (read - there) / there;
+                    let what = format!(
+                        "{name} at {:.0} deg, cover {s}: the table reads {read:.4}, the stand hides {there:.4} ({:+.2} %)",
+                        ZENITHS_DEG[zi],
+                        off * 100.0
+                    );
+                    if off.abs() > worst.0 {
+                        worst = (off.abs(), what.clone());
+                    }
+                    if off.abs() > bound {
+                        failed.push(what);
+                    }
+                }
+            }
+            println!("the worst, {}", worst.1);
+        }
+        assert!(
+            failed.is_empty(),
+            "{} reads out of {:.2} %:\n{}",
+            failed.len(),
+            bound * 100.0,
+            failed.join("\n")
+        );
+    }
+
     /// What the lines of sight are held to, counted along every degree from straight down
     /// to 89 with nothing held: by degree, `(what a stand hides at each cover, the lone
     /// plant's by its own ground; each light and the floor it is held against)`, of the
@@ -2068,6 +2194,153 @@ mod tests {
         assert_eq!(found, ZENITHS_DEG.to_vec());
         // Read by the angle itself the same criterion asks for more lines.
         assert!(fewest_lines(&hides, &lights, false, (true, true)).len() > found.len());
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: WHAT A STAND HIDES FROM AN EYE INSIDE IT** (docs/46 row
+    /// 118, 2026-12-28; asked for by the Claude on Robin's Mac before anything is built). A
+    /// line of sight from an eye inside a stand meets only the slab between the ground and
+    /// the eye. The grass clump and the oak, the count's mesh, the mean of two patches:
+    /// what the slab hides and its colour, by the eye's height as a share of the stand's
+    /// top (every twentieth), along six of the table's lines; and how many heights the
+    /// criterion that placed the lines asks for along that axis, read straight between.
+    /// Changes nothing.
+    #[test]
+    #[ignore = "an instrument: minutes of counting"]
+    fn what_a_stand_hides_from_an_eye_inside_it() {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        let bound = patch_to_patch();
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            // The stand's top: the kind's tallest plant (the scatter's sizes end at 1.25).
+            let top = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos[1] as f64)
+                .fold(0.0, f64::max)
+                * 1.25;
+            // Every fortieth of the top to a quarter of it, every twentieth above.
+            let heights: Vec<f64> = (1..=10)
+                .map(|i| i as f64 / 40.0)
+                .chain((6..=20).map(|i| i as f64 / 20.0))
+                .collect();
+            // By line, by height: what is held (hides by cover, the lone plant's by its
+            // own ground; then the seen surface's colour by cover, floored by nothing).
+            let mut by_line = Vec::new();
+            let began = std::time::Instant::now();
+            for zi in [0usize, 4, 7, 9, 11, 13] {
+                let mut rows = Vec::new();
+                for &e in &heights {
+                    let mut row = vec![0.0f64; 2 * SHARES.len()];
+                    for patch in 0..2i64 {
+                        let mut count =
+                            Counting::from(count_toward(zi), cell, DVec3::Y, (patch * CELLS, 0))
+                                .below(e * top);
+                        while count.patches() == 0 {
+                            count.advance(&mesh, 4096);
+                        }
+                        for (si, one) in count.seen().iter().enumerate() {
+                            row[si] += if si == 0 {
+                                one.hidden_per_share
+                            } else {
+                                (SHARES[si] * one.hidden_per_share).min(1.0)
+                            } / 2.0;
+                            row[SHARES.len() + si] += lum(one.colour) / 2.0;
+                        }
+                    }
+                    rows.push(row);
+                }
+                let at = |e: f64| heights.iter().position(|&h| (h - e).abs() < 1e-9).unwrap();
+                let pick = [0.05, 0.1, 0.25, 0.5, 0.75, 1.0].map(at);
+                println!(
+                    "{name} (top {top:.2} m), line {:.0} deg, an eye at 0.05 / 0.1 / 0.25 / 0.5 / 0.75 / 1 of the top: a quarter cover hides {:.3?}; whole {:.3?}; the lone plant {:.2?}",
+                    ZENITHS_DEG[zi],
+                    pick.map(|i| rows[i][1]),
+                    pick.map(|i| rows[i][4]),
+                    pick.map(|i| rows[i][0])
+                );
+                by_line.push(rows);
+            }
+            println!(
+                "{name}: {} slab counts in {:.1} s",
+                by_line.len() * heights.len() * 2,
+                began.elapsed().as_secs_f64()
+            );
+            // The fewest heights, from the ground's (nothing hidden) to the top, at which
+            // the read between two holds every line and cover: read straight in the height,
+            // or straight in the logarithms of both (a power of the height between two);
+            // each read held to the value itself, or to no less than the whole stand's there.
+            let n = heights.len();
+            let last = n - 1;
+            for (how, logs) in [
+                ("straight in the height", false),
+                ("by a power of the height", true),
+            ] {
+                for (to_what, whole_floor) in [
+                    ("the value itself", false),
+                    ("no less than the whole stand's", true),
+                ] {
+                    for (what, cols) in [
+                        ("hiding", 0..SHARES.len()),
+                        ("hiding and colour", 0..2 * SHARES.len()),
+                    ] {
+                        // Height index 0 is the ground (nothing hidden); `i` is `heights[i - 1]`.
+                        let holds = |from: usize, to: usize| {
+                            (from + 1..to).all(|m| {
+                                by_line.iter().all(|rows| {
+                                    cols.clone().all(|k| {
+                                        let v =
+                                            |i: usize| if i == 0 { 0.0 } else { rows[i - 1][k] };
+                                        let h =
+                                            |i: usize| if i == 0 { 0.0 } else { heights[i - 1] };
+                                        let read =
+                                            if logs && from > 0 && v(from) > 0.0 && v(to) > 0.0 {
+                                                let w =
+                                                    (h(m) / h(from)).ln() / (h(to) / h(from)).ln();
+                                                (v(from).ln() + (v(to).ln() - v(from).ln()) * w)
+                                                    .exp()
+                                            } else {
+                                                let w = (h(m) - h(from)) / (h(to) - h(from));
+                                                v(from) + (v(to) - v(from)) * w
+                                            };
+                                        let floor = if whole_floor || k >= SHARES.len() {
+                                            v(m).max(rows[last][k])
+                                        } else {
+                                            v(m)
+                                        };
+                                        (read - v(m)).abs() <= bound * floor.max(1e-12)
+                                    })
+                                })
+                            })
+                        };
+                        let mut at = vec![0usize];
+                        while *at.last().unwrap() < n {
+                            let from = *at.last().unwrap();
+                            let to = (from + 1..=n)
+                                .take_while(|&to| holds(from, to))
+                                .last()
+                                .unwrap_or(from + 1);
+                            at.push(to);
+                        }
+                        println!(
+                            "{name}, read {how}, held to {to_what}, for {what}: {} heights, at {:?} of the top",
+                            at.len(),
+                            at.iter().map(|&i| if i == 0 { 0.0 } else { heights[i - 1] }).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// ★ **INSTRUMENT, NOT A GATE: WHAT COUNTING THE TABLE COSTS** (docs/46 row 118,
