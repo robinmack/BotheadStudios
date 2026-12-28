@@ -22280,6 +22280,111 @@ first undrawable member at {:?}",
         }
     }
 
+    /// **A plant's own blades beside the stand's counted look**, as light, over thirty-six
+    /// places: at each, the window at the middle of a 640 x 400 frame of light, the pixels
+    /// that show a plant drawn as its own blades, the Sun's part and the sky's of what each
+    /// shows (`set_flora_reports(4)`) summed beside the same two parts of the counted look
+    /// at that pixel (`set_flora_reports(5)`). Answers the mean over the places of that
+    /// ratio less one, its standard error, and the fewest plant pixels a place gave.
+    ///
+    /// The eye is 1.7 m up looking north, `pitch` down; `budget` is the set's size (a
+    /// flatter line looks further out and wants a larger set, or its window stands in the
+    /// hand-over); `epoch` names the day (unix seconds), the Sun then put over the place's
+    /// longitude.
+    fn own_blades_beside_their_counted_look(
+        pitch: f64,
+        budget: usize,
+        epoch: Option<f64>,
+    ) -> (f64, f64, f64, f64) {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            .expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        if let Some(t) = epoch {
+            terra.set_epoch(t);
+        }
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_mean_without(0b011);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        let window: Vec<usize> = (h * 7 / 16..h * 9 / 16)
+            .flat_map(|y| (w * 7 / 16..w * 9 / 16).map(move |x| (y * w + x) * 4))
+            .collect();
+        let mut by_place = Vec::new();
+        let mut fewest = f64::INFINITY;
+        for i in 0..36 {
+            let (lat, lon) = (
+                53.496 + 0.002 * (i / 6) as f64,
+                -8.510 + 0.002 * (i % 6) as f64,
+            );
+            terra.place_camera(lat, lon, 1.7, 0.0, pitch);
+            terra.set_flora_budget(budget);
+            terra.set_flora_level_only(0);
+            terra.set_flora_reports(0);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            rest(&mut terra);
+            terra.set_flora_reports(4);
+            let own = rest(&mut terra);
+            terra.set_flora_reports(5);
+            let counted = rest(&mut terra);
+            let (mut n, mut drawn, mut look) = (0.0f64, 0.0f64, 0.0f64);
+            for &i in &window {
+                if own[i + 2] == 1.0 && counted[i + 2] == 1.0 {
+                    n += 1.0;
+                    drawn += f64::from(own[i]) + f64::from(own[i + 1]);
+                    look += f64::from(counted[i]) + f64::from(counted[i + 1]);
+                }
+            }
+            fewest = fewest.min(n);
+            if n > 0.0 {
+                by_place.push(drawn / look.max(1e-12) - 1.0);
+            }
+        }
+        let sun_up = terra.sun_elevation_deg(53.5, -8.5);
+        let m = by_place.iter().sum::<f64>() / by_place.len().max(1) as f64;
+        let var = by_place.iter().map(|x| (x - m).powi(2)).sum::<f64>()
+            / (by_place.len().max(2) - 1) as f64;
+        (
+            m,
+            (var / by_place.len().max(1) as f64).sqrt(),
+            fewest,
+            sun_up,
+        )
+    }
+
     /// ★ **ACROSS THE PLANTS' RIM THE GROUND IS ONE BRIGHTNESS** (docs/46 row 118; the gate
     /// the Claude on Robin's Mac asked for, 2026-12-26: "both sides of the rim in one frame,
     /// from under the eye outward"). Over the inland grass at eye height the plants are
@@ -22321,6 +22426,8 @@ first undrawable member at {:?}",
     ///    light, through the engine's own curve) against what they do differ by, held to
     ///    the band's bound.
     /// 4. The rim is inside the picture: bands on both sides.
+    /// 5. **A plant's own blades** against the counted look itself, lit independently of it
+    ///    (`own_blades_beside_their_counted_look`): the one hold that tests the table.
     ///
     /// A band with a pixel at the display's limit has no known light (sunlit grass at noon
     /// reaches code 255 at this exposure: ledgered, the exposure is not moved for it): past
@@ -22774,6 +22881,57 @@ first undrawable member at {:?}",
                 failed.push(format!(
                     "pooled over {n:.0} plants drawn as {}, their light is off their mean's by {off:+.5?} (bound {bound:.4})",
                     names[level]
+                ));
+            }
+        }
+        // ★ 5. **A PLANT'S OWN BLADES SEND THE COUNTED LOOK'S LIGHT** (2026-12-28; decided by
+        // the Claude on Robin's Mac). A broad level and a solid are lit BY the counted look,
+        // so the holds above compare the table with itself and cannot see a fault in it:
+        // the count misjudged nearness across its wrap for weeks and they did not move. A
+        // plant's own blades are lit by the shading law from their own faces and know
+        // nothing of the table. Their light beside the counted look, over thirty-six
+        // places, along two lines of sight under a low Sun and a high one, each within
+        // what one counted patch differs from the next (`canopy::patch_to_patch`).
+        for (pitch, budget, epoch, what) in [
+            (
+                -0.6f64,
+                20_000usize,
+                None,
+                "56 deg from straight down, the shipped day",
+            ),
+            (
+                -0.33,
+                130_000,
+                None,
+                "71 deg from straight down, the shipped day",
+            ),
+            (
+                -0.6,
+                20_000,
+                Some(1_782_043_200.0),
+                "56 deg, midsummer noon",
+            ),
+            (
+                -0.33,
+                130_000,
+                Some(1_782_043_200.0),
+                "71 deg, midsummer noon",
+            ),
+        ] {
+            let (off, spread, fewest, sun_up) =
+                own_blades_beside_their_counted_look(pitch, budget, epoch);
+            let bound = crate::terra::canopy::patch_to_patch();
+            println!(
+                "own blades beside the counted look, {what} (Sun {sun_up:.1} deg up): {off:+.4} +- {spread:.4} over 36 places (bound {bound:.4}; the fewest plant pixels a place gave {fewest:.0})"
+            );
+            if fewest < 1.0 {
+                failed.push(format!(
+                    "own blades, {what}: a place's window holds no pixel of a plant's own blades"
+                ));
+            }
+            if off.abs() > bound {
+                failed.push(format!(
+                    "own blades, {what}: their light is {off:+.4} +- {spread:.4} from the counted look's (bound {bound:.4})"
                 ));
             }
         }
