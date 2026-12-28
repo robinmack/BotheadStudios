@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** a band of grass a few metres from the eye, where drawn plants give way to the ground's own picture of them, was up to 5% too bright; the ground now asks the counted stand how much the plants still drawn hide. About half of that excess is gone; the rest is recorded as open.
+
 - **Fixed:** grass a few metres off was up to 9% too bright where it changes from one level of detail to the next, because which level a plant took was decided by which way it was turned.
 
 - **Fixed:** every surface was drawn slightly too dark, most on dark materials (grass about 4%, deep foliage more), because the texture levels were rounded upward one after another. The levels now keep their true mean. Near views brighten a little; views from high up do not change.

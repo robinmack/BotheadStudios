@@ -18071,7 +18071,8 @@ mod app {
                 + if self.ground_shows_dry { 1024.0 } else { 0.0 }
                 + [
                     0.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0,
-                ][usize::from(self.flora_reports.min(8))];
+                    524288.0,
+                ][usize::from(self.flora_reports.min(9))];
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -22395,6 +22396,168 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **ACROSS THE HAND-OVER THE PLANTS DRAWN HIDE WHAT THE GROUND'S MIXTURE ALLOWS FOR**
+    /// (docs/46 row 118, 2026-12-28; the gate decided by the Claude on Robin's Mac). Across
+    /// the octave inside the rim a plant is drawn with the chance its weight gives, and the
+    /// ground's pixel shows a mixture of what is left to it: the open ground and the plants
+    /// not drawn. The mixture took the drawn plants to hide their weight of what the whole
+    /// stand hides; thinned by number they hide more (a plant taken away along a slanted
+    /// line mostly uncovers another), so the picture held more plant pixels than the
+    /// mixture allowed for and under-showed the bare ground: +2 to +5 % of light.
+    ///
+    /// Grass and a tree kind, each on a steep line and a flat one, several places. The
+    /// picture's pixels by the plants' weight at the ground they look at, in fifths: the
+    /// share of them that show a drawn plant, beside the share the ground's mixture takes
+    /// the drawn plants to hide there (a frame of the ground alone, `fs_ground` 524288).
+    /// The two agree within `canopy::patch_to_patch` (2.36 %) in every fifth that the
+    /// scene fills, and the fifths filled span the hand-over.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn across_the_hand_over_the_plants_drawn_hide_what_the_mixture_allows_for() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        let bound = crate::terra::canopy::patch_to_patch();
+        let mut failed = Vec::new();
+        for (name, lat0, lon0, alt, pitch, budget) in [
+            (
+                "grass, a steep line",
+                53.496,
+                -8.510,
+                1.7,
+                -0.6,
+                20_000usize,
+            ),
+            ("grass, a flat line", 53.496, -8.510, 1.7, -0.15, 130_000),
+            ("oak, a steep line", 51.496, -1.210, 100.0, -0.6, 20_000),
+            ("oak, a flat line", 51.496, -1.210, 100.0, -0.15, 130_000),
+        ] {
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon0);
+            terra.set_draw_flora(true);
+            // By fifth of the weight, by place: [pixels, drawn plants' pixels, the mixture's].
+            let mut fifths = vec![Vec::<[f64; 3]>::new(); 5];
+            for i in 0..12 {
+                let (lat, lon) = (lat0 + 0.004 * (i / 4) as f64, lon0 + 0.004 * (i % 4) as f64);
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                terra.set_flora_budget(budget);
+                terra.set_flora_reports(0);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                rest(&mut terra);
+                if i == 0 {
+                    println!(
+                        "{name}: plants drawn by kind {:?}, the kinds' heights {:?} m, the table's lines reach {:.1} deg from straight down",
+                        terra.flora_drawn_by_kind(),
+                        terra.flora_kind_heights(),
+                        crate::terra::canopy::table_zenith(crate::terra::canopy::ZENITHS - 1).to_degrees()
+                    );
+                }
+                terra.set_flora_reports(1);
+                let marks = rest(&mut terra);
+                terra.set_flora_reports(9);
+                let ground = rest(&mut terra);
+                terra.set_flora_reports(0);
+                let mut by = [[0.0f64; 3]; 5];
+                for at in (0..w * h * 4).step_by(4) {
+                    // The ground's own frame holds a half where plants stand on it.
+                    if ground[at + 2] != 0.5 {
+                        continue;
+                    }
+                    let weight = f64::from(ground[at + 3]);
+                    // Where every plant is drawn or none is, nothing is handed over.
+                    if weight <= 0.0 || weight >= 1.0 {
+                        continue;
+                    }
+                    let f = &mut by[((weight * 5.0) as usize).min(4)];
+                    f[0] += 1.0;
+                    f[1] += f64::from(u8::from(marks[at + 2] == 1.0));
+                    f[2] += f64::from(ground[at]);
+                }
+                for (k, f) in by.iter().enumerate() {
+                    if f[0] >= 2_000.0 {
+                        fifths[k].push([f[0], f[1] / f[0], f[2] / f[0]]);
+                    }
+                }
+            }
+            let mut filled = Vec::new();
+            for (k, v) in fifths.iter().enumerate() {
+                if v.len() < 6 {
+                    println!(
+                        "{name}, weight {:.1} to {:.1}: too few pixels in {} of 12 places",
+                        k as f64 / 5.0,
+                        (k + 1) as f64 / 5.0,
+                        12 - v.len()
+                    );
+                    continue;
+                }
+                filled.push(k);
+                let n = v.len() as f64;
+                let mean = |j: usize| v.iter().map(|p| p[j]).sum::<f64>() / n;
+                let off: Vec<f64> = v.iter().map(|p| p[1] - p[2]).collect();
+                let m = off.iter().sum::<f64>() / n;
+                let se = (off.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0) / n).sqrt();
+                println!(
+                    "{name}, weight {:.1} to {:.1}: the plants drawn show on {:.4} of the pixels, the mixture takes them to hide {:.4}: {m:+.4} +- {se:.4} over {} places ({:.0} pixels a place; bound {bound:.4})",
+                    k as f64 / 5.0,
+                    (k + 1) as f64 / 5.0,
+                    mean(1),
+                    mean(2),
+                    v.len(),
+                    mean(0)
+                );
+                if m.abs() > bound {
+                    failed.push(format!(
+                        "{name}, weight {:.1} to {:.1}: {m:+.4}",
+                        k as f64 / 5.0,
+                        (k + 1) as f64 / 5.0
+                    ));
+                }
+            }
+            if !(filled.contains(&0) || filled.contains(&1))
+                || !(filled.contains(&3) || filled.contains(&4))
+            {
+                failed.push(format!(
+                    "{name}: the fifths filled, {filled:?}, do not span the hand-over"
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
     /// ★ **INSTRUMENT, NOT A GATE: WHICH SIDE OF THE HAND-OVER CARRIES THE EXCESS INSIDE THE
     /// RIM** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Across
     /// the octave inside the rim a plant stands with the chance its weight gives and the
@@ -23486,7 +23649,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         hi = hi / 5u;
         wi = wi / 5u;
         let look = f32(k) + 2.0;
-        b = between_with(b, h, w, vec3<f32>(look));
+        b = between_with(b, h, h * w, vec3<f32>(look));
         let hides = h * open;
         drawn += hides * w;
         crowns += hides * (1.0 - w) * look;

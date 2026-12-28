@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the ground asks the count what the plants drawn hide; its gate still fails
+
+`fs_ground` reads what a stand thinned to the hand-over's weight hides from the table's share axis and carries the difference from the whole stand's. A new gate compares the pixels showing a drawn plant with what the mixture allows for, by fifths of the weight: grass on a steep line was up to +39.5 %, now up to +14.3 %; on a flat line +63.2 %, now +33.4 %. The rim gate's bands outside their bounds went 93 to 35 and the hand-over's excess of light about halved. Left, not repaired: the weight is asked at the ground point while the plants that hide it stand up to a fifth nearer (a scratch at mid-height overshoots: -7.4 %); the flat line looks past the table's 78.5 degrees; drawn oaks show on 4 to 11 % fewer pixels than counted.
+
 ## 2026-12-28 — the excess inside the rim placed: thinned plants hide more than their weight
 
 Report only. Across the hand-over's octave the ground's pixel takes the drawn plants to hide their weight `w` of what the whole stand hides; along a slanted line they hide `1 - (1 - h)^w` (measured 0.840 of the band at w = 0.687 where the rule takes 0.641; the law gives 0.843). More plant pixels, fewer ground pixels than the mixture allows for, so the dark bare ground is under-shown: +2 to +5 %. A further +2 to +4 % of own blades drawn whole at 3.8 to 6.2 m is not placed. Candidate repair, not built: the ground asks the count what the thinned stand hides.

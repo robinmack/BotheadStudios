@@ -725,6 +725,8 @@ fn fs_main(i : VOut) -> @location(0) vec4<f32> {
 // over a meadow at eye height: 17 of the 25 ms of 76,560 plants. Both passes throw
 // fragments away by this one function.
 fn plant_kept(i : VOut) -> bool {
+    // An instrument's frame of the ground alone (`fs_ground`, 524288).
+    if ((u32(u.plants.y) & 524288u) != 0u) { return false; }
     let p = floor(i.clip.xy);
     if (i.fade < 1.0) {
         // ★ Across the hand-over a PLANT is there or not, by its own draw (2026-12-26). Its
@@ -1122,6 +1124,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
 struct Between {
     open : f32,                // the share of the ground no kind hides
     carried : f32,             // the share hidden by plants the ground carries as their look
+    drawn : f32,               // the share the plants drawn as geometry are taken to hide
     crowns : vec3<f32>,        // their looks, by their shares
 }
 
@@ -1129,16 +1132,20 @@ fn between_none() -> Between {
     var b : Between;
     b.open = 1.0;
     b.carried = 0.0;
+    b.drawn = 0.0;
     b.crowns = vec3<f32>(0.0);
     return b;
 }
 
 // One more kind: `hides` of the ground along this line of sight where it stands alone
-// (0 to 1), `w` of its plants drawn as geometry (0 to 1), and its counted look.
-fn between_with(b : Between, hides : f32, w : f32, look : vec3<f32>) -> Between {
+// (0 to 1), `drawn` of the ground hidden by those of its plants that are drawn as geometry,
+// standing alone (0 to `hides`), and its counted look.
+fn between_with(b : Between, hides : f32, drawn : f32, look : vec3<f32>) -> Between {
     var o = b;
     let h = clamp(hides, 0.0, 1.0);
-    let mine = h * b.open * (1.0 - clamp(w, 0.0, 1.0));
+    let d = clamp(drawn, 0.0, h);
+    let mine = (h - d) * b.open;
+    o.drawn = b.drawn + d * b.open;
     o.carried = b.carried + mine;
     o.crowns = b.crowns + mine * look;
     o.open = b.open * (1.0 - h);
@@ -1218,6 +1225,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         var stood = 0.0;        // the ground crowns stand on
         var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
         var beamed = 0.0;
+        var weighed = 0.0;      // the kinds' weights, each by the ground it hides
         let toward = normalize(i.wpos);
         let turned = turned_at(g.lat);
         for (var k = 0; k < kinds; k++) {
@@ -1232,8 +1240,28 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             let w = plant_weight(canopy.height[k], i.wpos);
             // A gate's control (as in `fs_plant`): the plants the ground carries send no light.
             let sends = look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
-            left = between_with(left, share * look.a, w, sends);
+            let whole = clamp(share * look.a, 0.0, 1.0);
+            weighed += whole * left.open * w;
+            // ★ What the plants drawn hide is ASKED OF THE COUNT, as what the whole stand
+            // hides is (docs/46 row 118, 2026-12-28; decided by the Claude on Robin's Mac).
+            // Across the hand-over `w` of the stand's plants are drawn, each by its own
+            // draw: a stand of `share * w`, which the table's share axis holds. It was taken
+            // as `w` of what the whole stand hides; along a slanted line plants stand one
+            // behind another, so a stand thinned to 0.69 hid 0.84 of a band where that rule
+            // allowed for 0.64, and the picture under-showed the bare ground. No law of
+            // overlap is written here: the count is the authority.
+            var drawn = whole * w;
+            if (w > 0.0 && w < 1.0) {
+                drawn = min(clamp(share * w * stand_look(k, share * w, toward, beam, up, turned).a, 0.0, 1.0), whole);
+            }
+            left = between_with(left, whole, drawn, sends);
             stood += share;
+        }
+        // An instrument's frame (524288; the plants are not drawn in it): the share of the
+        // ground the mixture takes the drawn plants to hide, what the stand hides whole, a
+        // half, and the plants' weight here.
+        if ((u32(u.plants.y) & 524288u) != 0u) {
+            return vec4<f32>(left.drawn, hidden, 0.5, weighed / max(hidden, 1.0e-6));
         }
         if (stood > 0.0) {
             // The ground between the plants: what the cover's classes hold here that is no
@@ -1261,7 +1289,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
-    if ((u32(u.plants.y) & 522240u) != 0u) {
+    if ((u32(u.plants.y) & 1046528u) != 0u) {
         // 262144: the grain as the ground's own pixel takes it, its material, and a half.
         if ((u32(u.plants.y) & 262144u) != 0u) {
             let gn = surface_normal_triplanar(i.wpos + u.emissive.xyz, up, g.mat, u.air2.w / TEX_TILE_M);
