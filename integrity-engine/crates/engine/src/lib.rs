@@ -18055,8 +18055,9 @@ mod app {
                 + if self.flora_facing { 0.0 } else { 256.0 }
                 + if self.far_ground_counted { 0.0 } else { 512.0 }
                 + if self.ground_shows_dry { 1024.0 } else { 0.0 }
-                + [0.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0]
-                    [usize::from(self.flora_reports.min(6))];
+                + [
+                    0.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0,
+                ][usize::from(self.flora_reports.min(8))];
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19455,7 +19456,8 @@ mod app {
         /// face, 1, the kind's cover fraction at the plant's foot]`; 2 `[the line of sight's angle from straight down, its bearing from
         /// the Sun, 1, the Sun's height]`, radians; 3 on a broad blade `[its share of the
         /// counted light by its facing, the Sun's light over the sky's, 1, 1]`. The ground is
-        /// nothing in 1 to 6. 4, 5 and 6 (green band): the plant's own light in its parts
+        /// nothing in 1 to 8 (7: `[height on the plant m, its share at the hand-over, 1, 1]`;
+        /// 8: `[the law's cosine on the relief, the grain, 1, the law's cosine on the mesh's normal]`). 4, 5 and 6 (green band): the plant's own light in its parts
         /// `[the Sun's, the sky's, 1, its colour]`; the stand's counted look there in the
         /// same parts `[.., .., 1, the beam]`; and `[the shading law's cosine, the plain
         /// cosine of the mesh's normal, 1, 1 where that normal is turned from the Sun]`.
@@ -21285,7 +21287,7 @@ first undrawable member at {:?}",
                      h: usize,
                      ground: bool,
                      places: &[(f64, f64)]|
-         -> Vec<Vec<[f64; 32]>> {
+         -> Vec<Vec<[f64; 40]>> {
             let mut terra = stood_up(w, h);
             let mut by_level = vec![Vec::new(); 3];
             for &(lat, lon) in places {
@@ -21320,7 +21322,7 @@ first undrawable member at {:?}",
                     rest(&mut terra);
                 }
                 for (level, of_level) in by_level.iter_mut().enumerate() {
-                    let mut sums = [0.0f64; 32];
+                    let mut sums = [0.0f64; 40];
                     sums[20] = mean_light;
                     terra.set_flora_level_only(level as i32);
                     terra.set_flora_reports(0);
@@ -21357,6 +21359,21 @@ first undrawable member at {:?}",
                         let counted = rest(&mut terra);
                         terra.set_flora_reports(6);
                         let law = rest(&mut terra);
+                        terra.set_flora_reports(7);
+                        let high = rest(&mut terra);
+                        terra.set_flora_reports(8);
+                        let relief = rest(&mut terra);
+                        for &i in &window {
+                            if high[i + 2] == 1.0 && relief[i + 2] == 1.0 {
+                                sums[32] += f64::from(high[i]);
+                                sums[33] += f64::from(high[i + 1]);
+                                sums[34] += 1.0;
+                                sums[35] += f64::from(relief[i]);
+                                sums[36] += f64::from(relief[i + 1]);
+                                sums[37] += f64::from(relief[i]) * f64::from(relief[i + 1]);
+                                sums[38] += f64::from(relief[i + 3]);
+                            }
+                        }
                         for &i in &window {
                             if own[i + 2] == 1.0 && counted[i + 2] == 1.0 && law[i + 2] == 1.0 {
                                 sums[21] += 1.0;
@@ -21409,10 +21426,10 @@ first undrawable member at {:?}",
             }
             by_level
         };
-        let pooled = |by: Vec<Vec<[f64; 32]>>| -> Vec<[f64; 32]> {
+        let pooled = |by: Vec<Vec<[f64; 40]>>| -> Vec<[f64; 40]> {
             by.iter()
                 .map(|places| {
-                    let mut sum = [0.0f64; 32];
+                    let mut sum = [0.0f64; 40];
                     for p in places {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += v;
@@ -21442,7 +21459,7 @@ first undrawable member at {:?}",
             for by in [2usize, 3] {
                 let fine = drawn(640 * by, 400 * by, true, twelve);
                 for level in 0..3 {
-                    let beside = |f: &dyn Fn(&[f64; 32]) -> f64| {
+                    let beside = |f: &dyn Fn(&[f64; 40]) -> f64| {
                         let v: Vec<f64> = fine[level]
                             .iter()
                             .zip(&coarse[level][..12])
@@ -21502,7 +21519,7 @@ first undrawable member at {:?}",
             {
                 // A mean over the places and one deviation of that mean, each place
                 // weighted alike.
-                let of = |f: &dyn Fn(&[f64; 32]) -> f64| {
+                let of = |f: &dyn Fn(&[f64; 40]) -> f64| {
                     let v: Vec<f64> = over_places[level].iter().map(f).collect();
                     let mean = v.iter().sum::<f64>() / v.len() as f64;
                     let var =
@@ -21521,6 +21538,21 @@ first undrawable member at {:?}",
                 // showing, (b) plant pixels brighter, (c) ground pixels brighter (each
                 // taken at the mean of the two pictures' other terms), as shares of the
                 // own-blade window's light. `(plant, ground)` = the sums' places.
+                if level == 0 {
+                    let per = |k: usize| of(&|p| p[k] / p[34].max(1.0));
+                    let (high, fade) = (per(32), per(33));
+                    let (on_relief, grain, on_mesh) = (per(35), per(36), per(38));
+                    let relief_by = of(&|p| p[35] / p[38].max(1e-12) - 1.0);
+                    let grain_by = of(&|p| p[37] / p[35].max(1e-12) - 1.0);
+                    println!(
+                        "  SEEN HEIGHT, own blades' plant pixels: {:.4} +- {:.4} m above the foot; the plants' share at the hand-over {:.4}",
+                        high.0, high.1, fade.0
+                    );
+                    println!(
+                        "  RELIEF AND GRAIN: the law's cosine on the relief {:.4} +- {:.4} beside on the mesh's normal {:.4} +- {:.4} (the relief {:+.4} +- {:.4}); the grain's mean {:.4} +- {:.4}; the grain where the light falls {:+.4} +- {:.4}",
+                        on_relief.0, on_relief.1, on_mesh.0, on_mesh.1, relief_by.0, relief_by.1, grain.0, grain.1, grain_by.0, grain_by.1
+                    );
+                }
                 if level == 0 {
                     // ★ TERM BY TERM (asked for by the Claude on Robin's Mac): over the
                     // own blades' plant pixels, each a mean over the places.
@@ -21558,7 +21590,7 @@ first undrawable member at {:?}",
                         (mean, (var / v.len() as f64).sqrt())
                     };
                     let pairs = || over_places[level].iter().zip(&over_places[0]);
-                    let split = |p: &[f64; 32], plant: usize, ground: usize| {
+                    let split = |p: &[f64; 40], plant: usize, ground: usize| {
                         (
                             p[15] / p[7],
                             p[plant] / p[15].max(1.0),
@@ -21651,6 +21683,141 @@ first undrawable member at {:?}",
             let patches: Vec<_> = (0..12i64)
                 .map(|p| canopy::looks_from(&mesh, cell, toward, sun, (13 * (p % 4), 13 * (p / 4))))
                 .collect();
+            if level == 0 {
+                // The count at the exact Sun over the twelve patches, by cover fraction.
+                for (si, share) in canopy::SHARES.iter().enumerate().skip(3) {
+                    let v: Vec<f64> = patches
+                        .iter()
+                        .map(|l| l[si].direct[1] / l[si].colour[1].max(1e-12))
+                        .collect();
+                    let mean = v.iter().sum::<f64>() / v.len() as f64;
+                    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 11.0;
+                    println!(
+                        "  COUNTED over 12 patches at cover {share}: mean cosine {:.4} +- {:.4}",
+                        mean,
+                        (var / 12.0).sqrt()
+                    );
+                }
+                // ★ THE STAND, SAMPLED: a third reading of the count's own stand (its
+                // lattice, its rule for where a plant stands, how big and which way, each
+                // cell holding a plant by chance at the drawn cover fraction), every
+                // triangle let fall along the line of sight onto level ground and sampled
+                // every millimetre, the nearest surface kept. It shares the count's stand
+                // and none of its arithmetic.
+                let s_cover = {
+                    let o = &over_places[0];
+                    o.iter().map(|p| p[11] / p[0].max(1.0)).sum::<f64>() / o.len() as f64
+                };
+                let cells = 12i64;
+                let across = cells as f64 * cell;
+                let n = (across / 0.001).round() as usize;
+                let per_m = n as f64 / across;
+                let v = toward;
+                let mut runs: Vec<[f64; 4]> = Vec::new();
+                for r in 0..4u64 {
+                    let mut nearest = vec![(f64::INFINITY, 0.0f32, 0.0f32, false); n * n];
+                    for cz in 0..cells {
+                        for cx in 0..cells {
+                            use crate::terra::flora::cell_unit;
+                            if cell_unit(cx, cz, 50 + r) >= s_cover {
+                                continue;
+                            }
+                            let at = glam::DVec3::new(
+                                (cx as f64 + cell_unit(cx, cz, 1)) * cell,
+                                0.0,
+                                (cz as f64 + cell_unit(cx, cz, 2)) * cell,
+                            );
+                            let turn = glam::DQuat::from_rotation_y(
+                                cell_unit(cx, cz, 3) * std::f64::consts::TAU,
+                            );
+                            let size = 0.75 + 0.5 * cell_unit(cx, cz, 4);
+                            for tri in mesh.indices.chunks(3) {
+                                let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                                let ps = vs.map(|x| {
+                                    at + turn
+                                        * (glam::DVec3::new(
+                                            x.pos[0] as f64,
+                                            x.pos[1] as f64,
+                                            x.pos[2] as f64,
+                                        ) * size)
+                                });
+                                let nrm = turn
+                                    * glam::DVec3::new(
+                                        vs[0].nrm[0] as f64,
+                                        vs[0].nrm[1] as f64,
+                                        vs[0].nrm[2] as f64,
+                                    );
+                                let c = nrm.normalize_or_zero().dot(sun);
+                                let gs = ps.map(|p| {
+                                    let t = p.y / -v.y;
+                                    ((p.x + v.x * t) * per_m, (p.z + v.z * t) * per_m)
+                                });
+                                let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
+                                    - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
+                                if area.abs() < 1e-12 {
+                                    continue;
+                                }
+                                let z0 = gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
+                                let z1 = gs.iter().map(|g| g.1).fold(f64::NEG_INFINITY, f64::max);
+                                for iz in (z0 - 0.5).ceil() as i64..=(z1 - 0.5).floor() as i64 {
+                                    let pz = iz as f64 + 0.5;
+                                    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+                                    for e in 0..3 {
+                                        let (a, b) = (gs[e], gs[(e + 1) % 3]);
+                                        if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
+                                            let x = a.0 + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
+                                            x0 = x0.min(x);
+                                            x1 = x1.max(x);
+                                        }
+                                    }
+                                    if x0 > x1 {
+                                        continue;
+                                    }
+                                    for ix in (x0 - 0.5).ceil() as i64..=(x1 - 0.5).floor() as i64 {
+                                        let px = ix as f64 + 0.5;
+                                        let edge = |a: (f64, f64), b: (f64, f64)| {
+                                            (b.0 - a.0) * (pz - a.1) - (px - a.0) * (b.1 - a.1)
+                                        };
+                                        let w = [
+                                            edge(gs[1], gs[2]) / area,
+                                            edge(gs[2], gs[0]) / area,
+                                            edge(gs[0], gs[1]) / area,
+                                        ];
+                                        let p = ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2];
+                                        let near = p.dot(v);
+                                        let here = &mut nearest[iz.rem_euclid(n as i64) as usize
+                                            * n
+                                            + ix.rem_euclid(n as i64) as usize];
+                                        if near < here.0 {
+                                            *here = (near, c.max(0.0) as f32, p.y as f32, c < 0.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut t = [0.0f64; 4];
+                    for s in &nearest {
+                        if s.0.is_finite() {
+                            t[0] += 1.0;
+                            t[1] += f64::from(s.1);
+                            t[2] += f64::from(s.2);
+                            t[3] += f64::from(u8::from(s.3));
+                        }
+                    }
+                    runs.push([t[0] / (n * n) as f64, t[1] / t[0], t[2] / t[0], t[3] / t[0]]);
+                }
+                let over = |k: usize| {
+                    let m = runs.iter().map(|r| r[k]).sum::<f64>() / 4.0;
+                    let var = runs.iter().map(|r| (r[k] - m).powi(2)).sum::<f64>() / 3.0;
+                    (m, (var / 4.0).sqrt())
+                };
+                let (h, c, y, a) = (over(0), over(1), over(2), over(3));
+                println!(
+                    "  THE STAND, SAMPLED at cover {s_cover:.4} (4 draws of which cells hold a plant): ground hidden {:.4} +- {:.4}; mean cosine {:.4} +- {:.4}; seen {:.4} +- {:.4} m above the foot; faces turned from the Sun {:.4} +- {:.4}",
+                    h.0, h.1, c.0, c.1, y.0, y.1, a.0, a.1
+                );
+            }
             // ★ A third reading that shares no code with the count or the draw: ONE CLUMP
             // ALONE, its triangles let fall along the line of sight onto level ground and
             // sampled every millimetre, the nearest surface kept, over 72 turns. The

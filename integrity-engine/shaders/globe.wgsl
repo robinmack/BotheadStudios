@@ -842,6 +842,22 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     // 65536: the Sun's part per unit of colour and of the Sun's gain (the shading law's
     // cosine, with the material's relief and grain), the plain cosine of the mesh's normal,
     // 1, and 1 where that normal is turned from the Sun.
+    // 131072: how high on its plant the surface seen is (m above the foot), the plant's
+    // share at the hand-over, 1, 1. 262144: the shading law's cosine on the material's
+    // relief, the grain, 1, and the same law's cosine on the mesh's own normal.
+    if ((u32(u.plants.y) & 393216u) != 0u) {
+        if ((u32(u.plants.y) & 131072u) != 0u) {
+            return vec4<f32>(dot(i.wpos - i.foot.xyz, foot_up) * u.air2.w, i.fade, 1.0, 1.0);
+        }
+        let bn = normalize(i.normal);
+        let rn = surface_normal_triplanar(i.wpos + u.emissive.xyz, bn, i.mat, u.air2.w / TEX_TILE_M);
+        let ll = normalize(u.light_dir.xyz);
+        let vv = normalize(-i.wpos);
+        let rr = max(i.rough, 0.0);
+        let gr = surface_albedo_triplanar(i.wpos + u.emissive.xyz, rn, i.mat, u.air2.w / TEX_TILE_M);
+        let mn = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), i.mat, f32(textureNumLevels(tex) - 1u)).rgb;
+        return vec4<f32>(rough_diffuse(rn, ll, vv, rr), gr.g / max(mn.g, 1.0 / 255.0), 1.0, rough_diffuse(bn, ll, vv, rr));
+    }
     if ((u32(u.plants.y) & 114688u) != 0u) {
         let lp = lit_parts(i, i.mat, max(i.rough, 0.0), normalize(i.normal));
         let to_plant = normalize(i.wpos);
@@ -1244,7 +1260,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
-    if ((u32(u.plants.y) & 129024u) != 0u) {
+    if ((u32(u.plants.y) & 522240u) != 0u) {
         return vec4<f32>(0.0);
     }
     return seen(i, reflected);

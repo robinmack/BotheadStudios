@@ -3,6 +3,24 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 (early) — the two terms split and witnessed: the grain, and a picture that shows more of the upper blade
+
+- **What:** the instrument gained the relief/grain split, the height on the plant of the surface seen, the count over twelve patches at the exact Sun, and a third reading (THE STAND, SAMPLED: the count's stand sampled every millimetre, sharing none of its arithmetic). Report only.
+- **Verified (RTX 5060 Ti native, 640 x 400, 36 places, one run each):**
+
+| | Sun 13.2, 55.7 | Sun 13.2, 71.1 | Sun 59.9, 55.7 | Sun 59.9, 71.1 |
+|---|---|---|---|---|
+| relief (law on relief beside on mesh normal) | +0.05 % | 0.00 % | -0.17 % | +0.01 % |
+| grain where the light falls | -4.6 % | -3.2 % | -4.6 % | -3.1 % |
+| mean cosine: drawn | 0.6137 | 0.6330 | 0.6161 | 0.5564 |
+| mean cosine: counted, 12 patches, at the drawn cover | 0.6236 | 0.6561 | 0.5895 | 0.4857 |
+| mean cosine: the stand sampled | 0.6233 | 0.6568 | 0.5898 | 0.4896 |
+| seen height: drawn / sampled (m) | 0.215 / 0.205 | 0.232 / 0.195 | 0.215 / 0.205 | 0.232 / 0.195 |
+
+- **Reading:** the shading-law term is the grain, whose mean over what is seen is 0.956 and 0.968, not the one its rule states; the relief does nothing on a blade. The count agrees with an independent sampler of its own stand within 0.8 %, so its sum is right; the picture shows surface 5 % and 19 % higher on the blades than that stand does. Draw and count use the same mesh (the baked one-slab blade), so the stale blade is not the cause.
+- **Unplaced:** why the grain's mean is under one; what differs between the drawn stand and the counted one.
+- **Owed:** the cover product's guide (four addresses, 503/503/404/403, in docs/46 row 118). Main ships the stale compiled forms too.
+
 ## 2026-12-27 (late night) — the compiled assemblies are stale, and the stale grass blade is what ships
 
 - **Found (not swept):** `compile-assemblies --check` fails on seven of ten compiled forms, on main too. Nothing runs that check. Six are a new field only (`roll_rad`). The grass blade is not: the baked form is one slab; the source has been lamina + midrib + lamina since 2026-08-17 (docs/46 row 64), 11.9 % more matter.
