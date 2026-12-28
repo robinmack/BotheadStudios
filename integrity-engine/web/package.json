@@ -9,7 +9,8 @@
     "wasm:release": "wasm-pack build ../crates/engine --target web --out-dir \"$PWD/src/wasm\" --release",
     "dev": "npm run wasm && vite",
     "dev:lan": "npm run wasm && LAN=1 vite",
-    "build": "npm run wasm:release && vite build",
+    "canopy": "cargo run --release -p engine --bin canopy_table -- \"$PWD/public/canopy\"",
+    "build": "npm run wasm:release && npm run canopy && vite build",
     "preview": "vite preview"
   },
   "devDependencies": {

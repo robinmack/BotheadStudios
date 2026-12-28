@@ -24,6 +24,11 @@ try {
   // The page's own furniture is not the frame.
   await p.addStyleTag({ content: '* { visibility: hidden !important; } canvas { visibility: visible !important; }' });
   await p.waitForTimeout(Number(process.env.GATE_WAIT_MS || 20000));
+  // ★ The page a visitor is served shows the plants by the table counted at build time, from
+  // the frames in which it first shows them: it does not wait for a count (docs/46 row 118).
+  const count = await p.evaluate(() => Array.from(window.__terra.canopy_count()));
+  console.log(`browser gate: the plants' table: shown ${count[3]}, the build's ${count[6]}, ${count[4].toFixed(0)} ms counted here`);
+  if (count[3] !== 1 || count[6] !== 1) failed.push("the page did not take the plants' table counted at its build");
   const shot = await p.locator('canvas').first().screenshot({ path: `${OUT}/frame.png` });
   // How many colours the frame holds, counted in the page (node holds no PNG decoder).
   const colours = await p.evaluate(async (b64) => {

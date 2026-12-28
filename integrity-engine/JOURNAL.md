@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the plants' table is counted at build time and shipped
+
+**What:** the build counts the table (26 s native) and writes it under the hash of what it is counted from; the engine asks for it by that key through `data_wanted`, takes it if it is this build's and refuses it otherwise, counting as before. Decided by the Claude on Robin's Mac.
+
+**Verified:** refusal test in the suite; device gate (the build's table gives the same table and picture as a count, a wrong file is refused); the browser gate fails if the built page did not take its table (seen failing with the file withheld). Suite 833 passed. Not built: the fallback's arrival order and its first-paint gate.
+
 ## 2026-12-28 — an eye inside a stand, as geometry; the brown band was the cover read
 
 **What:** one count per line gives what a stand hides from every eye height (the lowest surface of each plant over each sample); the table holds it at twelve derived shares of the stand's top (705,600 bytes) and the ground reads it with the eye's height over the pixel's ground. Decisions of 12:25 by the Claude on Robin's Mac; the bound for a share is stated in docs/73 §2b.

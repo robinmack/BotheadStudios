@@ -257,6 +257,51 @@ pub fn cut_for_budget(stands: &[Stand], eye_m: f64, floor: f64, budget: f64) -> 
 /// part is cut into, finest first. Rung 0 is the mesh every plant had.
 pub const RUNG_SECTORS: [usize; 4] = [20, 10, 5, 4];
 
+/// **The plants the engine knows how to grow.** Their crown footprints are read off the
+/// assemblies themselves, so the density that follows cannot drift from what is drawn.
+pub fn grown() -> Vec<Kind> {
+    let mk = |txt: &str, foliage: &str| {
+        Kind::from_assembly(&crate::assembly::compiled::parse(txt), foliage)
+    };
+    vec![
+        mk(
+            crate::assembly::compiled::BROADLEAF_TREE_OAK,
+            "broadleaf_foliage",
+        ),
+        mk(
+            crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+            "conifer_foliage",
+        ),
+        mk(crate::assembly::compiled::GRASS_TUFT, "grass"),
+    ]
+}
+
+/// A kind's mesh about its foot at a rung of the ladder ([`rung_cut`]), its materials
+/// `turned` of the way through their season.
+pub fn kind_mesh(
+    kind: &Kind,
+    mats: &[crate::materials::Material],
+    rung: usize,
+    turned: f64,
+) -> crate::mesher::Mesh {
+    let txt = match kind.assembly_id.as_str() {
+        "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
+        "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+        _ => crate::assembly::compiled::GRASS_TUFT,
+    };
+    let (round, sides) = rung_cut(rung);
+    // The finest rung is the plant as it always was; every other keeps its outline.
+    let ((_, sectors0), sides0) = rung_cut(0);
+    crate::assembly::compiled::parse(txt).mesh_resolved(
+        mats,
+        sides,
+        round,
+        (sides0, sectors0),
+        None,
+        turned,
+    )
+}
+
 /// A rung's `(rings, sectors)` for a sphere and its sides for a tube.
 ///
 /// Rings are three fifths of the sectors (as the finest's 12 to 20) to the nearest even number

@@ -123,6 +123,8 @@ pub mod world;
 
 #[cfg(target_arch = "wasm32")]
 pub use app::OrbitDemo;
+#[cfg(not(target_arch = "wasm32"))]
+pub use app::{canopy_table_file, canopy_table_key};
 
 /// World metres spanned by ONE screen pixel at the focal plane (distance `dist_m` from the eye),
 /// for a perspective camera with vertical field of view `fov_y` (radians) rendered into a viewport
@@ -1040,6 +1042,7 @@ mod app {
     const CANOPY_UNDER: usize =
         CANOPY_LOOKS / 4 * crate::terra::canopy::EYE_SHARES.len().div_ceil(4);
     const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS + CANOPY_UNDER;
+    const _: () = assert!(CANOPY_LOOKS % 4 == 0);
     /// What is seen along one line of the table at each cover, at the season's two ends.
     type CanopyLine = [[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]; 2];
 
@@ -1051,6 +1054,49 @@ mod app {
             out[i / 4][i % 4] = turned(i as f64 - 90.0) as f32;
         }
         out
+    }
+
+    /// What a count of the stands is made from: each kind's mesh at the season's two ends,
+    /// on the count's rung of the ladder (`canopy::COUNT_RUNG`), and its lattice spacing.
+    fn canopy_inputs(
+        kinds: &[crate::terra::flora::Kind],
+        mats: &[materials::Material],
+    ) -> Vec<(crate::mesher::Mesh, crate::mesher::Mesh, f64)> {
+        use crate::terra::{canopy::COUNT_RUNG, flora::kind_mesh};
+        kinds
+            .iter()
+            .map(|k| {
+                (
+                    kind_mesh(k, mats, COUNT_RUNG, 0.0),
+                    kind_mesh(k, mats, COUNT_RUNG, 1.0),
+                    k.crown_m2.max(1e-12).sqrt(),
+                )
+            })
+            .collect()
+    }
+
+    /// ★ **THE PLANTS' TABLE, COUNTED AT BUILD TIME** (docs/46 row 118, 2026-12-28; decided
+    /// by the Claude on Robin's Mac): the key this build asks for it by and the file's
+    /// bytes (`canopy::pack`). The kinds the engine grows, each line counted until it is
+    /// sure, exactly as a page counts them over its frames; so a visitor does not wait for
+    /// the count and the count may cost what the truth costs. `src/bin/canopy_table.rs`
+    /// writes it where the page asks.
+    /// The key this build asks for the plants' table by (`canopy::key` of the kinds grown).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn canopy_table_key() -> String {
+        let grown = crate::terra::flora::grown();
+        crate::terra::canopy::key(&grown[..grown.len().min(CANOPY_KINDS)])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn canopy_table_file() -> (String, Vec<u8>) {
+        use crate::terra::canopy;
+        let grown = crate::terra::flora::grown();
+        let kinds = &grown[..grown.len().min(CANOPY_KINDS)];
+        let lines = canopy::count_whole(&canopy_inputs(kinds, &materials::load()));
+        let key = canopy::key(kinds);
+        let file = canopy::pack(&canopy::counted(&lines, CANOPY_KINDS), &key);
+        (key, file)
     }
 
     /// **The plants being counted** (`Terra::write_canopy_uniform`): every kind, along each
@@ -9152,6 +9198,15 @@ mod app {
         /// A gate's control: the stands' count is not carried on (native only).
         canopy_held: bool,
         canopy_lit_for: Option<i32>,
+        /// What the picture reads of the count now (`canopy::Counted`): the looks' table as
+        /// last made and the kinds' responses to the Sun's height.
+        canopy_counted: Option<crate::terra::canopy::Counted>,
+        /// ★ The table counted at build time, once the host has brought it and it has been
+        /// found to be this build's (`canopy::unpack`); whether the host has answered at
+        /// all; and whether what is shown is that table (no count is made then).
+        canopy_shipped: Option<crate::terra::canopy::Counted>,
+        canopy_shipped_answered: bool,
+        canopy_from_shipped: bool,
         /// How long the last lighting of the looks took (ms), every Sun height held.
         canopy_lit_ms: f64,
         /// The season by latitude as the canopy's uniform holds it, and the hour and pin it
@@ -10203,23 +10258,7 @@ mod app {
             };
             // **The plants the engine knows how to grow.** Their crown footprints are read off the
             // assemblies themselves, so the density that follows cannot drift from what is drawn.
-            let flora_kinds = {
-                let mk = |txt: &str, foliage: &str| {
-                    let a = crate::assembly::compiled::parse(txt);
-                    crate::terra::flora::Kind::from_assembly(&a, foliage)
-                };
-                vec![
-                    mk(
-                        crate::assembly::compiled::BROADLEAF_TREE_OAK,
-                        "broadleaf_foliage",
-                    ),
-                    mk(
-                        crate::assembly::compiled::CONIFER_TREE_SPRUCE,
-                        "conifer_foliage",
-                    ),
-                    mk(crate::assembly::compiled::GRASS_TUFT, "grass"),
-                ]
-            };
+            let flora_kinds = crate::terra::flora::grown();
             let flora_uni = Some(make_space_uniform(
                 &device,
                 &bind_layout,
@@ -10413,6 +10452,10 @@ mod app {
                 canopy_spent: (0.0, 0),
                 canopy_held: false,
                 canopy_lit_for: None,
+                canopy_counted: None,
+                canopy_shipped: None,
+                canopy_shipped_answered: false,
+                canopy_from_shipped: false,
                 canopy_lit_ms: 0.0,
                 canopy_season: [[0.0; 4]; CANOPY_SEASON_VEC4S],
                 canopy_season_for: None,
@@ -14005,6 +14048,19 @@ mod app {
                     }
                 }
             }
+            // ★ The plants' table counted at build time, asked for BY ITS KEY (the hash of
+            // what it is counted from, `canopy::key`): a build that has it is not waited on
+            // for its count. Asked once; the count goes on meanwhile and is let go if the
+            // table comes and is this build's (`add_data`).
+            let mut rings = rings;
+            let kinds = self.flora_kinds.len().min(CANOPY_KINDS);
+            if kinds > 0 && !self.canopy_shipped_answered {
+                let key = crate::terra::canopy::key(&self.flora_kinds[..kinds]);
+                rings.insert(
+                    0,
+                    format!(r#"{{"id":"canopy/{key}","url":"canopy/{key}.bin","as":"bytes"}}"#),
+                );
+            }
             let mut out = String::from("[");
             let (mut a, mut b, mut c) = (rings.into_iter(), heights.into_iter(), cover.into_iter());
             let mut first = true;
@@ -14085,6 +14141,24 @@ mod app {
                         self.add_tile(z, x, y, &[0, 0, 0], 1);
                     } else {
                         self.add_tile(z, x, y, data, width);
+                    }
+                }
+                ("canopy", [key], _) => {
+                    self.canopy_shipped_answered = true;
+                    let kinds = self.flora_kinds.len().min(CANOPY_KINDS);
+                    let ours = crate::terra::canopy::key(&self.flora_kinds[..kinds]);
+                    // ★ Refused unless it is this build's, whole (`canopy::unpack`): the
+                    // count then goes on as it always did.
+                    match crate::terra::canopy::unpack(data, &ours, CANOPY_KINDS) {
+                        Some(table) if *key == ours.as_str() => {
+                            self.canopy_shipped = Some(table);
+                            self.canopy_for = None;
+                            self.canopy_job = None;
+                        }
+                        _ => log::info!(
+                            "canopy: no table counted at build time for this build ({} bytes answered); counting here",
+                            data.len()
+                        ),
                     }
                 }
                 _ => log::warn!("add_data: nothing asked for `{id}`"),
@@ -17424,22 +17498,7 @@ mod app {
             rung: usize,
             turned: f64,
         ) -> crate::mesher::Mesh {
-            let txt = match kind.assembly_id.as_str() {
-                "broadleaf-tree-oak" => crate::assembly::compiled::BROADLEAF_TREE_OAK,
-                "conifer-tree-spruce" => crate::assembly::compiled::CONIFER_TREE_SPRUCE,
-                _ => crate::assembly::compiled::GRASS_TUFT,
-            };
-            let (round, sides) = crate::terra::flora::rung_cut(rung);
-            // The finest rung is the plant as it always was; every other keeps its outline.
-            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
-            crate::assembly::compiled::parse(txt).mesh_resolved(
-                mats,
-                sides,
-                round,
-                (sides0, sectors0),
-                None,
-                turned,
-            )
+            crate::terra::flora::kind_mesh(kind, mats, rung, turned)
         }
 
         /// A kind's mesh with one blade standing for `one_in`
@@ -17504,7 +17563,7 @@ mod app {
             view: &crate::terra::fly_camera::View,
             sun: glam::DVec3,
         ) {
-            use crate::terra::canopy::{self, AZIMUTHS, SHARES, ZENITHS};
+            use crate::terra::canopy::{self, ZENITHS};
             let kinds = self.flora_kinds.len().min(CANOPY_KINDS);
             let turned = self.plant_season_pin.unwrap_or_else(|| {
                 crate::solar::senescence_fraction(self.fly.lat, self.celestial_epoch_s())
@@ -17519,23 +17578,24 @@ mod app {
             let key = (0, kinds);
             if kinds == 0 {
                 self.canopy_job = None;
+            } else if self.canopy_for != Some(key) && self.canopy_shipped.is_some() {
+                // ★ The table counted at build time is this build's: no count is made
+                // (docs/46 row 118, 2026-12-28).
+                self.canopy_job = None;
+                self.canopy_seen.clear();
+                self.canopy_for = Some(key);
+                self.canopy_from_shipped = true;
+                self.canopy_lit_for = None;
+                log::info!("canopy: the stands' table is the one counted at build time; nothing is counted here");
             } else if self.canopy_for != Some(key)
                 && self.canopy_job.as_ref().map(|j| j.key) != Some(key)
             {
+                self.canopy_from_shipped = false;
                 // ★ The count stands on the kind's finest mesh (`canopy::COUNT_RUNG`).
                 self.canopy_spent = (0.0, 0);
                 self.canopy_job = Some(CanopyJob {
                     key,
-                    kinds: self.flora_kinds[..kinds]
-                        .iter()
-                        .map(|k| {
-                            (
-                                Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, 0.0),
-                                Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, 1.0),
-                                k.crown_m2.max(1e-12).sqrt(),
-                            )
-                        })
-                        .collect(),
+                    kinds: canopy_inputs(&self.flora_kinds[..kinds], &self.mats),
                     seen: Vec::new(),
                     counting: None,
                     first: Vec::new(),
@@ -17684,55 +17744,13 @@ mod app {
             if ready && self.canopy_lit_for != Some(lit_for) {
                 self.canopy_lit_for = Some(lit_for);
                 let began_s = crate::clock::now_seconds();
-                let mut look = vec![[0.0f32; 4]; 2 * CANOPY_END];
-                for (at, end, seen) in self
-                    .canopy_seen
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(at, ends)| [(at, 0, &ends[0]), (at, 1, &ends[1])])
-                {
-                    for ai in 0..AZIMUTHS {
-                        for (si, seen) in seen.iter().enumerate() {
-                            let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
-                            let b = end * CANOPY_END + entry * 4;
-                            let mut l = seen.look(glam::DVec3::X, canopy::table_bearing(ai));
-                            look[b] = [seen.top_m as f32, 0.0, 0.0, l.hidden_per_share as f32];
-                            // What the stand hides from an eye inside it, by eye height.
-                            let per_look = canopy::EYE_SHARES.len().div_ceil(4);
-                            for (hi, under) in seen.hidden_under.iter().enumerate() {
-                                look[end * CANOPY_END
-                                    + CANOPY_LOOKS
-                                    + CANOPY_SUNS
-                                    + entry * per_look
-                                    + hi / 4][hi % 4] = *under as f32;
-                            }
-                            for (hi, deg) in canopy::SUN_HEIGHTS_DEG.iter().enumerate() {
-                                let h = deg.to_radians();
-                                l = seen.look(
-                                    glam::DVec3::new(h.cos(), h.sin(), 0.0),
-                                    canopy::table_bearing(ai),
-                                );
-                                look[end * CANOPY_END
-                                    + CANOPY_LOOKS
-                                    + hi * (CANOPY_LOOKS / 4)
-                                    + entry] = [
-                                    l.direct[0] as f32,
-                                    l.direct[1] as f32,
-                                    l.direct[2] as f32,
-                                    0.0,
-                                ];
-                            }
-                            for band in 0..3 {
-                                look[b + 1 + band] = [
-                                    l.colour_normal[band][0] as f32,
-                                    l.colour_normal[band][1] as f32,
-                                    l.colour_normal[band][2] as f32,
-                                    l.colour[band] as f32,
-                                ];
-                            }
-                        }
-                    }
-                }
+                let made = match (&self.canopy_shipped, self.canopy_from_shipped) {
+                    (Some(shipped), true) => shipped.clone(),
+                    _ => canopy::counted(&self.canopy_seen, CANOPY_KINDS),
+                };
+                assert_eq!(made.looks.len(), 2 * CANOPY_END);
+                let look = made.looks.clone();
+                self.canopy_counted = Some(made);
                 self.canopy_lit_ms = (crate::clock::now_seconds() - began_s) * 1000.0;
                 log::info!(
                     "canopy: the looks lit at both ends of the season for {} Sun heights in {:.2} ms",
@@ -17805,16 +17823,14 @@ mod app {
             };
             // The stand's response by the Sun's height above its ground's plane, counted from
             // straight above (`canopy::BEAM_HEIGHTS`): what a slope does to a plant's light.
-            if ready {
+            if let (true, Some(counted)) = (ready, &self.canopy_counted) {
                 for k in 0..kinds {
                     // The eye's season: a response is a sum of light, so the two ends mix.
-                    let [green, dead] = &self.canopy_seen[k * ZENITHS];
-                    for (si, (green, dead)) in green.iter().zip(dead).enumerate() {
+                    for si in 0..canopy::SHARES.len() {
                         for h in 0..canopy::BEAM_HEIGHTS {
-                            let at = canopy::beam_height(h);
-                            u.beam[k][h * 2 + si / 4][si % 4] =
-                                (green.response(at) * (1.0 - turned) + dead.response(at) * turned)
-                                    as f32;
+                            u.beam[k][h * 2 + si / 4][si % 4] = counted.beam(k, 0, si, h)
+                                * (1.0 - turned as f32)
+                                + counted.beam(k, 1, si, h) * turned as f32;
                         }
                     }
                 }
@@ -19364,10 +19380,18 @@ mod app {
             )
         }
 
+        /// The looks' table as the device holds it now, number by number (a gate's look).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn canopy_looks_shown(&self) -> Vec<f32> {
+            self.canopy_look_now.iter().flatten().copied().collect()
+        }
+
         /// How far the stands' count has come: `[lines with a first patch, lines counted
         /// until sure, lines in all, 1 when the table is shown, the milliseconds of
-        /// counting spent on this count, the frames it was spread over]`.
+        /// counting spent on this count, the frames it was spread over, 1 when the table
+        /// shown is the one counted at build time]`.
         pub fn canopy_count(&self) -> Vec<f64> {
+            let shipped = f64::from(u8::from(self.canopy_from_shipped));
             let total =
                 (self.flora_kinds.len().min(CANOPY_KINDS) * crate::terra::canopy::ZENITHS) as f64;
             let shown = f64::from(u8::from(self.canopy_for.is_some()));
@@ -19380,6 +19404,7 @@ mod app {
                     shown,
                     ms,
                     frames as f64,
+                    shipped,
                 ],
                 None => vec![
                     total * shown,
@@ -19388,6 +19413,7 @@ mod app {
                     shown,
                     ms,
                     frames as f64,
+                    shipped,
                 ],
             }
         }
@@ -24892,6 +24918,128 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★ **THE TABLE COUNTED AT BUILD TIME STANDS IN FOR THE COUNT, AND ONLY IF IT IS THIS
+    /// BUILD'S** (docs/46 row 118, 2026-12-28; decided by the Claude on Robin's Mac). The
+    /// engine asks for the table by its key through the one data route (`data_wanted`).
+    /// Given the file the build makes (`canopy_table_file`), it makes no count and its
+    /// picture is, pixel for pixel, the picture of an engine that counted for itself. Given
+    /// that file a byte short, or the answer of a server that has no such file, it refuses
+    /// it and counts as it always did, to the same picture.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_table_counted_at_build_time_stands_in_for_the_count() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (key, file) = app::canopy_table_file();
+        let picture = |given: Option<&[u8]>| {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(800, 500)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            // A set of plants by number, so that two engines draw the same plants.
+            terra.set_flora_budget(20_000);
+            terra.place_camera(53.5, -8.5, 10.0, 0.0, -0.4);
+            let id = format!("canopy/{key}");
+            let wanted = terra.data_wanted();
+            assert!(
+                wanted.contains(&format!(
+                    r#""id":"{id}","url":"canopy/{key}.bin","as":"bytes""#
+                )),
+                "the table is not asked for by its key: {wanted}"
+            );
+            if let Some(bytes) = given {
+                terra.add_data(&id, bytes, 0);
+                assert!(
+                    !terra.data_wanted().contains("canopy/"),
+                    "the table is asked for again once answered"
+                );
+            }
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while (same < 20 || frames < 80) && frames < 6000 {
+                terra.render().expect("a frame");
+                if frames == 30 {
+                    terra.finish_appearance();
+                }
+                let px = terra.frame_pixels().expect("a frame to read");
+                same = if !terra.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+            }
+            (last, terra.canopy_count(), terra.canopy_looks_shown())
+        };
+        let (counted, state, table) = picture(None);
+        assert!(table.iter().any(|v| *v != 0.0));
+        assert_eq!(
+            (state[3], state[6]),
+            (1.0, 0.0),
+            "an engine given nothing counts: {state:?}"
+        );
+        assert!(state[4] > 0.0, "and spends time counting: {state:?}");
+        let (given, state, shipped) = picture(Some(&file));
+        assert!(
+            table == shipped,
+            "the build's table is not, number for number, the table counted here"
+        );
+        assert_eq!(
+            (state[3], state[6]),
+            (1.0, 1.0),
+            "the build's table is shown: {state:?}"
+        );
+        assert_eq!(state[4], 0.0, "and nothing is counted: {state:?}");
+        let differ = counted
+            .chunks_exact(4)
+            .zip(given.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differ, 0,
+            "{differ} pixels differ between the count and the build's table"
+        );
+        for (what, bytes) in [
+            ("a byte short", &file[..file.len() - 1]),
+            (
+                "a server's page for a file it has not",
+                &b"<!doctype html><html></html>"[..],
+            ),
+            ("nothing", &[][..]),
+        ] {
+            let (refused, state, here) = picture(Some(bytes));
+            assert!(
+                table == here,
+                "{what}: the table counted after the refusal is another"
+            );
+            assert_eq!(
+                (state[3], state[6]),
+                (1.0, 0.0),
+                "{what}: refused, and counted here: {state:?}"
+            );
+            let differ = counted
+                .chunks_exact(4)
+                .zip(refused.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differ, 0, "{what}: {differ} pixels differ from the count");
+        }
     }
 
     /// ★ **A SETTLED SET STAYS SETTLED** (docs/46 row 118). Priced by two timings the set

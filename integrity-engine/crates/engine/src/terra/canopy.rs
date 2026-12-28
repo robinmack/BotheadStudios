@@ -967,6 +967,213 @@ impl Counting {
     }
 }
 
+/// What is seen along one line of the table at each cover, at the season's two ends.
+pub type Line = [[Seen; SHARES.len()]; 2];
+
+/// ★ **WHAT THE PICTURE READS OF A COUNT** (docs/46 row 118): the looks' table as the device
+/// holds it, and each kind's response to the Sun by its height above the ground's plane.
+/// Made of a count's lines by [`counted`], in a page or at build time alike; a table made
+/// at build time is carried to the page as these ([`pack`], [`unpack`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Counted {
+    /// Twice [`looks_per_end`] `vec4`s, the season's two ends (`globe.wgsl`, `stand_look`).
+    pub looks: Vec<[f32; 4]>,
+    /// By kind, by end of the season, by cover, by [`BEAM_HEIGHTS`] ([`Counted::beam`]).
+    pub beams: Vec<f32>,
+}
+
+/// The `vec4`s one end of the season takes in the looks' table for `kinds` kinds: four a
+/// look, its direct light at each of [`SUN_HEIGHTS_DEG`], and what its stand hides from each
+/// of [`EYE_SHARES`] (four heights a `vec4`).
+pub fn looks_per_end(kinds: usize) -> usize {
+    kinds
+        * ZENITHS
+        * AZIMUTHS
+        * SHARES.len()
+        * (4 + SUN_HEIGHTS_DEG.len() + EYE_SHARES.len().div_ceil(4))
+}
+
+impl Counted {
+    /// A kind's counted response, from straight above, to a Sun at the `h`-th of
+    /// [`BEAM_HEIGHTS`], at the `si`-th cover, at one end of the season.
+    pub fn beam(&self, kind: usize, end: usize, si: usize, h: usize) -> f32 {
+        self.beams[((kind * 2 + end) * SHARES.len() + si) * BEAM_HEIGHTS + h]
+    }
+}
+
+/// [`Counted`] of a count's lines (by kind, by line of the table), in a table with room for
+/// `room` kinds. Lines not yet counted are left as nothing.
+pub fn counted(lines: &[Line], room: usize) -> Counted {
+    let per_end = looks_per_end(room);
+    let entries = room * ZENITHS * AZIMUTHS * SHARES.len();
+    let under_each = EYE_SHARES.len().div_ceil(4);
+    let mut looks = vec![[0.0f32; 4]; 2 * per_end];
+    for (at, end, seen) in lines
+        .iter()
+        .enumerate()
+        .flat_map(|(at, ends)| [(at, 0, &ends[0]), (at, 1, &ends[1])])
+    {
+        for ai in 0..AZIMUTHS {
+            for (si, seen) in seen.iter().enumerate() {
+                let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
+                let b = end * per_end + entry * 4;
+                let mut l = seen.look(DVec3::X, table_bearing(ai));
+                // The look's first `vec4` carries the stand's top (m) beside what it hides.
+                looks[b] = [seen.top_m as f32, 0.0, 0.0, l.hidden_per_share as f32];
+                // What the stand hides from an eye inside it, by eye height.
+                for (hi, under) in seen.hidden_under.iter().enumerate() {
+                    looks[end * per_end
+                        + entries * (4 + SUN_HEIGHTS_DEG.len())
+                        + entry * under_each
+                        + hi / 4][hi % 4] = *under as f32;
+                }
+                for (hi, deg) in SUN_HEIGHTS_DEG.iter().enumerate() {
+                    let h = deg.to_radians();
+                    l = seen.look(DVec3::new(h.cos(), h.sin(), 0.0), table_bearing(ai));
+                    looks[end * per_end + entries * 4 + hi * entries + entry] = [
+                        l.direct[0] as f32,
+                        l.direct[1] as f32,
+                        l.direct[2] as f32,
+                        0.0,
+                    ];
+                }
+                for band in 0..3 {
+                    looks[b + 1 + band] = [
+                        l.colour_normal[band][0] as f32,
+                        l.colour_normal[band][1] as f32,
+                        l.colour_normal[band][2] as f32,
+                        l.colour[band] as f32,
+                    ];
+                }
+            }
+        }
+    }
+    // The stand's response by the Sun's height above its ground's plane, counted from
+    // straight above (a kind's first line).
+    let mut beams = vec![0.0f32; room * 2 * SHARES.len() * BEAM_HEIGHTS];
+    for kind in 0..room {
+        let Some(ends) = lines.get(kind * ZENITHS) else {
+            continue;
+        };
+        for (end, seen) in ends.iter().enumerate() {
+            for (si, seen) in seen.iter().enumerate() {
+                for h in 0..BEAM_HEIGHTS {
+                    beams[((kind * 2 + end) * SHARES.len() + si) * BEAM_HEIGHTS + h] =
+                        seen.response(beam_height(h)) as f32;
+                }
+            }
+        }
+    }
+    Counted { looks, beams }
+}
+
+/// Every line of the table for these kinds (each its mesh at the season's two ends and its
+/// lattice spacing), each counted until it is sure ([`Counting::sure`]): by kind, by line.
+/// What a page counts over many frames, made whole.
+pub fn count_whole(kinds: &[(Mesh, Mesh, f64)]) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(kinds.len() * ZENITHS);
+    for (mesh, other, cell_m) in kinds {
+        for zi in 0..ZENITHS {
+            let mut count = Counting::new(count_toward(zi), *cell_m, DVec3::Y);
+            while count.advance_both(mesh, other, 1 << 16) {}
+            lines.push([count.seen(), count.seen_other()]);
+        }
+    }
+    lines
+}
+
+fn fnv(seed: u64, bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ seed;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// ★ **THE KEY A COUNTED TABLE IS KNOWN BY** (docs/46 row 118, 2026-12-28; decided by the
+/// Claude on Robin's Mac): the hash of what it is counted from. The files (this one: the
+/// count's code, its lines, covers and heights; the code that makes a kind's mesh; the
+/// materials; the compiled assemblies) are hashed by the crate's build script, the same for
+/// a page's build and for the tool that counts the table; the kinds counted are hashed here.
+/// A page asks for the table by this key and refuses one that carries another ([`unpack`]),
+/// and then counts for itself as it always did. `inputs` is the build's hash of the files.
+pub fn key_of(inputs: &str, kinds: &[crate::terra::flora::Kind]) -> String {
+    let (mut a, mut b) = (fnv(0, inputs.as_bytes()), fnv(1, inputs.as_bytes()));
+    for kind in kinds {
+        a = fnv(a, kind.assembly_id.as_bytes());
+        a = fnv(a, kind.foliage.as_bytes());
+        b = fnv(b, kind.foliage.as_bytes());
+        b = fnv(b, kind.assembly_id.as_bytes());
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+/// [`key_of`] this build's inputs.
+pub fn key(kinds: &[crate::terra::flora::Kind]) -> String {
+    key_of(env!("CANOPY_INPUTS_KEY"), kinds)
+}
+
+const PACK_MAGIC: &[u8; 8] = b"IECANOPY";
+
+/// A counted table as a file: what it is, the key it was counted under, how many of each
+/// number it holds, then the numbers (little-endian `f32`).
+pub fn pack(counted: &Counted, key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + counted.looks.len() * 16 + counted.beams.len() * 4);
+    out.extend_from_slice(PACK_MAGIC);
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out.extend_from_slice(&(counted.looks.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(counted.beams.len() as u32).to_le_bytes());
+    for v in counted.looks.iter().flatten().chain(&counted.beams) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// ★ The table a file holds, **or nothing**: nothing unless it is such a file, was counted
+/// under exactly `key`, holds a table for `room` kinds, is whole to the byte and every
+/// number in it is finite. (A server answers a file it does not have with a page of its
+/// own, and a table from another build is a table of other plants.)
+pub fn unpack(bytes: &[u8], key: &str, room: usize) -> Option<Counted> {
+    let mut at = 0usize;
+    let mut take = |n: usize| {
+        let part = bytes.get(at..at.checked_add(n)?)?;
+        at += n;
+        Some(part)
+    };
+    if take(8)? != PACK_MAGIC {
+        return None;
+    }
+    let key_len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    if take(key_len)? != key.as_bytes() {
+        return None;
+    }
+    let looks = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    let beams = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    if looks != 2 * looks_per_end(room) || beams != room * 2 * SHARES.len() * BEAM_HEIGHTS {
+        return None;
+    }
+    let numbers = take(looks * 16 + beams * 4)?;
+    if at != bytes.len() {
+        return None;
+    }
+    let all: Vec<f32> = numbers
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if all.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(Counted {
+        looks: all[..looks * 4]
+            .chunks_exact(4)
+            .map(|v| [v[0], v[1], v[2], v[3]])
+            .collect(),
+        beams: all[looks * 4..].to_vec(),
+    })
+}
+
 /// **A kind's look at each of [`SHARES`]**, counted whole: see [`Counting`].
 pub fn looks(mesh: &Mesh, cell_m: f64, toward_ground: DVec3, sun: DVec3) -> [Look; SHARES.len()] {
     looks_from(mesh, cell_m, toward_ground, sun, (0, 0))
@@ -1491,7 +1698,7 @@ mod tests {
         assert_eq!(COUNT_RUNG, 0);
         let engine = include_str!("../lib.rs");
         for end in ["0.0", "1.0"] {
-            let call = format!("Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, {end})");
+            let call = format!("kind_mesh(k, mats, COUNT_RUNG, {end})");
             assert_eq!(
                 engine.matches(&call).count(),
                 1,
@@ -2371,6 +2578,45 @@ mod tests {
         assert_eq!(found, ZENITHS_DEG.to_vec());
         // Read by the angle itself the same criterion asks for more lines.
         assert!(fewest_lines(&hides, &lights, false, (true, true)).len() > found.len());
+    }
+
+    /// ★ **A COUNTED TABLE THAT IS NOT THIS BUILD'S IS REFUSED** (docs/46 row 118,
+    /// 2026-12-28). A table packed under a key comes back whole under that key and for the
+    /// kinds it was made for, and as NOTHING under any other key (other inputs: a mesh, a
+    /// line, a cover, the count's code), for another number of kinds, cut short, with a byte
+    /// more, with a number that is not finite, or when the file is something else. And the
+    /// key turns on the inputs' hash and on the kinds.
+    #[test]
+    fn a_counted_table_that_is_not_this_builds_is_refused() {
+        let kinds = crate::terra::flora::grown();
+        let room = kinds.len();
+        let mut made = counted(&[], room);
+        for (i, v) in made.looks.iter_mut().flatten().enumerate() {
+            *v = (i % 977) as f32 / 977.0;
+        }
+        for (i, v) in made.beams.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        let key = key(&kinds);
+        assert_eq!(key.len(), 32);
+        let file = pack(&made, &key);
+        assert_eq!(unpack(&file, &key, room).as_ref(), Some(&made));
+        // Other inputs, other kinds.
+        let other = key_of("another build's inputs", &kinds);
+        assert_ne!(other, key);
+        assert_ne!(key_of(env!("CANOPY_INPUTS_KEY"), &kinds[..room - 1]), key);
+        assert_eq!(unpack(&file, &other, room), None);
+        assert_eq!(unpack(&pack(&made, &other), &key, room), None);
+        assert_eq!(unpack(&file, &key, room - 1), None);
+        // Cut short, a byte more, something else, nothing.
+        assert_eq!(unpack(&file[..file.len() - 1], &key, room), None);
+        assert_eq!(unpack(&[&file[..], &[0]].concat(), &key, room), None);
+        assert_eq!(unpack(b"<!doctype html><html></html>", &key, room), None);
+        assert_eq!(unpack(&[], &key, room), None);
+        // A number that is not one.
+        let mut bad = made.clone();
+        bad.looks[7][2] = f32::NAN;
+        assert_eq!(unpack(&pack(&bad, &key), &key, room), None);
     }
 
     /// ★ **ONE COUNT SERVES EVERY EYE HEIGHT** (docs/46 row 118, 2026-12-28): what a count

@@ -26,3 +26,5 @@ web/node_modules
 web/public/shots/
 web/shots/
 /web/src/wasm/
+# The plants' table counted at build time (`npm run canopy`); made by every build.
+web/public/canopy/
