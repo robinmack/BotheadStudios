@@ -80,6 +80,58 @@ pub fn widest_zenith() -> f64 {
     table_zenith(ZENITHS - 1)
 }
 
+/// ★ **The eye heights inside a stand at which what it hides is held**, as shares of the
+/// stand's top, between the ground (nothing hidden) and the top (the whole stand's). DERIVED
+/// (`the_eye_heights_are_the_fewest_that_hold_every_look`): the fewest between which the read
+/// ([`hidden_from`]) is within [`patch_to_patch`] of the ground, in points of it, of the
+/// count at every eightieth of the top. `globe.wgsl` holds the same.
+pub const EYE_SHARES: [f64; 12] = [
+    0.05, 0.075, 0.0875, 0.1, 0.125, 0.1625, 0.1875, 0.225, 0.2625, 0.3875, 0.55, 0.8375,
+];
+
+/// ★ **What a stand hides from an eye inside it** (docs/46 row 118, 2026-12-28; decided by
+/// the Claude on Robin's Mac): the share of its ground hidden at cover `share` from an eye
+/// at `eye` of the stand's top (one or more: above it). A line of sight meets only the
+/// slab between the ground and the eye. `whole` is hidden a unit of cover at each of
+/// [`SHARES`] from above; `under[i]` the same from an eye at `EYE_SHARES[i]`. Between two
+/// heights held each cover is read straight in `-ln(1 - hidden)` a unit of cover, the
+/// cover axis's own coordinate ([`hidden_at`]): what a slab adds to it goes with the
+/// length of the line inside the slab. The plant alone is read straight.
+pub fn hidden_from(
+    whole: [f64; SHARES.len()],
+    under: &[[f64; SHARES.len()]],
+    eye: f64,
+    share: f64,
+) -> f64 {
+    if eye >= 1.0 {
+        return hidden_at(whole, share);
+    }
+    let eye = eye.max(0.0);
+    let knot = |i: usize| match i {
+        0 => (0.0, [0.0; SHARES.len()]),
+        i if i > EYE_SHARES.len() => (1.0, whole),
+        i => (EYE_SHARES[i - 1], under[i - 1]),
+    };
+    let i = (0..=EYE_SHARES.len())
+        .rev()
+        .find(|&i| knot(i).0 <= eye)
+        .unwrap_or(0);
+    let ((from, a), (to, b)) = (knot(i), knot(i + 1));
+    let w = (eye - from) / (to - from);
+    let mut between = [0.0; SHARES.len()];
+    for (si, out) in between.iter_mut().enumerate() {
+        let s = SHARES[si];
+        *out = if s > 0.0 {
+            let depth = |h: f64| -(1.0 - s * h).max(open_floor()).ln() / s;
+            let d = depth(a[si]) + (depth(b[si]) - depth(a[si])) * w;
+            (1.0 - (-s * d).exp()) / s
+        } else {
+            a[si] + (b[si] - a[si]) * w
+        };
+    }
+    hidden_at(between, share)
+}
+
 /// The least share of a patch's ground the count can call open: one of its samples. A cover
 /// that leaves less than this open reads as hiding all of it ([`hidden_at`]).
 pub fn open_floor() -> f64 {
@@ -201,6 +253,8 @@ impl Look {
 struct Shown {
     plant: u32,
     near: f64,
+    /// The lowest of the plant's surface over this sample (m over the ground).
+    low: f64,
     direct: [f64; 3],
     colour: [f64; 3],
     /// Its colour at the season's other end ([`Counting::advance_both`]).
@@ -246,7 +300,18 @@ pub struct Counting {
     /// it). An eye inside a stand looks along lines that never rise above the eye, so they
     /// meet only the part of the stand below it ([`Counting::below`]).
     below: f64,
+    /// ★ What the stand hides FROM AN EYE INSIDE IT ([`Seen::hidden_under`]): the eye
+    /// heights asked, as shares of the stand's top; the top (m; the kind's mesh at the
+    /// scatter's largest size, known at the first plant); and the samples hidden from each
+    /// height at each of [`SHARES`], summed as `sums.hidden` is.
+    under_at: Vec<f64>,
+    top_m: f64,
+    under: Vec<[f64; SHARES.len()]>,
 }
+
+/// The largest a plant of a stand is, over its kind's mesh: the scatter's sizes run from
+/// 0.75 to this (`flora::Scatter`; the count stands its plants the same way).
+pub const SIZE_MOST: f64 = 1.25;
 
 /// The Suns a count tries its patches under, to learn how much of its answer is chance: the
 /// heights the stand's response is kept at above its own plane ([`beam_height`]), at eight
@@ -324,6 +389,14 @@ fn facing_of(n: DVec3) -> usize {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
     pub hidden_per_share: f64,
+    /// ★ The same from an eye INSIDE the stand, at each of [`EYE_SHARES`] of the stand's
+    /// top: what the slab between the ground and the eye hides, over the ground stood on.
+    /// From the ground it is nothing and from the top it is `hidden_per_share`. Only the
+    /// hiding is held by eye height: the seen surface's colour and light are the whole
+    /// stand's (DECLARED, docs/46 row 118).
+    pub hidden_under: Vec<f64>,
+    /// The stand's top (m): the kind's mesh at the scatter's largest size.
+    pub top_m: f64,
     /// The mean colour of the seen surface, and of its colour × normal (by band, by axis).
     pub colour: [f64; 3],
     pub colour_normal: [[f64; 3]; 3],
@@ -457,6 +530,9 @@ impl Counting {
             lights: Vec::new(),
             before: Box::default(),
             below: f64::INFINITY,
+            under_at: EYE_SHARES.to_vec(),
+            top_m: 0.0,
+            under: vec![[0.0; SHARES.len()]; EYE_SHARES.len()],
         }
     }
 
@@ -465,6 +541,20 @@ impl Counting {
     pub fn below(mut self, height_m: f64) -> Self {
         self.below = height_m;
         self
+    }
+
+    /// The same count, asked what the stand hides from these eye heights (shares of the
+    /// stand's top) in place of [`EYE_SHARES`]: a derivation's finer look.
+    pub fn under_each(mut self, shares_of_top: Vec<f64>) -> Self {
+        self.under = vec![[0.0; SHARES.len()]; shares_of_top.len()];
+        self.under_at = shares_of_top;
+        self
+    }
+
+    /// The stand's top (m): its kind's mesh at the scatter's largest size. Known once a
+    /// plant has been counted.
+    pub fn top_m(&self) -> f64 {
+        self.top_m
     }
 
     /// `side²` empty lists, made of `kept`'s where it has them: their room is kept.
@@ -600,6 +690,14 @@ impl Counting {
         };
         let tris = mesh.indices.len() / 3;
         let mut left = steps;
+        if self.top_m <= 0.0 {
+            self.top_m = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos[1] as f64)
+                .fold(0.0, f64::max)
+                * SIZE_MOST;
+        }
         while left > 0 && self.next < CELLS * CELLS {
             if self.next_tri >= tris {
                 self.next += 1;
@@ -695,6 +793,12 @@ impl Counting {
                             .last()
                             .is_some_and(|s| s.plant == plant)
                             .then(|| here.len() - 1);
+                        // The lowest of the plant over this sample, whichever of its
+                        // surfaces the eye above sees.
+                        let low = known.map_or(p.y, |i| here[i].low.min(p.y));
+                        if let Some(i) = known {
+                            here[i].low = low;
+                        }
                         if known.is_some_and(|i| here[i].near <= near) {
                             continue;
                         }
@@ -719,6 +823,7 @@ impl Counting {
                         let shown = Shown {
                             plant,
                             near,
+                            low,
                             direct: colour.map(|c| c * lit),
                             colour,
                             other: [0, 1, 2].map(|c| {
@@ -743,6 +848,23 @@ impl Counting {
             let here = &mut self.over[self.summed];
             self.summed += 1;
             here.sort_by(|nearer, farther| nearer.near.total_cmp(&farther.near));
+            // ★ From an eye inside the stand a line of sight meets only the slab between
+            // the ground and the eye: a plant hides this sample from an eye at a height if
+            // the lowest of it over the sample is no higher. `k` such plants hide it with
+            // chance `1 − (1 − s)^k`; alone, each counts.
+            for (sum, at) in self.under.iter_mut().zip(&self.under_at) {
+                let k = here
+                    .iter()
+                    .filter(|shown| shown.low <= at * self.top_m)
+                    .count() as i32;
+                for (sum, s) in sum.iter_mut().zip(SHARES) {
+                    *sum += if s > 0.0 {
+                        1.0 - (1.0 - s).powi(k)
+                    } else {
+                        k as f64
+                    };
+                }
+            }
             for ((sums, end), s) in self.sums.iter_mut().zip(self.other.iter_mut()).zip(SHARES) {
                 let mut open = 1.0;
                 for shown in here.iter() {
@@ -808,6 +930,8 @@ impl Counting {
             let over = sums.hidden.max(1e-300);
             Seen {
                 hidden_per_share: sums.hidden / stood_on,
+                hidden_under: self.under.iter().map(|u| u[at - 1] / stood_on).collect(),
+                top_m: self.top_m,
                 colour: sums.colour.map(|l| l / over),
                 colour_normal: sums.cn.map(|band| band.map(|l| l / over)),
                 facing: sums
@@ -1410,7 +1534,20 @@ mod tests {
                 SUN_HEIGHTS_DEG.len(),
                 SUN_HEIGHTS_DEG.map(|d| format!("{d:?}")).join(", ")
             ),
-            format!("let per = half / {};", 4 + SUN_HEIGHTS_DEG.len()),
+            format!(
+                "let per = half / {};",
+                4 + SUN_HEIGHTS_DEG.len() + EYE_SHARES.len().div_ceil(4)
+            ),
+            // The eye heights inside a stand, the ground and the top either side, and the
+            // read between two of them (`hidden_from`).
+            format!(
+                "const EYE_SHARES = array<f32, {}>(0.0, {}, 1.0);",
+                EYE_SHARES.len() + 2,
+                EYE_SHARES.map(|d| format!("{d:?}")).join(", ")
+            ),
+            format!("for (var k = 1; k < {}; k++) {{ if (eye >= EYE_SHARES[k]) {{ e0 = k; }} }}", EYE_SHARES.len() + 1),
+            "let d = mix(-log(max(1.0 - s * a, OPEN_FLOOR)) / s, -log(max(1.0 - s * b, OPEN_FLOOR)) / s, w);".to_string(),
+            "return (1.0 - exp(-s * d)) / s;".to_string(),
             format!("for (var k = 0; k < {}; k++) {{", SUN_HEIGHTS_DEG.len() - 1),
         ] {
             assert!(shader.contains(&line), "the shader does not hold `{line}`");
@@ -1717,6 +1854,22 @@ mod tests {
         sun: DVec3,
         shares: &[f64],
     ) -> Vec<[f64; 3]> {
+        a_patch_by_rays_under(mesh, cell, toward, sun, shares, &[]).0
+    }
+
+    /// [`a_patch_by_rays_at`], and with it what the patch hides a unit of cover from eyes
+    /// INSIDE the stand, `eyes_m` over the ground (by eye, by share): each ray followed
+    /// from its ground point only as high as the eye.
+    fn a_patch_by_rays_under(
+        mesh: &Mesh,
+        cell: f64,
+        toward: DVec3,
+        sun: DVec3,
+        shares: &[f64],
+        eyes_m: &[f64],
+    ) -> (Vec<[f64; 3]>, Vec<Vec<f64>>) {
+        let mut under = vec![vec![0.0f64; shares.len()]; eyes_m.len()];
+        let mut lows: Vec<f64> = Vec::new();
         let v = toward.normalize();
         let across = CELLS as f64 * cell;
         let side = CELLS as usize * SAMPLES_A_CELL;
@@ -1787,8 +1940,10 @@ mod tests {
                 );
                 let q = [g.dot(e1), g.dot(e2)];
                 seen.clear();
+                lows.clear();
                 for plant in &stood {
                     let mut best: Option<(f64, f64, f64)> = None;
+                    let mut low = f64::INFINITY;
                     for j in -copies..=copies {
                         for i in -copies..=copies {
                             let off = DVec3::new(i as f64 * across, 0.0, j as f64 * across);
@@ -1827,6 +1982,7 @@ mod tests {
                                     + off;
                                 // How far up the ray from the ground point the surface is.
                                 let up_the_ray = (p - g).dot(-v);
+                                low = low.min(p.y);
                                 if best.is_some_and(|b| b.0 >= up_the_ray) {
                                     continue;
                                 }
@@ -1850,6 +2006,19 @@ mod tests {
                         }
                     }
                     seen.extend(best);
+                    if best.is_some() {
+                        lows.push(low);
+                    }
+                }
+                for (sum, eye) in under.iter_mut().zip(eyes_m) {
+                    let k = lows.iter().filter(|low| *low <= eye).count() as i32;
+                    for (sum, &s) in sum.iter_mut().zip(shares) {
+                        *sum += if s > 0.0 {
+                            1.0 - (1.0 - s).powi(k)
+                        } else {
+                            k as f64
+                        };
+                    }
                 }
                 seen.sort_by(|a, b| b.0.total_cmp(&a.0));
                 for (sum, &s) in sums.iter_mut().zip(shares) {
@@ -1865,13 +2034,21 @@ mod tests {
             }
         }
         let samples = (side * side) as f64;
-        sums.iter()
-            .zip(shares)
-            .map(|(sum, &s)| {
-                let stood_on = if s > 0.0 { s * samples } else { samples };
-                [sum[0] / stood_on, sum[1] / sum[0], sum[2] / sum[0]]
-            })
-            .collect()
+        for row in &mut under {
+            for (sum, &s) in row.iter_mut().zip(shares) {
+                *sum /= if s > 0.0 { s * samples } else { samples };
+            }
+        }
+        (
+            sums.iter()
+                .zip(shares)
+                .map(|(sum, &s)| {
+                    let stood_on = if s > 0.0 { s * samples } else { samples };
+                    [sum[0] / stood_on, sum[1] / sum[0], sum[2] / sum[0]]
+                })
+                .collect(),
+            under,
+        )
     }
 
     /// ★ **THE TABLE READ AT ANY LINE OF SIGHT IS THE COUNT MADE AT THAT LINE** (docs/46 row
@@ -2194,6 +2371,337 @@ mod tests {
         assert_eq!(found, ZENITHS_DEG.to_vec());
         // Read by the angle itself the same criterion asks for more lines.
         assert!(fewest_lines(&hides, &lights, false, (true, true)).len() > found.len());
+    }
+
+    /// ★ **ONE COUNT SERVES EVERY EYE HEIGHT** (docs/46 row 118, 2026-12-28): what a count
+    /// says the stand hides from an eye at a share of its top ([`Seen::hidden_under`], from
+    /// the lowest surface over each sample) is, to the last bit of the sum, what a count of
+    /// only the slab under that height hides ([`Counting::below`]). A tuft and an oak, a
+    /// steep line and a flat one, every cover.
+    #[test]
+    fn one_count_holds_what_every_slab_hides() {
+        let mats = crate::materials::load();
+        for txt in [
+            crate::assembly::compiled::GRASS_TUFT,
+            crate::assembly::compiled::BROADLEAF_TREE_OAK,
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            // The coarsest mesh: the rule is the count's, not the mesh's.
+            let (round, sides) =
+                crate::terra::flora::rung_cut(crate::terra::flora::RUNG_SECTORS.len() - 1);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = 1.0;
+            for zi in [2, ZENITHS - 2] {
+                let mut whole = Counting::from(count_toward(zi), cell, DVec3::Y, (0, 0));
+                while whole.patches() == 0 {
+                    whole.advance(&mesh, 4096);
+                }
+                assert!(whole.top_m() > 0.0);
+                for (hi, share) in EYE_SHARES.iter().enumerate().step_by(5) {
+                    let mut slab = Counting::from(count_toward(zi), cell, DVec3::Y, (0, 0))
+                        .below(share * whole.top_m());
+                    while slab.patches() == 0 {
+                        slab.advance(&mesh, 4096);
+                    }
+                    for (w, s) in whole.seen().iter().zip(slab.seen()) {
+                        let (one, other) = (w.hidden_under[hi], s.hidden_per_share);
+                        assert!(
+                            (one - other).abs() <= 1e-9 * other.max(1.0),
+                            "line {zi}, eye at {share} of the top: one count says {one}, the slab {other}"
+                        );
+                        assert!(
+                            one <= w.hidden_per_share * (1.0 + 1e-9),
+                            "line {zi} eye {share}: under {one} whole {}",
+                            w.hidden_per_share
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// ★ **THE TABLE READ FROM AN EYE INSIDE A STAND IS THE STAND SEEN FROM THERE** (docs/46
+    /// row 118, 2026-12-28; decided by the Claude on Robin's Mac). Grass and oak, the
+    /// count's mesh, every line the table holds out to 88 degrees, from eyes at a
+    /// twentieth, a tenth and a half of the stand's top and above it: what the table says
+    /// the stand hides at covers 0.1, 0.25, 0.5 and 1 ([`hidden_from`]) against rays through
+    /// the same patch followed only as high as the eye. The bound is [`patch_to_patch`] of
+    /// the ground, in points of it: what reaches the picture is a share of a pixel.
+    #[test]
+    #[ignore = "rays through two stands along thirteen lines: tens of minutes; run with --release"]
+    fn the_table_read_from_an_eye_inside_a_stand_is_the_stand_seen_from_there() {
+        let mats = crate::materials::load();
+        let covers = [0.1, 0.25, 0.5, 1.0];
+        let eyes = [0.05, 0.1, 0.5, 1.5];
+        let only: Option<Vec<usize>> = std::env::var("EYE_LINES")
+            .ok()
+            .map(|l| l.split(',').filter_map(|i| i.parse().ok()).collect());
+        let mut failed = Vec::new();
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let mut worst = (0.0f64, String::new());
+            for zi in (0..ZENITHS - 1).filter(|zi| only.as_ref().is_none_or(|o| o.contains(zi))) {
+                let mut count = Counting::from(count_toward(zi), cell, DVec3::Y, (0, 0));
+                while count.patches() == 0 {
+                    count.advance(&mesh, 4096);
+                }
+                let seen = count.seen();
+                let whole = [0, 1, 2, 3, 4].map(|si| seen[si].hidden_per_share);
+                let under: Vec<[f64; SHARES.len()]> = (0..EYE_SHARES.len())
+                    .map(|hi| [0, 1, 2, 3, 4].map(|si| seen[si].hidden_under[hi]))
+                    .collect();
+                let eyes_m = eyes.map(|e| e * count.top_m());
+                let (_, by_rays) = a_patch_by_rays_under(
+                    &mesh,
+                    cell,
+                    count_toward(zi),
+                    DVec3::Y,
+                    &covers,
+                    &eyes_m,
+                );
+                for (e, rays) in eyes.iter().zip(&by_rays) {
+                    for (s, r) in covers.iter().zip(rays) {
+                        let (read, there) = (hidden_from(whole, &under, *e, *s), (s * r).min(1.0));
+                        let off = read - there;
+                        let what = format!(
+                            "{name} at {:.0} deg, eye at {e} of the top, cover {s}: the table reads {read:.4}, the stand hides {there:.4} ({:+.2} points)",
+                            ZENITHS_DEG[zi],
+                            off * 100.0
+                        );
+                        if off.abs() > worst.0 {
+                            worst = (off.abs(), what.clone());
+                        }
+                        if off.abs() > patch_to_patch() {
+                            failed.push(what);
+                        }
+                    }
+                }
+            }
+            println!("the worst, {}", worst.1);
+        }
+        assert!(
+            failed.is_empty(),
+            "{} reads out of {:.2} points:\n{}",
+            failed.len(),
+            patch_to_patch() * 100.0,
+            failed.join("\n")
+        );
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: THE SLAB'S LIGHT BESIDE THE WHOLE STAND'S** (docs/46 row
+    /// 118, 2026-12-28; asked for by the Claude on Robin's Mac). From an eye inside a stand
+    /// only the hiding is read by eye height; the seen surface's colour and light are the
+    /// whole stand's. How far that is from the slab's own: grass and oak, three lines, eyes
+    /// at a tenth and a half of the top, a Sun 46 degrees up, the mean of four patches.
+    #[test]
+    #[ignore = "an instrument: a minute of counting; run with --release"]
+    fn the_slabs_light_beside_the_whole_stands() {
+        let mats = crate::materials::load();
+        let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+        let h = 46f64.to_radians();
+        let sun = DVec3::new(h.cos(), h.sin(), 0.0);
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let top = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos[1] as f64)
+                .fold(0.0, f64::max)
+                * SIZE_MOST;
+            for zi in [4usize, 9, 12] {
+                let of = |below: f64| {
+                    let mut sum = [[0.0f64; 2]; SHARES.len()];
+                    for patch in 0..4i64 {
+                        let mut count =
+                            Counting::from(count_toward(zi), cell, sun, (patch * CELLS, 0))
+                                .below(below);
+                        while count.patches() == 0 {
+                            count.advance(&mesh, 4096);
+                        }
+                        for (si, l) in count.looks().iter().enumerate() {
+                            sum[si][0] += lum(l.direct) / 4.0;
+                            sum[si][1] += lum(l.colour) / 4.0;
+                        }
+                    }
+                    sum
+                };
+                let whole = of(f64::INFINITY);
+                for e in [0.1, 0.5] {
+                    let slab = of(e * top);
+                    println!(
+                        "{name} at {:.0} deg, eye at {e} of the top: the slab's direct light over the whole stand's {:+.1} % (cover 0.25) {:+.1} % (cover 1); its colour {:+.1} % / {:+.1} %",
+                        ZENITHS_DEG[zi],
+                        (slab[1][0] / whole[1][0] - 1.0) * 100.0,
+                        (slab[4][0] / whole[4][0] - 1.0) * 100.0,
+                        (slab[1][1] / whole[1][1] - 1.0) * 100.0,
+                        (slab[4][1] / whole[4][1] - 1.0) * 100.0
+                    );
+                }
+            }
+        }
+    }
+
+    /// The eye heights the derivation looks at: every eightieth of the stand's top.
+    const EYE_GRID: usize = 80;
+
+    /// What each kind hides by eye height, for [`EYE_SHARES`]' derivation: by kind, by
+    /// line of the table, by eightieth of the top from the ground (nothing) to the top
+    /// (the whole stand's), hidden a unit of cover at each of [`SHARES`]; the mean of eight
+    /// patches.
+    fn hidden_by_eye_height() -> Vec<Vec<Vec<[f64; SHARES.len()]>>> {
+        let mats = crate::materials::load();
+        [
+            (crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+        ]
+        .iter()
+        .map(|(txt, fol)| {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            let grid: Vec<f64> = (1..=EYE_GRID).map(|i| i as f64 / EYE_GRID as f64).collect();
+            (0..ZENITHS)
+                .map(|zi| {
+                    let mut rows = vec![[0.0f64; SHARES.len()]; EYE_GRID + 1];
+                    for patch in 0..8i64 {
+                        let mut count =
+                            Counting::from(count_toward(zi), cell, DVec3::Y, (patch * CELLS, 0))
+                                .under_each(grid.clone());
+                        while count.patches() == 0 {
+                            count.advance(&mesh, 4096);
+                        }
+                        for (si, one) in count.seen().iter().enumerate() {
+                            for (hi, h) in one.hidden_under.iter().enumerate() {
+                                rows[hi + 1][si] += h / 8.0;
+                            }
+                        }
+                    }
+                    rows
+                })
+                .collect()
+        })
+        .collect()
+    }
+
+    /// The fewest eye heights (eightieths of the top, the ground and the top included)
+    /// between which a read holds every kind, line and cover of `by` to within
+    /// [`patch_to_patch`] of the ground, in points of it. Between two heights held the read
+    /// is straight (`power`: by a power of the height) in the hiding itself or, `in_depth`,
+    /// in `-ln(1 - hidden)` a unit of cover.
+    fn fewest_eye_heights(
+        by: &[Vec<Vec<[f64; SHARES.len()]>>],
+        in_depth: bool,
+        power: bool,
+    ) -> Vec<usize> {
+        let covers = [0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 0.75, 1.0];
+        let read = |a: f64, b: f64, from: usize, to: usize, m: usize| {
+            let (from, to, m) = (from as f64, to as f64, m as f64);
+            if power && from > 0.0 && a > 0.0 && b > 0.0 {
+                (a.ln() + (b.ln() - a.ln()) * (m / from).ln() / (to / from).ln()).exp()
+            } else {
+                a + (b - a) * (m - from) / (to - from)
+            }
+        };
+        let holds = |from: usize, to: usize| {
+            (from + 1..to).all(|m| {
+                by.iter().flatten().all(|rows| {
+                    let mut between = [0.0; SHARES.len()];
+                    for (si, b) in between.iter_mut().enumerate() {
+                        let s = SHARES[si];
+                        let depth = |h: f64| -(1.0 - s * h).max(open_floor()).ln() / s;
+                        let (lo, hi) = (rows[from][si], rows[to][si]);
+                        *b = if in_depth && s > 0.0 {
+                            (1.0 - (-s * read(depth(lo), depth(hi), from, to, m)).exp()) / s
+                        } else {
+                            read(lo, hi, from, to, m)
+                        };
+                    }
+                    covers.iter().all(|&c| {
+                        (hidden_at(between, c) - hidden_at(rows[m], c)).abs() <= patch_to_patch()
+                    })
+                })
+            })
+        };
+        let mut at = vec![0usize];
+        while *at.last().unwrap() < EYE_GRID {
+            let from = *at.last().unwrap();
+            let to = (from + 1..=EYE_GRID)
+                .take_while(|&to| holds(from, to))
+                .last()
+                .unwrap_or(from + 1);
+            at.push(to);
+        }
+        at
+    }
+
+    /// ★ **THE EYE HEIGHTS ARE THE FEWEST THAT HOLD EVERY LOOK** (docs/46 row 118,
+    /// 2026-12-28; the bound decided by the Claude on Robin's Mac). What a stand hides from
+    /// an eye inside it is held at [`EYE_SHARES`] of its top and read between as
+    /// [`hidden_from`] reads; they are the fewest heights at which that read is within
+    /// [`patch_to_patch`] of the ground, IN POINTS OF THE GROUND, of the count at every
+    /// eightieth of the top, on every line of the table, at covers 0.05 to 1, for grass,
+    /// oak and spruce. (A share of a pixel is what reaches the picture, and an error of x
+    /// points in what is hidden moves it by x points whatever the value; held relative to
+    /// the value the criterion took every point any grid offered near the ground.)
+    ///
+    /// Read straight in the hiding itself the same criterion asks for 16 heights; read by
+    /// a power of the height in `-ln(1 - hidden)` it asks for 11, which is no fewer texels
+    /// of the table (four heights a texel) and has no reason behind it.
+    #[test]
+    #[ignore = "three kinds counted along every line eight times: minutes; run with --release"]
+    fn the_eye_heights_are_the_fewest_that_hold_every_look() {
+        let by = hidden_by_eye_height();
+        let held = fewest_eye_heights(&by, true, false);
+        let (plain, by_power) = (
+            fewest_eye_heights(&by, false, false),
+            fewest_eye_heights(&by, true, true),
+        );
+        println!("in -ln(1 - hidden), straight: {held:?} eightieths of the top; in the hiding itself: {plain:?}; in -ln(1 - hidden) by a power of the height: {by_power:?}");
+        let derived: Vec<f64> = held[1..held.len() - 1]
+            .iter()
+            .map(|&i| i as f64 / EYE_GRID as f64)
+            .collect();
+        assert_eq!(
+            derived,
+            EYE_SHARES.to_vec(),
+            "the eye heights the criterion asks for"
+        );
+        assert!(
+            plain.len() > held.len(),
+            "the plain read asks for no more: {plain:?}"
+        );
+        assert!(
+            (by_power.len() - 2).div_ceil(4) >= EYE_SHARES.len().div_ceil(4),
+            "the power read asks for fewer texels: {by_power:?}"
+        );
     }
 
     /// ★ **INSTRUMENT, NOT A GATE: WHAT A STAND HIDES FROM AN EYE INSIDE IT** (docs/46 row

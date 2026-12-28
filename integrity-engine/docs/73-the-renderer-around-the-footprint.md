@@ -144,6 +144,18 @@ eye sees faces, and how much of the ground the stand hides. When the Sun moves t
 the CPU; the device reads the table per pixel. One counted patch differs from another by 2.36 %
 (`patch_to_patch`, derived from the count), which is what the gates are held to.
 
+**The bound where a share is read (2026-12-28, decided by the Claude on Robin's Mac).** What reaches
+the picture from the table's hiding is the share of a pixel given to plant or to ground, and an error
+of x points in what is hidden moves that mix by x points whatever the value is. So wherever a SHARE of
+the ground is read, the bound is `patch_to_patch` of the ground, 2.36 points, where 2.36 % of the value
+would be smaller than that; a quantity that is not a share (light, colour) keeps the bound relative to
+its value. A share is never more than one, so for a share this is 2.36 points everywhere. The table's
+earlier gates on hiding (between its lines, at any line, at a thin cover) are held to 2.36 % OF THE
+VALUE, which is stricter than this rule at every value under one (ten times at a tenth hidden); they
+are left as they are and none would have been looser. The eye-height axis is held to this rule: held
+relative to the value, the criterion took every point any grid offered near the ground, where what a
+stand hides goes to nothing.
+
 **The ground between the plants** is what the cover's classes hold there that is no kind's foliage,
 by each class's share of such ground (`cover_bare`), never a subtraction from the texel's mean.
 

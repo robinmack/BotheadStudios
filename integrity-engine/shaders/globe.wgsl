@@ -782,7 +782,7 @@ fn plant_kept(i : VOut) -> bool {
             let outline = crown * down + 1.948991 * across * tall * sqrt(max(1.0 - down * down, 0.0));
             // The count's share is of the GROUND hidden along the line of sight; seen square-on
             // that is `down` of it. (What is hidden does not turn on the Sun: beam 1.)
-            let keep = stand_look(kind, 0.0, toward, 1.0, foot_up, 0.0).a * crown * down / max(outline, 1.0e-9);
+            let keep = stand_look(kind, 0.0, toward, 1.0, foot_up, 0.0, 1.0e30).a * crown * down / max(outline, 1.0e-9);
             // The plant's own draw: neighbours must not share it, or where two solids overlap
             // both are dropped together and the stand hides less than its plants do (measured:
             // 0.18 of the ground where the count says 0.26, with a draw made from the foot's
@@ -890,8 +890,8 @@ fn plant_shown(i : VOut) -> vec4<f32> {
             return vec4<f32>(i.col.g * lp.sun.g * beam, i.col.g * lp.sky.g, 1.0, i.col.g);
         }
         if ((u32(u.plants.y) & 32768u) != 0u) {
-            let all = stand_look(kind, share, to_plant, beam, foot_up, season).g * u.tint.g;
-            let sky = stand_look(kind, share, to_plant, 0.0, foot_up, season).g * u.tint.g;
+            let all = stand_look(kind, share, to_plant, beam, foot_up, season, 1.0e30).g * u.tint.g;
+            let sky = stand_look(kind, share, to_plant, 0.0, foot_up, season, 1.0e30).g * u.tint.g;
             return vec4<f32>(all - sky, sky, 1.0, beam);
         }
         let n = normalize(i.normal);
@@ -912,7 +912,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         let toward = normalize(i.wpos);
         // The solid is lit as the stand's own counted look, the mean's (no texture is
         // read in here).
-        shown = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))))).rgb * u.tint.rgb;
+        shown = stand_look(kind, share, toward, beam, foot_up, turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0)))), 1.0e30).rgb * u.tint.rgb;
         // Fewer, broader blades: each its share of that by its own facing (a gate's
         // control turns it off: 256).
         // An instrument's control (8192): the pixel holds the broad blade's share itself.
@@ -1017,6 +1017,17 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // count does not hold: recorded open (docs/46 row 118).
 // `canopy::SUN_HEIGHTS_DEG` (a test holds the two to each other).
 const OPEN_FLOOR = 0.00010850694444444444;
+// ★ The eye heights INSIDE a stand at which what it hides is held, as shares of the stand's top,
+// with the ground (nothing hidden) and the top (the whole stand's) either side:
+// `canopy::EYE_SHARES` (a test holds the two to each other).
+const EYE_SHARES = array<f32, 14>(0.0, 0.05, 0.075, 0.0875, 0.1, 0.125, 0.1625, 0.1875, 0.225, 0.2625, 0.3875, 0.55, 0.8375, 1.0);
+// What is hidden a unit of cover `s`, between two eye heights held (`canopy::hidden_from`):
+// straight in -ln(1 - hidden) a unit of cover, and the plant alone straight.
+fn eye_between(a : f32, b : f32, s : f32, w : f32) -> f32 {
+    if (s <= 0.0) { return mix(a, b, w); }
+    let d = mix(-log(max(1.0 - s * a, OPEN_FLOOR)) / s, -log(max(1.0 - s * b, OPEN_FLOOR)) / s, w);
+    return (1.0 - exp(-s * d)) / s;
+}
 const SUN_HEIGHTS_DEG = array<f32, 8>(0.0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90.0);
 // The lines of sight a look is held at, degrees from straight down: `canopy::ZENITHS_DEG`
 // (a test holds the two to each other). Derived there, out to the last line counted;
@@ -1049,7 +1060,12 @@ fn turned_at(lat : f32) -> f32 {
 
 // `up` is up at the PLACE the stand is (not at the eye): its Sun's height and bearing are
 // its own, and so is its season (`turned`: `turned_at` its latitude).
-fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3<f32>, turned : f32) -> vec4<f32> {
+// ★ `eye_m` is the eye's height over the ground at the place (m). A line of sight meets only
+// the part of a stand between the ground and the lower of its top and the eye, so from an eye
+// INSIDE the stand what it hides is the slab's, read by the eye's height over the stand's top
+// (`canopy::hidden_from`). Only the hiding is read so: the seen surface's colour and light are
+// the whole stand's (DECLARED, docs/46 row 118).
+fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3<f32>, turned : f32, eye_m : f32) -> vec4<f32> {
     let sun = normalize(u.light_dir.xyz);
     let sun_up = clamp(dot(sun, up), -1.0, 1.0);
     let sun_flat = sun - up * sun_up;
@@ -1062,7 +1078,12 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     // One end of the season's share of the table, and how many looks it holds (four each,
     // then their direct light at each height).
     let half = i32(arrayLength(&canopy_table)) / 2;
-    let per = half / 12;
+    let per = half / 15;
+    // The stand's top (the first look of the kind carries it) and the eye's share of it.
+    let eye = clamp(eye_m / max(canopy_table[kind * 14 * 7 * 5 * 4].x, 1.0e-6), 0.0, 1.0);
+    var e0 = 0;
+    for (var k = 1; k < 13; k++) { if (eye >= EYE_SHARES[k]) { e0 = k; } }
+    let ew = clamp((eye - EYE_SHARES[e0]) / (EYE_SHARES[e0 + 1] - EYE_SHARES[e0]), 0.0, 1.0);
     var h0 = 0;
     var hw = 0.0;
     for (var k = 0; k < 7; k++) {
@@ -1107,6 +1128,11 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     // What is hidden a unit of cover at the cover held below this one, and at the one above.
     var hid_lo = 0.0;
     var hid_hi = 0.0;
+    // The same from the eye heights held either side of the eye's (`a` below, `b` above).
+    var lo_a = 0.0;
+    var lo_b = 0.0;
+    var hi_a = 0.0;
+    var hi_b = 0.0;
     for (var n = 0; n < 8; n++) {
         let dz = n & 1;
         let da = (n >> 1) & 1;
@@ -1132,6 +1158,15 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
             );
             out += we * wz * wa * ws * vec4<f32>(lit.rgb * SUN_GAIN * beam + sky, 0.0);
             if (ds == 1) { hid_hi += we * wz * wa * hid; } else { hid_lo += we * wz * wa * hid; }
+            if (eye < 1.0) {
+                let ub = base + 12 * per + (b / 4) * 3;
+                var a = 0.0;
+                var bb = hid;
+                if (e0 > 0) { a = canopy_table[ub + (e0 - 1) / 4][(e0 - 1) % 4]; }
+                if (e0 < 12) { bb = canopy_table[ub + e0 / 4][e0 % 4]; }
+                if (ds == 1) { hi_a += we * wz * wa * a; hi_b += we * wz * wa * bb; }
+                else { lo_a += we * wz * wa * a; lo_b += we * wz * wa * bb; }
+            }
         }
     }
     // ★ BETWEEN TWO COVERS THE HIDING IS READ IN -ln(1 - hidden) A UNIT OF COVER
@@ -1142,6 +1177,10 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     // sample of its patch, `canopy::open_floor`).
     let s_lo = f32(s0) * 0.25;
     let s_hi = s_lo + 0.25;
+    if (eye < 1.0) {
+        hid_lo = eye_between(lo_a, lo_b, s_lo, ew);
+        hid_hi = eye_between(hi_a, hi_b, s_hi, ew);
+    }
     let d_alone = hid_lo;
     let d_lo = -log(max(1.0 - s_lo * hid_lo, OPEN_FLOOR)) / max(s_lo, 1.0e-6);
     let d_hi = -log(max(1.0 - s_hi * hid_hi, OPEN_FLOOR)) / s_hi;
@@ -1278,12 +1317,14 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         var weighed = 0.0;      // the kinds' weights, each by the ground it hides
         let toward = normalize(i.wpos);
         let turned = turned_at(g.lat);
+        // The eye's height over the ground here (m): the eye is the origin.
+        let eye_m = max(-dot(i.wpos, up), 0.0) * u.air2.w;
         for (var k = 0; k < kinds; k++) {
             // A gate's control: this kind's share left out of the mean (`set_flora_mean_without`).
             let share = shares[k] * select(1.0, 0.0, (u32(u.plants.y) & (8u << u32(k))) != 0u);
             if (share <= 0.0) { continue; }
             let beam = slope_beam(k, share, g.slope, i.wpos);
-            let look = stand_look(k, share, toward, beam, up, turned);
+            let look = stand_look(k, share, toward, beam, up, turned, eye_m);
             let hides = clamp(share * look.a, 0.0, 1.0) * left.open;
             hidden += hides;
             beamed += hides * beam;
@@ -1302,7 +1343,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             // overlap is written here: the count is the authority.
             var drawn = whole * w;
             if (w > 0.0 && w < 1.0) {
-                drawn = min(clamp(share * w * stand_look(k, share * w, toward, beam, up, turned).a, 0.0, 1.0), whole);
+                drawn = min(clamp(share * w * stand_look(k, share * w, toward, beam, up, turned, eye_m).a, 0.0, 1.0), whole);
             }
             left = between_with(left, whole, drawn, sends);
             stood += share;

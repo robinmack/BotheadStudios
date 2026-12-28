@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** from an eye inside a stand of plants (under trees), the far ground was taken to be hidden by the whole stand, crowns included; it is now hidden only by the part of the stand below the eye.
 - **Fixed:** thin stands seen along a flat line were taken to hide 3 to 28 points more of the ground than they do; the cover between counted points is now read in -ln(1 - hidden).
 - **Fixed:** on this branch a browser refused the ground's shader (a native device did not): an instrument's frame returned from inside a branch on per-pixel data, leaving the texture samples after it in non-uniform control flow.
 - **Fixed:** where plants thin out toward the rim, the ground asked how many were drawn at the ground point itself; on a flat line of sight the plants in front of a point stand nearer the eye than it. The ground now sums the plants' weight along the stretch of the line of sight that lies inside the stand's height.

@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — an eye inside a stand, as geometry; the brown band was the cover read
+
+**What:** one count per line gives what a stand hides from every eye height (the lowest surface of each plant over each sample); the table holds it at twelve derived shares of the stand's top (705,600 bytes) and the ground reads it with the eye's height over the pixel's ground. Decisions of 12:25 by the Claude on Robin's Mac; the bound for a share is stated in docs/73 §2b.
+
+**Verified:** the gate against rays failed without the axis (worst +96 points) and passes with it (worst +1.81). Suite 832 passed, browser gate passed. The stills do not change: the brown band had already gone with the cover read (834fee7), and my earlier attribution of it to the eye being inside the oaks was wrong (docs/46 row 118). The slab's light is far from the whole stand's (-67 to -97 % at a tenth of the top): declared, owed.
+
 ## 2026-12-28 — thin covers read in -ln(1 - hidden); an eye inside a stand measured
 
 **What:** the table's cover axis is read in -ln(1 - hidden) a unit of cover, in `canopy::hidden_at` and the shader alike, with a gate over grass, oak and spruce on every line at covers 0.05 to 0.2. `Counting::below` and an instrument measure what a stand hides from an eye inside it; nothing is built on that yet.

@@ -1034,7 +1034,12 @@ mod app {
     const CANOPY_HEAD_BYTES: usize = std::mem::size_of::<CanopyUniforms>();
     const CANOPY_SUNS: usize = CANOPY_LOOKS / 4 * crate::terra::canopy::SUN_HEIGHTS_DEG.len();
     /// One end of the season in the looks' buffer, `vec4`s.
-    const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS;
+    /// Then `CANOPY_UNDER`: what each look's stand hides from an eye INSIDE it, at each of
+    /// `canopy::EYE_SHARES` of its top, four heights a `vec4`. The look's own first `vec4`
+    /// carries the stand's top (x, metres).
+    const CANOPY_UNDER: usize =
+        CANOPY_LOOKS / 4 * crate::terra::canopy::EYE_SHARES.len().div_ceil(4);
+    const CANOPY_END: usize = CANOPY_LOOKS + CANOPY_SUNS + CANOPY_UNDER;
     /// What is seen along one line of the table at each cover, at the season's two ends.
     type CanopyLine = [[crate::terra::canopy::Seen; crate::terra::canopy::SHARES.len()]; 2];
 
@@ -2285,10 +2290,14 @@ mod app {
             // The looks' buffer as the shader reads it: two ends, each the looks (four a
             // look) and then their direct light at each Sun height.
             let heights = crate::terra::canopy::SUN_HEIGHTS_DEG.len();
-            assert_eq!(super::CANOPY_END, super::CANOPY_LOOKS / 4 * (4 + heights));
+            let eyes = crate::terra::canopy::EYE_SHARES.len().div_ceil(4);
+            assert_eq!(
+                super::CANOPY_END,
+                super::CANOPY_LOOKS / 4 * (4 + heights + eyes)
+            );
             for line in [
                 "let half = i32(arrayLength(&canopy_table)) / 2;".to_string(),
-                format!("let per = half / {};", 4 + heights),
+                format!("let per = half / {};", 4 + heights + eyes),
             ] {
                 assert!(SHADER.contains(&line), "the shader does not hold `{line}`");
             }
@@ -17687,7 +17696,16 @@ mod app {
                             let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
                             let b = end * CANOPY_END + entry * 4;
                             let mut l = seen.look(glam::DVec3::X, canopy::table_bearing(ai));
-                            look[b] = [0.0, 0.0, 0.0, l.hidden_per_share as f32];
+                            look[b] = [seen.top_m as f32, 0.0, 0.0, l.hidden_per_share as f32];
+                            // What the stand hides from an eye inside it, by eye height.
+                            let per_look = canopy::EYE_SHARES.len().div_ceil(4);
+                            for (hi, under) in seen.hidden_under.iter().enumerate() {
+                                look[end * CANOPY_END
+                                    + CANOPY_LOOKS
+                                    + CANOPY_SUNS
+                                    + entry * per_look
+                                    + hi / 4][hi % 4] = *under as f32;
+                            }
                             for (hi, deg) in canopy::SUN_HEIGHTS_DEG.iter().enumerate() {
                                 let h = deg.to_radians();
                                 l = seen.look(
