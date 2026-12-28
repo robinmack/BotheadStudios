@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the ground sums the plants' weight along the line of sight
+
+The weight that thins the stand is now the mean along the stretch of the line of sight inside the stand's height, at two steps (two, four and eight agree within 0.3 points; one does not). No measurable frame cost. The hand-over's gate now holds one kind a scene and an oak scene from 1,500 m, where a tree's hand-over is in the picture. It still fails: grass -4.7 to -1.6 points steep and -13.9 to -0.5 flat (it was +13 and -22), oak +1.1 to +3.8. What is left on grass has the sign and shape of the cover axis under a quarter; on oak, of the coarse rungs drawn at the hand-over. The rim's single bands fall to 8 and one for 16 to +0.4 %.
+
 ## 2026-12-28 — the count stands on the kind's finest mesh
 
 One rule for every kind (it was the coarsest rung). Derived again on it: fourteen lines of sight (0, 9, 15, 23, 30, 41, 52, 63, 73, 80, 84, 87, 88, 89) and eight Sun heights (0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90). The commit before this one had not rerun the Sun heights' derivation, which the flat lines alone had already moved to eight; corrected here. Table 564 KB; counting 4.1 / 8.9 / 15.3 s (oak, grass, spruce); frame 13.03 and 16.78 ms. Whole drawn oaks beside the count: -0.8 / -4.9 / -4.7 points where they were -3.7 / -11.1 / -16.9. Coarser oak rungs hide up to 7 points more than the finest from a slant (rung 3), 3 (rung 2), nothing (rung 1): reported, not repaired.

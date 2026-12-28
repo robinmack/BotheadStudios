@@ -22437,7 +22437,13 @@ first undrawable member at {:?}",
         };
         let bound = crate::terra::canopy::patch_to_patch();
         let mut failed = Vec::new();
-        for (name, lat0, lon0, alt, pitch, budget) in [
+        // Each scene holds one kind (the others are left out of the ground's mean and of
+        // the plant pixels counted), from an eye high enough that the kind's hand-over is
+        // in the picture. A tree's is in it only from high up: from a low eye the set's
+        // budget goes to the grass before it reaches the distance a tree is handed over at
+        // (from 100 and 150 m every oak in the picture is whole), so there is no flat line
+        // through a tree's hand-over to hold.
+        for (name, lat0, lon0, alt, pitch, budget, kind) in [
             (
                 "grass, a steep line",
                 53.496,
@@ -22445,11 +22451,23 @@ first undrawable member at {:?}",
                 1.7,
                 -0.6,
                 20_000usize,
+                2usize,
             ),
-            ("grass, a flat line", 53.496, -8.510, 1.7, -0.15, 130_000),
-            ("oak, a steep line", 51.496, -1.210, 100.0, -0.6, 20_000),
-            ("oak, a flat line", 51.496, -1.210, 100.0, -0.15, 130_000),
+            ("grass, a flat line", 53.496, -8.510, 1.7, -0.15, 130_000, 2),
+            (
+                "oak, a steep line from 1500 m",
+                51.496,
+                -1.210,
+                1500.0,
+                -0.6,
+                130_000,
+                0,
+            ),
         ] {
+            // An instrument's convenience: only the scenes whose name holds this.
+            if std::env::var("HAND_ONLY").is_ok_and(|only| !name.contains(&only)) {
+                continue;
+            }
             let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
                 .expect("headless Terra");
             terra
@@ -22469,6 +22487,7 @@ first undrawable member at {:?}",
             terra.set_alt_bounds(0.05, 8.0e10);
             terra.set_epoch_sun_over_lon(lon0);
             terra.set_draw_flora(true);
+            terra.set_flora_mean_without(0b111 & !(1 << kind));
             // By fifth of the weight, by place: [pixels, drawn plants' pixels, the mixture's].
             let mut fifths = vec![Vec::<[f64; 3]>::new(); 5];
             for i in 0..12 {
@@ -22489,7 +22508,8 @@ first undrawable member at {:?}",
                         crate::terra::canopy::table_zenith(crate::terra::canopy::ZENITHS - 1).to_degrees()
                     );
                 }
-                terra.set_flora_reports(1);
+                // The plant pixels, each with its kind (plus one).
+                terra.set_flora_reports(7);
                 let marks = rest(&mut terra);
                 terra.set_flora_reports(9);
                 let ground = rest(&mut terra);
@@ -22507,7 +22527,9 @@ first undrawable member at {:?}",
                     }
                     let f = &mut by[((weight * 5.0) as usize).min(4)];
                     f[0] += 1.0;
-                    f[1] += f64::from(u8::from(marks[at + 2] == 1.0));
+                    f[1] += f64::from(u8::from(
+                        marks[at + 2] == 1.0 && marks[at + 3] == kind as f32 + 1.0,
+                    ));
                     f[2] += f64::from(ground[at]);
                 }
                 for (k, f) in by.iter().enumerate() {

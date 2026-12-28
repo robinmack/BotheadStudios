@@ -208,6 +208,26 @@ fn plant_weight(height_m : f32, at : vec3<f32>) -> f32 {
     return handed * held;
 }
 
+// ★ **THE WEIGHT OF THE PLANTS THAT HIDE A GROUND POINT** (docs/46 row 118, 2026-12-28; decided
+// by the Claude on Robin's Mac). What hides a point of the ground is the plants standing under
+// the line of sight for as long as that line is inside the stand: from the point back toward
+// the eye for the stand's height over the cosine of the line's angle from straight down (no
+// flatter than the table's last line, no farther than the eye). The plants' weight
+// (`plant_weight`) is summed along that stretch, at the middles of `HAND_STEPS` even parts
+// of it. It was asked at the ground point alone: on a flat line the plants in front of a
+// point are nearer the eye than it by many times their height, and more of them are drawn.
+// <hand-steps>
+const HAND_STEPS = 2;
+fn plants_weight_over(height_m : f32, at : vec3<f32>, toward : vec3<f32>, up : vec3<f32>) -> f32 {
+    let cosine = max(-dot(toward, up), cos(canopy.up.w));
+    let reach = min(height_m / cosine / u.air2.w, length(at));
+    var sum = 0.0;
+    for (var j = 0; j < HAND_STEPS; j++) {
+        sum += plant_weight(height_m, at - toward * (reach * (f32(j) + 0.5) / f32(HAND_STEPS)));
+    }
+    return sum / f32(HAND_STEPS);
+}
+
 // **A plant as an instance of its kind's mesh** (docs/73 step 4; docs/46 row 118). The device
 // is told what a plant IS: where its foot stands (about the meadow's anchor, display units),
 // its size (display units a metre of the kind's mesh), its turn about the vertical (rad) and
@@ -847,11 +867,11 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     // cosine, with the material's relief and grain), the plain cosine of the mesh's normal,
     // 1, and 1 where that normal is turned from the Sun.
     // 131072: how high on its plant the surface seen is (m above the foot), the plant's
-    // share at the hand-over, 1, 1. 262144: the shading law's cosine on the material's
+    // share at the hand-over, 1, its kind plus one. 262144: the shading law's cosine on the material's
     // relief, the grain, 1, and the same law's cosine on the mesh's own normal.
     if ((u32(u.plants.y) & 393216u) != 0u) {
         if ((u32(u.plants.y) & 131072u) != 0u) {
-            return vec4<f32>(dot(i.wpos - i.foot.xyz, foot_up) * u.air2.w, i.fade, 1.0, 1.0);
+            return vec4<f32>(dot(i.wpos - i.foot.xyz, foot_up) * u.air2.w, i.fade, 1.0, f32(kind) + 1.0);
         }
         let bn = normalize(i.normal);
         let rn = surface_normal_triplanar(i.wpos + u.emissive.xyz, bn, i.mat, u.air2.w / TEX_TILE_M);
@@ -1243,7 +1263,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             let hides = clamp(share * look.a, 0.0, 1.0) * left.open;
             hidden += hides;
             beamed += hides * beam;
-            let w = plant_weight(canopy.height[k], i.wpos);
+            let w = plants_weight_over(canopy.height[k], i.wpos, toward, up);
             // A gate's control (as in `fs_plant`): the plants the ground carries send no light.
             let sends = look.rgb * u.tint.rgb * select(1.0, 0.0, (u32(u.plants.y) & 4u) != 0u);
             let whole = clamp(share * look.a, 0.0, 1.0);
