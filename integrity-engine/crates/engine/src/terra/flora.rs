@@ -46,6 +46,13 @@ pub struct Sited {
     pub yaw: f64,
     /// Multiplier on the assembly's own size — real stands are not clones.
     pub scale: f64,
+    /// ★ **The plant's own draw, even in `0..1`**, for any choice made plant by plant that
+    /// is not a physical thing about it: today, which level of its mesh it is drawn at
+    /// across the octave where a stand changes level ([`level_for`]). A number of the cell's
+    /// like the turn and the size, and none of them (docs/46 row 118, 2026-12-28: the draw
+    /// WAS the turn, so the plants of each level were turned particular ways and their
+    /// share of the counted light by facing averaged 1.07, not one).
+    pub draw: f64,
     /// Horizontal distance from the eye's ground point (m), and this plant's own height — the two
     /// numbers the budget spends. Kept here because they are free at generation and awkward after.
     pub dist_m: f64,
@@ -96,6 +103,16 @@ impl Kind {
         }
     }
 }
+
+/// What each of a cell's numbers is for (the salt of [`cell_unit`], after the kind's own):
+/// where in the cell the plant stands, its turn, its size, whether it is there at all, and
+/// its own draw ([`Sited::draw`]). One number is never read for two things.
+pub(crate) const SALT_EAST: u64 = 1;
+pub(crate) const SALT_NORTH: u64 = 2;
+pub(crate) const SALT_TURN: u64 = 3;
+pub(crate) const SALT_SIZE: u64 = 4;
+pub(crate) const SALT_THERE: u64 = 5;
+pub(crate) const SALT_DRAW: u64 = 6;
 
 /// A deterministic value in `0..1` for an integer cell — the same cell always gives the same number.
 ///
@@ -1086,8 +1103,8 @@ impl Scatter {
                 for cx in cx0..=cx1 {
                     // Jitter inside the cell so a stand is not a lattice — derived from the ABSOLUTE cell,
                     // so a plant's offset is as fixed as the cell it sits in.
-                    let jx = cell_unit(cx, cz, salt(1)) - 0.5;
-                    let jz = cell_unit(cx, cz, salt(2)) - 0.5;
+                    let jx = cell_unit(cx, cz, salt(SALT_EAST)) - 0.5;
+                    let jz = cell_unit(cx, cz, salt(SALT_NORTH)) - 0.5;
                     let lat = (cz as f64 + 0.5 + jz) * d_lat;
                     let lon = (cx as f64 + 0.5 + jx) * d_lon;
                     let dz = (lat - centre_lat) * m_per_deg_lat;
@@ -1104,7 +1121,10 @@ impl Scatter {
                         .find(|&&(m, _)| m == fol)
                         .map(|&(_, f)| f as f64)
                         .unwrap_or(0.0);
-                    if frac <= 0.0 || cell_unit(cx, cz, salt(5)) >= frac || barren_at(lat, lon) {
+                    if frac <= 0.0
+                        || cell_unit(cx, cz, salt(SALT_THERE)) >= frac
+                        || barren_at(lat, lon)
+                    {
                         continue;
                     }
                     self.out.push(Sited {
@@ -1116,9 +1136,10 @@ impl Scatter {
                         lat_deg: lat,
                         lon_deg: lon,
                         kind: ki,
-                        yaw: cell_unit(cx, cz, salt(3)) * std::f64::consts::TAU,
+                        yaw: cell_unit(cx, cz, salt(SALT_TURN)) * std::f64::consts::TAU,
                         // Real stands vary; ±25% about the assembly's own size.
-                        scale: SCALE_LEAST + SCALE_SPAN * cell_unit(cx, cz, salt(4)),
+                        scale: SCALE_LEAST + SCALE_SPAN * cell_unit(cx, cz, salt(SALT_SIZE)),
+                        draw: cell_unit(cx, cz, salt(SALT_DRAW)),
                     });
                     if by_angle && self.out.len() >= self.at_most.saturating_mul(2) {
                         let eye_m = self.eye_m;
@@ -2014,6 +2035,141 @@ mod tests {
                 got.len()
             );
         }
+    }
+
+    /// ★ **WITHIN EACH LEVEL OF A STAND THAT IS CHANGING LEVEL, THE PLANTS ARE TURNED EVERY
+    /// WAY** (docs/46 row 118, 2026-12-28; the gate decided by the Claude on Robin's Mac).
+    /// Across the octave where a stand changes level each plant goes by its own draw. That
+    /// draw was its turn, so the plants of one level all faced one part of the circle, and
+    /// what is lit by facing no longer averaged what the stand's count says.
+    ///
+    /// A stand of grass, seen so that its blades' breadth falls inside each change-over in
+    /// turn. Of each level's plants: the turns' mean direction, taken once round the circle
+    /// and twice (a blade lit on either face repeats every half turn), is no longer than
+    /// chance gives `n` even turns, three over root `n`. And a plant's draw goes with
+    /// neither its turn, its size nor where in its cell it stands (the cell's numbers, over
+    /// cells: correlation under three over root `n`).
+    ///
+    /// Size is NOT even between levels, and is not asked to be: a level is chosen by a
+    /// part's breadth to the eye, which a larger plant has more of. Printed.
+    #[test]
+    fn within_a_level_the_plants_of_a_stand_are_turned_every_way() {
+        let (k, mats) = kinds();
+        let grass = crate::materials::index_of(&mats, "grass");
+        let got = scatter(
+            EARTH_M_PER_DEG,
+            53.5,
+            -8.5,
+            9.0,
+            &k,
+            &mats,
+            |_, _| vec![(grass, 0.8f32)],
+            1.7,
+            200_000,
+        );
+        assert!(got.len() > 5_000, "a stand, got {} plants", got.len());
+        let of_all = got.iter().map(|s| s.scale).sum::<f64>() / got.len() as f64;
+        let mut failed = Vec::new();
+        // A blade's breadth to the eye, in pixels, for a plant of the kind's own size: inside
+        // the change-over to one blade for 4, then to one for 16. (The solid is taken by the
+        // plant's height to the eye, not by a draw between two levels of blades.)
+        for px in [1.4, 0.35] {
+            let mut by: std::collections::BTreeMap<usize, Vec<&Sited>> = Default::default();
+            for s in &got {
+                by.entry(level_for(150.0 * px * s.scale, Some(px * s.scale), s.draw))
+                    .or_default()
+                    .push(s);
+            }
+            assert!(
+                by.len() >= 2,
+                "a change-over holds two levels at least, at {px} px"
+            );
+            for (level, of) in &by {
+                let n = of.len() as f64;
+                if n < 200.0 {
+                    continue;
+                }
+                let bound = 3.0 / n.sqrt();
+                let size = of.iter().map(|s| s.scale).sum::<f64>() / n;
+                let mut line = format!(
+                    "a blade {px} px broad, level {level}: {} plants, mean size {size:.4} (the stand's {of_all:.4}), turns' mean direction",
+                    of.len()
+                );
+                for times in [1.0, 2.0] {
+                    let (c, sn) = of.iter().fold((0.0, 0.0), |(c, sn), s| {
+                        (c + (times * s.yaw).cos(), sn + (times * s.yaw).sin())
+                    });
+                    let long = c.hypot(sn) / n;
+                    line += &format!(" x{times}: {long:.4}");
+                    if long > bound {
+                        failed.push(format!(
+                            "a blade {px} px broad, level {level}: the turns of its {} plants point one way, {long:.4} (x{times}) against {bound:.4}",
+                            of.len()
+                        ));
+                    }
+                }
+                println!("{line} (chance gives under {bound:.4})");
+            }
+        }
+        // The draw beside the cell's other numbers, on the plants themselves.
+        let n = got.len() as f64;
+        let goes_with = |f: &dyn Fn(&Sited) -> f64| {
+            let (ma, mb) = (
+                got.iter().map(|s| s.draw).sum::<f64>() / n,
+                got.iter().map(|s| f(s)).sum::<f64>() / n,
+            );
+            let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+            for s in &got {
+                let (a, b) = (s.draw - ma, f(s) - mb);
+                ab += a * b;
+                aa += a * a;
+                bb += b * b;
+            }
+            ab / (aa * bb).sqrt().max(1e-300)
+        };
+        for (name, r) in [
+            ("its turn", goes_with(&|s| s.yaw)),
+            ("its size", goes_with(&|s| s.scale)),
+            ("where it stands, north", goes_with(&|s| s.lat_deg)),
+            ("where it stands, east", goes_with(&|s| s.lon_deg)),
+        ] {
+            println!(
+                "a plant's draw goes with {name}: {r:+.4} (chance gives under {:.4})",
+                3.0 / n.sqrt()
+            );
+            if r.abs() > 3.0 / n.sqrt() {
+                failed.push(format!("a plant's draw goes with {name}: {r:+.4}"));
+            }
+        }
+        // And with where in its own cell it stands: the cell's numbers, over cells, for
+        // each kind's salt.
+        for kind in 0..2u64 {
+            let cells = 200_000;
+            let unit =
+                |i: i64, salt: u64| cell_unit(i % 449 - 200, i / 449 - 220, kind * 16 + salt);
+            for (name, salt) in [
+                ("east in its cell", SALT_EAST),
+                ("north in its cell", SALT_NORTH),
+                ("its turn", SALT_TURN),
+                ("its size", SALT_SIZE),
+                ("whether it is there", SALT_THERE),
+            ] {
+                let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+                for i in 0..cells {
+                    let (a, b) = (unit(i, SALT_DRAW) - 0.5, unit(i, salt) - 0.5);
+                    ab += a * b;
+                    aa += a * a;
+                    bb += b * b;
+                }
+                let r: f64 = ab / (aa * bb).sqrt();
+                if r.abs() > 3.0 / (cells as f64).sqrt() {
+                    failed.push(format!(
+                        "kind {kind}: a cell's draw goes with {name}: {r:+.5}"
+                    ));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     /// **A stand is not a lattice.** Positions are jittered, but jittered DETERMINISTICALLY — the

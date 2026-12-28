@@ -2071,6 +2071,7 @@ motion, not just voxel self-gravity.
 ## [0.7.2] — 2026-07-09
 
 ### Fixed
+- Grass a few metres off was up to 9 % too bright where it changes from one level of detail to the next: which level a plant took was decided by which way it was turned.
 - **Probe clipped into crater walls — looked duplicated and rested at the wrong height.** The sphere
   only collided with the terrain column directly beneath it, so near a dig it embedded in the wall
   (visible through the thin smoothed surface as a "second ball"). Replaced with proper **sphere-vs-

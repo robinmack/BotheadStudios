@@ -733,7 +733,8 @@ fn plant_kept(i : VOut) -> bool {
         // printed screen of dots (seen on Robin's Mac). The weight is the plant's (`vs_instanced`
         // gives every vertex of it the same), so the whole plant goes; the ground gives up
         // that weight of the stand's share, which is the share of its plants that stand.
-        // (A draw of its own: the level's is the turn itself, the solid's another multiple.)
+        // (A draw of its own, a multiple of the turn, as the solid's is another. The level's
+        // is the cell's own number, `flora::Sited::draw`, and not the turn.)
         let stands = fract(fract(i.foot.w) * 4099.731 + 0.37);
         if (stands >= i.fade) { return false; }
     }

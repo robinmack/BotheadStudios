@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the level's draw is the plant's own, not its turn
+
+`Sited::draw`, a number of the cell's beside the turn and the size. Two gates, each seen failing with the turn as the draw: within a level the turns are even (mean direction 0.45 before, 0.01 after, chance under 0.04), and a stand changing level shares the counted light by facing as one level does (1.073 before, 1.012 and 1.018 after, bound 2.36 %). The level gate now PASSES (grass at 1.28 px 5.34 % to 1.34 %). The rim gate's one blade for 4 is +0.4 % pooled (was +6.4 %); it still fails on 93 single bands (387), nearly all in the hand-over octave inside the rim. The shader's two other draws (which plants stand across the hand-over, which fragments of a solid are kept) are still multiples of the turn: listed, not repaired.
+
 ## 2026-12-28 — one blade for 4's excess placed: a plant's level is drawn from its turn
 
 Report only. The split forced every plant to one level and read level with the mean; the rim gate's bands hold the levels as they fall and read 6 to 7 % over. A new instrument on the gate's own poses and bands: as the levels fall +8.4 to +9.2 % at 2.5 to 4.8 m, each level alone -1.2 to +3.4 %. The broad blades' share by facing averages 1.073 in the mix and 1.008 to 1.025 for a level alone, because the draw that decides a plant's level across the change-over octave is its turn (`own = yaw / TAU`). With the draw scrambled from the turn (scratch, not kept) the share is 1.009 and the band -0.15 %. A second excess of 4 to 6 % in the octave inside the rim, own blades included, is not placed. Nothing repaired.

@@ -18632,7 +18632,7 @@ mod app {
                                                 .max(1e-6)
                                             / px
                                     });
-                                let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
+                                let own = s.draw;
                                 let _ = (px_tall, px_part);
                                 // The level its bucket has from the eye that built the set
                                 // (as the instances are drawn, standing there).
@@ -18691,7 +18691,7 @@ mod app {
                                 .part_m
                                 .filter(|_| self.flora_solids)
                                 .map(|m| m * s.scale * seen_px);
-                            let own = (s.yaw / std::f64::consts::TAU).rem_euclid(1.0);
+                            let own = s.draw;
                             let _ = (px_tall, px_part);
                             // The level its bucket has from the eye that built the set: what
                             // a plant placed as vertices of its own is drawn at (the plants
@@ -22278,6 +22278,121 @@ first undrawable member at {:?}",
                 );
             }
         }
+    }
+
+    /// ★ **A STAND CHANGING LEVEL SHARES THE COUNTED LIGHT BY FACING AS ONE LEVEL DOES**
+    /// (docs/46 row 118, 2026-12-28; the gate decided by the Claude on Robin's Mac). A
+    /// broad blade's share of the counted light by its facing is made to average one over
+    /// every turn a plant can stand at (`facing_share`, `globe.wgsl`). It did for a stand
+    /// drawn at any one level (1.008 to 1.025) and not for the levels as they fall across
+    /// a change-over (1.073), because a plant's level was drawn from its turn.
+    ///
+    /// The rim gate's pose, 36 places, the levels as they fall: over the pixels of broad
+    /// blades in two bands of ground inside the change-over, the share's mean is one
+    /// within `canopy::patch_to_patch` (2.36 %).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_stand_changing_level_shares_the_counted_light_as_one_level_does() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let half = (crate::terra::fly_camera::DEFAULT_FOV_Y / 2.0).tan();
+        let (alt, pitch) = (1.7f64, -0.6f64);
+        let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            .expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        let bands = [(2.5f64, 3.5f64), (3.5, 5.2)];
+        let mut by_band = vec![Vec::<f64>::new(); bands.len()];
+        for i in 0..36 {
+            let (lat, lon) = (
+                53.496 + 0.002 * (i / 6) as f64,
+                -8.510 + 0.002 * (i % 6) as f64,
+            );
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            terra.set_flora_budget(20_000);
+            terra.set_flora_level_only(-1);
+            terra.set_flora_reports(0);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            rest(&mut terra);
+            terra.set_flora_reports(3);
+            let shares = rest(&mut terra);
+            terra.set_flora_reports(0);
+            for (b, &(near, far)) in bands.iter().enumerate() {
+                let (mut n, mut sum) = (0.0f64, 0.0f64);
+                for y in 0..h {
+                    let below = -pitch + (((y as f64 + 0.5) / h as f64 - 0.5) * 2.0 * half).atan();
+                    if below <= 1e-3 || !(near..far).contains(&(alt / below.tan())) {
+                        continue;
+                    }
+                    for x in 0..w {
+                        let at = (y * w + x) * 4;
+                        // A broad blade's pixel holds its share, then 1, 1.
+                        if shares[at + 2] == 1.0 && shares[at + 3] == 1.0 {
+                            n += 1.0;
+                            sum += f64::from(shares[at]);
+                        }
+                    }
+                }
+                assert!(
+                    n > 1_000.0,
+                    "no broad blades {near} to {far} m off at place {i}"
+                );
+                by_band[b].push(sum / n);
+            }
+        }
+        let bound = crate::terra::canopy::patch_to_patch();
+        let mut failed = Vec::new();
+        for (b, &(near, far)) in bands.iter().enumerate() {
+            let v = &by_band[b];
+            let mean = v.iter().sum::<f64>() / v.len() as f64;
+            let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+            println!(
+                "ground {near} to {far} m off, the levels as they fall: the broad blades' share by facing averages {mean:.4} +- {:.4} over {} places (bound {bound:.4} about one)",
+                (var / v.len() as f64).sqrt(),
+                v.len()
+            );
+            if (mean - 1.0).abs() > bound {
+                failed.push(format!("{near} to {far} m: {mean:.4}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "the share by facing does not average one: {failed:?}"
+        );
     }
 
     /// ★ **INSTRUMENT, NOT A GATE: THE RIM GATE'S BANDS, BY LEVEL AND AS THE LEVELS FALL**
