@@ -2370,7 +2370,7 @@ mod tests {
     /// [`patch_to_patch`] of the same patch thinned to that cover and seen by rays. No
     /// number here belongs to a kind.
     #[test]
-    #[ignore = "rays through three stands along every line: over an hour"]
+    #[ignore = "rays through three stands along every line: minutes; run with --release"]
     fn the_table_read_at_a_thin_cover_is_the_stand_at_that_cover() {
         let mats = crate::materials::load();
         let bound = patch_to_patch();
@@ -2394,8 +2394,7 @@ mod tests {
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             let mut worst = (0.0f64, String::new());
-            // An instrument's convenience: only these lines (the whole takes over an hour,
-            // nearly all of it rays along the flattest lines).
+            // An instrument's convenience: only these lines.
             let only: Option<Vec<usize>> = std::env::var("THIN_LINES")
                 .ok()
                 .map(|l| l.split(',').filter_map(|i| i.parse().ok()).collect());

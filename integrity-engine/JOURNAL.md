@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — checks on ca4cba2; the round-part stand-in reported
+
+Thin-cover gate whole: passes, worst -1.67 %, 210 s. Rim gate: 12 bands, 7 old and 5 new marginal ones in the same near region. Eye-height read: +0.26 to +0.56 ms a frame natively; today the frame clock reads about 5 ms high on old commits too, cause unknown. How coarser round levels are made (one swell, for the plan outline) and what they would have to conserve (the side as well) is in docs/46 row 118, for decision.
+
 ## 2026-12-28 — the plants' table is counted at build time and shipped
 
 **What:** the build counts the table (26 s native) and writes it under the hash of what it is counted from; the engine asks for it by that key through `data_wanted`, takes it if it is this build's and refuses it otherwise, counting as before. Decided by the Claude on Robin's Mac.
