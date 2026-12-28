@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the excess inside the rim placed: thinned plants hide more than their weight
+
+Report only. Across the hand-over's octave the ground's pixel takes the drawn plants to hide their weight `w` of what the whole stand hides; along a slanted line they hide `1 - (1 - h)^w` (measured 0.840 of the band at w = 0.687 where the rule takes 0.641; the law gives 0.843). More plant pixels, fewer ground pixels than the mixture allows for, so the dark bare ground is under-shown: +2 to +5 %. A further +2 to +4 % of own blades drawn whole at 3.8 to 6.2 m is not placed. Candidate repair, not built: the ground asks the count what the thinned stand hides.
+
 ## 2026-12-28 — the level's draw is the plant's own, not its turn
 
 `Sited::draw`, a number of the cell's beside the turn and the size. Two gates, each seen failing with the turn as the draw: within a level the turns are even (mean direction 0.45 before, 0.01 after, chance under 0.04), and a stand changing level shares the counted light by facing as one level does (1.073 before, 1.012 and 1.018 after, bound 2.36 %). The level gate now PASSES (grass at 1.28 px 5.34 % to 1.34 %). The rim gate's one blade for 4 is +0.4 % pooled (was +6.4 %); it still fails on 93 single bands (387), nearly all in the hand-over octave inside the rim. The shader's two other draws (which plants stand across the hand-over, which fragments of a solid are kept) are still multiples of the turn: listed, not repaired.

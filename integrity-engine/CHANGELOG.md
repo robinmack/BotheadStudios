@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** grass a few metres off was up to 9% too bright where it changes from one level of detail to the next, because which level a plant took was decided by which way it was turned.
+
 - **Fixed:** every surface was drawn slightly too dark, most on dark materials (grass about 4%, deep foliage more), because the texture levels were rounded upward one after another. The levels now keep their true mean. Near views brighten a little; views from high up do not change.
 
 - **Fixed:** the light on distant grass and forest seen at a slant was counted from the wrong surfaces (blade and crown tops that crossed the edge of the counted patch lost to lower ones). The counted light was up to 16% off at steep slants; pictures change by a few display steps.
@@ -2071,7 +2073,6 @@ motion, not just voxel self-gravity.
 ## [0.7.2] — 2026-07-09
 
 ### Fixed
-- Grass a few metres off was up to 9 % too bright where it changes from one level of detail to the next: which level a plant took was decided by which way it was turned.
 - **Probe clipped into crater walls — looked duplicated and rested at the wrong height.** The sphere
   only collided with the terrain column directly beneath it, so near a dig it embedded in the wall
   (visible through the thin smoothed surface as a "second ball"). Replaced with proper **sphere-vs-

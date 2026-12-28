@@ -22395,6 +22395,185 @@ first undrawable member at {:?}",
         );
     }
 
+    /// ★ **INSTRUMENT, NOT A GATE: WHICH SIDE OF THE HAND-OVER CARRIES THE EXCESS INSIDE THE
+    /// RIM** (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Across
+    /// the octave inside the rim a plant stands with the chance its weight gives and the
+    /// ground takes up the rest of the stand's share. The bands there read 4 to 7 % over
+    /// the ground's counted mean, a plant's own blades too, which agree with the counted
+    /// look elsewhere.
+    ///
+    /// The rim gate's near pose, 36 places, by band of ground, with the hand-over as shipped
+    /// and with every plant of the set drawn whole, beside the mean (no plant drawn): the
+    /// band's light, the share of its pixels that show a drawn plant, and the weight the
+    /// rule gives the band (`w`, from each row's distance). The ground shows what is left
+    /// to it taking the drawn plants to hide `w` of what the whole stand hides
+    /// (`between_with`, `globe.wgsl`); printed beside what they do hide. (The light is also
+    /// split by a picture whose plants send none: that control darkens the plants the
+    /// ground carries too, so it splits plants of both sides from bare ground, not one side
+    /// of the hand-over from the other.) Changes nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn which_side_of_the_hand_over_carries_the_excess_inside_the_rim() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let half = (crate::terra::fly_camera::DEFAULT_FOV_Y / 2.0).tan();
+        let (alt, pitch) = (1.7f64, -0.6f64);
+        let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            .expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_mean_without(0b011);
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        let bands = [
+            (2.5f64, 3.5f64),
+            (3.8, 4.4),
+            (4.4, 5.2),
+            (5.2, 6.2),
+            (6.2, 7.4),
+        ];
+        // The ground distance each row of the picture looks at.
+        let off = |y: usize| {
+            let below = -pitch + (((y as f64 + 0.5) / h as f64 - 0.5) * 2.0 * half).atan();
+            (below > 1e-3).then(|| alt / below.tan())
+        };
+        // By level (own blades, one blade for 4), by band, by place:
+        // [the mean, plants as shipped, ground as shipped, plants whole, ground whole,
+        //  plant pixels' share as shipped, the same whole, the rule's weight].
+        let mut all = vec![vec![Vec::<[f64; 8]>::new(); bands.len()]; 2];
+        let mut rim = 0.0;
+        for i in 0..36 {
+            let (lat, lon) = (
+                53.496 + 0.002 * (i / 6) as f64,
+                -8.510 + 0.002 * (i % 6) as f64,
+            );
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            terra.set_flora_budget(20_000);
+            terra.set_flora_level_only(-1);
+            terra.set_flora_fade(true);
+            terra.set_flora_dark(false);
+            terra.set_flora_reports(0);
+            for _ in 0..40 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            rest(&mut terra);
+            terra.set_flora_budget(1);
+            let mean = rest(&mut terra);
+            terra.set_flora_budget(20_000);
+            rest(&mut terra);
+            // The slant distance at which the kind is at the cut: the hand-over's far end.
+            rim = terra.flora_kind_heights().last().copied().unwrap_or(0.0)
+                / terra.flora_cut()[1].max(1e-12);
+            for (l, level) in [0i32, 1].into_iter().enumerate() {
+                terra.set_flora_level_only(level);
+                let mut shots = Vec::new();
+                for fade in [true, false] {
+                    terra.set_flora_fade(fade);
+                    terra.set_flora_dark(false);
+                    let lit = rest(&mut terra);
+                    terra.set_flora_reports(1);
+                    let marks = rest(&mut terra);
+                    terra.set_flora_reports(0);
+                    terra.set_flora_dark(true);
+                    let dark = rest(&mut terra);
+                    terra.set_flora_dark(false);
+                    shots.push((lit, dark, marks));
+                }
+                terra.set_flora_fade(true);
+                for (b, &(near, far)) in bands.iter().enumerate() {
+                    let mut v = [0.0f64; 8];
+                    let mut n = 0.0f64;
+                    for y in 0..h {
+                        let Some(d) = off(y).filter(|d| (near..far).contains(d)) else {
+                            continue;
+                        };
+                        let weight = (rim / d.hypot(alt)).log2().clamp(0.0, 1.0);
+                        for x in 0..w {
+                            let at = (y * w + x) * 4;
+                            n += 1.0;
+                            v[0] += f64::from(mean[at + 1]);
+                            for (k, (lit, dark, marks)) in shots.iter().enumerate() {
+                                let (lit, dark) = (f64::from(lit[at + 1]), f64::from(dark[at + 1]));
+                                v[1 + 2 * k] += lit - dark;
+                                v[2 + 2 * k] += dark;
+                                v[5 + k] += f64::from(u8::from(marks[at + 2] == 1.0));
+                            }
+                            v[7] += weight;
+                        }
+                    }
+                    all[l][b].push(v.map(|x| x / n.max(1.0)));
+                }
+            }
+        }
+        terra.set_flora_level_only(-1);
+        println!(
+            "pitch {pitch}, eye {alt} m: the hand-over ends {rim:.2} m off along the line of sight"
+        );
+        for (l, name) in ["its own blades", "one blade for 4"].iter().enumerate() {
+            for (b, &(near, far)) in bands.iter().enumerate() {
+                let of = |f: &dyn Fn(&[f64; 8]) -> f64| {
+                    let v: Vec<f64> = all[l][b].iter().map(f).collect();
+                    let m = v.iter().sum::<f64>() / v.len() as f64;
+                    let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64;
+                    (m, (var / v.len() as f64).sqrt())
+                };
+                let wt = of(&|v| v[7]);
+                let shipped = of(&|v| (v[1] + v[2]) / v[0] - 1.0);
+                let whole = of(&|v| (v[3] + v[4]) / v[0] - 1.0);
+                let parts = of(&|v| v[0]);
+                let (p, g, p1, g1) = (of(&|v| v[1]), of(&|v| v[2]), of(&|v| v[3]), of(&|v| v[4]));
+                let (px, px1) = (of(&|v| v[5]), of(&|v| v[6]));
+                println!(
+                    "{name}, ground {near} to {far} m off, the rule's weight {:.3}: as shipped {:+.4} +- {:.4} over the mean; every plant whole {:+.4} +- {:.4}",
+                    wt.0, shipped.0, shipped.1, whole.0, whole.1
+                );
+                println!(
+                    "      a pixel's light: the mean {:.4}; as shipped plants {:.4} + ground {:.4}; whole plants {:.4} + ground {:.4}; plant pixels {:.4} of the band as shipped, {:.4} whole",
+                    parts.0, p.0, g.0, p1.0, g1.0, px.0, px1.0
+                );
+                // What the ground's rule takes the drawn plants to hide (their weight of what
+                // the whole stand hides), and what plants thinned to that weight by number
+                // hide if each hides alone of the others.
+                let by_rule = of(&|v| v[7] * v[6]);
+                let alone = of(&|v| 1.0 - (1.0 - v[6]).max(1e-12).powf(v[7]));
+                println!(
+                    "      plants drawn hide {:.4} of the band; the ground's rule takes them to hide the weight of the whole stand's, {:.4}; thinned by number, each alone of the others, {:.4}",
+                    px.0, by_rule.0, alone.0
+                );
+            }
+        }
+    }
+
     /// ★ **INSTRUMENT, NOT A GATE: THE RIM GATE'S BANDS, BY LEVEL AND AS THE LEVELS FALL**
     /// (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Two figures
     /// for one blade for 4 disagreed: a window with every plant made that level read level
