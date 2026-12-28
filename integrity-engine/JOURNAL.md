@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the order from here (04:05, head c07d294)
+
+A: the table's lines by the derived criterion out to the horizon, the clamp removed in shader and count together (report, then build if under 2 MB and a minute; gate: table within 2.36 % of the exact count from straight down to 88 degrees). B: the count stands on the finest mesh; then report how far coarser oak levels hide more. C: the ground sums the weight along the line of sight inside the stand's height; the hand-over's gate weighs by kind and stands higher. D: the light half of own blades over the mean, rerun after A. Then gates, the 5206 preview on the head, stills, report; then the cut set's size, the sweep, the three-part blade, the set gate, the shadow count. Every open item is listed in docs/46 row 118 under this date.
+
 ## 2026-12-28 — the table beside the count at the exact line and cover
 
 Report only. Past 78.5 degrees from straight down the table is held (and the count itself turns flatter lines up to its last): a whole stand loses under 2 points of what it hides, a thin one 10 to 28, and thin stands are what the hand-over asks for. Between 65.4 and 78.5 degrees the read between lines is 1 to 3.6 points under the exact count, which is the hides half of own blades reading over the mean. The cover axis under a quarter is within half a point except at the last line. The oak's count stands on the coarsest rung, which hides 3 to 7 points more from a slant than the finer rungs drawn near. The hand-over gate's oak scenes held no hand-over (a weight summed over kinds); owed.
