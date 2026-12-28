@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (late night) — the own blades' light term by term: two terms, and the gap changes sign with the Sun
+
+- **What:** the instrument (`the_drawn_blades_mean_cosine_beside_the_counted_one`) now reads, on the own blades' plant pixels, the drawn light's Sun and sky parts beside the counted look's, the shading law's cosine beside the plain cosine of the mesh's normal, and the faces turned from the Sun; `BLADES_FINE` repeats twelve places at two and three times the picture's size; `BLADES_EPOCH` names the day (a midsummer noon gives a 59.9 deg Sun). Report only; nothing repaired.
+- **Verified (RTX 5060 Ti native, 640 x 400, 36 places, one run each):**
+
+| drawn beside counted | Sun 13.2, line 55.7 | Sun 13.2, line 71.1 | Sun 59.9, line 55.7 | Sun 59.9, line 71.1 |
+|---|---|---|---|---|
+| the Sun's part | -5.4 +- 0.7 % | -5.9 +- 0.6 % | +2.0 +- 0.8 % | +11.1 +- 0.7 % |
+| the sky's part | -2.2 +- 0.7 % | +1.5 +- 0.6 % | -2.1 +- 0.7 % | +1.8 +- 0.6 % |
+| both | -4.9 +- 0.7 % | -4.9 +- 0.6 % | +1.3 +- 0.8 % | +9.4 +- 0.7 % |
+| the shading law's cosine beside the plain one | -4.6 % | -3.2 % | -4.8 % | -3.1 % |
+| the plain cosine beside the table's | -0.8 % | -2.8 % | +7.2 % | +14.7 % |
+| faces turned from the Sun, drawn / counted | 0.032 / 0.023 | 0.006 / 0.001 | 0.055 / 0.072 | 0.150 / 0.166 |
+
+  The air and everything else the shader adds: 0.00 %. Finer pictures: mean cosine +0.5 % (x2), +0.4 % (x3); plant pixels' light +0.4, +0.3 %.
+- **Reading:** two terms. The shading law (the material's relief and grain on a blade, which the count does not carry) takes 3 to 5 % off at every Sun. The second is which surface is seen: the picture shows more of what faces a high Sun and less of what faces a low one than the count says. Its cause is not placed. The picture's sampling is ruled out.
+- **Not done:** relief and grain are not split from each other; the count at the exact Sun is from one patch (scatter 2.4 %); no repair.
+- **Ledgered:** the rim gate judges three places; its pooled figure wants 36.
+
 ## 2026-12-27 (night) — the split: the own blades are drawn darker than the counted look
 
 - **What:** the instrument splits the window's light into plant pixels and ground pixels, per level, two lines, 36 places, faced and unfaced, beside the ground's counted mean.

@@ -18055,7 +18055,8 @@ mod app {
                 + if self.flora_facing { 0.0 } else { 256.0 }
                 + if self.far_ground_counted { 0.0 } else { 512.0 }
                 + if self.ground_shows_dry { 1024.0 } else { 0.0 }
-                + [0.0, 2048.0, 4096.0, 8192.0][usize::from(self.flora_reports.min(3))];
+                + [0.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0]
+                    [usize::from(self.flora_reports.min(6))];
             let Some(b) = self.flora_at.filter(|b| b.n > 0) else {
                 return [0.0, flags, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             };
@@ -19454,7 +19455,10 @@ mod app {
         /// face, 1, the kind's cover fraction at the plant's foot]`; 2 `[the line of sight's angle from straight down, its bearing from
         /// the Sun, 1, the Sun's height]`, radians; 3 on a broad blade `[its share of the
         /// counted light by its facing, the Sun's light over the sky's, 1, 1]`. The ground is
-        /// nothing in 1, 2 and 3.
+        /// nothing in 1 to 6. 4, 5 and 6 (green band): the plant's own light in its parts
+        /// `[the Sun's, the sky's, 1, its colour]`; the stand's counted look there in the
+        /// same parts `[.., .., 1, the beam]`; and `[the shading law's cosine, the plain
+        /// cosine of the mesh's normal, 1, 1 where that normal is turned from the Sun]`.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_reports(&mut self, what: u8) {
             self.flora_reports = what;
@@ -21244,6 +21248,14 @@ first undrawable member at {:?}",
                 )
                 .expect("the shipped Earth loads");
             terra.set_alt_bounds(0.05, 8.0e10);
+            // `BLADES_EPOCH` (unix seconds) names the day; the Sun is then put over the
+            // place's longitude on it, so a summer day is a high Sun.
+            if let Some(t) = std::env::var("BLADES_EPOCH")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                terra.set_epoch(t);
+            }
             terra.set_epoch_sun_over_lon(-8.5);
             terra.set_draw_flora(true);
             terra.set_flora_mean_without(0b011);
@@ -21273,7 +21285,7 @@ first undrawable member at {:?}",
                      h: usize,
                      ground: bool,
                      places: &[(f64, f64)]|
-         -> Vec<Vec<[f64; 21]>> {
+         -> Vec<Vec<[f64; 32]>> {
             let mut terra = stood_up(w, h);
             let mut by_level = vec![Vec::new(); 3];
             for &(lat, lon) in places {
@@ -21308,7 +21320,7 @@ first undrawable member at {:?}",
                     rest(&mut terra);
                 }
                 for (level, of_level) in by_level.iter_mut().enumerate() {
-                    let mut sums = [0.0f64; 21];
+                    let mut sums = [0.0f64; 32];
                     sums[20] = mean_light;
                     terra.set_flora_level_only(level as i32);
                     terra.set_flora_reports(0);
@@ -21332,6 +21344,39 @@ first undrawable member at {:?}",
                                 sums[12] += 1.0;
                                 sums[13] += f64::from(shares[i]);
                                 sums[14] += f64::from(shares[i + 1]);
+                            }
+                        }
+                    }
+                    // ★ The own blades' light in its parts beside the counted look's, the
+                    // shading law's cosine beside the plain one, and the faces turned
+                    // from the Sun (many places only).
+                    if places.len() > 3 && level == 0 {
+                        terra.set_flora_reports(4);
+                        let own = rest(&mut terra);
+                        terra.set_flora_reports(5);
+                        let counted = rest(&mut terra);
+                        terra.set_flora_reports(6);
+                        let law = rest(&mut terra);
+                        for &i in &window {
+                            if own[i + 2] == 1.0 && counted[i + 2] == 1.0 && law[i + 2] == 1.0 {
+                                sums[21] += 1.0;
+                                for (k, v) in [
+                                    own[i],
+                                    own[i + 1],
+                                    own[i + 3],
+                                    counted[i],
+                                    counted[i + 1],
+                                    counted[i + 3],
+                                    law[i],
+                                    law[i + 1],
+                                    law[i + 3],
+                                    light[i + 1],
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    sums[22 + k] += f64::from(v);
+                                }
                             }
                         }
                     }
@@ -21364,10 +21409,10 @@ first undrawable member at {:?}",
             }
             by_level
         };
-        let pooled = |by: Vec<Vec<[f64; 21]>>| -> Vec<[f64; 21]> {
+        let pooled = |by: Vec<Vec<[f64; 32]>>| -> Vec<[f64; 32]> {
             by.iter()
                 .map(|places| {
-                    let mut sum = [0.0f64; 21];
+                    let mut sum = [0.0f64; 32];
                     for p in places {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += v;
@@ -21389,6 +21434,35 @@ first undrawable member at {:?}",
             })
             .collect();
         let over_places = drawn(640, 400, true, &many);
+        // ★ WHETHER THE PICTURE SAMPLES THE BLADES FAIRLY (`BLADES_FINE`): twelve of the
+        // places at two and three times the picture's size, beside the same twelve.
+        if std::env::var("BLADES_FINE").is_ok() {
+            let twelve = &many[..12];
+            let coarse = &over_places;
+            for by in [2usize, 3] {
+                let fine = drawn(640 * by, 400 * by, true, twelve);
+                for level in 0..3 {
+                    let beside = |f: &dyn Fn(&[f64; 32]) -> f64| {
+                        let v: Vec<f64> = fine[level]
+                            .iter()
+                            .zip(&coarse[level][..12])
+                            .map(|(a, b)| f(a) / f(b) - 1.0)
+                            .collect();
+                        let mean = v.iter().sum::<f64>() / v.len() as f64;
+                        let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                            / (v.len() - 1) as f64;
+                        (mean, (var / v.len() as f64).sqrt())
+                    };
+                    let share = beside(&|p| p[15] / p[7]);
+                    let cosine = beside(&|p| p[2] / p[0].max(1.0));
+                    let plant = beside(&|p| p[16] / p[15].max(1.0));
+                    println!(
+                        "FINER x{by}, level {level}, twelve places beside the same at 640 x 400: plant pixels' share {:+.4} +- {:.4}; mean cosine {:+.4} +- {:.4}; plant pixels' light {:+.4} +- {:.4}",
+                        share.0, share.1, cosine.0, cosine.1, plant.0, plant.1
+                    );
+                }
+            }
+        }
         let small = pooled(drawn(640, 400, true, &places));
         let large = pooled(drawn(1280, 800, true, &places));
         // The same with the ground left out of the picture: a face the ground stands in
@@ -21428,7 +21502,7 @@ first undrawable member at {:?}",
             {
                 // A mean over the places and one deviation of that mean, each place
                 // weighted alike.
-                let of = |f: &dyn Fn(&[f64; 21]) -> f64| {
+                let of = |f: &dyn Fn(&[f64; 32]) -> f64| {
                     let v: Vec<f64> = over_places[level].iter().map(f).collect();
                     let mean = v.iter().sum::<f64>() / v.len() as f64;
                     let var =
@@ -21447,6 +21521,31 @@ first undrawable member at {:?}",
                 // showing, (b) plant pixels brighter, (c) ground pixels brighter (each
                 // taken at the mean of the two pictures' other terms), as shares of the
                 // own-blade window's light. `(plant, ground)` = the sums' places.
+                if level == 0 {
+                    // ★ TERM BY TERM (asked for by the Claude on Robin's Mac): over the
+                    // own blades' plant pixels, each a mean over the places.
+                    let term = |k: usize| of(&|p| p[22 + k] / p[21].max(1.0));
+                    let (sun, sky, col) = (term(0), term(1), term(2));
+                    let (csun, csky, beam) = (term(3), term(4), term(5));
+                    let (law, plain, away) = (term(6), term(7), term(8));
+                    let shown = term(9);
+                    let ratio =
+                        |a: usize, b: usize| of(&|p| p[22 + a] / p[22 + b].max(1e-12) - 1.0);
+                    let (by_sun, by_sky) = (ratio(0, 3), ratio(1, 4));
+                    let whole = of(&|p| (p[22] + p[23]) / (p[25] + p[26]).max(1e-12) - 1.0);
+                    let rest_of = of(&|p| p[31] / (p[22] + p[23]).max(1e-12) - 1.0);
+                    let law_by_plain = ratio(6, 7);
+                    println!(
+                        "  TERMS, own blades' plant pixels: the Sun's part {:.4} +- {:.4} drawn, {:.4} +- {:.4} counted ({:+.4} +- {:.4}); the sky's part {:.4} +- {:.4} drawn, {:.4} +- {:.4} counted ({:+.4} +- {:.4}); the two together beside the counted look {:+.4} +- {:.4}; the pixel as shown beside its two parts {:+.4} +- {:.4} (the air and all else); shown {:.4}",
+                        sun.0, sun.1, csun.0, csun.1, by_sun.0, by_sun.1,
+                        sky.0, sky.1, csky.0, csky.1, by_sky.0, by_sky.1,
+                        whole.0, whole.1, rest_of.0, rest_of.1, shown.0
+                    );
+                    println!(
+                        "    the shading law's cosine {:.4} +- {:.4} beside the plain cosine of the mesh's normal {:.4} +- {:.4} ({:+.4} +- {:.4}); the blades' own colour {:.4}; the beam {:.4}; faces turned from the Sun {:.4} +- {:.4} of the plant pixels",
+                        law.0, law.1, plain.0, plain.1, law_by_plain.0, law_by_plain.1, col.0, beam.0, away.0, away.1
+                    );
+                }
                 for (name, (pl, gr)) in [("faced", (16, 17)), ("unfaced", (18, 19))] {
                     let share = of(&|p| p[15] / p[7]);
                     let plant = of(&|p| p[pl] / p[15].max(1.0));
@@ -21459,7 +21558,7 @@ first undrawable member at {:?}",
                         (mean, (var / v.len() as f64).sqrt())
                     };
                     let pairs = || over_places[level].iter().zip(&over_places[0]);
-                    let split = |p: &[f64; 21], plant: usize, ground: usize| {
+                    let split = |p: &[f64; 32], plant: usize, ground: usize| {
                         (
                             p[15] / p[7],
                             p[plant] / p[15].max(1.0),
@@ -21643,6 +21742,28 @@ first undrawable member at {:?}",
                 let n = hid / (mm * mm) * turns as f64;
                 (hid, cosines / n, thin / n)
             };
+            {
+                // The count's own seen surface along this line, by which way it faces:
+                // the share of it turned from the Sun, and its mean cosine.
+                let mut count = canopy::Counting::new(toward, cell, sun);
+                while count.advance(&mesh, 4096) {}
+                for (si, seen) in count.seen().iter().enumerate().skip(3) {
+                    let (mut all, mut away, mut lit) = (0.0f64, 0.0f64, 0.0f64);
+                    for f in &seen.facing {
+                        let w = f.colour[0] + f.colour[1];
+                        let c = f.normal.normalize_or_zero().dot(sun);
+                        all += w;
+                        away += if c < 0.0 { w } else { 0.0 };
+                        lit += w * c.max(0.0);
+                    }
+                    println!(
+                        "  COUNTED at cover {}: faces turned from the Sun {:.4} of what is seen; mean cosine {:.4}",
+                        canopy::SHARES[si],
+                        away / all.max(1e-12),
+                        lit / all.max(1e-12)
+                    );
+                }
+            }
             let at_none = {
                 let v: Vec<f64> = patches.iter().map(|l| l[0].hidden_per_share).collect();
                 v.iter().sum::<f64>() / v.len() as f64

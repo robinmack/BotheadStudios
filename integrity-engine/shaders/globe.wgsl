@@ -836,6 +836,28 @@ fn plant_shown(i : VOut) -> vec4<f32> {
     }
     let beam = slope_beam(kind, share, g.slope, i.foot.xyz);
     let own = i.col * lit_through(i, i.mat, max(i.rough, 0.0), normalize(i.normal), beam);
+    // An instrument's controls (native gates only), green band, past the air and the curve.
+    // 16384: the plant's own light in its parts: the Sun's, the sky's, 1, its own colour.
+    // 32768: the stand's counted look at this pixel in the same parts, 1, and the beam.
+    // 65536: the Sun's part per unit of colour and of the Sun's gain (the shading law's
+    // cosine, with the material's relief and grain), the plain cosine of the mesh's normal,
+    // 1, and 1 where that normal is turned from the Sun.
+    if ((u32(u.plants.y) & 114688u) != 0u) {
+        let lp = lit_parts(i, i.mat, max(i.rough, 0.0), normalize(i.normal));
+        let to_plant = normalize(i.wpos);
+        let season = turned_at(degrees(asin(clamp(foot_up.y, -1.0, 1.0))));
+        if ((u32(u.plants.y) & 16384u) != 0u) {
+            return vec4<f32>(i.col.g * lp.sun.g * beam, i.col.g * lp.sky.g, 1.0, i.col.g);
+        }
+        if ((u32(u.plants.y) & 32768u) != 0u) {
+            let all = stand_look(kind, share, to_plant, beam, foot_up, season).g * u.tint.g;
+            let sky = stand_look(kind, share, to_plant, 0.0, foot_up, season).g * u.tint.g;
+            return vec4<f32>(all - sky, sky, 1.0, beam);
+        }
+        let n = normalize(i.normal);
+        let ndl = dot(n, normalize(u.light_dir.xyz));
+        return vec4<f32>(lp.sun.g / max(u.tint.g * u.atm.w, 1.0e-9), max(ndl, 0.0), 1.0, select(0.0, 1.0, ndl < 0.0));
+    }
     // A plant drawn as one closed solid (`flora::level_for`; its vertices say so by a
     // roughness under zero) is lit as the stand's own counted look, the mean's.
     var shown = own;
@@ -1222,7 +1244,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
-    if ((u32(u.plants.y) & 14336u) != 0u) {
+    if ((u32(u.plants.y) & 129024u) != 0u) {
         return vec4<f32>(0.0);
     }
     return seen(i, reflected);
