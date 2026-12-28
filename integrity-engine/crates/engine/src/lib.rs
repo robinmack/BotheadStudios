@@ -22280,6 +22280,214 @@ first undrawable member at {:?}",
         }
     }
 
+    /// ★ **INSTRUMENT, NOT A GATE: THE RIM GATE'S BANDS, BY LEVEL AND AS THE LEVELS FALL**
+    /// (docs/46 row 118, 2026-12-28; asked for by the Claude on Robin's Mac). Two figures
+    /// for one blade for 4 disagreed: a window with every plant made that level read level
+    /// with the ground's counted mean, and the rim gate's bands, where the levels fall as
+    /// the eye's distance has them, read 6 to 7 % over it. At the gate's two poses and over
+    /// its own bands of ground, 36 places: each band's light over the mean's with the
+    /// levels as they fall, and with every plant made its own blades, one blade for 4 and
+    /// one for 16; the share of the band's pixels that show a plant, a plant pixel's light
+    /// and a ground pixel's (green, as light); and the broad blades without their share by
+    /// facing. Changes nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_rims_bands_by_level_and_as_the_levels_fall() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (w, h) = (640usize, 400usize);
+        let half = (crate::terra::fly_camera::DEFAULT_FOV_Y / 2.0).tan();
+        let alt = 1.7f64;
+        let rest = |lit: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while same < 20 {
+                lit.render().expect("a frame");
+                let px = lit.frame_light().expect("a frame of light");
+                same = if !lit.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+                assert!(frames < 20_000, "the picture never came to rest");
+            }
+            last
+        };
+        for (pitch, budget, bands) in [
+            (
+                -0.6f64,
+                20_000usize,
+                vec![(1.2f64, 1.7f64), (2.5, 3.5), (3.5, 5.2), (5.2, 7.2)],
+            ),
+            (
+                -0.15,
+                130_000,
+                vec![(2.7, 3.7), (3.7, 4.8), (4.8, 6.8), (6.8, 12.0)],
+            ),
+        ] {
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5);
+            terra.set_draw_flora(true);
+            terra.set_flora_mean_without(0b011);
+            let down = -pitch;
+            // The rows of the picture that look at ground `near..far` metres off.
+            let rows = |near: f64, far: f64| -> Vec<usize> {
+                (0..h)
+                    .filter(|&y| {
+                        let below =
+                            down + (((y as f64 + 0.5) / h as f64 - 0.5) * 2.0 * half).atan();
+                        below > 1e-3 && (near..far).contains(&(alt / below.tan()))
+                    })
+                    .collect()
+            };
+            // By band, by way of drawing (as they fall, own, for 4, for 16), by place:
+            // [light over the mean's less one, plant pixels' share, a plant pixel's light,
+            // a ground pixel's light, unfaced light over the mean's less one, the mean's
+            // light a pixel].
+            let mut all = vec![vec![Vec::<[f64; 10]>::new(); 4]; bands.len()];
+            for i in 0..36 {
+                let (lat, lon) = (
+                    53.496 + 0.002 * (i / 6) as f64,
+                    -8.510 + 0.002 * (i % 6) as f64,
+                );
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                terra.set_flora_budget(budget);
+                terra.set_flora_level_only(-1);
+                terra.set_flora_reports(0);
+                for _ in 0..40 {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                rest(&mut terra);
+                terra.set_flora_budget(1);
+                let mean = rest(&mut terra);
+                terra.set_flora_budget(budget);
+                rest(&mut terra);
+                if i == 0 {
+                    let tall = terra.flora_kind_heights();
+                    println!(
+                        "pitch {pitch}: {} plants, the rim {:.1} m off",
+                        terra.flora_count(),
+                        tall.last().copied().unwrap_or(0.0) / terra.flora_cut()[1].max(1e-12)
+                    );
+                }
+                for (m, level) in [-1i32, 0, 1, 2].into_iter().enumerate() {
+                    terra.set_flora_level_only(level);
+                    terra.set_flora_reports(0);
+                    let light = rest(&mut terra);
+                    terra.set_flora_facing(false);
+                    let unfaced = rest(&mut terra);
+                    terra.set_flora_facing(true);
+                    terra.set_flora_reports(1);
+                    let marks = rest(&mut terra);
+                    terra.set_flora_reports(3);
+                    let shares = rest(&mut terra);
+                    terra.set_flora_reports(0);
+                    if i == 0 && m == 0 {
+                        println!(
+                            "   the plants handed to geometry by kind then level, as the levels fall: {:?}",
+                            terra.flora_handed_by_level()
+                        );
+                    }
+                    for (b, &(near, far)) in bands.iter().enumerate() {
+                        let (mut broad, mut share, mut thin, mut un_plants) =
+                            (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                        let (mut n, mut sum, mut un, mut of_mean) =
+                            (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                        let (mut plants, mut on_plants, mut on_ground) = (0.0f64, 0.0f64, 0.0f64);
+                        for y in rows(near, far) {
+                            for x in 0..w {
+                                let at = (y * w + x) * 4;
+                                let g = f64::from(light[at + 1]);
+                                n += 1.0;
+                                sum += g;
+                                un += f64::from(unfaced[at + 1]);
+                                of_mean += f64::from(mean[at + 1]);
+                                if marks[at + 2] == 1.0 {
+                                    plants += 1.0;
+                                    on_plants += g;
+                                    un_plants += f64::from(unfaced[at + 1]);
+                                    thin += f64::from(marks[at + 1]);
+                                    // A broad blade's pixel holds its share (8192); any
+                                    // other plant's holds its light there.
+                                    if shares[at + 2] == 1.0 && shares[at + 3] == 1.0 {
+                                        broad += 1.0;
+                                        share += f64::from(shares[at]);
+                                    }
+                                } else {
+                                    on_ground += g;
+                                }
+                            }
+                        }
+                        all[b][m].push([
+                            sum / of_mean.max(1e-12) - 1.0,
+                            plants / n.max(1.0),
+                            on_plants / plants.max(1.0),
+                            on_ground / (n - plants).max(1.0),
+                            un / of_mean.max(1e-12) - 1.0,
+                            of_mean / n.max(1.0),
+                            broad / plants.max(1.0),
+                            share / broad.max(1.0),
+                            thin / plants.max(1.0),
+                            un_plants / plants.max(1.0),
+                        ]);
+                    }
+                }
+            }
+            terra.set_flora_level_only(-1);
+            for (b, &(near, far)) in bands.iter().enumerate() {
+                println!(
+                    "pitch {pitch}, ground {near} to {far} m off ({} rows):",
+                    rows(near, far).len()
+                );
+                for (m, name) in [
+                    "as the levels fall",
+                    "its own blades",
+                    "one blade for 4",
+                    "one for 16",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let of = |k: usize| {
+                        let v: Vec<f64> = all[b][m].iter().map(|p| p[k]).collect();
+                        let mean = v.iter().sum::<f64>() / v.len() as f64;
+                        let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                            / (v.len() - 1) as f64;
+                        (mean, (var / v.len() as f64).sqrt())
+                    };
+                    let (off, share, plant, ground, un, mean) =
+                        (of(0), of(1), of(2), of(3), of(4), of(5));
+                    let (broad, by_facing, thin, un_plant) = (of(6), of(7), of(8), of(9));
+                    println!(
+                        "   {name:>18}: of its plant pixels {:.4} are a broad blade's, whose share by facing averages {:.4} +- {:.4}; thin faces {:.4}; a plant pixel unfaced {:.4} +- {:.4}",
+                        broad.0, by_facing.0, by_facing.1, thin.0, un_plant.0, un_plant.1
+                    );
+                    println!(
+                        "   {name:>18}: light over the mean's {:+.4} +- {:.4} (unfaced {:+.4} +- {:.4}); plant pixels {:.4} +- {:.4} of the band; a plant pixel {:.4} +- {:.4}, a ground pixel {:.4} +- {:.4}; the mean's pixel {:.4}",
+                        off.0, off.1, un.0, un.1, share.0, share.1, plant.0, plant.1, ground.0, ground.1, mean.0
+                    );
+                }
+            }
+        }
+    }
+
     /// **A plant's own blades beside the stand's counted look**, as light, over thirty-six
     /// places: at each, the window at the middle of a 640 x 400 frame of light, the pixels
     /// that show a plant drawn as its own blades, the Sun's part and the sky's of what each

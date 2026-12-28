@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — one blade for 4's excess placed: a plant's level is drawn from its turn
+
+Report only. The split forced every plant to one level and read level with the mean; the rim gate's bands hold the levels as they fall and read 6 to 7 % over. A new instrument on the gate's own poses and bands: as the levels fall +8.4 to +9.2 % at 2.5 to 4.8 m, each level alone -1.2 to +3.4 %. The broad blades' share by facing averages 1.073 in the mix and 1.008 to 1.025 for a level alone, because the draw that decides a plant's level across the change-over octave is its turn (`own = yaw / TAU`). With the draw scrambled from the turn (scratch, not kept) the share is 1.009 and the band -0.15 %. A second excess of 4 to 6 % in the octave inside the rim, own blades included, is not placed. Nothing repaired.
+
 ## 2026-12-28 — the rim gate judges own blades against the counted look; the half floats in a browser
 
 New hold in the rim gate: a plant's own blades beside the counted look over 36 places, two lines and two Suns, bound 2.36 %. With the old nearness put back it fails (+5.1 % and +13.4 % at a high Sun); on the head it reads -0.4, +1.1, -0.3, +0.4 %. In a browser the half-float levels draw without error, the picture is alike and GPU memory is +51 MiB; this rig cannot time frames. The Moon's near picture is flat because `lunar_regolith` declares only an albedo. Error-carrying eight-bit levels are ledgered as the cheaper form, not built.
