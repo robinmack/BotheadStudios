@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the grain holds its unit mean at every level
+
+The colour's levels are computed unrounded and held as half floats; the shader and the materials are unchanged. New gate `every_level_of_every_material_holds_the_grains_mean` (38 materials, every level over the 1 x 1 level within one part in a thousand): worst 13.6 % before, 0.065 % after. With the count's repair, own blades beside the counted look are -0.39 % +- 0.74 and +0.40 % +- 0.63 at the two columns run (-4.9 % and +9.4 % this morning). Cost: the colour array doubles to 106 MB for 38 materials. Near pictures brighten by up to 10 to 13 codes; far ones do not change. Owed: a still of another body (the native Moon picture is flat). The grain's physical scale is ledgered as an open design question for Robin, not built.
+
 ## 2026-12-28 — the count's nearness repaired
 
 `Counting::advance_both` orders the surfaces over a sample by how far up the line of sight from the ground point each is, the same on every copy of the wrapped patch. New gate `a_count_is_its_stand_seen_with_no_wrap` (a patch as counted beside the same patch by rays with nothing wrapped; tuft and oak): the Sun's light was off by up to 15.9 % and 11.2 %, now within 0.005 % on all 72 readings. Counting time and table bytes unchanged. Own blades beside the counted look are now -3.95 % and -3.15 % at the two columns run, which is the grain. The level and rim gates read the same before and after: broad levels and solids are lit by the table itself, so those gates cannot see a fault in it (ledgered). Stills move by at most 3 codes at the grass site.

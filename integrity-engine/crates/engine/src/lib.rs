@@ -6611,7 +6611,9 @@ mod app {
     ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::Sampler) {
         let textures = texture::generate_all(mats);
         let (n_layers, mip_count) = (textures.len() as u32, textures[0].mips.len() as u32);
-        let mk = |label: &str| {
+        // The colour as half floats (its levels hold their means: `texture::Texture`), the
+        // normals as codes.
+        let mk = |label: &str, format: wgpu::TextureFormat| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -6622,14 +6624,20 @@ mod app {
                 mip_level_count: mip_count,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
         };
-        let (albedo_tex, normal_tex) = (mk("material-textures"), mk("material-normals"));
+        let (albedo_tex, normal_tex) = (
+            mk("material-textures", wgpu::TextureFormat::Rgba16Float),
+            mk("material-normals", wgpu::TextureFormat::Rgba8Unorm),
+        );
         for (layer, t) in textures.iter().enumerate() {
-            for (which, mips) in [(&albedo_tex, &t.mips), (&normal_tex, &t.normal_mips)] {
+            let colour: Vec<Vec<u8>> = (0..t.mips.len()).map(|l| t.level_f16(l)).collect();
+            for (which, mips, texel) in
+                [(&albedo_tex, &colour, 8), (&normal_tex, &t.normal_mips, 4)]
+            {
                 for (mip, data) in mips.iter().enumerate() {
                     let msize = (texture::TEX_SIZE >> mip) as u32;
                     queue.write_texture_t(
@@ -6646,7 +6654,7 @@ mod app {
                         data,
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
-                            bytes_per_row: Some(4 * msize),
+                            bytes_per_row: Some(texel * msize),
                             rows_per_image: Some(msize),
                         },
                         wgpu::Extent3d {
@@ -21698,17 +21706,11 @@ first undrawable member at {:?}",
             let textures = crate::texture::generate_all(&mats);
             let layer = mats.iter().position(|m| m.id == "grass").expect("grass");
             let t = &textures[layer];
-            let top = f64::from(t.mips.last().expect("mips")[1]);
-            let means: Vec<String> = t
-                .mips
-                .iter()
-                .map(|m| {
-                    let s: f64 = m.chunks(4).map(|c| f64::from(c[1])).sum();
-                    format!("{:.4}", s / (m.len() / 4) as f64 / top)
-                })
-                .collect();
+            let held = t.level_means();
+            let top = held.last().expect("levels")[1];
+            let means: Vec<String> = held.iter().map(|m| format!("{:.4}", m[1] / top)).collect();
             println!(
-                "THE GRAIN OVER ITS WHOLE TILE (grass, green; the 1 x 1 level is {top} of 255), by level from the finest: {}",
+                "THE GRAIN OVER ITS WHOLE TILE (grass, green; the 1 x 1 level is {top:.5}), by level from the finest: {}",
                 means.join(" ")
             );
         }

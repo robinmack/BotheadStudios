@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** every surface was drawn slightly too dark, most on dark materials (grass about 4%, deep foliage more), because the texture levels were rounded upward one after another. The levels now keep their true mean. Near views brighten a little; views from high up do not change.
+
 - **Fixed:** the light on distant grass and forest seen at a slant was counted from the wrong surfaces (blade and crown tops that crossed the edge of the counted patch lost to lower ones). The counted light was up to 16% off at steep slants; pictures change by a few display steps.
 
 - **Fixed:** standing under trees, the ground beneath distant crowns is no longer drawn black.
