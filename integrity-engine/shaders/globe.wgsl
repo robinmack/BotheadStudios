@@ -1261,6 +1261,13 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
     if ((u32(u.plants.y) & 522240u) != 0u) {
+        // 262144: the grain as the ground's own pixel takes it, its material, and a half.
+        if ((u32(u.plants.y) & 262144u) != 0u) {
+            let gn = surface_normal_triplanar(i.wpos + u.emissive.xyz, up, g.mat, u.air2.w / TEX_TILE_M);
+            let gg = surface_albedo_triplanar(i.wpos + u.emissive.xyz, gn, g.mat, u.air2.w / TEX_TILE_M);
+            let gm = textureSampleLevel(tex, samp, vec2<f32>(0.5, 0.5), g.mat, f32(textureNumLevels(tex) - 1u)).rgb;
+            return vec4<f32>(gg.g / max(gm.g, 1.0 / 255.0), f32(g.mat), 0.5, 0.0);
+        }
         return vec4<f32>(0.0);
     }
     return seen(i, reflected);

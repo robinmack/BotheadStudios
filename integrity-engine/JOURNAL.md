@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the count misjudges nearness across its patch's wrap; the grain's mean is under one everywhere
+
+Report only (docs/46 row 118). The millimetre sampler on the engine's own drawn clumps reproduces the picture in all four columns (cosine 0.6148/0.6350/0.6164/0.5640 beside 0.6139/0.6330/0.6161/0.5564; seen height 0.214/0.233 m beside 0.215/0.232 m), so the draw and the rasteriser are right and placement (feet, size, density, no vertex bend) does not differ. The count's 12-cell patch wraps a fallen sample but compares nearness by the point's own distance along the line, so a blade top that crosses the edge loses to lower blades. Taking nearness as height along the line in the stand sampler moves the count's stand to 0.6157/0.6335/0.6188/0.5608 and closes 81-110 % of the four gaps. My earlier "independent" stand sampler had copied the wrap and the nearness rule; its agreement with the count proved nothing, and that claim is withdrawn. The same code counts every kind.
+
+The grain: 8-bit levels rounded half up, so the 1 x 1 level the shader divides by sits 1.3 counts above the true mean (0.9638 for grass green). Ground pixels are low by the same (0.949-0.975). The grain has no stated physical scale; its size is the shader's 8 m tile. Nothing repaired.
+
 ## 2026-12-28 (early) — the two terms split and witnessed: the grain, and a picture that shows more of the upper blade
 
 - **What:** the instrument gained the relief/grain split, the height on the plant of the surface seen, the count over twelve patches at the exact Sun, and a third reading (THE STAND, SAMPLED: the count's stand sampled every millimetre, sharing none of its arithmetic). Report only.

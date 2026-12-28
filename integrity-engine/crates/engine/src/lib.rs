@@ -9094,6 +9094,10 @@ mod app {
         /// cosine to the Sun, 2 the line of sight and the Sun).
         flora_level_only: Option<usize>,
         flora_reports: u8,
+        /// An instrument's (native): the plants' places as last handed to the device are
+        /// kept, with the anchor they are stated about (m).
+        flora_keep: bool,
+        flora_kept: Option<(glam::DVec3, Vec<PlantPlace>)>,
         /// An instrument's control: the ground is not drawn (it cuts nothing off a plant).
         ground_unseen: bool,
         /// The plants' pass as the device last said it, ms.
@@ -10371,6 +10375,8 @@ mod app {
                 flora_solids: true,
                 flora_level_only: None,
                 flora_reports: 0,
+                flora_keep: false,
+                flora_kept: None,
                 ground_unseen: false,
                 device_plants_ms_last: 0.0,
                 flora_stepper: crate::clock::Recut::begin(FLORA_STEPS, 0),
@@ -19062,6 +19068,9 @@ mod app {
                                     .collect();
                                 self.flora_kind_season = Some(season);
                             }
+                            if self.flora_keep {
+                                self.flora_kept = Some((anchor_m, flat.clone()));
+                            }
                             let place_bytes: &[u8] = bytemuck::cast_slice(&flat);
                             // The set is whole on the device: it is drawn from now, and the
                             // buffer drawn until now is the next set's.
@@ -19461,6 +19470,24 @@ mod app {
         /// `[the Sun's, the sky's, 1, its colour]`; the stand's counted look there in the
         /// same parts `[.., .., 1, the beam]`; and `[the shading law's cosine, the plain
         /// cosine of the mesh's normal, 1, 1 where that normal is turned from the Sun]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_keep(&mut self, keep: bool) {
+            self.flora_keep = keep;
+        }
+
+        /// An instrument's: the anchor (m, about the body's centre), display units a
+        /// metre, then each plant's place as the device was told it, six numbers each.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_kept_places(&self) -> Vec<f64> {
+            let Some((a, p)) = self.flora_kept.as_ref() else {
+                return Vec::new();
+            };
+            let mut out = vec![a.x, a.y, a.z, display_scale()];
+            out.extend(p.iter().flatten().map(|&v| f64::from(v)));
+            out
+        }
+
+        /// An instrument's control: which of its reports the plants' pixels carry.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_reports(&mut self, what: u8) {
             self.flora_reports = what;
@@ -21261,6 +21288,7 @@ first undrawable member at {:?}",
             terra.set_epoch_sun_over_lon(-8.5);
             terra.set_draw_flora(true);
             terra.set_flora_mean_without(0b011);
+            terra.set_flora_keep(true);
             terra
         };
         let rest = |lit: &mut app::Terra| {
@@ -21287,7 +21315,7 @@ first undrawable member at {:?}",
                      h: usize,
                      ground: bool,
                      places: &[(f64, f64)]|
-         -> Vec<Vec<[f64; 40]>> {
+         -> Vec<Vec<[f64; 60]>> {
             let mut terra = stood_up(w, h);
             let mut by_level = vec![Vec::new(); 3];
             for &(lat, lon) in places {
@@ -21322,7 +21350,7 @@ first undrawable member at {:?}",
                     rest(&mut terra);
                 }
                 for (level, of_level) in by_level.iter_mut().enumerate() {
-                    let mut sums = [0.0f64; 40];
+                    let mut sums = [0.0f64; 60];
                     sums[20] = mean_light;
                     terra.set_flora_level_only(level as i32);
                     terra.set_flora_reports(0);
@@ -21363,6 +21391,220 @@ first undrawable member at {:?}",
                         let high = rest(&mut terra);
                         terra.set_flora_reports(8);
                         let relief = rest(&mut terra);
+                        // The grain over the whole picture, by what the pixel shows.
+                        for i in (0..relief.len()).step_by(4) {
+                            if relief[i + 2] == 1.0 {
+                                sums[40] += f64::from(relief[i + 1]);
+                                sums[41] += 1.0;
+                            } else if relief[i + 2] == 0.5 {
+                                sums[44] += f64::from(relief[i]);
+                                sums[45] += 1.0;
+                            }
+                        }
+                        for &i in &window {
+                            if relief[i + 2] == 0.5 {
+                                sums[42] += f64::from(relief[i]);
+                                sums[43] += 1.0;
+                            }
+                        }
+                        // ★ THE DRAWN PLANTS THEMSELVES, SAMPLED: the places the device
+                        // was told, stood up as the vertex stage stands them, let fall
+                        // along the line of sight and sampled every millimetre over 0.4 m
+                        // square of ground at the window's middle. Twice: every foot on
+                        // one level, and every foot where it stands, the ground being
+                        // the plane through the feet.
+                        let kept_flat = terra.flora_kept_places();
+                        if kept_flat.len() > 4 {
+                            let anchor = glam::DVec3::new(kept_flat[0], kept_flat[1], kept_flat[2]);
+                            let ds = kept_flat[3];
+                            let kept: Vec<&[f64]> = kept_flat[4..].chunks(6).collect();
+                            let (sectors, sides) = crate::terra::flora::rung_cut(0);
+                            let heights = terra.flora_kind_heights();
+                            let grass = (0..heights.len())
+                                .min_by(|&a, &b| heights[a].total_cmp(&heights[b]))
+                                .unwrap_or(0);
+                            let n_line =
+                                lines.chunks(4).filter(|c| c[2] == 1.0).count().max(1) as f64;
+                            let mean_of = |k: usize| {
+                                window
+                                    .iter()
+                                    .filter(|&&i| lines[i + 2] == 1.0)
+                                    .map(|&i| f64::from(lines[i + k]))
+                                    .sum::<f64>()
+                                    / window
+                                        .iter()
+                                        .filter(|&&i| lines[i + 2] == 1.0)
+                                        .count()
+                                        .max(1) as f64
+                            };
+                            let _ = n_line;
+                            let (zen, bear, sun_h) = (mean_of(0), mean_of(1), mean_of(3));
+                            let v = glam::DVec3::new(zen.sin(), -zen.cos(), 0.0);
+                            let sun = glam::DVec3::new(
+                                sun_h.cos() * bear.cos(),
+                                sun_h.sin(),
+                                sun_h.cos() * bear.sin(),
+                            );
+                            let up = crate::geo::dir_from_lat_lon(lat, lon);
+                            let east = glam::DVec3::Y.cross(up).normalize();
+                            let north = up.cross(east);
+                            let out = 1.7 * zen.tan();
+                            // (along the view, height, across, size, turn) of each grass
+                            // clump within 2.5 m of the window's middle.
+                            let mut near: Vec<[f64; 5]> = Vec::new();
+                            for p in &kept {
+                                if p[5] as usize != grass {
+                                    continue;
+                                }
+                                let at = anchor
+                                    + glam::DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) / ds;
+                                let (x, z) = (at.dot(north) - out, -at.dot(east));
+                                if x * x + z * z < 2.5 * 2.5 {
+                                    near.push([x, at.dot(up), z, p[3] as f64 / ds, p[4] as f64]);
+                                }
+                            }
+                            // The plane through the feet (least squares).
+                            let nn = near.len().max(1) as f64;
+                            let (mut sx, mut sz, mut sy) = (0.0, 0.0, 0.0);
+                            for q in &near {
+                                sx += q[0];
+                                sz += q[2];
+                                sy += q[1];
+                            }
+                            let (mx, mz, my) = (sx / nn, sz / nn, sy / nn);
+                            let (mut xx, mut zz, mut xz, mut xy, mut zy) =
+                                (0.0, 0.0, 0.0, 0.0, 0.0);
+                            for q in &near {
+                                let (dx, dz, dy) = (q[0] - mx, q[2] - mz, q[1] - my);
+                                xx += dx * dx;
+                                zz += dz * dz;
+                                xz += dx * dz;
+                                xy += dx * dy;
+                                zy += dz * dy;
+                            }
+                            let det = (xx * zz - xz * xz).max(1e-12);
+                            let (pa, pb) = ((xy * zz - zy * xz) / det, (zy * xx - xy * xz) / det);
+                            let plane = |x: f64, z: f64| my + pa * (x - mx) + pb * (z - mz);
+                            let mut off = 0.0;
+                            for q in &near {
+                                off += (q[1] - plane(q[0], q[2])).powi(2);
+                            }
+                            sums[54] = near.iter().map(|q| q[3]).sum::<f64>() / nn;
+                            sums[55] = (off / nn).sqrt();
+                            sums[56] = near.len() as f64 / (std::f64::consts::PI * 6.25);
+                            sums[57] = (pa * pa + pb * pb).sqrt();
+                            sums[58] = near.iter().map(|q| q[3] * q[3]).sum::<f64>() / nn;
+                            let mesh = a.mesh_resolved(
+                                &mats,
+                                sides,
+                                sectors,
+                                (sides, sectors.1),
+                                None,
+                                0.0,
+                            );
+                            let side_n = 400usize;
+                            let per_m = 1000.0f64;
+                            for (which, level_feet) in [(46usize, true), (50usize, false)] {
+                                let (ga, gb) = if level_feet { (0.0, 0.0) } else { (pa, pb) };
+                                let h0 = plane(0.0, 0.0);
+                                let mut nearest =
+                                    vec![(f64::INFINITY, 0.0f32, 0.0f32, false); side_n * side_n];
+                                for q in &near {
+                                    let foot_y = if level_feet { 0.0 } else { q[1] - h0 };
+                                    let (sin, cos) = q[4].sin_cos();
+                                    let stand = |p: [f32; 3]| {
+                                        let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64);
+                                        glam::DVec3::new(x * cos + z * sin, y, -x * sin + z * cos)
+                                    };
+                                    let foot = glam::DVec3::new(q[0], foot_y, q[2]);
+                                    for tri in mesh.indices.chunks(3) {
+                                        let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                                        let ps = vs.map(|x| foot + stand(x.pos) * q[3]);
+                                        let c = stand(vs[0].nrm).normalize_or_zero().dot(sun);
+                                        // Where a point is seen on the ground's plane.
+                                        let gs = ps.map(|p| {
+                                            let t = (p.y - ga * p.x - gb * p.z)
+                                                / (ga * v.x + gb * v.z - v.y);
+                                            (
+                                                (p.x + v.x * t) * per_m + side_n as f64 / 2.0,
+                                                (p.z + v.z * t) * per_m + side_n as f64 / 2.0,
+                                            )
+                                        });
+                                        let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
+                                            - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
+                                        if area.abs() < 1e-12 {
+                                            continue;
+                                        }
+                                        let z0 =
+                                            gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
+                                        let z1 = gs
+                                            .iter()
+                                            .map(|g| g.1)
+                                            .fold(f64::NEG_INFINITY, f64::max);
+                                        let rows = (z0 - 0.5).ceil().max(0.0) as i64
+                                            ..=((z1 - 0.5).floor() as i64).min(side_n as i64 - 1);
+                                        for iz in rows {
+                                            let pz = iz as f64 + 0.5;
+                                            let (mut x0, mut x1) =
+                                                (f64::INFINITY, f64::NEG_INFINITY);
+                                            for e in 0..3 {
+                                                let (a, b) = (gs[e], gs[(e + 1) % 3]);
+                                                if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
+                                                    let x = a.0
+                                                        + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
+                                                    x0 = x0.min(x);
+                                                    x1 = x1.max(x);
+                                                }
+                                            }
+                                            if x0 > x1 {
+                                                continue;
+                                            }
+                                            let cols = (x0 - 0.5).ceil().max(0.0) as i64
+                                                ..=((x1 - 0.5).floor() as i64)
+                                                    .min(side_n as i64 - 1);
+                                            for ix in cols {
+                                                let px = ix as f64 + 0.5;
+                                                let edge = |a: (f64, f64), b: (f64, f64)| {
+                                                    (b.0 - a.0) * (pz - a.1)
+                                                        - (px - a.0) * (b.1 - a.1)
+                                                };
+                                                let wt = [
+                                                    edge(gs[1], gs[2]) / area,
+                                                    edge(gs[2], gs[0]) / area,
+                                                    edge(gs[0], gs[1]) / area,
+                                                ];
+                                                let p =
+                                                    ps[0] * wt[0] + ps[1] * wt[1] + ps[2] * wt[2];
+                                                let nearness = p.dot(v);
+                                                let here = &mut nearest
+                                                    [iz as usize * side_n + ix as usize];
+                                                if nearness < here.0 {
+                                                    *here = (
+                                                        nearness,
+                                                        c.max(0.0) as f32,
+                                                        (p.y - foot_y) as f32,
+                                                        c < 0.0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut t = [0.0f64; 4];
+                                for smp in &nearest {
+                                    if smp.0.is_finite() {
+                                        t[0] += 1.0;
+                                        t[1] += f64::from(smp.1);
+                                        t[2] += f64::from(smp.2);
+                                        t[3] += f64::from(u8::from(smp.3));
+                                    }
+                                }
+                                sums[which] = t[0] / (side_n * side_n) as f64;
+                                sums[which + 1] = t[1] / t[0].max(1.0);
+                                sums[which + 2] = t[2] / t[0].max(1.0);
+                                sums[which + 3] = t[3] / t[0].max(1.0);
+                            }
+                        }
                         for &i in &window {
                             if high[i + 2] == 1.0 && relief[i + 2] == 1.0 {
                                 sums[32] += f64::from(high[i]);
@@ -21426,10 +21668,10 @@ first undrawable member at {:?}",
             }
             by_level
         };
-        let pooled = |by: Vec<Vec<[f64; 40]>>| -> Vec<[f64; 40]> {
+        let pooled = |by: Vec<Vec<[f64; 60]>>| -> Vec<[f64; 60]> {
             by.iter()
                 .map(|places| {
-                    let mut sum = [0.0f64; 40];
+                    let mut sum = [0.0f64; 60];
                     for p in places {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += v;
@@ -21450,6 +21692,26 @@ first undrawable member at {:?}",
                 )
             })
             .collect();
+        {
+            // ★ THE GRAIN OVER ITS WHOLE TILE, BY MIP: each level's mean (green) over the
+            // 1 x 1 level the shader divides by.
+            let textures = crate::texture::generate_all(&mats);
+            let layer = mats.iter().position(|m| m.id == "grass").expect("grass");
+            let t = &textures[layer];
+            let top = f64::from(t.mips.last().expect("mips")[1]);
+            let means: Vec<String> = t
+                .mips
+                .iter()
+                .map(|m| {
+                    let s: f64 = m.chunks(4).map(|c| f64::from(c[1])).sum();
+                    format!("{:.4}", s / (m.len() / 4) as f64 / top)
+                })
+                .collect();
+            println!(
+                "THE GRAIN OVER ITS WHOLE TILE (grass, green; the 1 x 1 level is {top} of 255), by level from the finest: {}",
+                means.join(" ")
+            );
+        }
         let over_places = drawn(640, 400, true, &many);
         // ★ WHETHER THE PICTURE SAMPLES THE BLADES FAIRLY (`BLADES_FINE`): twelve of the
         // places at two and three times the picture's size, beside the same twelve.
@@ -21459,7 +21721,7 @@ first undrawable member at {:?}",
             for by in [2usize, 3] {
                 let fine = drawn(640 * by, 400 * by, true, twelve);
                 for level in 0..3 {
-                    let beside = |f: &dyn Fn(&[f64; 40]) -> f64| {
+                    let beside = |f: &dyn Fn(&[f64; 60]) -> f64| {
                         let v: Vec<f64> = fine[level]
                             .iter()
                             .zip(&coarse[level][..12])
@@ -21519,7 +21781,7 @@ first undrawable member at {:?}",
             {
                 // A mean over the places and one deviation of that mean, each place
                 // weighted alike.
-                let of = |f: &dyn Fn(&[f64; 40]) -> f64| {
+                let of = |f: &dyn Fn(&[f64; 60]) -> f64| {
                     let v: Vec<f64> = over_places[level].iter().map(f).collect();
                     let mean = v.iter().sum::<f64>() / v.len() as f64;
                     let var =
@@ -21538,6 +21800,33 @@ first undrawable member at {:?}",
                 // showing, (b) plant pixels brighter, (c) ground pixels brighter (each
                 // taken at the mean of the two pictures' other terms), as shares of the
                 // own-blade window's light. `(plant, ground)` = the sums' places.
+                if level == 0 {
+                    let g = |a: usize, b: usize| of(&|p| p[a] / p[b].max(1.0));
+                    let (bl, gw, ga) = (g(40, 41), g(42, 43), g(44, 45));
+                    println!(
+                        "  THE GRAIN'S MEAN as pixels take it: every plant pixel of the picture {:.4} +- {:.4}; the ground's pixels in the window {:.4} +- {:.4}; every ground pixel of the picture {:.4} +- {:.4}",
+                        bl.0, bl.1, gw.0, gw.1, ga.0, ga.1
+                    );
+                    let one = |k: usize| of(&|p| p[k]);
+                    for (name, at) in [
+                        ("every foot on one level", 46usize),
+                        ("every foot where it stands", 50),
+                    ] {
+                        let (h, c, y, aw) = (one(at), one(at + 1), one(at + 2), one(at + 3));
+                        println!(
+                            "  THE DRAWN PLANTS, SAMPLED, {name}: ground hidden {:.4} +- {:.4}; mean cosine {:.4} +- {:.4}; seen {:.4} +- {:.4} m above the foot; faces turned from the Sun {:.4} +- {:.4}",
+                            h.0, h.1, c.0, c.1, y.0, y.1, aw.0, aw.1
+                        );
+                    }
+                    let (size, off, dens, tilt, size2) =
+                        (one(54), one(55), one(56), one(57), one(58));
+                    println!(
+                        "    the drawn clumps there: size {:.4} +- {:.4} (its square {:.4}); {:.2} +- {:.2} a m2 (the count's stand at this cover: {:.2}); feet off their plane {:.4} m rms; the plane's slope {:.4} +- {:.4}",
+                        size.0, size.1, size2.0, dens.0, dens.1,
+                        of(&|p| p[11] / p[0].max(1.0)).0 / (cell * cell),
+                        off.0, tilt.0, tilt.1
+                    );
+                }
                 if level == 0 {
                     let per = |k: usize| of(&|p| p[k] / p[34].max(1.0));
                     let (high, fade) = (per(32), per(33));
@@ -21590,7 +21879,7 @@ first undrawable member at {:?}",
                         (mean, (var / v.len() as f64).sqrt())
                     };
                     let pairs = || over_places[level].iter().zip(&over_places[0]);
-                    let split = |p: &[f64; 40], plant: usize, ground: usize| {
+                    let split = |p: &[f64; 60], plant: usize, ground: usize| {
                         (
                             p[15] / p[7],
                             p[plant] / p[15].max(1.0),
@@ -21713,110 +22002,126 @@ first undrawable member at {:?}",
                 let n = (across / 0.001).round() as usize;
                 let per_m = n as f64 / across;
                 let v = toward;
-                let mut runs: Vec<[f64; 4]> = Vec::new();
-                for r in 0..4u64 {
-                    let mut nearest = vec![(f64::INFINITY, 0.0f32, 0.0f32, false); n * n];
-                    for cz in 0..cells {
-                        for cx in 0..cells {
-                            use crate::terra::flora::cell_unit;
-                            if cell_unit(cx, cz, 50 + r) >= s_cover {
-                                continue;
-                            }
-                            let at = glam::DVec3::new(
-                                (cx as f64 + cell_unit(cx, cz, 1)) * cell,
-                                0.0,
-                                (cz as f64 + cell_unit(cx, cz, 2)) * cell,
-                            );
-                            let turn = glam::DQuat::from_rotation_y(
-                                cell_unit(cx, cz, 3) * std::f64::consts::TAU,
-                            );
-                            let size = 0.75 + 0.5 * cell_unit(cx, cz, 4);
-                            for tri in mesh.indices.chunks(3) {
-                                let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
-                                let ps = vs.map(|x| {
-                                    at + turn
-                                        * (glam::DVec3::new(
-                                            x.pos[0] as f64,
-                                            x.pos[1] as f64,
-                                            x.pos[2] as f64,
-                                        ) * size)
-                                });
-                                let nrm = turn
-                                    * glam::DVec3::new(
-                                        vs[0].nrm[0] as f64,
-                                        vs[0].nrm[1] as f64,
-                                        vs[0].nrm[2] as f64,
-                                    );
-                                let c = nrm.normalize_or_zero().dot(sun);
-                                let gs = ps.map(|p| {
-                                    let t = p.y / -v.y;
-                                    ((p.x + v.x * t) * per_m, (p.z + v.z * t) * per_m)
-                                });
-                                let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
-                                    - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
-                                if area.abs() < 1e-12 {
+                // Twice: with nearness as the count takes it (a point's own distance along
+                // the line, whichever copy of the patch it fell in), and with nearness as
+                // height along the line above the ground point it falls on, which is the
+                // same on every copy of the patch.
+                for along_the_line in [false, true] {
+                    let mut runs: Vec<[f64; 4]> = Vec::new();
+                    for r in 0..4u64 {
+                        let mut nearest = vec![(f64::INFINITY, 0.0f32, 0.0f32, false); n * n];
+                        for cz in 0..cells {
+                            for cx in 0..cells {
+                                use crate::terra::flora::cell_unit;
+                                if cell_unit(cx, cz, 50 + r) >= s_cover {
                                     continue;
                                 }
-                                let z0 = gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
-                                let z1 = gs.iter().map(|g| g.1).fold(f64::NEG_INFINITY, f64::max);
-                                for iz in (z0 - 0.5).ceil() as i64..=(z1 - 0.5).floor() as i64 {
-                                    let pz = iz as f64 + 0.5;
-                                    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
-                                    for e in 0..3 {
-                                        let (a, b) = (gs[e], gs[(e + 1) % 3]);
-                                        if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
-                                            let x = a.0 + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
-                                            x0 = x0.min(x);
-                                            x1 = x1.max(x);
-                                        }
-                                    }
-                                    if x0 > x1 {
+                                let at = glam::DVec3::new(
+                                    (cx as f64 + cell_unit(cx, cz, 1)) * cell,
+                                    0.0,
+                                    (cz as f64 + cell_unit(cx, cz, 2)) * cell,
+                                );
+                                let turn = glam::DQuat::from_rotation_y(
+                                    cell_unit(cx, cz, 3) * std::f64::consts::TAU,
+                                );
+                                let size = 0.75 + 0.5 * cell_unit(cx, cz, 4);
+                                for tri in mesh.indices.chunks(3) {
+                                    let vs = [0, 1, 2].map(|i| &mesh.vertices[tri[i] as usize]);
+                                    let ps = vs.map(|x| {
+                                        at + turn
+                                            * (glam::DVec3::new(
+                                                x.pos[0] as f64,
+                                                x.pos[1] as f64,
+                                                x.pos[2] as f64,
+                                            ) * size)
+                                    });
+                                    let nrm = turn
+                                        * glam::DVec3::new(
+                                            vs[0].nrm[0] as f64,
+                                            vs[0].nrm[1] as f64,
+                                            vs[0].nrm[2] as f64,
+                                        );
+                                    let c = nrm.normalize_or_zero().dot(sun);
+                                    let gs = ps.map(|p| {
+                                        let t = p.y / -v.y;
+                                        ((p.x + v.x * t) * per_m, (p.z + v.z * t) * per_m)
+                                    });
+                                    let area = (gs[1].0 - gs[0].0) * (gs[2].1 - gs[0].1)
+                                        - (gs[2].0 - gs[0].0) * (gs[1].1 - gs[0].1);
+                                    if area.abs() < 1e-12 {
                                         continue;
                                     }
-                                    for ix in (x0 - 0.5).ceil() as i64..=(x1 - 0.5).floor() as i64 {
-                                        let px = ix as f64 + 0.5;
-                                        let edge = |a: (f64, f64), b: (f64, f64)| {
-                                            (b.0 - a.0) * (pz - a.1) - (px - a.0) * (b.1 - a.1)
-                                        };
-                                        let w = [
-                                            edge(gs[1], gs[2]) / area,
-                                            edge(gs[2], gs[0]) / area,
-                                            edge(gs[0], gs[1]) / area,
-                                        ];
-                                        let p = ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2];
-                                        let near = p.dot(v);
-                                        let here = &mut nearest[iz.rem_euclid(n as i64) as usize
-                                            * n
-                                            + ix.rem_euclid(n as i64) as usize];
-                                        if near < here.0 {
-                                            *here = (near, c.max(0.0) as f32, p.y as f32, c < 0.0);
+                                    let z0 = gs.iter().map(|g| g.1).fold(f64::INFINITY, f64::min);
+                                    let z1 =
+                                        gs.iter().map(|g| g.1).fold(f64::NEG_INFINITY, f64::max);
+                                    for iz in (z0 - 0.5).ceil() as i64..=(z1 - 0.5).floor() as i64 {
+                                        let pz = iz as f64 + 0.5;
+                                        let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+                                        for e in 0..3 {
+                                            let (a, b) = (gs[e], gs[(e + 1) % 3]);
+                                            if (a.1 - pz) * (b.1 - pz) <= 0.0 && a.1 != b.1 {
+                                                let x =
+                                                    a.0 + (b.0 - a.0) * (pz - a.1) / (b.1 - a.1);
+                                                x0 = x0.min(x);
+                                                x1 = x1.max(x);
+                                            }
+                                        }
+                                        if x0 > x1 {
+                                            continue;
+                                        }
+                                        for ix in
+                                            (x0 - 0.5).ceil() as i64..=(x1 - 0.5).floor() as i64
+                                        {
+                                            let px = ix as f64 + 0.5;
+                                            let edge = |a: (f64, f64), b: (f64, f64)| {
+                                                (b.0 - a.0) * (pz - a.1) - (px - a.0) * (b.1 - a.1)
+                                            };
+                                            let w = [
+                                                edge(gs[1], gs[2]) / area,
+                                                edge(gs[2], gs[0]) / area,
+                                                edge(gs[0], gs[1]) / area,
+                                            ];
+                                            let p = ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2];
+                                            let near = if along_the_line {
+                                                -(p.y / -v.y)
+                                            } else {
+                                                p.dot(v)
+                                            };
+                                            let here =
+                                                &mut nearest[iz.rem_euclid(n as i64) as usize * n
+                                                    + ix.rem_euclid(n as i64) as usize];
+                                            if near < here.0 {
+                                                *here =
+                                                    (near, c.max(0.0) as f32, p.y as f32, c < 0.0);
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    let mut t = [0.0f64; 4];
-                    for s in &nearest {
-                        if s.0.is_finite() {
-                            t[0] += 1.0;
-                            t[1] += f64::from(s.1);
-                            t[2] += f64::from(s.2);
-                            t[3] += f64::from(u8::from(s.3));
+                        let mut t = [0.0f64; 4];
+                        for s in &nearest {
+                            if s.0.is_finite() {
+                                t[0] += 1.0;
+                                t[1] += f64::from(s.1);
+                                t[2] += f64::from(s.2);
+                                t[3] += f64::from(u8::from(s.3));
+                            }
                         }
+                        runs.push([t[0] / (n * n) as f64, t[1] / t[0], t[2] / t[0], t[3] / t[0]]);
                     }
-                    runs.push([t[0] / (n * n) as f64, t[1] / t[0], t[2] / t[0], t[3] / t[0]]);
-                }
-                let over = |k: usize| {
-                    let m = runs.iter().map(|r| r[k]).sum::<f64>() / 4.0;
-                    let var = runs.iter().map(|r| (r[k] - m).powi(2)).sum::<f64>() / 3.0;
-                    (m, (var / 4.0).sqrt())
-                };
-                let (h, c, y, a) = (over(0), over(1), over(2), over(3));
-                println!(
-                    "  THE STAND, SAMPLED at cover {s_cover:.4} (4 draws of which cells hold a plant): ground hidden {:.4} +- {:.4}; mean cosine {:.4} +- {:.4}; seen {:.4} +- {:.4} m above the foot; faces turned from the Sun {:.4} +- {:.4}",
+                    let over = |k: usize| {
+                        let m = runs.iter().map(|r| r[k]).sum::<f64>() / 4.0;
+                        let var = runs.iter().map(|r| (r[k] - m).powi(2)).sum::<f64>() / 3.0;
+                        (m, (var / 4.0).sqrt())
+                    };
+                    let (h, c, y, a) = (over(0), over(1), over(2), over(3));
+                    println!(
+                    "  THE STAND, SAMPLED{} at cover {s_cover:.4} (4 draws of which cells hold a plant): ground hidden {:.4} +- {:.4}; mean cosine {:.4} +- {:.4}; seen {:.4} +- {:.4} m above the foot; faces turned from the Sun {:.4} +- {:.4}",
+                    if along_the_line { ", nearness along the line from the ground point" } else { "" },
                     h.0, h.1, c.0, c.1, y.0, y.1, a.0, a.1
                 );
+                }
             }
             // ★ A third reading that shares no code with the count or the draw: ONE CLUMP
             // ALONE, its triangles let fall along the line of sight onto level ground and
