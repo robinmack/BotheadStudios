@@ -3,6 +3,13 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-27 (late night) — the compiled assemblies are stale, and the stale grass blade is what ships
+
+- **Found (not swept):** `compile-assemblies --check` fails on seven of ten compiled forms, on main too. Nothing runs that check. Six are a new field only (`roll_rad`). The grass blade is not: the baked form is one slab; the source has been lamina + midrib + lamina since 2026-08-17 (docs/46 row 64), 11.9 % more matter.
+- **What a sweep does:** the drawn and counted blade becomes three parts a length; the clump's mass goes 14.25 g to 15.94 g; four suite tests fail at once (fast suite stops at the first batch).
+- **A hole in the check:** a clump's totals come from the baked blade, so the check passes only after compiling twice.
+- **Held:** whether to sweep now (changing the blade under the open light question), and whether the drawn blade should be the three-part one at all. The cover product's guide: the provider answered 503 again.
+
 ## 2026-12-27 (late night) — the own blades' light term by term: two terms, and the gap changes sign with the Sun
 
 - **What:** the instrument (`the_drawn_blades_mean_cosine_beside_the_counted_one`) now reads, on the own blades' plant pixels, the drawn light's Sun and sky parts beside the counted look's, the shading law's cosine beside the plain cosine of the mesh's normal, and the faces turned from the Sun; `BLADES_FINE` repeats twelve places at two and three times the picture's size; `BLADES_EPOCH` names the day (a midsummer noon gives a 59.9 deg Sun). Report only; nothing repaired.
