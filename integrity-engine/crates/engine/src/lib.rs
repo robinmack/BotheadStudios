@@ -17513,7 +17513,7 @@ mod app {
             } else if self.canopy_for != Some(key)
                 && self.canopy_job.as_ref().map(|j| j.key) != Some(key)
             {
-                let rung = crate::terra::flora::RUNG_SECTORS.len() - 1;
+                // ★ The count stands on the kind's finest mesh (`canopy::COUNT_RUNG`).
                 self.canopy_spent = (0.0, 0);
                 self.canopy_job = Some(CanopyJob {
                     key,
@@ -17521,8 +17521,8 @@ mod app {
                         .iter()
                         .map(|k| {
                             (
-                                Self::flora_kind_mesh(k, &self.mats, rung, 0.0),
-                                Self::flora_kind_mesh(k, &self.mats, rung, 1.0),
+                                Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, 0.0),
+                                Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, 1.0),
                                 k.crown_m2.max(1e-12).sqrt(),
                             )
                         })

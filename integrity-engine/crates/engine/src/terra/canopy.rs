@@ -54,9 +54,17 @@ const SAMPLES_A_CELL: usize = 8;
 /// line up to it). DECLARED, what that leaves out: a plant alone hides ground without
 /// limit as the line flattens, so a stand thinner than a quarter cover is under-read in
 /// that last degree; and the light is held as counted at 89.
-pub const ZENITHS_DEG: [f64; 15] = [
-    0.0, 8.0, 12.0, 18.0, 23.0, 30.0, 41.0, 52.0, 63.0, 74.0, 80.0, 84.0, 87.0, 88.0, 89.0,
+pub const ZENITHS_DEG: [f64; 14] = [
+    0.0, 9.0, 15.0, 23.0, 30.0, 41.0, 52.0, 63.0, 73.0, 80.0, 84.0, 87.0, 88.0, 89.0,
 ];
+
+/// ★ **THE COUNT STANDS ON THE KIND'S FINEST MESH** (docs/46 row 118, 2026-12-28; decided
+/// by the Claude on Robin's Mac): the rung of the ladder (`flora::rung_cut`) a kind's stand
+/// is counted on. The finest is the thing itself, and every coarser level answers to it.
+/// (It was the coarsest, and a stand of the oak's coarsest rung hides 3 to 7 points more
+/// of its ground from a slant than the oak it stands for.) One rule for every kind: a kind
+/// with one mesh at every rung is counted on that.
+pub const COUNT_RUNG: usize = 0;
 
 /// How many lines of sight the table holds.
 pub const ZENITHS: usize = ZENITHS_DEG.len();
@@ -326,9 +334,11 @@ impl Seen {
 /// next ([`patch_to_patch`]) of the look lit exactly, over every line of the table (every
 /// kind, line of sight, cover and bearing), a look counting as no less than what a level
 /// sheet of its own mean colour sends under that Sun. (Held to a dark look's own light
-/// the heights chased lines that see nothing but unlit sides: 24 of them.) The test
+/// the heights chased lines that see nothing but unlit sides: 24 of them.) They were seven
+/// (0, 7.3, 22.9, 46.0, 70.9, 89.8, 90) while the lines of sight stopped at 78.5 degrees and
+/// the count stood on the coarsest rung; the flat lines ask for an eighth. The test
 /// `the_sun_heights_are_the_fewest_that_hold_every_look` finds them again from the count.
-pub const SUN_HEIGHTS_DEG: [f64; 7] = [0.0, 7.3, 22.9, 46.0, 70.9, 89.8, 90.0];
+pub const SUN_HEIGHTS_DEG: [f64; 8] = [0.0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90.0];
 
 /// A look's direct light under a Sun `height` radians up, read between the heights held:
 /// `(the lower height's index, how far to the next)`.
@@ -1100,7 +1110,7 @@ mod tests {
             (crate::assembly::compiled::GRASS_TUFT, "grass"),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             for zi in 0..ZENITHS {
@@ -1161,7 +1171,7 @@ mod tests {
         assert_eq!(found, SUN_HEIGHTS_DEG.to_vec());
         // And the read's own arithmetic lands on them.
         assert_eq!(sun_height_read(0.0), (0, 0.0));
-        let (i, w) = sun_height_read(46.0f64.to_radians());
+        let (i, w) = sun_height_read(SUN_HEIGHTS_DEG[3].to_radians());
         assert!(i == 2 && (w - 1.0).abs() < 1e-9 || i == 3 && w.abs() < 1e-9);
     }
 
@@ -1180,7 +1190,7 @@ mod tests {
             ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let cell = a.crown_m2(fol).sqrt();
             let mesh = |t: f64| a.mesh_resolved(&mats, sides, round, (6, 20), None, t);
             let (green, half, dead) = (mesh(0.0), mesh(0.5), mesh(1.0));
@@ -1243,7 +1253,7 @@ mod tests {
             ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             let turned = |v: DVec3, by: f64| {
@@ -1299,6 +1309,25 @@ mod tests {
     /// than [`patch_to_patch`], where one PATCH was 2.9 to 5.8 % from another. The spread of
     /// twelve is itself a draw, sure to one part in `√(2·11)`: two of those are allowed. An
     /// oak is sure after the fewest a spread can be measured on.
+    /// ★ **THE COUNT'S STAND IS THE KIND'S FINEST MESH, FOR EVERY KIND** ([`COUNT_RUNG`]):
+    /// the engine makes every kind's count on the rung named here, with no kind named, and
+    /// that rung is the finest.
+    #[test]
+    fn the_count_stands_on_the_kinds_finest_mesh() {
+        assert_eq!(COUNT_RUNG, 0);
+        let engine = include_str!("../lib.rs");
+        for end in ["0.0", "1.0"] {
+            let call = format!("Self::flora_kind_mesh(k, &self.mats, canopy::COUNT_RUNG, {end})");
+            assert_eq!(
+                engine.matches(&call).count(),
+                1,
+                "the engine does not count on `{call}`"
+            );
+        }
+        // And on nothing else: the count's meshes are made in that one place.
+        assert_eq!(engine.matches("canopy_job = Some(CanopyJob {").count(), 1);
+    }
+
     /// The table's angles rise from straight down to the widest, and the shader reads the
     /// table at the same angles.
     #[test]
@@ -1357,7 +1386,7 @@ mod tests {
             ),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             let count = |z: f64| {
@@ -1469,7 +1498,7 @@ mod tests {
         assert_eq!(index, 2.1);
         let over = index * mean_cos;
         let mats = crate::materials::load();
-        let (round, sides) = crate::terra::flora::rung_cut(3);
+        let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
         let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
         let ground = a.crown_m2("grass");
         let shown: f64 = mesh
@@ -1518,7 +1547,7 @@ mod tests {
             ("splayed", SPLAYED_CLUMP, "grass"),
         ] {
             let a = crate::assembly::Assembly::from_json(txt).expect("an assembly");
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             let counts: Vec<Counting> = (0..12i64)
@@ -1806,7 +1835,6 @@ mod tests {
     fn the_table_read_at_any_line_is_the_count_at_that_line() {
         let mats = crate::materials::load();
         let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
-        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
         let bound = patch_to_patch();
         let mut worst = Vec::new();
         for (name, txt, fol) in [
@@ -1818,7 +1846,7 @@ mod tests {
             ),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
             let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
@@ -1905,7 +1933,6 @@ mod tests {
     fn by_the_degree(patches: usize) -> (Vec<Vec<f64>>, Vec<Vec<(f64, f64)>>, Vec<Vec<f64>>) {
         let mats = crate::materials::load();
         let lum = |d: [f64; 3]| 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
-        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
         let (mut hides, mut lights, mut took) =
             (vec![Vec::new(); 90], vec![Vec::new(); 90], Vec::new());
         for (txt, fol) in [
@@ -1920,7 +1947,7 @@ mod tests {
             (crate::assembly::compiled::GRASS_TUFT, "grass"),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
             let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
@@ -2052,7 +2079,6 @@ mod tests {
     #[ignore = "an instrument: by the clock"]
     fn what_counting_the_table_costs() {
         let mats = crate::materials::load();
-        let last = crate::terra::flora::RUNG_SECTORS.len() - 1;
         for (name, txt, fol) in [
             (
                 "oak",
@@ -2067,7 +2093,7 @@ mod tests {
             ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(last);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
             let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
@@ -2291,7 +2317,7 @@ mod tests {
             ),
         ] {
             let a = crate::assembly::compiled::parse(txt);
-            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let (round, sides) = crate::terra::flora::rung_cut(COUNT_RUNG);
             let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
             let cell = a.crown_m2(fol).sqrt();
             for zenith in [55.7f64, 71.1] {

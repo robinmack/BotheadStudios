@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the count stands on the kind's finest mesh
+
+One rule for every kind (it was the coarsest rung). Derived again on it: fourteen lines of sight (0, 9, 15, 23, 30, 41, 52, 63, 73, 80, 84, 87, 88, 89) and eight Sun heights (0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90). The commit before this one had not rerun the Sun heights' derivation, which the flat lines alone had already moved to eight; corrected here. Table 564 KB; counting 4.1 / 8.9 / 15.3 s (oak, grass, spruce); frame 13.03 and 16.78 ms. Whole drawn oaks beside the count: -0.8 / -4.9 / -4.7 points where they were -3.7 / -11.1 / -16.9. Coarser oak rungs hide up to 7 points more than the finest from a slant (rung 3), 3 (rung 2), nothing (rung 1): reported, not repaired.
+
 ## 2026-12-28 — the table's lines of sight are derived, out to 89 degrees
 
 Fifteen lines (0, 8, 12, 18, 23, 30, 41, 52, 63, 74, 80, 84, 87, 88, 89 degrees from straight down) where there were nine to 78.5, by the criterion that gave the Sun heights, for hiding and light, over three kinds; the clamp is gone from shader and count, and from 89 degrees to the horizon the table is held, where a quarter cover already hides everything. The table is 554 KB; counting it natively takes 4.4 s (oak), 8.0 s (grass), 23.8 s (spruce); the frame costs 0.1 to 0.2 ms more. The new gate (table against the count at every degree to 88) failed 235 reads on the old lines and none on the new. The rim's single bands fall from 36 to 19. The hand-over's gate still fails, and its flat line has turned from +34 to -22 points: the cover axis under a quarter reads a thin stand as hiding up to 17 points (grass) or 28 (oak) too much at 84 to 87 degrees. Reading that axis in -ln(1 - hidden) fits the rays to three places; not built, the Mac decides.

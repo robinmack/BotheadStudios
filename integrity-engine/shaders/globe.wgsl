@@ -996,12 +996,12 @@ fn stand_response(kind : i32, share : f32, height : f32) -> f32 {
 // would end it gradually is the plants' shadows on one another at a low Sun, which the
 // count does not hold: recorded open (docs/46 row 118).
 // `canopy::SUN_HEIGHTS_DEG` (a test holds the two to each other).
-const SUN_HEIGHTS_DEG = array<f32, 7>(0.0, 7.3, 22.9, 46.0, 70.9, 89.8, 90.0);
+const SUN_HEIGHTS_DEG = array<f32, 8>(0.0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90.0);
 // The lines of sight a look is held at, degrees from straight down: `canopy::ZENITHS_DEG`
 // (a test holds the two to each other). Derived there, out to the last line counted;
 // from it to the horizon the table is held (a stand of any cover it holds hides all its
 // ground by then).
-const ZENITHS_DEG = array<f32, 15>(0.0, 8.0, 12.0, 18.0, 23.0, 30.0, 41.0, 52.0, 63.0, 74.0, 80.0, 84.0, 87.0, 88.0, 89.0);
+const ZENITHS_DEG = array<f32, 14>(0.0, 9.0, 15.0, 23.0, 30.0, 41.0, 52.0, 63.0, 73.0, 80.0, 84.0, 87.0, 88.0, 89.0);
 
 fn slope_beam(kind : i32, share : f32, slope : vec2<f32>, wpos : vec3<f32>) -> f32 {
     let up = normalize(wpos + ap.eye.xyz);
@@ -1041,10 +1041,10 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     // One end of the season's share of the table, and how many looks it holds (four each,
     // then their direct light at each height).
     let half = i32(arrayLength(&canopy_table)) / 2;
-    let per = half / 11;
+    let per = half / 12;
     var h0 = 0;
     var hw = 0.0;
-    for (var k = 0; k < 6; k++) {
+    for (var k = 0; k < 7; k++) {
         if (sun_deg >= SUN_HEIGHTS_DEG[k]) {
             h0 = k;
             hw = clamp((sun_deg - SUN_HEIGHTS_DEG[k]) / (SUN_HEIGHTS_DEG[k + 1] - SUN_HEIGHTS_DEG[k]), 0.0, 1.0);
@@ -1063,7 +1063,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
     }
     // The table's lines either side of this one (`canopy::table_zenith`).
     var z0 = 0;
-    for (var k = 1; k < 14; k++) {
+    for (var k = 1; k < 13; k++) {
         if (zenith >= radians(ZENITHS_DEG[k])) { z0 = k; }
     }
     let af = bearing / 3.14159265358979 * 6.0;
@@ -1090,7 +1090,7 @@ fn stand_look(kind : i32, share : f32, toward : vec3<f32>, beam : f32, up : vec3
         let wz = select(1.0 - tz, tz, dz == 1);
         let wa = select(1.0 - (af - f32(a0)), af - f32(a0), da == 1);
         let ws = select(1.0 - (sf - f32(s0)), sf - f32(s0), ds == 1);
-        let b = ((((kind * 15 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
+        let b = ((((kind * 14 + z0 + dz) * 7 + a0 + da) * 5) + s0 + ds) * 4;
         for (var e = 0; e < 2; e++) {
             let we = select(1.0 - turned, turned, e == 1);
             if (we <= 0.0) { continue; }
