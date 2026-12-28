@@ -97,4 +97,22 @@ if [[ $status -eq 0 ]]; then
   fi
 fi
 
+# ★ THE BROWSER'S VERDICT (2026-12-28, docs/46 row 118). A native device accepts WGSL a browser
+# refuses, and neither the tests nor the wasm compile above parse a shader by a browser's rules:
+# the page drew nothing for five commits and every check here was green. Whenever the whole
+# suite is run (full or --fast, no filter) the built page is loaded in a real browser and any
+# shader or validation message, or an empty frame, fails the run. CI has no device and no
+# display; there, and only there, it is skipped and says so.
+if [[ $status -eq 0 && ${#args[@]} -eq 0 ]]; then
+  if [[ -n "${CI:-}" ]]; then
+    echo "--- browser gate: SKIPPED (CI has no device); it must have run where this was pushed from ---"
+  else
+    bash scripts/browser-gate.sh 2>&1 | grep -E "browser gate" | tail -12
+    bstatus="${PIPESTATUS[0]}"
+    if [[ $bstatus -ne 0 ]]; then
+      status="$bstatus"
+    fi
+  fi
+fi
+
 exit "${status}"

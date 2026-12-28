@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# ★ The browser's own verdict on the built page (web/rig/shader_gate.mjs says why): builds the
+# page as it ships, serves it, loads it in a real browser on the render display, and fails on
+# any shader or validation message or an empty frame. `scripts/test.sh` runs this; it is not
+# optional there. Needs the GPU-backed Xorg (scripts/start-render-xorg.sh).
+#
+# Usage: bash scripts/browser-gate.sh     (exit 0 = passed)
+set -uo pipefail
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -z "${INTEGRITY_CAPPED:-}" ]; then
+  exec bash scripts/capped.sh bash scripts/browser-gate.sh "$@"
+fi
+export DISPLAY="${RENDER_DISPLAY:-:2}"
+export MESA_VK_DEVICE_SELECT="${RENDER_VK:-10de:2d04}"
+export PORT="${BROWSER_GATE_PORT:-5298}"
+export OUT="${BROWSER_GATE_OUT:-/tmp/gf-browser-gate}"
+mkdir -p "$OUT"
+cd web
+if ! npm run build > "$OUT/build.log" 2>&1; then
+  tail -n 20 "$OUT/build.log" >&2
+  echo "--- browser gate: the page did not BUILD · log: $OUT/build.log ---" >&2
+  exit 1
+fi
+node node_modules/.bin/vite preview --port "$PORT" --strictPort --host 127.0.0.1 > "$OUT/serve.log" 2>&1 &
+served=$!
+trap 'kill "$served" 2>/dev/null' EXIT
+for _ in $(seq 1 50); do
+  curl -s -o /dev/null "http://127.0.0.1:$PORT/terra.html" && break
+  sleep 0.2
+done
+node rig/shader_gate.mjs
+status=$?
+echo "--- browser gate exit ${status} ---"
+exit "$status"

@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — a browser's verdict on the shaders is part of the suite
+
+`scripts/browser-gate.sh`, run by `scripts/test.sh` on every whole run: the built page in a real browser; any shader or validation message, or a frame of one colour, fails. Seen failing on the shader that drew nothing (116 messages, a black frame); its first empty-frame test was fooled by the page's status panel and was corrected by looking at the frame.
+
+## 2026-12-28 — the order from here (08:35, head 5b4160d)
+
+The Mac's look confirmed both regressions (a minute of bladeless ground; a hard brown band under the horizon). Order: 5 a browser shader gate in the suite's script (any WGSL message or an empty frame fails) -> 1 the eye inside a stand as geometry (hiding counted through the slab below the eye; report before building) -> 2 ship the counted table as data, refused by hash, counting as the fallback, lines to 73 degrees first -> 3 the cover axis under a quarter read in -ln(1 - hidden) if the widened gate passes for grass, oak and spruce -> preview, stills, report -> 4 the round-part stand-in, report first. Full text in docs/46 row 118.
+
 ## 2026-12-28 — the page drew nothing in a browser; the flat lines' cost
 
 Photographing the 5206 preview found that a browser had refused the shader since cb05748: an instrument's frame returned from inside a branch on the pixel's own data, after which a browser's WGSL forbids texture samples. Native devices accept it and no gate saw it. Repaired (the return moved after the branch); a gate that parses the shader by a browser's rules before a push is owed. The same look found the count now takes fourteen times the work (28.3 s natively against about 2), nearly all of it the six lines past 78.5 degrees, spent 2.5 ms a frame: minutes of dark ground in a browser before the table lands. Not repaired; the Mac decides.
