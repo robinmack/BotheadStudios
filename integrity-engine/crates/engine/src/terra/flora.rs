@@ -104,6 +104,20 @@ impl Kind {
     }
 }
 
+/// ★ **The two chances the shader makes of a plant's own draw** (`globe.wgsl`,
+/// `plant_kept`; docs/46 row 118): whether the plant stands across the hand-over's octave,
+/// and which fragments of its solid are kept. The shader's arithmetic, in its single
+/// precision, as the fragment has it: the draw rides after the point of the kind's number.
+/// A test holds the shader to these figures and to reading the instance's own draw.
+pub fn shader_draws(kind: usize, draw: f64) -> (f32, f32) {
+    let w = kind as f32 + 0.99 * (draw as f32).fract();
+    let carried = w.fract();
+    (
+        (carried * 4099.731 + 0.37).fract(),
+        (carried * 7919.137).fract(),
+    )
+}
+
 /// What each of a cell's numbers is for (the salt of [`cell_unit`], after the kind's own):
 /// where in the cell the plant stands, its turn, its size, whether it is there at all, and
 /// its own draw ([`Sited::draw`]). One number is never read for two things.
@@ -2168,6 +2182,120 @@ mod tests {
                     ));
                 }
             }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// ★ **WHO STANDS ACROSS THE HAND-OVER, AND WHICH FRAGMENTS OF A SOLID ARE KEPT, GO BY
+    /// THE PLANT'S OWN DRAW** (docs/46 row 118, 2026-12-28; decided by the Claude on Robin's
+    /// Mac). Both chances were multiples of the plant's turn, carried to the fragment after
+    /// the point of the kind's number. The shader now reads the instance's own draw
+    /// (its seventh number) and makes the same two chances of it ([`shader_draws`], held
+    /// to the shader's text here).
+    ///
+    /// Over a stand: of the plants that stand at a half and of those kept at a half, the
+    /// turns point no way (once and twice round, three over root `n`), and each chance
+    /// goes with neither the turn, the size, the place, the level's draw nor the other
+    /// chance (correlation under three over root `n`), and is even (its mean a half).
+    #[test]
+    fn who_stands_and_what_is_kept_go_by_the_plants_own_draw() {
+        let globe = include_str!("../../../../shaders/globe.wgsl");
+        assert!(
+            globe.contains("o.foot = vec4<f32>(foot, turned.y + 0.99 * fract(turned.z));"),
+            "the fragment's draw is the instance's own, its seventh number"
+        );
+        assert!(globe.contains("let stands = fract(fract(i.foot.w) * 4099.731 + 0.37);"));
+        assert!(globe.contains("let own_draw = fract(fract(i.foot.w) * 7919.137);"));
+        assert!(
+            !globe.contains("fract(turned.x"),
+            "no chance is made of the plant's turn"
+        );
+        let (k, mats) = kinds();
+        let grass = crate::materials::index_of(&mats, "grass");
+        let got = scatter(
+            EARTH_M_PER_DEG,
+            53.5,
+            -8.5,
+            9.0,
+            &k,
+            &mats,
+            |_, _| vec![(grass, 0.8f32)],
+            1.7,
+            200_000,
+        );
+        assert!(got.len() > 5_000);
+        let n = got.len() as f64;
+        let chance = 3.0 / n.sqrt();
+        let draws: Vec<(f64, f64)> = got
+            .iter()
+            .map(|s| {
+                let (a, b) = shader_draws(s.kind, s.draw);
+                (f64::from(a), f64::from(b))
+            })
+            .collect();
+        let goes = |a: &dyn Fn(usize) -> f64, b: &dyn Fn(usize) -> f64| {
+            let (ma, mb) = (
+                (0..got.len()).map(a).sum::<f64>() / n,
+                (0..got.len()).map(b).sum::<f64>() / n,
+            );
+            let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+            for i in 0..got.len() {
+                let (x, y) = (a(i) - ma, b(i) - mb);
+                ab += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            ab / (aa * bb).sqrt().max(1e-300)
+        };
+        let mut failed = Vec::new();
+        for (name, of) in [
+            (
+                "who stands",
+                &(|i: usize| draws[i].0) as &dyn Fn(usize) -> f64,
+            ),
+            ("what is kept", &|i: usize| draws[i].1),
+        ] {
+            let mean = (0..got.len()).map(of).sum::<f64>() / n;
+            // An even draw's mean is a half, give or take three over root 12 n.
+            if (mean - 0.5).abs() > 3.0 / (12.0 * n).sqrt() {
+                failed.push(format!("{name}: the chance's mean is {mean:.4}"));
+            }
+            let mut line = format!("{name}: mean {mean:.4};");
+            for (with, r) in [
+                ("the turn", goes(of, &|i| got[i].yaw)),
+                ("the size", goes(of, &|i| got[i].scale)),
+                ("the place north", goes(of, &|i| got[i].lat_deg)),
+                ("the place east", goes(of, &|i| got[i].lon_deg)),
+                ("the level's draw", goes(of, &|i| got[i].draw)),
+            ] {
+                line += &format!(" with {with} {r:+.4};");
+                if r.abs() > chance {
+                    failed.push(format!("{name} goes with {with}: {r:+.4}"));
+                }
+            }
+            let half: Vec<&Sited> = (0..got.len())
+                .filter(|&i| of(i) < 0.5)
+                .map(|i| &got[i])
+                .collect();
+            let m = half.len() as f64;
+            for times in [1.0, 2.0] {
+                let (c, sn) = half.iter().fold((0.0, 0.0), |(c, sn), s| {
+                    (c + (times * s.yaw).cos(), sn + (times * s.yaw).sin())
+                });
+                let long = c.hypot(sn) / m;
+                line += &format!(" the half's turns x{times} {long:.4};");
+                if long > 3.0 / m.sqrt() {
+                    failed.push(format!(
+                        "{name}: the half's turns point one way, {long:.4} (x{times})"
+                    ));
+                }
+            }
+            println!("{line} (chance gives under {chance:.4})");
+        }
+        let both = goes(&|i| draws[i].0, &|i| draws[i].1);
+        println!("who stands with what is kept: {both:+.4}");
+        if both.abs() > chance {
+            failed.push(format!("who stands goes with what is kept: {both:+.4}"));
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }

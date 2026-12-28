@@ -217,14 +217,15 @@ fn plant_weight(height_m : f32, at : vec3<f32>) -> f32 {
 @vertex
 fn vs_instanced(@location(0) pos : vec3<f32>, @location(1) nrm : vec3<f32>, @location(2) col : vec3<f32>,
                 @location(3) mat : u32, @location(4) rough : f32,
-                @location(5) stood : vec4<f32>, @location(6) turned : vec2<f32>) -> VOut {
+                @location(5) stood : vec4<f32>, @location(6) turned : vec3<f32>) -> VOut {
     var o : VOut;
     let foot = (u.model * vec4<f32>(stood.xyz, 1.0)).xyz;
     let kind = i32(turned.y);
     o.fade = plant_weight(canopy.height[kind], foot);
-    // w: the kind, and after the point the plant's own draw (its turn, which the scatter
-    // draws per plant), for a chance that is the plant's and stays with it.
-    o.foot = vec4<f32>(foot, turned.y + 0.99 * fract(turned.x / 6.283185307179586));
+    // w: the kind, and after the point the plant's own draw (`flora::Sited::draw`, the
+    // instance's seventh number; it was the turn), for a chance that is the plant's and
+    // stays with it. <plant-draw>
+    o.foot = vec4<f32>(foot, turned.y + 0.99 * fract(turned.z));
     // A plant with no share of its own is not drawn: every vertex at one point, no triangle.
     if (o.fade <= 0.0) {
         o.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -735,8 +736,8 @@ fn plant_kept(i : VOut) -> bool {
         // printed screen of dots (seen on Robin's Mac). The weight is the plant's (`vs_instanced`
         // gives every vertex of it the same), so the whole plant goes; the ground gives up
         // that weight of the stand's share, which is the share of its plants that stand.
-        // (A draw of its own, a multiple of the turn, as the solid's is another. The level's
-        // is the cell's own number, `flora::Sited::draw`, and not the turn.)
+        // (A draw of its own: a multiple of the plant's own draw, as the solid's is another;
+        // `flora::shader_draws` is their twin, and a test holds them to these figures.)
         let stands = fract(fract(i.foot.w) * 4099.731 + 0.37);
         if (stands >= i.fade) { return false; }
     }

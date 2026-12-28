@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the instance carries the plant's own draw
+
+`PlantPlace` is seven numbers (28 bytes): the shader's two chances (who stands across the hand-over, which fragments of a solid are kept) are made of the plant's own draw, not of its turn. A gate holds the shader's text to that and the chances to independence of turn, size, place, the level's draw and each other. Native cost by the wall clock: +0.04 ms at 299,829 plants (16.68 to 16.72 ms), nothing separable at 90,000. The rim gate and the hand-over's gate fail as before.
+
 ## 2026-12-28 — own blades drawn whole over the mean farther off: two halves
 
 Report only. At 3.8 to 6.2 m (lines 67 to 74 degrees from straight down) own blades hide 1.6 to 2.2 points more of the band than the count says (+1.4 to +2.0 % of light) and a plant pixel's own light is 2.0 to 2.2 % over the counted look's; the two sum to the +3.3 to +4.1 %. It goes with the line's angle, not the place in the picture. The ground's mean is not it (one blade for 4, lit by the table, agrees). The grain's level is at most half of the light's part. Also ledgered: the set's cut goes by size, so a cut set's mean size is over the stand's; not measured.

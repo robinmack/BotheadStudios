@@ -7618,9 +7618,11 @@ mod app {
 
     /// ★ **What the device is told of a plant drawn as an instance** (docs/46 row 118): where
     /// its foot stands about the meadow's anchor (display units), its size (display units a
-    /// metre of its kind's mesh), its turn about the vertical (rad) and its kind. 24 bytes;
-    /// the vertex stage makes the matrix (`vs_instanced`). It was the matrix, 64 bytes.
-    type PlantPlace = [f32; 6];
+    /// metre of its kind's mesh), its turn about the vertical (rad), its kind, and its own
+    /// draw (`flora::Sited::draw`: who stands across the hand-over and which fragments of a
+    /// solid are kept go by it; they went by multiples of the turn). 28 bytes; the vertex
+    /// stage makes the matrix (`vs_instanced`). It was the matrix, 64 bytes.
+    pub(crate) type PlantPlace = [f32; 7];
 
     /// The globe pipeline; `instanced` adds a second vertex buffer stepped once an instance —
     /// the matrix that stands one plant on its ground (`vs_instanced`, docs/73 step 4).
@@ -7682,7 +7684,7 @@ mod app {
             attributes: &ATTRS,
         };
         const PLACE: [wgpu::VertexAttribute; 2] =
-            wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x2];
+            wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x3];
         let place_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<PlantPlace>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -18751,6 +18753,7 @@ mod app {
                                     (ds * s.scale) as f32,
                                     s.yaw as f32,
                                     s.kind as f32,
+                                    s.draw as f32,
                                 ]);
                                 continue;
                             }
@@ -19485,7 +19488,7 @@ mod app {
         }
 
         /// An instrument's: the anchor (m, about the body's centre), display units a
-        /// metre, then each plant's place as the device was told it, six numbers each.
+        /// metre, then each plant's place as the device was told it, seven numbers each.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_kept_places(&self) -> Vec<f64> {
             let Some((a, p)) = self.flora_kept.as_ref() else {
@@ -21426,7 +21429,7 @@ first undrawable member at {:?}",
                         if kept_flat.len() > 4 {
                             let anchor = glam::DVec3::new(kept_flat[0], kept_flat[1], kept_flat[2]);
                             let ds = kept_flat[3];
-                            let kept: Vec<&[f64]> = kept_flat[4..].chunks(6).collect();
+                            let kept: Vec<&[f64]> = kept_flat[4..].chunks(7).collect();
                             let (sectors, sides) = crate::terra::flora::rung_cut(0);
                             let heights = terra.flora_kind_heights();
                             let grass = (0..heights.len())
@@ -22706,6 +22709,75 @@ first undrawable member at {:?}",
                 println!(
                     "{name}, every plant whole, ground {near} to {far} m off: {:+.4} +- {:.4} over the mean | plant pixels {:.4} +- {:.4} of the band, the count says the stand hides {:.4} +- {:.4} | a plant pixel's own light over the counted look's {:+.4} +- {:.4} | grain {:.4} +- {:.4} | a plant pixel {:.4}, a ground pixel {:.4}, the mean's {:.4}",
                     o.0, o.1, p.0, p.1, hd.0, hd.1, lt.0, lt.1, gr.0, gr.1, pp.0, gp.0, mn.0
+                );
+            }
+        }
+    }
+
+    /// ★ **INSTRUMENT, NOT A GATE: A FRAME OF PLANTS BY THE CLOCK** (docs/46 row 118,
+    /// 2026-12-28; asked for by the Claude on Robin's Mac, for the cost of a wider instance).
+    /// The grass site at eye height, a set pinned at each of three sizes and at rest: the
+    /// time of a frame drawn and read back, by the wall clock, 300 frames, three times.
+    /// Native, and the reading back is in it: a figure to set beside the same figure of
+    /// another build, not a frame time. Changes nothing.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_frame_of_plants_by_the_clock() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.33);
+        for budget in [1usize, 90_000, 300_000] {
+            terra.set_flora_budget(budget);
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while (same < 20 || frames < 80) && frames < 20_000 {
+                terra.render().expect("a frame");
+                if frames == 30 {
+                    terra.finish_appearance();
+                }
+                let px = terra.frame_pixels().expect("a frame to read");
+                same = if !terra.flora_pending() && px == last {
+                    same + 1
+                } else {
+                    0
+                };
+                last = px;
+                frames += 1;
+            }
+            for rep in 0..3 {
+                let mut ms = Vec::new();
+                for _ in 0..300 {
+                    let t0 = std::time::Instant::now();
+                    terra.render().expect("a frame");
+                    terra.frame_pixels().expect("a frame to read");
+                    ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                ms.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+                let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+                println!(
+                    "CLOCK {} plants ({} bytes an instance), run {rep}: mean {mean:.3} ms, median {:.3}, the middle half {:.3} to {:.3}",
+                    terra.flora_count(),
+                    std::mem::size_of::<app::PlantPlace>(),
+                    ms[150],
+                    ms[75],
+                    ms[225]
                 );
             }
         }
