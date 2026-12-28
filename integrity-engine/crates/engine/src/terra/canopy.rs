@@ -610,7 +610,16 @@ impl Counting {
                             continue;
                         }
                         let p = ps[0] * w[0] + ps[1] * w[1] + ps[2] * w[2];
-                        let near = p.dot(v);
+                        // ★ NEARNESS IS ASKED ALONG THE LINE FROM THE GROUND POINT (docs/46
+                        // row 118, 2026-12-28). A sample past the patch's edge is wrapped:
+                        // the patch stands among copies of itself, and the surface over
+                        // this sample belongs to the copy it fell from. How far up the
+                        // line from the ground point it is (its height over the line's
+                        // climb) is the same on every copy; its own distance along the
+                        // line is not, by the patch's length for each edge crossed, and a
+                        // top that fell across an edge lost to every lower surface there
+                        // (`a_count_is_its_stand_seen_with_no_wrap`).
+                        let near = p.y / v.y;
                         let here = &mut self.over[iz.rem_euclid(side as i64) as usize * side
                             + ix.rem_euclid(side as i64) as usize];
                         // Plants are counted one after another, so this plant's entry, if
@@ -1629,6 +1638,248 @@ mod tests {
     }
 
     /// Two classes of land and one of liquid, on a raster 8 by 4.
+    /// One patch of a stand read a second way: the patch's own plants, where the count stands
+    /// them, and copies of the patch laid out around it as far as any plant's top can be seen
+    /// over the ground, so that nothing is wrapped; a ray from each of the count's ground
+    /// samples toward the eye, and on it each plant's surface farthest up the ray from the
+    /// ground point. Then the count's chance law. For each of [`SHARES`]: the ground hidden
+    /// per share, the Sun's light on what is seen and its colour (bands summed).
+    fn a_patch_by_rays(mesh: &Mesh, cell: f64, toward: DVec3, sun: DVec3) -> Vec<[f64; 3]> {
+        let v = toward.normalize();
+        let across = CELLS as f64 * cell;
+        let side = CELLS as usize * SAMPLES_A_CELL;
+        let e1 = v.cross(DVec3::Y).normalize();
+        let e2 = e1.cross(v);
+        struct Stood {
+            pts: Vec<DVec3>,
+            nrm: Vec<DVec3>,
+            uw: Vec<[f64; 2]>,
+            lo: [f64; 2],
+            hi: [f64; 2],
+        }
+        let mut reach = 0.0f64;
+        let stood: Vec<Stood> = (0..CELLS * CELLS)
+            .map(|i| {
+                let (cx, cz) = (i % CELLS, i / CELLS);
+                let at = DVec3::new(
+                    (cx as f64 + cell_unit(cx, cz, 1)) * cell,
+                    0.0,
+                    (cz as f64 + cell_unit(cx, cz, 2)) * cell,
+                );
+                let turn =
+                    glam::DQuat::from_rotation_y(cell_unit(cx, cz, 3) * std::f64::consts::TAU);
+                let size = 0.75 + 0.5 * cell_unit(cx, cz, 4);
+                let pts: Vec<DVec3> = mesh
+                    .vertices
+                    .iter()
+                    .map(|x| {
+                        at + turn
+                            * (DVec3::new(x.pos[0] as f64, x.pos[1] as f64, x.pos[2] as f64) * size)
+                    })
+                    .collect();
+                let nrm = mesh
+                    .vertices
+                    .iter()
+                    .map(|x| turn * DVec3::new(x.nrm[0] as f64, x.nrm[1] as f64, x.nrm[2] as f64))
+                    .collect();
+                let uw: Vec<[f64; 2]> = pts.iter().map(|p| [p.dot(e1), p.dot(e2)]).collect();
+                let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                for (q, p) in uw.iter().zip(&pts) {
+                    for k in 0..2 {
+                        lo[k] = lo[k].min(q[k]);
+                        hi[k] = hi[k].max(q[k]);
+                    }
+                    // How far over the ground a point is seen from where it stands.
+                    let fall = p.y / -v.y * (1.0 - v.y * v.y).sqrt();
+                    reach = reach.max(fall + (*p - at).length());
+                }
+                Stood {
+                    pts,
+                    nrm,
+                    uw,
+                    lo,
+                    hi,
+                }
+            })
+            .collect();
+        let copies = (reach / across).ceil() as i64 + 1;
+        let mut sums = [[0.0f64; 3]; SHARES.len()];
+        let mut seen: Vec<(f64, f64, f64)> = Vec::new();
+        for iz in 0..side {
+            for ix in 0..side {
+                let g = DVec3::new(
+                    (ix as f64 + 0.5) * across / side as f64,
+                    0.0,
+                    (iz as f64 + 0.5) * across / side as f64,
+                );
+                let q = [g.dot(e1), g.dot(e2)];
+                seen.clear();
+                for plant in &stood {
+                    let mut best: Option<(f64, f64, f64)> = None;
+                    for j in -copies..=copies {
+                        for i in -copies..=copies {
+                            let off = DVec3::new(i as f64 * across, 0.0, j as f64 * across);
+                            let r = [q[0] - off.dot(e1), q[1] - off.dot(e2)];
+                            if (0..2).any(|k| r[k] < plant.lo[k] || r[k] > plant.hi[k]) {
+                                continue;
+                            }
+                            for tri in mesh.indices.chunks(3) {
+                                let t = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                                let c = t.map(|n| plant.uw[n]);
+                                if (0..2).any(|k| {
+                                    r[k] < c[0][k].min(c[1][k]).min(c[2][k])
+                                        || r[k] > c[0][k].max(c[1][k]).max(c[2][k])
+                                }) {
+                                    continue;
+                                }
+                                let edge = |a: [f64; 2], b: [f64; 2]| {
+                                    (b[0] - a[0]) * (r[1] - a[1]) - (r[0] - a[0]) * (b[1] - a[1])
+                                };
+                                let area = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1])
+                                    - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
+                                if area.abs() < 1e-18 {
+                                    continue;
+                                }
+                                let w = [
+                                    edge(c[1], c[2]) / area,
+                                    edge(c[2], c[0]) / area,
+                                    edge(c[0], c[1]) / area,
+                                ];
+                                if w.iter().any(|&w| w < 0.0) {
+                                    continue;
+                                }
+                                let p = plant.pts[t[0]] * w[0]
+                                    + plant.pts[t[1]] * w[1]
+                                    + plant.pts[t[2]] * w[2]
+                                    + off;
+                                // How far up the ray from the ground point the surface is.
+                                let up_the_ray = (p - g).dot(-v);
+                                if best.is_some_and(|b| b.0 >= up_the_ray) {
+                                    continue;
+                                }
+                                let mut n = (plant.nrm[t[0]] * w[0]
+                                    + plant.nrm[t[1]] * w[1]
+                                    + plant.nrm[t[2]] * w[2])
+                                    .normalize_or(DVec3::Y);
+                                let vs = t.map(|n| &mesh.vertices[n]);
+                                if vs[0].rough < -1.5 && n.dot(v) > 0.0 {
+                                    n = -n;
+                                }
+                                let colour: f64 = (0..3)
+                                    .map(|b| {
+                                        vs[0].col[b] as f64 * w[0]
+                                            + vs[1].col[b] as f64 * w[1]
+                                            + vs[2].col[b] as f64 * w[2]
+                                    })
+                                    .sum();
+                                best = Some((up_the_ray, colour * n.dot(sun).max(0.0), colour));
+                            }
+                        }
+                    }
+                    seen.extend(best);
+                }
+                seen.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (sum, s) in sums.iter_mut().zip(SHARES) {
+                    let mut open = 1.0;
+                    for shown in &seen {
+                        let chance = if s > 0.0 { s * open } else { 1.0 };
+                        sum[0] += chance;
+                        sum[1] += chance * shown.1;
+                        sum[2] += chance * shown.2;
+                        open *= 1.0 - s;
+                    }
+                }
+            }
+        }
+        let samples = (side * side) as f64;
+        sums.iter()
+            .zip(SHARES)
+            .map(|(sum, s)| {
+                let stood_on = if s > 0.0 { s * samples } else { samples };
+                [sum[0] / stood_on, sum[1] / sum[0], sum[2] / sum[0]]
+            })
+            .collect()
+    }
+
+    /// ★ **A COUNT IS ITS STAND SEEN WITH NO WRAP** (docs/46 row 118, 2026-12-28). The count
+    /// lets each plant fall along the line of sight onto a patch of twelve cells and wraps
+    /// what falls past the patch's edge, which is the patch standing among copies of itself.
+    /// Which of two plants over one sample is nearer the eye must then be asked of the stand
+    /// so laid out: by how far up the line from the ground point each surface is. Asked by
+    /// each point's own distance along the line, a top that had fallen across the edge was
+    /// judged farther by the patch's length and lost to every lower surface there: at 71
+    /// degrees from the vertical a grass stand's seen surface stood 0.195 m up where its
+    /// plants' stood 0.233 m, and the Sun's light on it was 4 to 13 % off.
+    ///
+    /// Held: one patch as counted beside the same patch by rays with nothing wrapped
+    /// ([`a_patch_by_rays`]), a tuft and an oak, two lines of sight and two Suns, at three
+    /// cover fractions; the ground hidden, the Sun's light on what is seen and its colour,
+    /// each within what one patch differs from the next ([`patch_to_patch`]).
+    #[test]
+    fn a_count_is_its_stand_seen_with_no_wrap() {
+        let mats = crate::materials::load();
+        let bound = patch_to_patch();
+        let mut worst = (0.0f64, String::new());
+        for (name, txt, fol) in [
+            ("tuft", crate::assembly::compiled::GRASS_TUFT, "grass"),
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let (round, sides) = crate::terra::flora::rung_cut(3);
+            let mesh = a.mesh_resolved(&mats, sides, round, (6, 20), None, 0.0);
+            let cell = a.crown_m2(fol).sqrt();
+            for zenith in [55.7f64, 71.1] {
+                for sun_up in [13.2f64, 59.9] {
+                    let (z, h, b) = (
+                        zenith.to_radians(),
+                        sun_up.to_radians(),
+                        177f64.to_radians(),
+                    );
+                    let toward = DVec3::new(z.sin(), -z.cos(), 0.0);
+                    let sun = DVec3::new(h.cos() * b.cos(), h.sin(), h.cos() * b.sin());
+                    let mut count = Counting::from(toward, cell, sun, (0, 0));
+                    while count.patches() == 0 {
+                        count.advance(&mesh, 64);
+                    }
+                    let looks = count.looks();
+                    let rays = a_patch_by_rays(&mesh, cell, toward, sun);
+                    for si in [1, 3, 4] {
+                        let l = &looks[si];
+                        let counted = [
+                            l.hidden_per_share,
+                            l.direct.iter().sum::<f64>(),
+                            l.colour.iter().sum::<f64>(),
+                        ];
+                        for (k, what) in ["hides", "the Sun's light", "colour"].iter().enumerate() {
+                            let off = counted[k] / rays[si][k] - 1.0;
+                            let line = format!(
+                                "{name}, {zenith} deg from the vertical, Sun {sun_up} deg up, cover {}: {what} {:.4} counted, {:.4} by rays ({:+.2} %)",
+                                SHARES[si],
+                                counted[k],
+                                rays[si][k],
+                                off * 100.0
+                            );
+                            println!("{line}");
+                            if off.abs() > worst.0 {
+                                worst = (off.abs(), line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            worst.0 <= bound,
+            "{} (bound {:.2} %)",
+            worst.1,
+            bound * 100.0
+        );
+    }
+
     fn a_small_cover() -> (Vec<u8>, [[f32; 4]; 3], [[f32; 4]; 3], [[f32; 4]; 3]) {
         let classes: Vec<u8> = (0..32)
             .map(|i| [0u8, 1, 1, 2][(i * 7 + i / 8) % 4])

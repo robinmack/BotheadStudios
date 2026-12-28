@@ -3,6 +3,10 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the count's nearness repaired
+
+`Counting::advance_both` orders the surfaces over a sample by how far up the line of sight from the ground point each is, the same on every copy of the wrapped patch. New gate `a_count_is_its_stand_seen_with_no_wrap` (a patch as counted beside the same patch by rays with nothing wrapped; tuft and oak): the Sun's light was off by up to 15.9 % and 11.2 %, now within 0.005 % on all 72 readings. Counting time and table bytes unchanged. Own blades beside the counted look are now -3.95 % and -3.15 % at the two columns run, which is the grain. The level and rim gates read the same before and after: broad levels and solids are lit by the table itself, so those gates cannot see a fault in it (ledgered). Stills move by at most 3 codes at the grass site.
+
 ## 2026-12-28 — the count misjudges nearness across its patch's wrap; the grain's mean is under one everywhere
 
 Report only (docs/46 row 118). The millimetre sampler on the engine's own drawn clumps reproduces the picture in all four columns (cosine 0.6148/0.6350/0.6164/0.5640 beside 0.6139/0.6330/0.6161/0.5564; seen height 0.214/0.233 m beside 0.215/0.232 m), so the draw and the rasteriser are right and placement (feet, size, density, no vertex bend) does not differ. The count's 12-cell patch wraps a fallen sample but compares nearness by the point's own distance along the line, so a blade top that crosses the edge loses to lower blades. Taking nearness as height along the line in the stand sampler moves the count's stand to 0.6157/0.6335/0.6188/0.5608 and closes 81-110 % of the four gaps. My earlier "independent" stand sampler had copied the wrap and the nearness rule; its agreement with the count proved nothing, and that claim is withdrawn. The same code counts every kind.

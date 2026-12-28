@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Fixed:** the light on distant grass and forest seen at a slant was counted from the wrong surfaces (blade and crown tops that crossed the edge of the counted patch lost to lower ones). The counted light was up to 16% off at steep slants; pictures change by a few display steps.
+
 - **Fixed:** standing under trees, the ground beneath distant crowns is no longer drawn black.
 
 - **Changed:** grass blades lean as measured in a real sward (Shibayama 2001) where they stood near upright, and a clump stands for the ground its leaf area covers at the measured leaf area index. Seen from above, a full stand of grass now hides about two thirds of the soil where it hid a sixth. A clump costs four times the triangles, so fewer are drawn at a given frame time.
