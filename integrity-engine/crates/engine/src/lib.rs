@@ -13134,16 +13134,23 @@ mod app {
         /// for by the Claude on Robin's Mac): `[standing, west deg, north deg, width deg,
         /// height deg, its finest texel m (north to south), eye inside, far field whole]`. Standing is 1 when
         /// a window is bound and the shader has been told of it; the window's figures are zero
-        /// when none is. The last is 1 when the far field is built at its full size and has
+        /// when none is. The last is 1 when the far field SHOWN is on the body's own grid, holds what the body holds whole, and has
         /// arrived (it is built coarse first and refined; until then a place can show its
         /// coarse texel's mean, an island the sea's). Outside a window the ground is the far field's. A look at a page states this,
         /// and a gate waits for it: every native gate forces the window whole
         /// ([`Terra::finish_appearance`]), a page never does.
         pub fn detail_window(&self) -> Vec<f64> {
             let p = &self.appearance.patch;
+            // The far field SHOWN is the settled one: on the body's own grid (the first far
+            // field's coarser grids are never that one), holding what the body holds whole,
+            // and arrived. Not `appearance_globe_coarse`: that also says "the body's data is
+            // still owed", which a host that never answers leaves true for good, over a far
+            // field a rig has had built whole.
             let far_whole = f64::from(u8::from(
-                !self.appearance_globe_coarse
-                    && self.appearance_globe_look.is_some()
+                self.appearance_globe_look.as_ref().is_some_and(|g| {
+                    self.appearance_grid()
+                        .is_some_and(|(w, h)| (g.w, g.h) == (w as usize, h as usize))
+                }) && !self.far_field_lacks_body_data()
                     && self.far_field_arriving.is_none(),
             ));
             let Some(w) = p.window.filter(|_| self.window_uniform_is_current()) else {
@@ -25173,11 +25180,19 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             [0.0; 7],
             "no window was built yet"
         );
+        assert_eq!(
+            terra.detail_window()[7],
+            0.0,
+            "the far field shown is a coarser one of its own"
+        );
         terra.finish_appearance();
         terra.render().expect("a frame");
         let w = terra.detail_window();
         println!("WINDOW {w:?}");
         assert_eq!(w[0], 1.0, "the window made whole stands");
+        // The host never answered for the body's data: the far field shown is still the
+        // settled one, on the body's own grid, and the reader says so.
+        assert_eq!(w[7], 1.0, "the far field shown is the settled one");
         assert_eq!(w[6], 1.0, "the eye is inside it");
         assert!(
             w[3] > 0.0 && w[4] > 0.0 && w[5] > 0.0 && w[5] < 1000.0,
