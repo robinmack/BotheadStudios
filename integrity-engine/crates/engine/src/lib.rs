@@ -9812,6 +9812,15 @@ mod app {
         /// **Finish the patch build now**, however long it takes — what a rig calls so that it reads
         /// a complete patch (the browser never does; its frames each take a slice).
         pub fn finish_appearance(&mut self) {
+            // A gate's host answers as the site does (docs/46 row 118): every tile this
+            // pose asks of the body, the finer ones too, before the window is made whole.
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            for _ in 0..64 {
+                if crate::native_render_tests::rig_host(self) == 0 {
+                    break;
+                }
+                self.render().expect("a frame after the host answered");
+            }
             // The tiles' queued smoothing first, so the patch is built from the finished surface.
             self.tiles.finish_smoothing();
             let resmoothed = self.tiles.take_resmoothed();
@@ -14893,6 +14902,9 @@ mod app {
         }
 
         pub fn render(&mut self) -> Result<(), JsValue> {
+            // A gate's host answers between frames, as a page's does.
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            crate::native_render_tests::rig_host(self);
             // A browser's frame is not given to a device that still owes more than one
             // (see where a frame is given). It is a missed frame, and counted.
             #[cfg(target_arch = "wasm32")]
@@ -29601,17 +29613,18 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         RIG_HOST_SILENT.with(|s| s.set(true));
     }
 
-    /// ★ **THE RIG'S ONE HOST** (docs/46 row 118): every device gate's world is answered
-    /// with the body's own data as it loads, from where the public site serves it: the
-    /// manifests and every tile the body holds whole (its coarsest height and cover
-    /// levels). So a gate that stands plants stands them on the body's measured cover, and
-    /// none can stand them on something else: with no cover no plant stands. Finer tiles,
-    /// which depend on where the eye is, are a gate's own to feed (`feed_body_data`); a
-    /// gate that feeds for itself, or tests a silent host, calls [`own_host`] first.
-    pub(crate) fn rig_host(terra: &mut app::Terra) {
+    /// ★ **THE RIG'S ONE HOST ANSWERS AS THE SITE DOES** (docs/46 row 118): every device
+    /// gate's world is answered with the body's own data, from where the public site serves
+    /// it: the manifests and whole levels as the world loads, and before each frame every
+    /// finer height or cover tile the pose has asked for. So a gate stands on what a page
+    /// stands on, plants on the body's measured cover, and none can stand them on something
+    /// else: with no cover no plant stands. A gate that feeds for itself, or tests a silent
+    /// host, calls [`own_host`] first. How many items it answered.
+    pub(crate) fn rig_host(terra: &mut app::Terra) -> usize {
         if RIG_HOST_SILENT.with(|s| s.get()) {
-            return;
+            return 0;
         }
+        let mut answered = 0;
         let root = std::env::var("RIG_SITE_DIR").unwrap_or_else(|_| "/var/www/integrity".into());
         for _ in 0..64 {
             let wanted: Vec<serde_json::Value> =
@@ -29650,10 +29663,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 buf.truncate(info.buffer_size());
                 terra.add_data(id, &buf, info.width);
             }
+            answered += asked;
             if asked == 0 {
-                return;
+                break;
             }
         }
+        answered
     }
 
     /// As [`feed_body_heights`], and the body's cover from a folder written by
