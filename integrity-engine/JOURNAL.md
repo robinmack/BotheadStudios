@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — a page's canvas is drawn with the display's curve
+
+**What.** The page showed tone-mapped light as codes (its canvas offers no sRGB format); natively the target encodes. A canvas is now drawn through an sRGB view. `Terra::detail_window()` says whether a detail window stands and whether the far field is whole.
+
+**Why.** One renderer gave two pictures and every gate judged the native one.
+
+**Verified.** Page with against page without: the sRGB curve to one code at 400 km, 63 km, 10 km. Browser gate: the page's sky is the native sky within one code at every pixel; seen failing with the curve out (worst 74). Suite and gate in docs/46 row 118.
+
 ## 2026-12-28 — the bright blades are the missing detail window; two-swell parked
 
 **What.** Two-swell rule parked on `not-for-merge/two-swell-wip` (`e9fa733`). Browser against native placed: the ground beyond the blades was the far field's sheet because no detail window stood (the previews never served the body's tiles; this rig withholds its frames); a native frame with no window matches the browser's light to 0.4 %. The page's canvas has no sRGB curve, natively it has. The frame clock's 5 ms is not placed (card in P1 at 1,550 MHz under the instrument). A coarse level's light under a low Sun is off by -19 to +42 % under either swell rule.

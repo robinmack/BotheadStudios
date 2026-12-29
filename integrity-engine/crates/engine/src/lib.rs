@@ -13128,15 +13128,22 @@ mod app {
 
         /// **Whether a detail window stands, and where** (docs/46 row 118, 2026-12-28; asked
         /// for by the Claude on Robin's Mac): `[standing, west deg, north deg, width deg,
-        /// height deg, its finest texel m (north to south), eye inside]`. Standing is 1 when
-        /// a window is bound and the shader has been told of it; all else is zero when none
-        /// is. Outside a window the ground is the far field's. A look at a page states this,
+        /// height deg, its finest texel m (north to south), eye inside, far field whole]`. Standing is 1 when
+        /// a window is bound and the shader has been told of it; the window's figures are zero
+        /// when none is. The last is 1 when the far field is built at its full size and has
+        /// arrived (it is built coarse first and refined; until then a place can show its
+        /// coarse texel's mean, an island the sea's). Outside a window the ground is the far field's. A look at a page states this,
         /// and a gate waits for it: every native gate forces the window whole
         /// ([`Terra::finish_appearance`]), a page never does.
         pub fn detail_window(&self) -> Vec<f64> {
             let p = &self.appearance.patch;
+            let far_whole = f64::from(u8::from(
+                !self.appearance_globe_coarse
+                    && self.appearance_globe_look.is_some()
+                    && self.far_field_arriving.is_none(),
+            ));
             let Some(w) = p.window.filter(|_| self.window_uniform_is_current()) else {
-                return vec![0.0; 7];
+                return vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, far_whole];
             };
             let d = w.deg_per_texel();
             let (west, north) = (w.west_deg(), w.north_deg());
@@ -13151,6 +13158,7 @@ mod app {
                 high,
                 d[1].to_radians() * self.planet_radius,
                 f64::from(u8::from(inside)),
+                far_whole,
             ]
         }
 
@@ -25070,6 +25078,65 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         }
     }
 
+    /// ★ **THE FRAME A PAGE IS HELD TO** (docs/46 row 118, 2026-12-28; decided by the Claude
+    /// on Robin's Mac). One known frame, as this device draws it: the sky over the grass
+    /// site, looking up and away from a Sun 13 degrees high, with the shipped stars.
+    /// `scripts/browser-gate.sh` runs this, takes the frame (`PAGE_FRAME_OUT`: 640 x 400 RGBA
+    /// bytes) and holds the built page's canvas to it within one code at every pixel: one
+    /// renderer gives one picture, and the gates judge this one. (A page showed light as
+    /// codes with no display curve; the same ground was code 88 there and 159 here.)
+    ///
+    /// It is the SKY because nothing in it waits on what a page builds over time or is
+    /// served: the ground at any height is the far field's, which is built coarse and
+    /// refined (`Terra::detail_window`'s last figure), and the same place read 144, 160 and
+    /// 181 in red at three stages of it.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_frame_a_page_is_held_to() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        let stars =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/public/sky/stars.bin");
+        terra.load_star_catalog(&std::fs::read(stars).expect("the shipped stars"));
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.place_camera(53.5, -8.5, 1.7, 0.0, 0.9);
+        let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+        while (same < 20 || frames < 80) && frames < 3000 {
+            terra.render().expect("a frame");
+            let px = terra.frame_pixels().expect("a frame to read");
+            same = if px == last { same + 1 } else { 0 };
+            last = px;
+            frames += 1;
+        }
+        assert!(same >= 20, "the frame never came to rest");
+        assert!(
+            last.chunks_exact(4).any(|q| q[..3] != last[..3]),
+            "the frame is one colour"
+        );
+        if let Ok(out) = std::env::var("PAGE_FRAME_OUT") {
+            std::fs::write(&out, &last).expect("the frame written");
+            println!(
+                "PAGE FRAME written, {} bytes after {frames} frames",
+                last.len()
+            );
+        }
+    }
+
     /// **A page can say whether a detail window stands** (docs/46 row 118). With nothing
     /// built the reader says none; with the window made whole it says one stands, with the
     /// eye inside it and a texel finer than the far field's.
@@ -25098,8 +25165,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             terra.render().expect("a frame");
         }
         assert_eq!(
-            terra.detail_window(),
-            vec![0.0; 7],
+            terra.detail_window()[..7],
+            [0.0; 7],
             "no window was built yet"
         );
         terra.finish_appearance();

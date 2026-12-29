@@ -242,7 +242,17 @@ impl Target {
     /// texture is replaced, because a texture cannot be resized in place.
     pub fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
         match self {
-            Target::Surface(s) => s.configure(device, config),
+            Target::Surface(s) => {
+                let (held, views) = held_as(config.format, cfg!(target_arch = "wasm32"));
+                s.configure(
+                    device,
+                    &wgpu::SurfaceConfiguration {
+                        format: held,
+                        view_formats: views,
+                        ..config.clone()
+                    },
+                )
+            }
             Target::Offscreen(_) => {
                 *self = Target::offscreen(device, config.width, config.height, config.format)
             }
@@ -276,13 +286,10 @@ impl Target {
         match self {
             Target::Surface(s) => {
                 let caps = s.get_capabilities(adapter);
-                let format = caps
-                    .formats
-                    .iter()
-                    .copied()
-                    .find(|f| f.is_srgb())
-                    .unwrap_or(caps.formats[0]);
-                (format, caps.alpha_modes[0])
+                (
+                    drawn_in(&caps.formats, cfg!(target_arch = "wasm32")),
+                    caps.alpha_modes[0],
+                )
             }
             Target::Offscreen(t) => (t.format(), wgpu::CompositeAlphaMode::Auto),
         }
@@ -297,6 +304,42 @@ impl Target {
     }
 }
 
+/// ★ **THE FORMAT A SWAPCHAIN IS DRAWN IN CARRIES THE DISPLAY'S CURVE, ON A PAGE TOO** (docs/46
+/// row 118, 2026-12-28; decided by the Claude on Robin's Mac). Every shader writes
+/// tone-mapped LIGHT and leaves the display's curve to the target: natively the target is an
+/// sRGB format and the device encodes. A page's canvas offers no sRGB format (`rgba8unorm`,
+/// `bgra8unorm`), the first it offered was taken, and the page showed light as codes: darker,
+/// every contrast steeper, and not the picture any gate judges (the same ground was code
+/// 88 on the page and 159 natively). A canvas is drawn with the curve through a VIEW of the
+/// sRGB twin of the format it is held in ([`held_as`]), which is what `page` says to do.
+/// Natively a surface that offers an sRGB format is drawn in it, as before.
+pub fn drawn_in(offered: &[wgpu::TextureFormat], page: bool) -> wgpu::TextureFormat {
+    let first = offered
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .unwrap_or(offered[0]);
+    if page {
+        first.add_srgb_suffix()
+    } else {
+        first
+    }
+}
+
+/// The format a swapchain drawn in `drawn` is HELD in, and the views it must allow: on a
+/// page the format without the curve, viewed with it; natively the format itself.
+pub fn held_as(
+    drawn: wgpu::TextureFormat,
+    page: bool,
+) -> (wgpu::TextureFormat, Vec<wgpu::TextureFormat>) {
+    let held = drawn.remove_srgb_suffix();
+    if page && held != drawn {
+        (held, vec![drawn])
+    } else {
+        (drawn, Vec::new())
+    }
+}
+
 /// One frame in flight. Holds the texture being drawn into and knows what "done" means for it.
 pub enum Frame {
     Swapchain(wgpu::SurfaceTexture),
@@ -305,11 +348,18 @@ pub enum Frame {
 
 impl Frame {
     pub fn view(&self) -> wgpu::TextureView {
-        let t = match self {
-            Frame::Swapchain(s) => &s.texture,
-            Frame::Offscreen(t) => t,
-        };
-        t.create_view(&wgpu::TextureViewDescriptor::default())
+        match self {
+            // A page's canvas is held without the display's curve and drawn through a view
+            // with it ([`held_as`]).
+            Frame::Swapchain(s) => s.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(drawn_in(
+                    &[s.texture.format()],
+                    cfg!(target_arch = "wasm32"),
+                )),
+                ..Default::default()
+            }),
+            Frame::Offscreen(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+        }
     }
 
     /// Finish the frame. A swapchain presents; an offscreen texture simply stays where it is, which
@@ -441,6 +491,33 @@ fn read_frame_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's canvas is drawn with the display's curve: whatever it offers, the format
+    /// drawn in is an sRGB one, held as its twin without the curve and viewed with it.
+    /// Natively what is offered is taken as it was.
+    #[test]
+    fn a_pages_canvas_is_drawn_with_the_displays_curve() {
+        use wgpu::TextureFormat as F;
+        for offered in [
+            vec![F::Bgra8Unorm, F::Rgba8Unorm, F::Rgba16Float],
+            vec![F::Rgba8Unorm, F::Bgra8Unorm],
+        ] {
+            let drawn = drawn_in(&offered, true);
+            assert!(drawn.is_srgb(), "{offered:?} is drawn in {drawn:?}");
+            assert_eq!(held_as(drawn, true), (offered[0], vec![drawn]));
+            // The view a frame is drawn through is the same format.
+            assert_eq!(drawn_in(&[offered[0]], true), drawn);
+        }
+        assert_eq!(
+            drawn_in(&[F::Bgra8Unorm, F::Bgra8UnormSrgb], false),
+            F::Bgra8UnormSrgb
+        );
+        assert_eq!(drawn_in(&[F::Bgra8Unorm], false), F::Bgra8Unorm);
+        assert_eq!(
+            held_as(F::Bgra8UnormSrgb, false),
+            (F::Bgra8UnormSrgb, vec![])
+        );
+    }
 
     /// With any target but a frame of light the display law is the shipped file, to the
     /// byte: the instrument changes no shipped shader.
