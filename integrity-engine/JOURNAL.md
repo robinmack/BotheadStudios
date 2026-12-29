@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — stage 1 of one cover: the order, and the open items
+
+**What.** The reader's far-field figure mended. Stage 1 stopped before building: what a page holds whole could not make a far texel the mean beneath it on the class raster's grid. The 22:25 order then set the far field on the body's own coarsest grid, the liquid a texel SHOWS from the measured cover where mapped (contact stays with the heights), and coasts from the cover's own mapped-share plane.
+
+**Why.** One question, one answer: what covers a piece of ground.
+
+**Verified.** docs/46 row 118 holds the order and every open item in full. From the tiles: the coarsest cover level keeps the mapped share (0.290 at the coast texel).
+
 ## 2026-12-28 — far ground off again; a derived exposure; the gates' hosts
 
 **What.** The counted look outside the window is off by default again and the browser gate's ground check fails by design. Reports: a photographic rule gives exposure 1.07 against the shipped 22; the eight window-forcing gates do not judge a coarse far field.
