@@ -97,14 +97,19 @@ struct Appear {
 @group(1) @binding(12) var gb_mat   : texture_2d<u32>;
 // ★ THE PLANTS TOO SMALL TO DRAW (docs/73 §2b rung 3, docs/46 row 118;
 // `Terra::write_canopy_uniform`). What the land cover says of the plants, as means by level
-// (`canopy::cover_levels`): layer 0 = each kind's cover fraction times land (xyz) and land (w);
+// (`pyramid::Level::cover`): layer 0 = each kind's cover fraction times land (xyz) and land (w);
 // layers 1 and 2 = the ground between the plants at the season's two ends, its colour times its
 // share (rgb) and its share (a). At the first level, between samples, it is the table the
 // plants themselves are scattered from (`Terra::cover_mixture`), so the ground's share of a kind
 // is the density its instances stand at; over a wider footprint it is the mean over the
 // footprint. (It was the class of the four samples around the pixel's centre at every distance:
 // from orbit, speckle.)
-@group(1) @binding(13) var cover_mean : texture_2d_array<f32>;
+// ★ Each pyramid carries them for its own texels (docs/46 row 118): `g_cover` the far field's,
+// `p_cover` the detail window's, level for level with the colour, so the ground's mean and the
+// plants standing on it ask one store at one footprint. Layer 3 = the liquid's share (x) and
+// the share the cover does not map (y). A pyramid with none holds a single empty texel.
+@group(1) @binding(13) var g_cover : texture_2d_array<f32>;
+@group(1) @binding(16) var p_cover : texture_2d_array<f32>;
 struct Canopy {
     dims    : vec4<f32>,             // x = kinds of plant (0 until their looks are counted), y = the land cover's width (samples), z = its height, w = the liquid's material + 1
     height  : vec4<f32>,             // each kind's height (m)
@@ -298,6 +303,9 @@ struct GroundLook {
     lon : f32,
     // The share of this footprint that is not under the body's liquid (`dry_share`).
     dry : f32,
+    // Where in the detail window this is and the level of it read (`window` is its weight).
+    p_uv : vec2<f32>,
+    p_l : f32,
 };
 
 // The material texel under `uv` at level `l` of an integer pyramid — unfiltered, as a material index
@@ -400,33 +408,33 @@ fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) ->
                  + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), level));
 }
 
-// One of the cover's means (`cover_mean`'s layers) at a place, over a footprint of `lod` levels
-// of the cover's own samples. The cover lies on the far field's grid, so the level is the far
-// field's (`GroundLook.lod`).
-fn cover_read(layer : i32, lat : f32, lon : f32, lod : f32) -> vec4<f32> {
-    let uv = vec2<f32>((lon + 180.0) / 360.0, clamp((90.0 - lat) / 180.0, 0.0, 1.0));
-    return textureSampleLevel(cover_mean, samp_g, uv, layer, lod);
+// One of the cover's means at a place, over the pixel's footprint: the far field's at its level
+// (`GroundLook.lod`), and inside the detail window the window's own at the level it is read
+// at, by the window's weight, as the colour is. Sums over a footprint, so they mix as sums.
+fn cover_read(layer : i32, g : GroundLook) -> vec4<f32> {
+    let uv = vec2<f32>((g.lon + 180.0) / 360.0, clamp((90.0 - g.lat) / 180.0, 0.0, 1.0));
+    let far = textureSampleLevel(g_cover, samp_g, uv, layer, g.lod);
+    if (g.window <= 0.0 || textureDimensions(p_cover).x < 2u) { return far; }
+    return mix(far, textureSampleLevel(p_cover, samp_p, g.p_uv, layer, g.p_l), g.window);
 }
 
 // **Each kind of plant's cover fraction at a place** (xyz, by kind), over the pixel's footprint:
-// the mean over the land in it. Between four samples (lod 0) it is `Raster::samples_around`'s
-// weights over the samples that are land: `Terra::cover_mixture`'s arithmetic on the CPU, which
-// the plants are scattered from.
-fn cover_shares(lat : f32, lon : f32, lod : f32) -> vec3<f32> {
+// its share of the ground there that is not liquid, by the body's measured cover.
+fn cover_shares(g : GroundLook) -> vec3<f32> {
     if (canopy.dims.y < 1.0) { return vec3<f32>(0.0); }
-    let s = cover_read(0, lat, lon, lod);
+    let s = cover_read(0, g);
     if (s.w <= 0.0) { return vec3<f32>(0.0); }
     return s.xyz / s.w;
 }
 
-// **The ground between the plants at a place**: rgb = the mean colour of what its classes hold
-// that is no kind's foliage, by each class's share of such ground; a = that share (0 where the
-// classes say nothing but plants). Over the same footprint as `cover_shares`.
-fn cover_bare(lat : f32, lon : f32, turned : f32, lod : f32) -> vec4<f32> {
+// **The ground between the plants at a place**: rgb = the mean colour of what the cover holds
+// that is no kind's foliage, by its share of such ground; a = that share (0 where the cover says
+// nothing but plants). Over the same footprint as `cover_shares`.
+fn cover_bare(g : GroundLook, turned : f32) -> vec4<f32> {
     if (canopy.dims.y < 1.0) { return vec4<f32>(0.0); }
-    let land = cover_read(0, lat, lon, lod).w;
+    let land = cover_read(0, g).w;
     // The share of such ground is the same at both ends of the season, so the two mix as sums.
-    let b = mix(cover_read(1, lat, lon, lod), cover_read(2, lat, lon, lod), turned);
+    let b = mix(cover_read(1, g), cover_read(2, g), turned);
     if (b.a <= 0.0 || land <= 0.0) { return vec4<f32>(0.0); }
     return vec4<f32>(b.rgb / b.a, b.a / land);
 }
@@ -500,6 +508,8 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     out.lat = lat;
     out.lon = lon;
     out.lod = max(lod_g_raw, 0.0);
+    out.p_uv = vec2<f32>(0.0);
+    out.p_l = 0.0;
     // The window's share and its weight; the far field's share is read after the window, and
     // only where the window does not answer alone (it is sixteen reads where drawn larger
     // than its samples).
@@ -563,6 +573,8 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
                 out.texel_m = mix(out.texel_m, texel_n * exp2(l), w);
                 out.window = w;
                 out.window_texel_m = texel_n * exp2(l);
+                out.p_uv = uv;
+                out.p_l = l;
                 // ★ A material is a NAME, and a name cannot be read between texels (docs/46
                 // row 104). Where the level read is drawn larger than its texels — a window
                 // shown at a coarse level while the finer ones are built — each texel's name
@@ -840,7 +852,7 @@ fn plant_shown(i : VOut) -> vec4<f32> {
         * ap.eye.w;
     let g = ground_look_at(i.foot.xyz, fp, false);
     let kind = i32(i.foot.w);
-    let share = cover_shares(g.lat, g.lon, g.lod)[kind];
+    let share = cover_shares(g)[kind];
     // An instrument's controls (native gates only), written past the air and the display's
     // curve. 2048: the cosine between the face seen and the Sun, whether the face is a
     // broad blade's thin one, 1, and the kind's cover fraction at the plant's foot. 4096: the line of sight's angle from straight down,
@@ -1309,7 +1321,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     var asked = vec4<f32>(0.0);
     if (kinds > 0 && fract(u.plants.y * 0.5) < 0.25 && g.dry > 0.0) {
         let wet_or_dry = flat;
-        let shares = cover_shares(g.lat, g.lon, g.lod);
+        let shares = cover_shares(g);
         var left = between_none();  // what is left to this pixel (`between_shown`)
         var stood = 0.0;        // the ground crowns stand on
         var hidden = 0.0;       // the ground the plants hide, and the slope's light on them by it
@@ -1357,7 +1369,7 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
             // kind's foliage (`cover_bare`). Where they hold nothing but plants, the texel's
             // mean is all there is to say of it.
             var bare = g.albedo;
-            let between_plants = cover_bare(g.lat, g.lon, turned, g.lod);
+            let between_plants = cover_bare(g, turned);
             if (between_plants.a > 0.0) {
                 bare = between_plants.rgb;
             }

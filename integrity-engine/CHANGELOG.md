@@ -9,6 +9,10 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- Changed (work in progress, docs/46 row 118): plants stand by the finest cover level held at
+  their place and wait for a finer one that is on its way; the detail window's levels carry
+  the body's cover as the far field's do.
+
 - **Changed:** a body's far field has coarser levels on any grid (the Moon's gains five below 90 by 45), each texel the mean by area of those beneath it.
 - **Fixed:** the page shows the picture the native renderer draws: its canvas is drawn with the display's (sRGB) curve. Every scene is brighter with gentler contrast than before.
 - **Added:** `Terra::detail_window()` says whether a detail window stands, where, and whether the far field is whole.

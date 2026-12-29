@@ -29,6 +29,10 @@ if ! npm run build > "$OUT/build.log" 2>&1; then
   echo "--- browser gate: the page did not BUILD · log: $OUT/build.log ---" >&2
   exit 1
 fi
+# The page is served the body's height and cover tiles from the site's own files, as a visitor
+# is and as the native gates' host answers (`rig_host`, RIG_SITE_DIR): page and native stand on
+# the same thing (docs/46 row 118).
+export BODY_HEIGHTS_ROOT="${BODY_HEIGHTS_ROOT:-${RIG_SITE_DIR:-/var/www/integrity}/bodies}"
 node node_modules/.bin/vite preview --port "$PORT" --strictPort --host 127.0.0.1 > "$OUT/serve.log" 2>&1 &
 served=$!
 trap 'kill "$served" 2>/dev/null' EXIT

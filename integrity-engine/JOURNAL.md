@@ -3,6 +3,25 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-29 — one cover, stage 2: the finest level held, and the window's own levels
+
+**What.** A plant's place asks the cover store at the finest level held there, and no plant
+is stood on a coarser answer while a finer one for the eye's place is on its way. Every
+pyramid level, the far field's and the detail window's, carries the cover's means, reduced by
+the one rule the colour is; the shader reads the window's own inside the window. The second
+reducer in `canopy` is removed. The browser gate's page is served the body's tiles.
+
+**Why.** Stage 1 stood a 21 km texel's 17 % forest evenly on a pasture (docs/46 row 118;
+decisions 2 to 4 of the Claude on Robin's Mac, 2026-12-29 12:15).
+
+**Verified.** `no_plant_stands_on_a_coarser_cover_while_a_finer_is_on_its_way`,
+`the_windows_levels_carry_the_cover` (finest texel and plants' shares agree; coarsest of 8
+levels 2.4e-7 from the mean of the finest) and unit
+`the_coarsest_cover_is_the_mean_of_the_finest`, each seen failing first. 835 unit tests pass.
+NOT green: the thirteen device gates that stage 1 broke all still fail, and the browser gate
+fails both checks (44,435 px over one code; ground 21.5 %, placed as drawn plants against
+their mean). Work in progress.
+
 ## 2026-12-29 — one cover, stage 1 built; thirteen gates newly fail
 
 **What.** The far field's texels carry the body's measured cover (kind shares, liquid, unmapped, between-plants colour); the plants are scattered from the cover itself; the rig has one host that answers every gate's world with the body's whole levels.

@@ -1155,6 +1155,13 @@ mod app {
         look_tex: wgpu::Texture,
         slope_tex: wgpu::Texture,
         mat_tex: wgpu::Texture,
+        /// ★ The cover's means of each texel (`pyramid::Level::cover`; docs/46 row 118): one
+        /// layer a mean, in half floats (a colour times a small share wants more than eight
+        /// bits), level for level with the colour. A single empty texel where the pyramid
+        /// carries none: then the ground has no plants' look from it.
+        cover: wgpu::TextureView,
+        cover_tex: wgpu::Texture,
+        has_cover: bool,
         /// The finest level that may be looked at, block by block
         /// (`pyramid::Build::floor_for_device`, docs/46 row 107): one byte a block, read
         /// between blocks.
@@ -1396,11 +1403,11 @@ mod app {
         mean_slope: Vec<[f32; 2]>,
         slope_var: Vec<f32>,
         /// What the body's measured cover says of each texel, where this far field was made
-        /// on the cover's own grid (docs/46 row 118): `canopy::CoverLevel`'s three means,
-        /// then `[liquid share, unmapped share]`. `None` where the body has no cover, or it
+        /// on the cover's own grid (docs/46 row 118): the finest level's
+        /// `pyramid::Level::cover`. `None` where the body has no cover, or it
         /// had not come to cover the body: then no plant stands and the ground has no
         /// plants' look.
-        cover: Option<(crate::terra::canopy::CoverLevel, Vec<[f32; 2]>)>,
+        cover: Option<[Vec<[f32; 4]>; crate::terra::pyramid::COVER_LAYERS]>,
     }
 
     /// What the plants' shares at a point are read from (`Terra::cover_mixture`).
@@ -1411,15 +1418,13 @@ mod app {
         liquid: usize,
     }
 
-    /// The cover's means being gathered as a far field is sampled (`GlobeLook::cover`).
-    struct CoverGather {
-        /// The foliage material of each kind of plant the look counts, the liquid's material,
-        /// and every material's colour at the season's two ends.
+    /// What sorting a footprint's cover into the ground's means needs of the body
+    /// (`Terra::cover_means_at`): the foliage material of each kind of plant the look
+    /// counts, the liquid's material, and every material's colour at the season's two ends.
+    struct CoverAsk {
         foliage: Vec<usize>,
         liquid: usize,
         ends: Vec<[[f32; 3]; 2]>,
-        first: crate::terra::canopy::CoverLevel,
-        more: Vec<[f32; 2]>,
     }
 
     impl GlobeLook {
@@ -1476,6 +1481,40 @@ mod app {
                 self.slope_var[i[3]],
             );
             ([g(0), g(1)], var)
+        }
+
+        /// The cover's means at a point, read between the texels' centres as the device
+        /// reads them; `None` where this far field carries none.
+        fn cover_at(&self, lat: f64, lon: f64) -> Option<crate::terra::pyramid::CoverMeans> {
+            let cover = self.cover.as_ref()?;
+            let mut u = (lon + 180.0) / 360.0;
+            u -= u.floor();
+            let v = ((90.0 - lat) / 180.0).clamp(0.0, 1.0);
+            let (cx, cy) = (u * self.w as f64 - 0.5, v * self.h as f64 - 0.5);
+            let (x0, y0) = (cx.floor(), cy.floor());
+            let (tx, ty) = ((cx - x0) as f32, (cy - y0) as f32);
+            let wrap = |x: i64| x.rem_euclid(self.w as i64) as usize;
+            let clamp = |y: i64| y.clamp(0, self.h as i64 - 1) as usize;
+            let (xa, xb) = (wrap(x0 as i64), wrap(x0 as i64 + 1));
+            let (ya, yb) = (clamp(y0 as i64), clamp(y0 as i64 + 1));
+            let i = [
+                ya * self.w + xa,
+                ya * self.w + xb,
+                yb * self.w + xa,
+                yb * self.w + xb,
+            ];
+            let mut out = [[0.0f32; 4]; crate::terra::pyramid::COVER_LAYERS];
+            for (layer, to) in cover.iter().zip(out.iter_mut()) {
+                let t = i.map(|i| layer[i]);
+                for c in 0..4 {
+                    let (top, bot) = (
+                        t[0][c] + (t[1][c] - t[0][c]) * tx,
+                        t[2][c] + (t[3][c] - t[2][c]) * tx,
+                    );
+                    to[c] = top + (bot - top) * ty;
+                }
+            }
+            Some(out)
         }
 
         fn at(&self, lat: f64, lon: f64) -> ([f32; 3], u16) {
@@ -1713,6 +1752,21 @@ mod app {
             let look = mk("look", wgpu::TextureFormat::Rgba8UnormSrgb);
             let slope = mk("slope", wgpu::TextureFormat::Rg16Float);
             let mat = mk("material", wgpu::TextureFormat::R8Uint);
+            let has_cover = p.levels.iter().any(|l| l.has_cover());
+            let cover = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("{label}-cover")),
+                size: wgpu::Extent3d {
+                    width: if has_cover { w } else { 1 },
+                    height: if has_cover { h } else { 1 },
+                    depth_or_array_layers: crate::terra::pyramid::COVER_LAYERS as u32,
+                },
+                mip_level_count: if has_cover { levels } else { 1 },
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
             for (l, level) in p.levels.iter().enumerate().filter(|_| write) {
                 let write = |tex: &wgpu::Texture, bytes: &[u8], bpp: u32| {
                     queue.write_texture_t(
@@ -1738,6 +1792,20 @@ mod app {
                 write(&look, &crate::terra::pyramid::encode_rgba_srgb(level), 4);
                 write(&slope, &crate::terra::pyramid::encode_slope(level), 4);
                 write(&mat, &crate::terra::pyramid::encode_material(level), 1);
+                if has_cover && level.has_cover() {
+                    Self::write_cover(
+                        queue,
+                        &cover,
+                        l as u32,
+                        crate::terra::pyramid::Rect {
+                            x: 0,
+                            y: 0,
+                            w: level.w,
+                            h: level.h,
+                        },
+                        level,
+                    );
+                }
             }
             // The level to look at, block by block: every level whole when the pyramid was
             // uploaded whole, the coarsest until a build says otherwise when it was not.
@@ -1766,6 +1834,12 @@ mod app {
                 look_tex: look,
                 slope_tex: slope,
                 mat_tex: mat,
+                cover: cover.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                }),
+                cover_tex: cover,
+                has_cover,
                 floor: floor.create_view(&Default::default()),
                 floor_tex: floor,
                 held: vec![
@@ -1785,6 +1859,41 @@ mod app {
             let start = if fill { 0 } else { (levels - 1) as u8 };
             gpu.write_floor(queue, bw, bh, &vec![start; (bw * bh) as usize]);
             gpu
+        }
+
+        /// One rect of one level's cover means, a layer at a time.
+        fn write_cover(
+            queue: &wgpu::Queue,
+            tex: &wgpu::Texture,
+            level: u32,
+            r: crate::terra::pyramid::Rect,
+            data: &crate::terra::pyramid::Level,
+        ) {
+            for layer in 0..crate::terra::pyramid::COVER_LAYERS {
+                queue.write_texture_t(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: r.x,
+                            y: r.y,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &crate::terra::pyramid::encode_cover_rect(data, r, layer),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(8 * r.w),
+                        rows_per_image: Some(r.h),
+                    },
+                    wgpu::Extent3d {
+                        width: r.w,
+                        height: r.h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
 
         /// Write the level-to-look-at map (`pyramid::Build::floor_for_device`).
@@ -1854,6 +1963,9 @@ mod app {
             write(&self.look_tex, &encode_rgba_srgb_rect(data, r), 4);
             write(&self.slope_tex, &encode_slope_rect(data, r), 4);
             write(&self.mat_tex, &encode_material_rect(data, r), 1);
+            if self.has_cover && data.has_cover() {
+                Self::write_cover(queue, &self.cover_tex, level, r, data);
+            }
         }
 
         /// A single black, material-0 texel: what is bound before a pyramid exists, so the bind group
@@ -1883,11 +1995,7 @@ mod app {
         /// (`Terra::far_field_arriving`); a placeholder otherwise.
         globe_before: PyramidGpu,
         patch: PyramidGpu,
-        /// The cover's means by level (`canopy::cover_levels`) and the plants' tables
-        /// (`CanopyUniforms`): what the ground reads its plants' shares from.
-        cover: wgpu::TextureView,
-        /// Whether those means are a body's measured cover (else the single empty texel).
-        cover_is_the_bodys: bool,
+        /// The plants' tables (`CanopyUniforms`).
         canopy: wgpu::Buffer,
         /// The looks, both ends of the season (read-only storage; `CANOPY_END`).
         canopy_table: wgpu::Buffer,
@@ -1895,76 +2003,6 @@ mod app {
     }
 
     impl AppearanceGpu {
-        /// The cover's means by level (`canopy::cover_levels`) as one texture of three layers,
-        /// in half floats: a colour times a small share wants more than eight bits.
-        fn cover_texture(
-            device: &wgpu::Device,
-            queue: &wgpu::Queue,
-            levels: &[crate::terra::canopy::CoverLevel],
-        ) -> wgpu::TextureView {
-            let size = wgpu::Extent3d {
-                width: levels[0].w as u32,
-                height: levels[0].h as u32,
-                depth_or_array_layers: 3,
-            };
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("appearance-cover-means"),
-                size,
-                mip_level_count: levels.len() as u32,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            for (mip, level) in levels.iter().enumerate() {
-                for (layer, means) in level.means.iter().enumerate() {
-                    let halves: Vec<[u16; 4]> = means
-                        .iter()
-                        .map(|t| t.map(crate::terra::pyramid::f16_bits))
-                        .collect();
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex,
-                            mip_level: mip as u32,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: layer as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(&halves),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(level.w as u32 * 8),
-                            rows_per_image: Some(level.h as u32),
-                        },
-                        wgpu::Extent3d {
-                            width: level.w as u32,
-                            height: level.h as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            }
-            tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        }
-
-        /// Take the cover's means by level.
-        fn set_cover(
-            &mut self,
-            device: &wgpu::Device,
-            queue: &wgpu::Queue,
-            levels: &[crate::terra::canopy::CoverLevel],
-        ) {
-            self.cover = Self::cover_texture(device, queue, levels);
-            self.rebind(device);
-        }
-
         fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> AppearanceGpu {
             let tex =
                 |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
@@ -2010,6 +2048,16 @@ mod app {
                     tex(12, wgpu::TextureSampleType::Uint),
                     wgpu::BindGroupLayoutEntry {
                         binding: 13,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 16,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -2073,18 +2121,6 @@ mod app {
             let globe = PyramidGpu::placeholder(device, queue);
             let globe_before = PyramidGpu::placeholder(device, queue);
             let patch = PyramidGpu::placeholder(device, queue);
-            let cover = Self::cover_texture(
-                device,
-                queue,
-                &crate::terra::canopy::cover_levels(
-                    &[0],
-                    1,
-                    1,
-                    &[[0.0; 4]],
-                    &[[0.0; 4]],
-                    &[[0.0; 4]],
-                ),
-            );
             let canopy = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("appearance-canopy"),
                 size: CANOPY_HEAD_BYTES as u64,
@@ -2107,7 +2143,6 @@ mod app {
                 &patch,
                 &samp_globe,
                 &samp_patch,
-                &cover,
                 &canopy,
                 &canopy_table,
             );
@@ -2119,8 +2154,6 @@ mod app {
                 globe,
                 globe_before,
                 patch,
-                cover,
-                cover_is_the_bodys: false,
                 canopy,
                 canopy_table,
                 bind,
@@ -2136,7 +2169,6 @@ mod app {
             patch: &PyramidGpu,
             samp_globe: &wgpu::Sampler,
             samp_patch: &wgpu::Sampler,
-            cover: &wgpu::TextureView,
             canopy: &wgpu::Buffer,
             canopy_table: &wgpu::Buffer,
         ) -> wgpu::BindGroup {
@@ -2198,7 +2230,11 @@ mod app {
                     },
                     wgpu::BindGroupEntry {
                         binding: 13,
-                        resource: wgpu::BindingResource::TextureView(cover),
+                        resource: wgpu::BindingResource::TextureView(&globe.cover),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: wgpu::BindingResource::TextureView(&patch.cover),
                     },
                     wgpu::BindGroupEntry {
                         binding: 14,
@@ -2223,7 +2259,6 @@ mod app {
                 &self.patch,
                 &self.samp_globe,
                 &self.samp_patch,
-                &self.cover,
                 &self.canopy,
                 &self.canopy_table,
             );
@@ -8856,10 +8891,8 @@ mod app {
         /// Whether the height field and the cover map covered the body when it began.
         heights: bool,
         cover: bool,
-        /// The cover's means, gathered a texel at a time where this grid is the cover's own;
-        /// then their coarser levels, a row at a time.
-        gather: Option<CoverGather>,
-        cover_raise: Option<(crate::terra::canopy::CoverRaise, Vec<[f32; 2]>)>,
+        /// What sorts the cover's means of each texel, where this grid is the cover's own.
+        gather: Option<CoverAsk>,
         spent_ms: f64,
         frames: u32,
         worst_ms: f64,
@@ -9245,9 +9278,6 @@ mod app {
         /// was made for.
         canopy_season: [[f32; 4]; CANOPY_SEASON_VEC4S],
         canopy_season_for: Option<(i64, Option<u64>)>,
-        /// The by-class tables the cover's means on the device were made from (share, bare
-        /// ground at the season's two ends): made again when they or the cover change.
-        cover_made_for: Option<Box<[[[f32; 4]; CANOPY_CLASSES]; 3]>>,
         /// ★ The stands' table as the device holds it, the table it is on its way to, and
         /// the frames left of the way (`CANOPY_EASE_FRAMES`); and a gate's control.
         canopy_look_now: Vec<[f32; 4]>,
@@ -10512,7 +10542,6 @@ mod app {
                 canopy_lit_ms: 0.0,
                 canopy_season: [[0.0; 4]; CANOPY_SEASON_VEC4S],
                 canopy_season_for: None,
-                cover_made_for: None,
                 canopy_look_now: Vec::new(),
                 canopy_look_to: Vec::new(),
                 canopy_ease_left: 0,
@@ -10718,7 +10747,6 @@ mod app {
             self.elevation = mk(elevation, ev_w, ev_h);
             self.landcover = mk(landcover, lc_w, lc_h);
             // The cover's means are made with the plants' tables (`write_canopy_uniform`).
-            self.cover_made_for = None;
             self.canopy_for = None;
             self.canopy_job = None;
             self.canopy_lit_for = None;
@@ -11729,6 +11757,7 @@ mod app {
                             let (albedo, material) = far.at(la, lo);
                             let (mean_slope, slope_var) = far.shape_at(la, lo);
                             Unbuilt {
+                                cover: far.cover_at(la, lo),
                                 albedo,
                                 material,
                                 mean_slope,
@@ -11763,6 +11792,7 @@ mod app {
                         let (albedo, material) = far.at(la, lo);
                         let (mean_slope, slope_var) = far.shape_at(la, lo);
                         Unbuilt {
+                            cover: far.cover_at(la, lo),
                             albedo,
                             material,
                             mean_slope,
@@ -12439,6 +12469,12 @@ mod app {
                 crate::clock::look("feed ready", 0.0);
                 let epoch = self.celestial_epoch_s();
                 let by_row = self.appearance_by_row(epoch);
+                // The window carries the cover's means where the far field under it does.
+                let cover_ask = self
+                    .appearance_globe_look
+                    .as_ref()
+                    .is_some_and(|l| l.cover.is_some())
+                    .then(|| self.cover_ask());
                 let costs = &self.appearance_sample_costs;
                 let looked_at = std::cell::Cell::new(f64::NAN);
                 crate::clock::look("rows' season ready", 0.0);
@@ -12538,6 +12574,11 @@ mod app {
                         }
                         let (albedo, material) = by_row(&s, la, lo);
                         crate::terra::pyramid::Sample {
+                            // ★ The window's texel asks the cover over its own footprint,
+                            // as the far field's does over its own (docs/46 row 118).
+                            cover: cover_ask
+                                .as_ref()
+                                .map(|a| self.cover_means_at(la, lo, s.footprint_m, a)),
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
@@ -13007,7 +13048,7 @@ mod app {
         /// where the far field shown holds no cover.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn far_cover_at(&self, lat: f64, lon: f64) -> Vec<f64> {
-            let Some((g, (cover, more))) = self
+            let Some((g, cover)) = self
                 .appearance_globe_look
                 .as_ref()
                 .and_then(|g| Some((g, g.cover.as_ref()?)))
@@ -13017,10 +13058,9 @@ mod app {
             let x = (((lon + 180.0) / 360.0 * g.w as f64).floor() as usize).min(g.w - 1);
             let y = (((90.0 - lat) / 180.0 * g.h as f64).floor() as usize).min(g.h - 1);
             let i = y * g.w + x;
-            let m = cover.means[0][i];
             let liquid = materials::index_of(&self.mats, "water");
-            let mut out: Vec<f64> = m.iter().map(|&v| f64::from(v)).collect();
-            out.extend(more[i].iter().map(|&v| f64::from(v)));
+            let mut out: Vec<f64> = cover[0][i].iter().map(|&v| f64::from(v)).collect();
+            out.extend(cover[3][i][..2].iter().map(|&v| f64::from(v)));
             out.extend(g.albedo[i].iter().map(|&v| f64::from(v)));
             out.push(f64::from(u8::from(usize::from(g.material[i]) == liquid)));
             out
@@ -13091,7 +13131,6 @@ mod app {
                 Some(b) if b.day == day && b.grid == (w, h) => b,
                 _ => GlobeBuild {
                     gather: self.cover_gather((w, h)),
-                    cover_raise: None,
                     day,
                     grid: (w, h),
                     raising: crate::terra::pyramid::Raising::new(window),
@@ -13121,15 +13160,12 @@ mod app {
                         // The same rule as a detail window (docs/46 row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
-                        if let Some(g) = b.gather.as_mut() {
-                            let (means, more) = self
-                                .cover_means_at(lat, lon, footprint, &g.foliage, g.liquid, &g.ends);
-                            for (to, m) in g.first.means.iter_mut().zip(means) {
-                                to.push(m);
-                            }
-                            g.more.push(more);
-                        }
+                        let cover = b
+                            .gather
+                            .as_ref()
+                            .map(|g| self.cover_means_at(lat, lon, Some(footprint), g));
                         b.row.push(crate::terra::pyramid::Sample {
+                            cover,
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
@@ -13148,16 +13184,7 @@ mod app {
             // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
             let t_sampled = crate::clock::now_seconds();
             let mut whole = false;
-            let mut raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
-            // The cover's means by the same rule, a row at a time.
-            if raised {
-                if let Some(g) = b.gather.take() {
-                    b.cover_raise = Some((crate::terra::canopy::CoverRaise::new(g.first), g.more));
-                }
-                if let Some((raise, _)) = b.cover_raise.as_mut() {
-                    raised = raise.advance(&spent);
-                }
-            }
+            let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
             let t_raised = crate::clock::now_seconds();
             if raised {
                 let p = &b.raising.pyramid;
@@ -13230,48 +13257,12 @@ mod app {
                 material: std::mem::take(&mut l0.material),
                 mean_slope: std::mem::take(&mut l0.mean_slope),
                 slope_var: std::mem::take(&mut l0.slope_var),
-                cover: None,
+                // ★ What the ground reads of its plants is the body's measured cover, a
+                // texel of the far field the mean of what lies under it (docs/46 row 118).
+                // A far field made without the cover (a body with none, or before it has
+                // come) has no plants' look, and no plant stands by it.
+                cover: l0.has_cover().then(|| std::mem::take(&mut l0.cover)),
             });
-            // ★ What the ground reads of its plants is the body's measured cover, a texel of
-            // the far field the mean of what lies under it (docs/46 row 118). A far field
-            // made without the cover (a body with none, or before it has come) has no
-            // plants' look, and no plant stands by it.
-            let had = self.appearance.cover_is_the_bodys;
-            match b.cover_raise.take() {
-                Some((raise, more)) => {
-                    let began = crate::clock::now_seconds();
-                    let mut levels = raise.levels;
-                    self.appearance
-                        .set_cover(&self.device, &self.queue, &levels);
-                    self.appearance.cover_is_the_bodys = true;
-                    log::info!(
-                        "cover: its means at {} levels from {} by {}, to the device in {:.1} ms",
-                        levels.len(),
-                        levels[0].w,
-                        levels[0].h,
-                        (crate::clock::now_seconds() - began) * 1000.0
-                    );
-                    if let Some(look) = self.appearance_globe_look.as_mut() {
-                        look.cover = Some((levels.swap_remove(0), more));
-                    }
-                }
-                None if had => {
-                    self.appearance.set_cover(
-                        &self.device,
-                        &self.queue,
-                        &crate::terra::canopy::cover_levels(
-                            &[0],
-                            1,
-                            1,
-                            &[[0.0; 4]],
-                            &[[0.0; 4]],
-                            &[[0.0; 4]],
-                        ),
-                    );
-                    self.appearance.cover_is_the_bodys = false;
-                }
-                None => {}
-            }
             let before =
                 std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
             // ★ A far field that took frames to build ARRIVES over frames (docs/46 row 115):
@@ -16571,6 +16562,63 @@ mod app {
                 .collect()
         }
 
+        /// A gate's reading of the window in hand: `[levels, then each level's width and
+        /// height]`; nothing where no window is in hand or it carries no cover.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_cover_levels(&self) -> Vec<u32> {
+            let Some(b) = self.appearance_build.as_ref() else {
+                return Vec::new();
+            };
+            if !b.pyramid.levels.iter().all(|l| l.has_cover()) {
+                return Vec::new();
+            }
+            let mut out = vec![b.pyramid.levels.len() as u32];
+            out.extend(b.pyramid.levels.iter().flat_map(|l| [l.w, l.h]));
+            out
+        }
+
+        /// One level of the window's cover means, sixteen numbers a texel
+        /// (`pyramid::Level::cover`).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_cover_level(&self, level: u32) -> Vec<f32> {
+            let Some(l) = self
+                .appearance_build
+                .as_ref()
+                .and_then(|b| b.pyramid.levels.get(level as usize))
+                .filter(|l| l.has_cover())
+            else {
+                return Vec::new();
+            };
+            (0..l.albedo.len())
+                .flat_map(|i| l.cover_at(i).into_iter().flatten())
+                .collect()
+        }
+
+        /// The window's texel of `level` under a point, `[x, y]`, and its centre
+        /// `[lat, lon]`: four numbers, or none.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_texel_at(&self, level: u32, lat: f64, lon: f64) -> Vec<f64> {
+            let Some(b) = self.appearance_build.as_ref() else {
+                return Vec::new();
+            };
+            let Some((x, y)) = b.pyramid.texel_at(level, lat, lon) else {
+                return Vec::new();
+            };
+            let (la, lo) = b.pyramid.level_window(level).centre(x, y);
+            vec![f64::from(x), f64::from(y), la, lo]
+        }
+
+        /// A gate's reading of the plants' shares at a point as they are scattered from
+        /// (`cover_mixture_at`): each kind's share of the ground that is not liquid, by kind.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn plant_shares_at(&self, lat: f64, lon: f64) -> Vec<f32> {
+            let mix = self.cover_mixture_at(lat, lon);
+            self.plant_foliage()
+                .iter()
+                .map(|fm| mix.iter().find(|(m, _)| m == fm).map_or(0.0, |&(_, s)| s))
+                .collect()
+        }
+
         /// Pieces of the window sampled with the device's answer, and with the store's own.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn rings_feed_pieces(&self) -> Vec<f64> {
@@ -18045,8 +18093,8 @@ mod app {
             let cover_grid = self
                 .appearance_globe_look
                 .as_ref()
-                .and_then(|l| l.cover.as_ref())
-                .map_or((0.0, 0.0), |(c, _)| (c.w as f32, c.h as f32));
+                .filter(|l| l.cover.is_some())
+                .map_or((0.0, 0.0), |l| (l.w as f32, l.h as f32));
             let mut u = CanopyUniforms {
                 dims: [
                     if ready { kinds as f32 } else { 0.0 },
@@ -18420,17 +18468,15 @@ mod app {
                 .collect()
         }
 
-        /// What gathers the cover's means as a far field on `grid` is sampled: something only
-        /// where that grid is the grid of the cover's own whole level and the cover covers
-        /// the body.
-        fn cover_gather(&self, grid: (u32, u32)) -> Option<CoverGather> {
+        /// What sorts the cover's means for a far field on `grid`: only where that is the
+        /// cover's own whole grid.
+        fn cover_gather(&self, grid: (u32, u32)) -> Option<CoverAsk> {
             let cover = self.cover.as_ref().filter(|c| c.covers_the_body())?;
-            if cover.whole_grid() != Some(grid) {
-                return None;
-            }
-            let n = grid.0 as usize * grid.1 as usize;
-            let made = || Vec::with_capacity(n);
-            Some(CoverGather {
+            (cover.whole_grid() == Some(grid)).then(|| self.cover_ask())
+        }
+
+        fn cover_ask(&self) -> CoverAsk {
+            CoverAsk {
                 foliage: self.plant_foliage(),
                 liquid: materials::index_of(&self.mats, "water"),
                 ends: self
@@ -18438,38 +18484,38 @@ mod app {
                     .iter()
                     .map(|m| [m.albedo_when_turned(0.0), m.albedo_when_turned(1.0)])
                     .collect(),
-                first: crate::terra::canopy::CoverLevel {
-                    w: grid.0 as usize,
-                    h: grid.1 as usize,
-                    means: [made(), made(), made()],
-                },
-                more: Vec::with_capacity(n),
-            })
+            }
         }
 
-        /// ★ **WHAT THE BODY'S MEASURED COVER SAYS OF ONE FAR TEXEL** (docs/46 row 118): its
-        /// fractions over the texel, each channel as the mixture the body's definition says
-        /// it is, sorted into what the ground's look reads: each kind of plant's share of the
-        /// texel and the share that is not liquid; the colour of what is neither foliage nor
-        /// liquid, at the season's two ends, by its share; then the liquid's share and the
-        /// share the cover does not map. Shares of the whole texel. The unmapped share adds
-        /// to none of the others: no plant's look comes from ground the cover says nothing
-        /// of. Channels that claim more than the whole between them are each taken in
-        /// proportion (`cover::Fractions::over`'s declared rule).
+        /// ★ **WHAT THE BODY'S MEASURED COVER SAYS OF ONE TEXEL** (docs/46 row 118), of the
+        /// far field or of a window's level alike: its fractions over the texel's footprint
+        /// (the finest held at the place where none is given), each channel as the mixture
+        /// the body's definition says it is, sorted into what the ground's look reads: each
+        /// kind of plant's share of the texel and the share that is not liquid; the colour
+        /// of what is neither foliage nor liquid, at the season's two ends, by its share;
+        /// then the liquid's share and the share the cover does not map. Shares of the whole
+        /// texel. The unmapped share adds to none of the others: no plant's look comes from
+        /// ground the cover says nothing of. Channels that claim more than the whole between
+        /// them are each taken in proportion (`cover::Fractions::over`'s declared rule).
         fn cover_means_at(
             &self,
             lat: f64,
             lon: f64,
-            footprint_m: f64,
-            foliage: &[usize],
-            liquid: usize,
-            ends: &[[[f32; 3]; 2]],
-        ) -> ([[f32; 4]; 3], [f32; 2]) {
+            footprint_m: Option<f64>,
+            ask: &CoverAsk,
+        ) -> crate::terra::pyramid::CoverMeans {
             let Some(cover) = self.cover.as_ref() else {
-                return ([[0.0; 4]; 3], [0.0, 1.0]);
+                return [[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 1.0, 0.0, 0.0]];
             };
-            let f = cover.fractions_at(lat, lon, Some(footprint_m));
-            Self::cover_sorted(&f, &self.cover_kinds, foliage, liquid, Some(ends))
+            let f = cover.fractions_at(lat, lon, footprint_m);
+            let (m, more) = Self::cover_sorted(
+                &f,
+                &self.cover_kinds,
+                &ask.foliage,
+                ask.liquid,
+                Some(&ask.ends),
+            );
+            [m[0], m[1], m[2], [more[0], more[1], 0.0, 0.0]]
         }
 
         /// A footprint's cover fractions sorted into what the ground's look reads
@@ -29791,6 +29837,150 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(
             after, control,
             "the set made when the cover came is not the set of a world answered from the start"
+        );
+    }
+
+    /// ★ **INSIDE THE WINDOW THE GROUND'S MEAN AND THE PLANTS ASK ONE STORE AT ONE FOOTPRINT**
+    /// (docs/46 row 118; docs/73 §8.10). The window's levels carry the cover's means as the
+    /// far field's do. Standing at eye height on the pasture with the window whole:
+    ///
+    /// - the window's finest texel under the eye holds, of each kind, the share the plants
+    ///   there are stood by (`plant_shares_at`): both are the cover's answer at the finest
+    ///   level held;
+    /// - every texel of every coarser level is the mean of the texels beneath it, for the
+    ///   shares, the colours, the liquid and the unmapped share alike, and the coarsest
+    ///   level is the mean of the finest texels under it (the accumulated figure), to what
+    ///   an `f32` holds over eight levels: the means are held at full precision and rounded
+    ///   to the device's half floats only where they are written to it.
+    ///
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_windows_levels_carry_the_cover() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        let (lat, lon) = (53.5, -8.5);
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon + 30.0);
+        terra.place_camera(lat, lon, 1.7, 0.0, -0.3);
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        land_the_tiles(&mut terra, &cache);
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+        let dims = terra.window_cover_levels();
+        assert!(
+            !dims.is_empty(),
+            "the window in hand carries no cover: its levels do not hold what the far field's do"
+        );
+        let levels = dims[0] as usize;
+        let size = |l: usize| (dims[1 + 2 * l] as usize, dims[2 + 2 * l] as usize);
+        let all: Vec<Vec<f32>> = (0..levels)
+            .map(|l| terra.window_cover_level(l as u32))
+            .collect();
+        // 1. Under the eye, the finest texel and the plants.
+        let at = terra.window_texel_at(0, lat, lon);
+        assert_eq!(at.len(), 4, "the eye is inside its window");
+        let (w0, _) = size(0);
+        let i = at[1] as usize * w0 + at[0] as usize;
+        let t = &all[0][i * 16..i * 16 + 16];
+        let plants = terra.plant_shares_at(at[2], at[3]);
+        let mut off = 0.0f32;
+        for (k, &p) in plants.iter().enumerate() {
+            off = off.max((t[k] / t[3] - p).abs());
+        }
+        println!(
+            "under the eye the window's finest texel holds kinds {:?} of not-liquid {:.4} (liquid \
+             {:.4}, unmapped {:.4}); the plants there stand by {plants:?}: apart by {off:.5}",
+            &t[..3].iter().map(|v| v / t[3]).collect::<Vec<_>>(),
+            t[3],
+            t[12],
+            t[13]
+        );
+        // 2. Each coarser level is the mean of the one beneath.
+        let bound = 1e-5;
+        let mut worst = (0.0f32, 0usize, 0usize);
+        for l in 1..levels {
+            let (fw, fh) = size(l - 1);
+            let (cw, ch) = size(l);
+            assert_eq!(
+                (fw, fh),
+                (cw * 2, ch * 2),
+                "the window's levels halve evenly"
+            );
+            for y in 0..ch {
+                for x in 0..cw {
+                    for c in 0..16 {
+                        let kid = |dx: usize, dy: usize| {
+                            all[l - 1][((2 * y + dy) * fw + 2 * x + dx) * 16 + c]
+                        };
+                        let mean = 0.25 * (kid(0, 0) + kid(1, 0) + kid(0, 1) + kid(1, 1));
+                        let d = (all[l][(y * cw + x) * 16 + c] - mean).abs();
+                        if d > worst.0 {
+                            worst = (d, l, c);
+                        }
+                    }
+                }
+            }
+        }
+        // The accumulated figure: the coarsest level against the mean of the finest.
+        let (tw, th) = size(levels - 1);
+        let (fw, _) = size(0);
+        let span = 1usize << (levels - 1);
+        let mut accumulated = 0.0f64;
+        for y in 0..th {
+            for x in 0..tw {
+                for c in 0..16 {
+                    let mut sum = 0.0f64;
+                    for dy in 0..span {
+                        for dx in 0..span {
+                            sum +=
+                                f64::from(all[0][((y * span + dy) * fw + x * span + dx) * 16 + c]);
+                        }
+                    }
+                    let mean = sum / (span * span) as f64;
+                    let d = (f64::from(all[levels - 1][(y * tw + x) * 16 + c]) - mean).abs();
+                    accumulated = accumulated.max(d);
+                }
+            }
+        }
+        println!(
+            "{levels} levels from {:?}: a coarser texel is from the mean of those beneath by at \
+             most {:e} (level {}, mean {}); the coarsest level ({tw} by {th}) from the mean of \
+             the finest by at most {accumulated:e} (bound {bound:e})",
+            size(0),
+            worst.0,
+            worst.1,
+            worst.2
+        );
+        assert!(
+            accumulated <= f64::from(bound),
+            "the coarsest window level is {accumulated:e} from the mean of the finest texels"
+        );
+        assert!(
+            off <= bound,
+            "the window's finest texel and the plants standing on it are {off:.5} apart in a kind's share"
+        );
+        assert!(
+            worst.0 <= bound,
+            "a window texel is {:.6} from the mean of those beneath it (level {}, mean {})",
+            worst.0,
+            worst.1,
+            worst.2
         );
     }
 

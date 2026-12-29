@@ -671,7 +671,7 @@ How stage 1 does it:
   texel at a time in the same slices: each kind of plant's share of the texel, the share not
   liquid, the colour of what is neither foliage nor liquid at the season's two ends, the
   liquid's share (the cover's channels whose mixture is the body's liquid) and the unmapped
-  share. Their coarser levels are made a row at a time (`canopy::CoverRaise`). The ground's
+  share. Their coarser levels are the pyramid's own (stage 2). The ground's
   shader reads them (`cover_shares`, `cover_bare`). The plants are scattered from the same
   level of the cover, read from the cover itself between its four samples
   (`Terra::cover_mixture`), not from the far field: what stands does not wait for a picture.
@@ -683,11 +683,31 @@ How stage 1 does it:
   scattered at a point the heights call liquid, and contact does not know that a lake the
   cover maps is liquid (ledgered, row 118).
 
-**What stage 1 leaves untrue.** Inside the detail window the shares (each kind's, the ground
-between the plants) are still read at the far field's texel, 21 km on Earth, while the
-window's colour is as fine as the window. So within a far texel the plants stand at one
-density whatever the finer cover says, and the plants' look has the far texel's grain under a
-window whose colour does not. Stage 2 puts the shares in the window's own levels.
+**Stage 2 (2026-12-29): the finest level held, and the window's own levels.**
+
+- **A plant's place asks the cover store at the finest level held there**
+  (`Terra::cover_mixture`, `cover::Store::fractions_at` with no footprint): each level laid
+  over the one beneath by its say, no edge where a level's tiles end.
+- **No plant is stood on a coarser answer while a finer one for the eye's place is on its
+  way.** The set drawn stays until the cover the pose asks for has come, been refused, or the
+  host has said nothing more comes. A hand-over through the ground's mean (the set leaving
+  through its cut, remade, arriving) was built and measured first: it stepped bands of the
+  picture by up to 30 % a frame and left no plant standing for 10 s, to hand over a stand
+  9 % different. Declared: a set whose cover under the eye is answered at another level
+  later is remade in one frame.
+- **Every pyramid level carries the cover's means** (`pyramid::Level::cover`), the far
+  field's and the window's alike: one rule reduces colour and cover
+  (`Pyramid::coarsen_one`), and the shader reads the window's own inside the window by the
+  window's weight (`cover_read`). A window texel asks the cover over its own footprint. So
+  the ground's mean and the plants standing on it ask one store at one footprint.
+- **Precision.** The means are held at full precision on the CPU and rounded once, where
+  written to the device as half floats. The bound on what the device holds is the format's:
+  one part in 2,048 of a value. It is the precision of the device's format, not a tolerance,
+  and is not to be widened. (Held as half floats on the CPU, a level remade from the stored
+  level beneath was rounded again at each level.) Cost: 64 bytes a texel on the CPU.
+- **Still untrue.** A texel's material (its grain, and the liquid's flat shading) is the
+  largest share's among those beneath it: a texel 49 % liquid has the land's grain. The far
+  field shown before an arriving one hands over with the arriving one's cover.
 
 **What the class raster still does after stage 1**, and why each is or is not cover:
 
