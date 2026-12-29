@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the patches at 400 km are two covers
+
+**What.** Report only. The rectangles and salmon blotches at 400 km are the plants' look reading cover from the 19.5 km class raster while the window's colour is made from the 100 m cover fractions. The far field's texel is one sample, not the mean of what is under it (the stepped coast). Pairs show the counted look outside the window spreads the blotches.
+
+**Why.** Robin's first complaint, still on screen.
+
+**Verified.** docs/46 row 118: levels read beside the level below, the plants-off control, the step scan, nine pairs. Nothing changed in the engine.
+
 ## 2026-12-28 — the counted look outside the window; the page's ground gated
 
 **What.** The ground outside the detail window shows its plants' counted look by default. The browser gate waits for the window and the far field, and holds the ground before its window to the ground with it (committed failing at 23.4 %, passing at 0.4 %).
