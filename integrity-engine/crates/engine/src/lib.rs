@@ -13126,6 +13126,34 @@ mod app {
             ]
         }
 
+        /// **Whether a detail window stands, and where** (docs/46 row 118, 2026-12-28; asked
+        /// for by the Claude on Robin's Mac): `[standing, west deg, north deg, width deg,
+        /// height deg, its finest texel m (north to south), eye inside]`. Standing is 1 when
+        /// a window is bound and the shader has been told of it; all else is zero when none
+        /// is. Outside a window the ground is the far field's. A look at a page states this,
+        /// and a gate waits for it: every native gate forces the window whole
+        /// ([`Terra::finish_appearance`]), a page never does.
+        pub fn detail_window(&self) -> Vec<f64> {
+            let p = &self.appearance.patch;
+            let Some(w) = p.window.filter(|_| self.window_uniform_is_current()) else {
+                return vec![0.0; 7];
+            };
+            let d = w.deg_per_texel();
+            let (west, north) = (w.west_deg(), w.north_deg());
+            let (wide, high) = (f64::from(w.w) * d[0], f64::from(w.h) * d[1]);
+            let east_of = (self.fly.lon - west).rem_euclid(360.0);
+            let inside = east_of <= wide && self.fly.lat <= north && self.fly.lat >= north - high;
+            vec![
+                1.0,
+                west,
+                north,
+                wide,
+                high,
+                d[1].to_radians() * self.planet_radius,
+                f64::from(u8::from(inside)),
+            ]
+        }
+
         /// Whether the shader's word of the window is the window bound: the textures a frame
         /// draws and the place it draws them at are one window's.
         pub fn window_uniform_is_current(&self) -> bool {
@@ -25040,6 +25068,50 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 .count();
             assert_eq!(differ, 0, "{what}: {differ} pixels differ from the count");
         }
+    }
+
+    /// **A page can say whether a detail window stands** (docs/46 row 118). With nothing
+    /// built the reader says none; with the window made whole it says one stands, with the
+    /// eye inside it and a texel finer than the far field's.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_scene_says_whether_its_detail_window_stands() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(53.5, -8.5, 10.0, 0.0, -0.6);
+        for _ in 0..5 {
+            terra.render().expect("a frame");
+        }
+        assert_eq!(
+            terra.detail_window(),
+            vec![0.0; 7],
+            "no window was built yet"
+        );
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+        let w = terra.detail_window();
+        println!("WINDOW {w:?}");
+        assert_eq!(w[0], 1.0, "the window made whole stands");
+        assert_eq!(w[6], 1.0, "the eye is inside it");
+        assert!(
+            w[3] > 0.0 && w[4] > 0.0 && w[5] > 0.0 && w[5] < 1000.0,
+            "{w:?}"
+        );
     }
 
     /// ★ **A SETTLED SET STAYS SETTLED** (docs/46 row 118). Priced by two timings the set
