@@ -1520,27 +1520,15 @@ impl Assembly {
             };
             let (col, mat) = (mats[mi].albedo_when_turned(turned), mi as u32);
             let part = match p.shape {
-                Shape::Sphere { r } => crate::mesher::build_uv_sphere(
-                    (r * same_outline(round.1, finest.1)) as f32,
-                    mat,
-                    col,
-                    round.0,
-                    round.1,
-                ),
+                Shape::Sphere { r } => swollen_sphere(r, mat, col, round, finest.1),
                 // A shell is drawn as its OUTER surface: from outside, a planet's crust is what you
                 // see, and the interior is only visible to something that has cut it open. When that
                 // exists it is the same mesh with the inner surface added, not a different rule.
-                Shape::Shell { r_outer, .. } => crate::mesher::build_uv_sphere(
-                    (r_outer * same_outline(round.1, finest.1)) as f32,
-                    mat,
-                    col,
-                    round.0,
-                    round.1,
-                ),
+                Shape::Shell { r_outer, .. } => swollen_sphere(r_outer, mat, col, round, finest.1),
                 Shape::Cylinder { r, length } => crate::mesher::build_tube(
                     (r * same_outline(segments, finest.0)) as f32,
                     0.0,
-                    length as f32,
+                    (length * same_side(segments, finest.0, None)) as f32,
                     segments,
                     mat,
                     col,
@@ -1552,7 +1540,7 @@ impl Assembly {
                 } => crate::mesher::build_tube(
                     (r_outer * same_outline(segments, finest.0)) as f32,
                     (r_bore * same_outline(segments, finest.0)) as f32,
-                    length as f32,
+                    (length * same_side(segments, finest.0, None)) as f32,
                     segments,
                     mat,
                     col,
@@ -1586,6 +1574,64 @@ impl Assembly {
         }
         out
     }
+}
+
+/// How many rings a sphere cut into `sectors` has: even, so that one of them is its equator,
+/// and as near three tenths of its sectors twice over as that allows (its facets then about
+/// as tall as wide); no fewer than four.
+pub fn rings_of(sectors: usize) -> usize {
+    (((sectors * 3) as f64 / 10.0).round() as usize * 2).max(4)
+}
+
+/// ★ **By how much a round part cut into `sides` is swollen ALONG ITS AXIS, after
+/// [`same_outline`] has swollen it across, so that the outline it shows FROM ITS SIDE encloses
+/// the area the finest cut's does** (docs/46 row 118, 2026-12-28; decided by the Claude on
+/// Robin's Mac). Seen from the side and averaged over its turn about its axis, a slice of
+/// the part across its axis is as wide as its polygon's perimeter over pi: `(2n/pi)·sin(pi/n)`
+/// of its circumradius. A tube's side is that width times its length. A sphere's (`rings`:
+/// its own and the finest's) is that width times the area under its profile, half a
+/// `2·rings`-gon's. Kept with the plan's outline, a part hides what its finest cut hides
+/// from above and from the side; for an ellipsoid that is from every line between.
+///
+/// It was one number, for the outline along the axis alone: a crown cut into 4 sectors
+/// rose and widened by 1.24 with it, and from a slant hid 28 % more than the crown of 20.
+pub fn same_side(sides: usize, finest: usize, rings: Option<(usize, usize)>) -> f64 {
+    let width =
+        |n: usize| 2.0 * n as f64 / std::f64::consts::PI * (std::f64::consts::PI / n as f64).sin();
+    let enclosed = |n: usize| 0.5 * n as f64 * (std::f64::consts::TAU / n as f64).sin();
+    let (sides, finest) = (sides.max(3), finest.max(3));
+    let profile = rings.map_or(1.0, |(own, finest)| {
+        enclosed(2 * finest) / enclosed(2 * own)
+    });
+    width(finest) / width(sides) * profile / same_outline(sides, finest)
+}
+
+/// A sphere cut into `round` (rings, sectors), swollen across its axis by [`same_outline`]
+/// and along it by [`same_side`] against the cut into `finest` sectors (and its
+/// [`rings_of`]); its normals are the swollen surface's.
+fn swollen_sphere(
+    r: f64,
+    mat: u32,
+    col: [f32; 3],
+    round: (usize, usize),
+    finest: usize,
+) -> crate::mesher::Mesh {
+    let across = same_outline(round.1, finest);
+    let along = same_side(round.1, finest, Some((round.0, rings_of(finest))));
+    let mut mesh = crate::mesher::build_uv_sphere(1.0, mat, col, round.0, round.1);
+    for v in &mut mesh.vertices {
+        let p = glam::DVec3::new(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64);
+        // A unit sphere's point is its normal; a stretched one's normal is that over the stretch.
+        let n =
+            glam::DVec3::new(p.x / across, p.y / along, p.z / across).normalize_or(glam::DVec3::Y);
+        v.pos = [
+            (p.x * across * r) as f32,
+            (p.y * along * r) as f32,
+            (p.z * across * r) as f32,
+        ];
+        v.nrm = [n.x as f32, n.y as f32, n.z as f32];
+    }
+    mesh
 }
 
 /// By how much a round part cut into `sides` is swollen so that the polygon it shows along

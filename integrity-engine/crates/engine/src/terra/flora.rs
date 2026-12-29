@@ -314,7 +314,7 @@ pub fn kind_mesh(
 /// sides, no more than the six it always had.
 pub fn rung_cut(rung: usize) -> ((usize, usize), usize) {
     let sectors = RUNG_SECTORS[rung.min(RUNG_SECTORS.len() - 1)];
-    let rings = (((sectors * 3) as f64 / 10.0).round() as usize * 2).max(4);
+    let rings = crate::assembly::rings_of(sectors);
     ((rings, sectors), sectors.clamp(3, 6))
 }
 

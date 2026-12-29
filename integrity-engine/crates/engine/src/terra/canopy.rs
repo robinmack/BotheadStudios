@@ -2618,6 +2618,101 @@ mod tests {
         assert_eq!(unpack(&pack(&bad, &key), &key, room), None);
     }
 
+    /// ★ **A COARSER LEVEL OF A PLANT HIDES WHAT ITS FINEST HIDES, ALONG EVERY LINE** (docs/46
+    /// row 118, 2026-12-28; decided by the Claude on Robin's Mac; docs/73 §8 rule 3, each
+    /// level the integral of the one below). An oak and a spruce at each coarser rung of the
+    /// ladder, on every line of the table, the same two patches as the finest: alone, each
+    /// hides what the finest hides to within [`patch_to_patch`] of it; as a stand at each
+    /// cover, to within [`patch_to_patch`] of the ground, in points of it (docs/73 §2b).
+    ///
+    /// Seen failing while a round part was swollen by one number, to keep the outline it
+    /// shows along its axis (`assembly::same_outline`): its side rose and widened with it.
+    #[test]
+    #[ignore = "two kinds counted at four rungs along every line: a minute; run with --release"]
+    fn a_coarser_level_hides_what_the_finest_hides_along_every_line() {
+        let mats = crate::materials::load();
+        let mut failed = Vec::new();
+        for (name, txt, fol) in [
+            (
+                "oak",
+                crate::assembly::compiled::BROADLEAF_TREE_OAK,
+                "broadleaf_foliage",
+            ),
+            (
+                "spruce",
+                crate::assembly::compiled::CONIFER_TREE_SPRUCE,
+                "conifer_foliage",
+            ),
+        ] {
+            let a = crate::assembly::compiled::parse(txt);
+            let cell = a.crown_m2(fol).sqrt();
+            let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+            let hides = |rung: usize, zi: usize| {
+                let (round, sides) = crate::terra::flora::rung_cut(rung);
+                let mesh = a.mesh_resolved(&mats, sides, round, (sides0, sectors0), None, 0.0);
+                let mut out = [0.0f64; SHARES.len()];
+                for patch in 0..2i64 {
+                    let mut count =
+                        Counting::from(count_toward(zi), cell, DVec3::Y, (patch * CELLS, 0));
+                    while count.patches() == 0 {
+                        count.advance(&mesh, 4096);
+                    }
+                    for (o, one) in out.iter_mut().zip(count.seen()) {
+                        *o += one.hidden_per_share / 2.0;
+                    }
+                }
+                out
+            };
+            for rung in 1..crate::terra::flora::RUNG_SECTORS.len() {
+                let mut worst = (0.0f64, 0.0f64);
+                for zi in 0..ZENITHS {
+                    let (fine, coarse) = (hides(0, zi), hides(rung, zi));
+                    let alone = coarse[0] / fine[0] - 1.0;
+                    worst.0 = if alone.abs() > worst.0.abs() {
+                        alone
+                    } else {
+                        worst.0
+                    };
+                    if alone.abs() > patch_to_patch() {
+                        failed.push(format!(
+                            "{name}, rung {rung}, {:.0} deg, alone: {:+.2} %",
+                            ZENITHS_DEG[zi],
+                            alone * 100.0
+                        ));
+                    }
+                    for si in 1..SHARES.len() {
+                        let off =
+                            (SHARES[si] * coarse[si]).min(1.0) - (SHARES[si] * fine[si]).min(1.0);
+                        worst.1 = if off.abs() > worst.1.abs() {
+                            off
+                        } else {
+                            worst.1
+                        };
+                        if off.abs() > patch_to_patch() {
+                            failed.push(format!(
+                                "{name}, rung {rung}, {:.0} deg, cover {}: {:+.2} points",
+                                ZENITHS_DEG[zi],
+                                SHARES[si],
+                                off * 100.0
+                            ));
+                        }
+                    }
+                }
+                println!(
+                    "{name}, rung {rung}: the worst alone {:+.2} %, the worst stand {:+.2} points",
+                    worst.0 * 100.0,
+                    worst.1 * 100.0
+                );
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} out of bound:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+    }
+
     /// ★ **ONE COUNT SERVES EVERY EYE HEIGHT** (docs/46 row 118, 2026-12-28): what a count
     /// says the stand hides from an eye at a share of its top ([`Seen::hidden_under`], from
     /// the lowest surface over each sample) is, to the last bit of the sum, what a count of
