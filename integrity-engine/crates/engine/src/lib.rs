@@ -10420,16 +10420,16 @@ mod app {
                 flora_unseen: false,
                 flora_dark: false,
                 flora_facing: true,
-                // ★ The ground outside the detail window shows its plants' COUNTED LOOK, as
-                // inside it (decided 2026-12-28 by the Claude on Robin's Mac; docs/46 row
-                // 118): the table ships with the build, and a page whose window had not
-                // stood showed bright blades ending in a line on a dark sheet. It was held
-                // back on 2026-12-27 for the table, the pictures and the shadow of one plant
-                // on another; the shadow is STILL OWED (a stand at a horizon Sun is brighter
-                // than it should be, and the conservation gate fails for it by design).
-                // `FAR_GROUND_COUNTED=0` starts with the picture as it was, so that any
-                // gate or still can be made one against the other from one build.
-                far_ground_counted: std::env::var("FAR_GROUND_COUNTED").map_or(true, |v| v != "0"),
+                // ★ The far ground is AS IT WAS by default (decided 2026-12-28, 21:05, by the
+                // Claude on Robin's Mac; docs/46 row 118). The counted look was turned on
+                // outside the window for a day's pairs and was WORSE than main from 10 km,
+                // from 400 km and under a horizon Sun: it reads each kind's share and the
+                // ground between plants from the 19.5 km class raster, a second answer to
+                // what covers the ground, and the shadow of one plant on another is owed.
+                // The browser gate's ground check FAILS while this is off, and holds the
+                // merge until those are mended. `FAR_GROUND_COUNTED=1` starts with the
+                // counted look, so any gate or still can be made one against the other.
+                far_ground_counted: std::env::var("FAR_GROUND_COUNTED").is_ok_and(|v| v != "0"),
                 ground_shows_dry: false,
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
