@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the counted look outside the window; the page's ground gated
+
+**What.** The ground outside the detail window shows its plants' counted look by default. The browser gate waits for the window and the far field, and holds the ground before its window to the ground with it (committed failing at 23.4 %, passing at 0.4 %).
+
+**Why.** A page whose window had not stood showed bright blades ending in a line on a dark sheet, and no native gate saw it.
+
+**Verified.** docs/46 row 118: browser gate, twelve device gates (hand-over and rim fail as before). The exposure (22) has no derivation on record.
+
 ## 2026-12-28 — a page's canvas is drawn with the display's curve
 
 **What.** The page showed tone-mapped light as codes (its canvas offers no sRGB format); natively the target encodes. A canvas is now drawn through an sRGB view. `Terra::detail_window()` says whether a detail window stands and whether the far field is whole.

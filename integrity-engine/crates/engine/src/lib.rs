@@ -10420,12 +10420,16 @@ mod app {
                 flora_unseen: false,
                 flora_dark: false,
                 flora_facing: true,
-                // ★ The far ground is AS IT WAS until its counted look holds the shadow of one
-                // plant on another, its cover is settled and its table ships with the build
-                // (decided 2026-12-27; docs/46 row 118). `FAR_GROUND_COUNTED=1` starts with
-                // the counted look, so that any gate or still can be made one against the
-                // other from one build.
-                far_ground_counted: std::env::var_os("FAR_GROUND_COUNTED").is_some(),
+                // ★ The ground outside the detail window shows its plants' COUNTED LOOK, as
+                // inside it (decided 2026-12-28 by the Claude on Robin's Mac; docs/46 row
+                // 118): the table ships with the build, and a page whose window had not
+                // stood showed bright blades ending in a line on a dark sheet. It was held
+                // back on 2026-12-27 for the table, the pictures and the shadow of one plant
+                // on another; the shadow is STILL OWED (a stand at a horizon Sun is brighter
+                // than it should be, and the conservation gate fails for it by design).
+                // `FAR_GROUND_COUNTED=0` starts with the picture as it was, so that any
+                // gate or still can be made one against the other from one build.
+                far_ground_counted: std::env::var("FAR_GROUND_COUNTED").map_or(true, |v| v != "0"),
                 ground_shows_dry: false,
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
