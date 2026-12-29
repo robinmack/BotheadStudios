@@ -388,6 +388,39 @@ impl Store {
         })
     }
 
+    /// Which levels hold a tile over a point, a bit a level (the coarsest level bit 0 of
+    /// its index): what changes when a finer tile lands under a place, or is let go.
+    pub fn held_over(&self, lat: f64, lon: f64) -> u64 {
+        let mut held = 0u64;
+        for (k, info) in self.infos.iter().enumerate().take(64) {
+            let (row, col, ..) = HeightStore::cell(&info.grid, lat, lon);
+            if self.tiles.contains_key(&TileKey {
+                level: info.level,
+                row,
+                col,
+            }) {
+                held |= 1 << k;
+            }
+        }
+        held
+    }
+
+    /// Whether any of `needed` that lies over a point is not held: a finer answer for that
+    /// place has been asked for and has not come.
+    pub fn awaited_over(&self, lat: f64, lon: f64, needed: &[TileKey]) -> Vec<TileKey> {
+        needed
+            .iter()
+            .filter(|k| !self.tiles.contains_key(k) && self.present(**k))
+            .filter(|k| {
+                self.level(k.level).is_some_and(|l| {
+                    let (row, col, ..) = HeightStore::cell(&l.info.grid, lat, lon);
+                    (row, col) == (k.row, k.col)
+                })
+            })
+            .copied()
+            .collect()
+    }
+
     /// Counts every change to what is held.
     pub fn generation(&self) -> u64 {
         self.generation

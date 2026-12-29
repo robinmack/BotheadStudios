@@ -1409,7 +1409,6 @@ mod app {
         channels: &'a [Vec<(usize, f32)>],
         foliage: Vec<usize>,
         liquid: usize,
-        texel_m: f64,
     }
 
     /// The cover's means being gathered as a far field is sampled (`GlobeLook::cover`).
@@ -9319,6 +9318,11 @@ mod app {
         /// A finer set of plants arriving: the cut the picture showed when it came, and the
         /// seconds since.
         flora_arriving: Option<(f64, f64)>,
+        /// A rig has said nothing more is coming from its host (`finish_appearance`): what
+        /// is asked for and not held is then not waited for.
+        body_stream_ended: bool,
+        /// Which of the cover's levels held a tile under the eye when the set drawn was made.
+        flora_cover_held: u64,
         /// The device's frame with no plant drawn, and what a plant adds to it (ms), each as
         /// last measured.
         device_bare_ms: Option<f64>,
@@ -9821,6 +9825,9 @@ mod app {
                 }
                 self.render().expect("a frame after the host answered");
             }
+            // And from here nothing more is coming: what is asked and not held is not
+            // waited for.
+            self.body_stream_ended = true;
             // The tiles' queued smoothing first, so the patch is built from the finished surface.
             self.tiles.finish_smoothing();
             let resmoothed = self.tiles.take_resmoothed();
@@ -10539,6 +10546,8 @@ mod app {
                 #[cfg(target_arch = "wasm32")]
                 device_marks: Default::default(),
                 flora_arriving: None,
+                body_stream_ended: false,
+                flora_cover_held: 0,
                 device_bare_ms: None,
                 device_ms_a_plant: None,
                 plant_season_pin: None,
@@ -18374,25 +18383,21 @@ mod app {
         /// What [`Self::cover_mixture`] reads: the body's cover held whole, its channels'
         /// mixtures, the kinds' foliage, the liquid, and the whole level's texel, metres.
         fn plant_cover(&self) -> PlantCover<'_> {
-            let cover = self.cover.as_ref().filter(|c| c.covers_the_body());
-            let rows = cover.and_then(|c| c.whole_grid()).map_or(1, |g| g.1);
             PlantCover {
-                cover,
+                cover: self.cover.as_ref().filter(|c| c.covers_the_body()),
                 channels: &self.cover_kinds,
                 foliage: self.plant_foliage(),
                 liquid: materials::index_of(&self.mats, "water"),
-                texel_m: std::f64::consts::PI * self.planet_radius / f64::from(rows),
             }
         }
 
         /// ★ **EACH KIND OF PLANT'S SHARE OF THE GROUND AT A POINT, as the plants stand by it**
-        /// (docs/46 row 118; docs/73 §8 rule 4): the body's measured cover over the footprint
-        /// of its own whole level, read between that level's four samples around the point,
-        /// each kind's share over the share that is not liquid. It is what the far field's
-        /// texels hold of the same level (`cover_means_at`) and the ground's shader reads
-        /// between them (`cover_shares` in `globe.wgsl`), so the plants drawn, the plants an
-        /// impact meets and the look of the plants too far to draw are one answer. It asks
-        /// the cover and not the far field: what stands does not wait for a picture.
+        /// (docs/46 row 118; docs/73 §8 rule 4). **A plant's place asks the cover store at the
+        /// finest level held there**: near the eye the body's finest once its tile has come,
+        /// farther off whatever coarser level is held, each laid over the one beneath it by
+        /// how much it has to say (`cover::Store::fractions_at`), so there is no edge where
+        /// one level's tiles end. Each kind's share over the share that is not liquid.
+        /// It asks the cover and not the far field: what stands does not wait for a picture.
         /// `(a kind's foliage material, its share)`, by kind.
         ///
         /// Where the body has no cover, or it has not come to cover the body, nothing grows.
@@ -18401,7 +18406,7 @@ mod app {
             let Some(cover) = of.cover else {
                 return Vec::new();
             };
-            let f = cover.fractions_at(lat, lon, Some(of.texel_m));
+            let f = cover.fractions_at(lat, lon, None);
             let (means, _) = Self::cover_sorted(&f, of.channels, &of.foliage, of.liquid, None);
             let m = means[0];
             if m[3] <= 0.0 {
@@ -18668,7 +18673,7 @@ mod app {
                 .map(|k| k.height_m)
                 .fold(0.0f64, f64::max);
             if !fidelity.worth_resolving(tallest, alt)
-                || self.landcover.is_none()
+                || self.cover.as_ref().is_none_or(|c| !c.covers_the_body())
                 || self.flora_kinds.is_empty()
             {
                 self.flora_at = None;
@@ -18732,6 +18737,32 @@ mod app {
             // plants seated on the ground as it was read, for one build's length at most, and
             // the set that stays is of one ground.
             let stamp = self.flora_ground_stamp();
+            // ★ **No plant is stood on a coarser answer while a finer one for the eye's
+            // place is on its way** (docs/46 row 118): a set made on the whole level's 21 km
+            // texel and made again on the 1.76 km tile a second later is two stands in one
+            // place. The set drawn stays until the cover the pose asked for has come, been
+            // refused, or the host has said nothing more is coming. And a set whose cover
+            // under the eye is answered at another level later (a tile let go, or one that
+            // lands after all) is made again; that one changes in a frame, DECLARED.
+            if self.flora_filling.is_none() {
+                if let Some(c) = self.cover.as_ref().filter(|_| !self.body_stream_ended) {
+                    // Asked of this frame's eye (the list the host is given is a frame behind).
+                    let needed = c.needed(lat, lon, alt, floor);
+                    if c.awaited_over(lat, lon, &needed)
+                        .iter()
+                        .any(|k| !self.cover_refused.contains(k))
+                    {
+                        return;
+                    }
+                }
+                let cover_held = self.cover.as_ref().map_or(0, |c| c.held_over(lat, lon));
+                if cover_held != self.flora_cover_held {
+                    self.flora_cover_held = cover_held;
+                    if self.flora_at.is_some_and(|b| b.n > 0) {
+                        self.flora_stale = true;
+                    }
+                }
+            }
             let mut filling = match self.flora_filling.take() {
                 Some(f) => f,
                 None => {
@@ -29606,6 +29637,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         /// Set by a gate that answers for the body's data itself, or tests a host that does
         /// not answer: the rig's one host then stays silent (`rig_host`).
         static RIG_HOST_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Set by a gate that wants the cover's tiles held back for a while: the host
+        /// leaves cover items unanswered (the heights it still answers).
+        static RIG_HOST_HOLDS_COVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// A gate that is its own host says so before it loads a world.
@@ -29639,6 +29673,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 if !(id.starts_with("height/") || id.starts_with("cover/")) {
                     continue;
                 }
+                if id.starts_with("cover/") && RIG_HOST_HOLDS_COVER.with(|s| s.get()) {
+                    continue;
+                }
                 asked += 1;
                 // A diagnosis: `RIG_HOST_ONLY=cover` answers that the host has no heights,
                 // to tell what a gate owes to the cover from what it owes to the ground.
@@ -29669,6 +29706,92 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
         }
         answered
+    }
+
+    /// ★ **NO PLANT IS STOOD ON A COARSER ANSWER WHILE A FINER ONE FOR ITS PLACE IS ON ITS
+    /// WAY** (docs/46 row 118). A plant's place asks the cover at the finest level held
+    /// there. Standing at eye height with the cover's finer tiles asked for and not yet
+    /// answered, no set is made: made on the whole level's 21 km texel it was 200,000 plants
+    /// that the 1.76 km tile then stood differently a moment later. When the tiles land the
+    /// set is made, and it is the set of a world whose host answered from the start.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn no_plant_stands_on_a_coarser_cover_while_a_finer_is_on_its_way() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let load = |hold: bool| {
+            RIG_HOST_HOLDS_COVER.with(|s| s.set(false));
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            // The whole levels are held; from here the cover's finer tiles are held back.
+            RIG_HOST_HOLDS_COVER.with(|s| s.set(hold));
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-8.5 + 30.0);
+            terra.pin_plant_season(Some(0.0));
+            terra.set_flora_budget(200_000);
+            terra.set_draw_flora(true);
+            terra.set_flora_slice_ms(4.0);
+            terra.place_camera(53.5, -8.5, 1.7, 0.0, -0.3);
+            terra
+        };
+        let settle = |terra: &mut app::Terra| {
+            let (mut still, mut last) = (0, 0);
+            for f in 0..20_000 {
+                terra.advance(1.0 / 30.0);
+                terra.render().expect("a frame");
+                let n = terra.flora_count();
+                still = if n == last && n > 0 && !terra.flora_pending() {
+                    still + 1
+                } else {
+                    0
+                };
+                last = n;
+                if still > 90 {
+                    return f;
+                }
+            }
+            panic!("no set settled: {last} plants");
+        };
+        let mut held = load(true);
+        for _ in 0..300 {
+            held.advance(1.0 / 30.0);
+            held.render().expect("a frame");
+        }
+        let (early, pending) = (held.flora_count(), held.flora_pending());
+        RIG_HOST_HOLDS_COVER.with(|s| s.set(false));
+        let frames = settle(&mut held);
+        let after = held.flora_drawn_by_kind();
+        let mut straight = load(false);
+        settle(&mut straight);
+        let control = straight.flora_drawn_by_kind();
+        println!(
+            "with the finer cover asked for and not come, after 300 frames: {early} plants, a \
+             build in hand {pending}; {frames} frames after it came: by kind {after:?}; a world \
+             answered from the start: {control:?}"
+        );
+        assert!(
+            early == 0 && !pending,
+            "{early} plants were stood (a build in hand: {pending}) on a cover a finer answer was on \
+             its way for"
+        );
+        assert_eq!(
+            after, control,
+            "the set made when the cover came is not the set of a world answered from the start"
+        );
     }
 
     /// As [`feed_body_heights`], and the body's cover from a folder written by
