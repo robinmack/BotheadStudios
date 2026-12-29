@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — far ground off again; a derived exposure; the gates' hosts
+
+**What.** The counted look outside the window is off by default again and the browser gate's ground check fails by design. Reports: a photographic rule gives exposure 1.07 against the shipped 22; the eight window-forcing gates do not judge a coarse far field.
+
+**Why.** Decisions of 2026-12-28, 21:05.
+
+**Verified.** docs/46 row 118. Nothing in the engine changed for the reports.
+
 ## 2026-12-28 — the patches at 400 km are two covers
 
 **What.** Report only. The rectangles and salmon blotches at 400 km are the plants' look reading cover from the 19.5 km class raster while the window's colour is made from the 100 m cover fractions. The far field's texel is one sample, not the mean of what is under it (the stepped coast). Pairs show the counted look outside the window spreads the blotches.
