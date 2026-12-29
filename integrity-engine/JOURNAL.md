@@ -3,6 +3,12 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-28 — the bright blades are the missing detail window; two-swell parked
+
+**What.** Two-swell rule parked on `not-for-merge/two-swell-wip` (`e9fa733`). Browser against native placed: the ground beyond the blades was the far field's sheet because no detail window stood (the previews never served the body's tiles; this rig withholds its frames); a native frame with no window matches the browser's light to 0.4 %. The page's canvas has no sRGB curve, natively it has. The frame clock's 5 ms is not placed (card in P1 at 1,550 MHz under the instrument). A coarse level's light under a low Sun is off by -19 to +42 % under either swell rule.
+
+**Verified.** Stills and counts in docs/46 row 118. Nothing built on the candidate line.
+
 ## 2026-12-28 — checks on ca4cba2; the round-part stand-in reported
 
 Thin-cover gate whole: passes, worst -1.67 %, 210 s. Rim gate: 12 bands, 7 old and 5 new marginal ones in the same near region. Eye-height read: +0.26 to +0.56 ms a frame natively; today the frame clock reads about 5 ms high on old commits too, cause unknown. How coarser round levels are made (one swell, for the plan outline) and what they would have to conserve (the side as well) is in docs/46 row 118, for decision.
