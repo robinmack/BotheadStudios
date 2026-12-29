@@ -29627,6 +29627,14 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     continue;
                 }
                 asked += 1;
+                // A diagnosis: `RIG_HOST_ONLY=cover` answers that the host has no heights,
+                // to tell what a gate owes to the cover from what it owes to the ground.
+                if id.starts_with("height/")
+                    && std::env::var("RIG_HOST_ONLY").is_ok_and(|v| v == "cover")
+                {
+                    terra.add_data(id, &[], 0);
+                    continue;
+                }
                 let path = format!("{root}{url}");
                 if kind == "bytes" {
                     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
