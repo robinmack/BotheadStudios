@@ -21,9 +21,17 @@ let failed = [];
 try {
   await p.goto(`http://127.0.0.1:${PORT}/terra.html?sun=-8.5`, { waitUntil: 'load' });
   await p.waitForFunction(() => window.__terra, null, { timeout: 120000 });
-  await p.evaluate(() => { const t = window.__terra; t.set_epoch_sun_over_lon(-8.5); t.place_camera(53.5, -8.5, 100.0, 0.0, -0.6); });
+  // ★ NO GROUND IS READ BEFORE THE PAGE SAYS A DETAIL WINDOW STANDS UNDER THE EYE AND THE FAR
+  // FIELD IS WHOLE (`Terra::detail_window`; docs/46 row 118). Both are built over frames, a
+  // slice a frame out of what the frame leaves; this display's frames leave nothing (a frame
+  // here takes a third of a second), so the gate gives the build an unbounded slice, as a
+  // rig may (`set_appearance_slice_ms(0)`).
+  const WHOLE_MS = Number(process.env.GATE_WHOLE_MS || 120000);
+  const whole = (inside) => p.waitForFunction((inside) => { const w = window.__terra.detail_window(); return w[0] === 1 && w[6] === inside && w[7] === 1; }, inside, { timeout: WHOLE_MS }).then(() => true, () => false);
+  await p.evaluate(() => { const t = window.__terra; t.set_appearance_slice_ms(0); t.set_epoch_sun_over_lon(-8.5); t.place_camera(53.5, -8.5, 100.0, 0.0, -0.6); });
   // The page's own furniture is not the frame.
   await p.addStyleTag({ content: '* { visibility: hidden !important; } canvas { visibility: visible !important; }' });
+  if (!(await whole(1))) failed.push(`no detail window stood under the eye with the far field whole in ${WHOLE_MS / 1000} s: the ground was not read as a visitor is meant to see it`);
   await p.waitForTimeout(Number(process.env.GATE_WAIT_MS || 20000));
   // ★ The page a visitor is served shows the plants by the table counted at build time, from
   // the frames in which it first shows them: it does not wait for a count (docs/46 row 118).
@@ -91,6 +99,66 @@ try {
       if (off.over > 0) failed.push(`the page's frame is not the native one: ${off.over} pixels over one code, worst ${off.worst}`);
     }
   }
+  // ★ THE GROUND BEFORE ITS WINDOW STANDS IS THE GROUND WITH IT STANDING (docs/46 row 118,
+  // 2026-12-28; decided by the Claude on Robin's Mac). Outside a window the ground was its
+  // texel lit as a sheet, and inside one the stand's counted look, which is what the blades
+  // drawn on it show: on a page whose window had not stood, bright blades ended in a line on
+  // dark ground (1.5 times apart in light), and no native gate saw it, because each forces its
+  // window whole. Here the grass site is read from 4 m twice from the page's own canvas, as
+  // light: with the window left standing somewhere else, then with it standing under the eye.
+  // Row band by row band the two are within the level law, 4.72 % (docs/73 section 2b).
+  // (The blades themselves are not in these frames: this display's page holds too few.)
+  const LEVEL_LAW = 0.0472;
+  const rested = async (name) => {
+    for (let tries = 0, before = ''; tries < 30; tries++) {
+      await p.waitForTimeout(3000);
+      const now = (await p.locator('canvas').first().screenshot({ path: `${OUT}/${name}.png` })).toString('base64');
+      if (now === before) return now;
+      before = now;
+    }
+    return null;
+  };
+  const bands = (b64) => p.evaluate(async (b64) => {
+    const img = new Image();
+    img.src = 'data:image/png;base64,' + b64;
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = img.width; c.height = img.height;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height).data;
+    // The display's curve undone: light.
+    const lin = (v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+    const N = 8, out = [];
+    for (let k = 0; k < N; k++) {
+      const s = [0, 0, 0]; let n = 0;
+      for (let y = Math.floor(k * c.height / N); y < Math.floor((k + 1) * c.height / N); y++) for (let x = 0; x < c.width; x++) {
+        const i = (y * c.width + x) * 4;
+        for (let ch = 0; ch < 3; ch++) s[ch] += lin(d[i + ch]);
+        n++;
+      }
+      out.push(s.map((v) => v / n));
+    }
+    return out;
+  }, b64);
+  await p.evaluate(() => window.__terra.place_camera(-25.0, 134.0, 1.0e5, 0.0, -1.5));
+  if (!(await whole(1))) failed.push('no window stood at the place the gate leaves one');
+  await p.evaluate(() => { const t = window.__terra; t.set_appearance_slice_ms(1e-9); t.place_camera(53.5, -8.5, 4.0, 0.0, -0.8); });
+  const beforeShot = await rested('ground-before-window');
+  const outside = await p.evaluate(() => Array.from(window.__terra.detail_window()));
+  if (outside[6] !== 0) failed.push('the ground meant to be read outside a window was inside one');
+  await p.evaluate(() => window.__terra.set_appearance_slice_ms(0));
+  if (!(await whole(1))) failed.push('no detail window came to stand under the eye');
+  const standingShot = await rested('ground-window-standing');
+  if (!beforeShot || !standingShot) failed.push('the ground never came to rest');
+  else {
+    const [a, b] = [await bands(beforeShot), await bands(standingShot)];
+    let worst = 0;
+    for (let k = 0; k < a.length; k++) for (let ch = 0; ch < 3; ch++) worst = Math.max(worst, Math.abs(a[k][ch] / b[k][ch] - 1));
+    const mid = (x) => x[4].map((v) => v.toFixed(3)).join('/');
+    console.log(`browser gate: the ground before its window stands against the ground with it standing: worst band ${(worst * 100).toFixed(1)} % apart in light (bound ${(LEVEL_LAW * 100).toFixed(2)} %); a middle band ${mid(a)} against ${mid(b)}`);
+    if (worst > LEVEL_LAW) failed.push(`the ground before its window stands is ${(worst * 100).toFixed(1)} % from the ground with it standing (bound ${(LEVEL_LAW * 100).toFixed(2)} %)`);
+  }
 } catch (e) {
   failed.push('the page did not come up: ' + String(e).slice(0, 300));
 }
@@ -98,4 +166,4 @@ await b.close();
 for (const t of said) console.log('browser gate: THE BROWSER SAID: ' + t);
 if (said.length) failed.push(`${said.length} shader or validation messages`);
 if (failed.length) { console.log('browser gate: FAILED: ' + failed.join('; ')); process.exit(1); }
-console.log('browser gate: passed (no shader or validation message; the frame is not empty; it is the native frame within one code)');
+console.log('browser gate: passed (no shader or validation message; the frame is not empty; it is the native frame within one code; the ground before its window is the ground with it)');
