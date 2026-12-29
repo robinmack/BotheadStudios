@@ -581,55 +581,10 @@ impl Pyramid {
             let t = fine_window.texel_m(radius_m, yy);
             t[0] * t[1]
         };
-        // The texels beneath this one, each with the area of the sphere the two have in
-        // common. Where the level below is twice this one each way they are four, whole.
-        // Where the halving is uneven (a far field on a grid with an odd side; docs/46
-        // row 118) they are two or three a side, the outer ones in part: a column by the
-        // share of its span, a row by the share of its band's area, which goes as the
-        // difference of the sines of its edges' latitudes.
-        let mut kids: Vec<(usize, f64)> = Vec::with_capacity(9);
-        if fine.w == 2 * out.w && fine.h == 2 * out.h {
-            let (a_n, a_s) = (area(2 * y), area(2 * y + 1));
-            kids.extend([
-                (fine.idx(2 * x, 2 * y), a_n),
-                (fine.idx(2 * x + 1, 2 * y), a_n),
-                (fine.idx(2 * x, 2 * y + 1), a_s),
-                (fine.idx(2 * x + 1, 2 * y + 1), a_s),
-            ]);
-        } else {
-            let (fw, fh, ow, oh) = (
-                u64::from(fine.w),
-                u64::from(fine.h),
-                u64::from(out.w),
-                u64::from(out.h),
-            );
-            let edge = |row: u64, rows: u64| (90.0 - 180.0 * row as f64 / rows as f64).to_radians();
-            let (x, y) = (u64::from(x), u64::from(y));
-            for fy in y * fh / oh..((y + 1) * fh).div_ceil(oh).min(fh) {
-                let whole = fy * oh >= y * fh && (fy + 1) * oh <= (y + 1) * fh;
-                let part = if whole {
-                    1.0
-                } else {
-                    let top = edge(fy, fh).min(edge(y, oh));
-                    let bottom = edge(fy + 1, fh).max(edge(y + 1, oh));
-                    ((top.sin() - bottom.sin()) / (edge(fy, fh).sin() - edge(fy + 1, fh).sin()))
-                        .max(0.0)
-                };
-                let a_row = area(fy as u32) * part;
-                for fx in x * fw / ow..((x + 1) * fw).div_ceil(ow).min(fw) {
-                    let span = ((fx + 1) * ow).min((x + 1) * fw) - (fx * ow).max(x * fw);
-                    if span == 0 || a_row <= 0.0 {
-                        continue;
-                    }
-                    let a = if span == ow {
-                        a_row
-                    } else {
-                        a_row * span as f64 / ow as f64
-                    };
-                    kids.push((fine.idx(fx as u32, fy as u32), a));
-                }
-            }
-        }
+        let kids: Vec<(usize, f64)> = beneath((fine.w, fine.h), (out.w, out.h), x, y, area)
+            .into_iter()
+            .map(|((fx, fy), a)| (fine.idx(fx, fy), a))
+            .collect();
         let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
         let mut albedo = [0.0f64; 3];
         let mut moments = Vec::with_capacity(kids.len());
@@ -1145,6 +1100,68 @@ pub fn dilate_floor(bw: u32, bh: u32, floor: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// ★ **THE TEXELS BENEATH ONE TEXEL OF THE LEVEL ABOVE, each with the area of the sphere
+/// the two have in common** (docs/46 row 118): the one rule a level is reduced by, for a far
+/// field's colour and shape (`Pyramid::coarsen_one`) and for the cover's means
+/// (`canopy::cover_levels`). `fine` and `out` are the two levels' sizes over the same
+/// ground; `area(row)` is the area of one whole texel of that row of `fine`, in any one
+/// unit. Where the level below is twice this one each way they are four, whole. Where the
+/// halving is uneven (a grid with an odd side) they are two or three a side, the outer ones
+/// in part: a column by the share of its span, a row by the share of its band's area, which
+/// goes as the difference of the sines of its edges' latitudes. Rows north to south, then
+/// columns west to east.
+pub fn beneath(
+    fine: (u32, u32),
+    out: (u32, u32),
+    x: u32,
+    y: u32,
+    area: impl Fn(u32) -> f64,
+) -> Vec<((u32, u32), f64)> {
+    let mut kids = Vec::with_capacity(9);
+    if fine.0 == 2 * out.0 && fine.1 == 2 * out.1 {
+        let (a_n, a_s) = (area(2 * y), area(2 * y + 1));
+        kids.extend([
+            ((2 * x, 2 * y), a_n),
+            ((2 * x + 1, 2 * y), a_n),
+            ((2 * x, 2 * y + 1), a_s),
+            ((2 * x + 1, 2 * y + 1), a_s),
+        ]);
+        return kids;
+    }
+    let (fw, fh, ow, oh) = (
+        u64::from(fine.0),
+        u64::from(fine.1),
+        u64::from(out.0),
+        u64::from(out.1),
+    );
+    let edge = |row: u64, rows: u64| (90.0 - 180.0 * row as f64 / rows as f64).to_radians();
+    let (x, y) = (u64::from(x), u64::from(y));
+    for fy in y * fh / oh..((y + 1) * fh).div_ceil(oh).min(fh) {
+        let whole = fy * oh >= y * fh && (fy + 1) * oh <= (y + 1) * fh;
+        let part = if whole {
+            1.0
+        } else {
+            let top = edge(fy, fh).min(edge(y, oh));
+            let bottom = edge(fy + 1, fh).max(edge(y + 1, oh));
+            ((top.sin() - bottom.sin()) / (edge(fy, fh).sin() - edge(fy + 1, fh).sin())).max(0.0)
+        };
+        let a_row = area(fy as u32) * part;
+        for fx in x * fw / ow..((x + 1) * fw).div_ceil(ow).min(fw) {
+            let span = ((fx + 1) * ow).min((x + 1) * fw) - (fx * ow).max(x * fw);
+            if span == 0 || a_row <= 0.0 {
+                continue;
+            }
+            let a = if span == ow {
+                a_row
+            } else {
+                a_row * span as f64 / ow as f64
+            };
+            kids.push(((fx as u32, fy as u32), a));
+        }
+    }
+    kids
 }
 
 /// **Four children's slopes as their parent's: the law of total variance, area-weighted** —

@@ -1230,8 +1230,8 @@ pub struct CoverLevel {
     pub means: [Vec<[f32; 4]>; 3],
 }
 
-/// The levels, from the cover's own samples down to one texel: each texel the mean of the
-/// (up to) four below it. `share`, `bare` and `bare_other` are by class
+/// The levels, from the cover's own samples down to one texel: each texel the mean, by area
+/// on the sphere, of those beneath it (`pyramid::beneath`). `share`, `bare` and `bare_other` are by class
 /// (`CanopyUniforms`); a class past their end reads as their last.
 pub fn cover_levels(
     classes: &[u8],
@@ -1266,19 +1266,32 @@ pub fn cover_levels(
             return levels;
         }
         let (nw, nh) = ((below.w / 2).max(1), (below.h / 2).max(1));
+        // Each texel the mean, by area on the sphere, of those beneath it: the one rule
+        // (`pyramid::beneath`), with a row's area as the band it covers.
+        let band = |row: u32| {
+            let edge = |r: u32| (90.0 - 180.0 * f64::from(r) / below.h as f64).to_radians();
+            edge(row).sin() - edge(row + 1).sin()
+        };
         let halved = |from: &Vec<[f32; 4]>| {
             let mut out = Vec::with_capacity(nw * nh);
             for y in 0..nh {
                 for x in 0..nw {
-                    let mut sum = [0.0f32; 4];
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let at =
-                            (2 * y + dy).min(below.h - 1) * below.w + (2 * x + dx).min(below.w - 1);
+                    let kids = crate::terra::pyramid::beneath(
+                        (below.w as u32, below.h as u32),
+                        (nw as u32, nh as u32),
+                        x as u32,
+                        y as u32,
+                        band,
+                    );
+                    let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
+                    let mut sum = [0.0f64; 4];
+                    for ((fx, fy), a) in kids {
+                        let t = from[fy as usize * below.w + fx as usize];
                         for c in 0..4 {
-                            sum[c] += from[at][c];
+                            sum[c] += f64::from(t[c]) * a / total;
                         }
                     }
-                    out.push(sum.map(|v| v / 4.0));
+                    out.push(sum.map(|v| v as f32));
                 }
             }
             out
@@ -3407,6 +3420,32 @@ mod tests {
         )
     }
 
+    /// ★ **THE COVER'S MEANS HALVE BY AREA ON THE SPHERE, AS THE FAR FIELD'S COLOUR DOES**
+    /// (docs/46 row 118; `pyramid::beneath`, the one rule). A row of plants over a bare
+    /// row, four rows pole to pole: the northern texel above them covers the band from the
+    /// pole to 45 degrees and the bare row is 71 % of it. Counted by texel it was a half.
+    #[test]
+    fn the_covers_means_halve_by_area_on_the_sphere() {
+        let share = [[0.0f32, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        let none = [[0.0f32; 4]; 2];
+        // Rows of class 1, 0, 1, 0, north to south.
+        let classes: Vec<u8> = (0..32).map(|i| u8::from((i / 8) % 2 == 0)).collect();
+        let levels = cover_levels(&classes, 8, 4, &share, &none, &none);
+        let north = levels[1].means[0][0];
+        let band = |a: f64, b: f64| a.to_radians().sin() - b.to_radians().sin();
+        let want = band(90.0, 45.0) / band(90.0, 0.0);
+        println!(
+            "the planted share of the northern texel: {} (by area {want:.4})",
+            north[0]
+        );
+        assert!(
+            (f64::from(north[0]) - want).abs() < 1e-6,
+            "{} against {want}",
+            north[0]
+        );
+        assert!((f64::from(north[3]) - 1.0).abs() < 1e-6);
+    }
+
     #[test]
     fn each_level_of_the_cover_is_the_mean_of_the_level_below() {
         // The level law (docs/73 §8 rule 3), for what the ground reads of its plants.
@@ -3416,16 +3455,24 @@ mod tests {
             levels.iter().map(|l| (l.w, l.h)).collect::<Vec<_>>(),
             [(8, 4), (4, 2), (2, 1), (1, 1)]
         );
-        // Every level holds the whole raster's sums: its mean is the first level's mean.
+        // Every level holds the whole body's sums BY AREA ON THE SPHERE: a row counts by
+        // the band it covers (the difference of the sines of its edges), so its mean over
+        // the body is the first level's (docs/46 row 118). It was held by texel count,
+        // which weighs a row near a pole as one at the equator.
         for which in 0..3 {
             let mean = |l: &CoverLevel| {
-                let mut sum = [0.0f64; 4];
-                for t in &l.means[which] {
-                    for c in 0..4 {
-                        sum[c] += f64::from(t[c]);
+                let (mut sum, mut area) = ([0.0f64; 4], 0.0f64);
+                for y in 0..l.h {
+                    let edge = |r: usize| (90.0 - 180.0 * r as f64 / l.h as f64).to_radians();
+                    let band = (edge(y).sin() - edge(y + 1).sin()) / l.w as f64;
+                    for x in 0..l.w {
+                        for c in 0..4 {
+                            sum[c] += band * f64::from(l.means[which][y * l.w + x][c]);
+                        }
+                        area += band;
                     }
                 }
-                sum.map(|s| s / l.means[which].len() as f64)
+                sum.map(|s| s / area)
             };
             let first = mean(&levels[0]);
             for l in &levels[1..] {
