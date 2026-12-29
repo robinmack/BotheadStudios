@@ -642,6 +642,73 @@ the last that halves) is held for the whole body, so the far field and a window 
 their colour from one pyramid and there is no altitude at which the rule changes. Open:
 the material at a point and where plants are scattered are still the class map's.
 
+### 8.10 One cover: one question, one answer (row 118, 2026-12-29)
+
+Decided by the Claude on Robin's Mac, 2026-12-28, with three conditions. They are the design:
+
+1. **One question, one answer.** Wherever the engine asks what covers a piece of ground (each
+   kind's share, the colour between the plants, the liquid's share), the answer comes from the
+   body's own cover fractions, the same data the detail window is built from, read at the
+   footprint asked.
+2. **A far-field texel is the mean of what lies under it**, for colour, cover and liquid alike,
+   at every level.
+3. **Body-neutral.** No kind, class or body is named. A body with no cover data has no plants'
+   look and no plants, and nothing else about it changes.
+
+How stage 1 does it:
+
+- **The far field stands on the grid of the coarsest level the body holds whole**
+  (`Terra::appearance_grid`): its measured cover where that covers the body, otherwise its
+  height field's whole level, the class raster's grid only for a body with neither. Earth with
+  its data: 1890 by 945. Earth where the host has nothing: the class raster's 2048 by 1024. The
+  Moon: its heights' 1440 by 720. So a far texel IS one texel of the body's data, and nothing is
+  read between the data's samples to make it.
+- **A far field's levels halve unevenly** (`pyramid::beneath`): `ilog2(min side) + 1` levels on
+  any grid, each `max(1, side / 2)` texels a side, each texel the mean by area ON THE SPHERE of
+  the two or three a side beneath it (four whole where the halving is even, which is the rule
+  as it was, bit for bit). The cover's means reduce by the same function.
+- **The cover's means are gathered as the far field is sampled** (`Terra::cover_means_at`), a
+  texel at a time in the same slices: each kind of plant's share of the texel, the share not
+  liquid, the colour of what is neither foliage nor liquid at the season's two ends, the
+  liquid's share (the cover's channels whose mixture is the body's liquid) and the unmapped
+  share. Their coarser levels are made a row at a time (`canopy::CoverRaise`). The ground's
+  shader reads them (`cover_shares`, `cover_bare`). The plants are scattered from the same
+  level of the cover, read from the cover itself between its four samples
+  (`Terra::cover_mixture`), not from the far field: what stands does not wait for a picture.
+- **What the ground shows comes from the cover where the cover is mapped**, liquid included:
+  the heights' rule (liquid where the level stands above the ground) answers only under the
+  share the cover does not claim. Before, a point the heights called liquid never asked the
+  cover.
+- **Where a thing can stand and what it touches stays with the heights.** A plant is not
+  scattered at a point the heights call liquid, and contact does not know that a lake the
+  cover maps is liquid (ledgered, row 118).
+
+**What stage 1 leaves untrue.** Inside the detail window the shares (each kind's, the ground
+between the plants) are still read at the far field's texel, 21 km on Earth, while the
+window's colour is as fine as the window. So within a far texel the plants stand at one
+density whatever the finer cover says, and the plants' look has the far texel's grain under a
+window whose colour does not. Stage 2 puts the shares in the window's own levels.
+
+**What the class raster still does after stage 1**, and why each is or is not cover:
+
+- *The land's colour where the cover is unmapped or has not arrived* (`land_albedo` as the
+  `before` the cover is laid over). It IS a second answer to what covers the ground, kept
+  because a far field must show something before 2.6 MB of cover lands and beyond the survey's
+  edge (south of 60 S and north of 78 N on Earth). Owed to stage 2: the unmapped share should
+  be declared as unmapped, not coloured by another map.
+- *The grain's material and the liquid's flat shading* (`SurfaceHere::material`, a texel's
+  material by largest share among those beneath it). Not a share: one index a texel. Its error
+  is that a texel 49 % liquid is drawn with the land's grain. Owed to stage 2 (material by
+  shares).
+- *A body's sea level and where the heights call liquid.* Not cover: it is the heights' rule.
+- *The scatter and the plants' look.* No longer.
+
+**Known edges, declared.** A far texel's unmapped share is answered by the heights at the
+texel's centre, all or nothing, not by the mean under it: on a coast where 71 % of the texel
+is unmapped sea and the centre is land, that 71 % takes the class map's land colour. The
+level a pixel chooses assumes each level's texel is twice the one below; on an uneven grid
+that is true to 0.1 % down to 59 rows and off by up to 23 % at the last (3 by 1).
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

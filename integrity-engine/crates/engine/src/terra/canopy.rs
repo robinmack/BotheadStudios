@@ -1259,53 +1259,90 @@ pub fn cover_levels(
             first.means[to].push([b[0] * weight, b[1] * weight, b[2] * weight, weight]);
         }
     }
-    let mut levels = vec![first];
-    loop {
-        let below = levels.last().expect("a level");
-        if below.w == 1 && below.h == 1 {
-            return levels;
+    let mut raise = CoverRaise::new(first);
+    raise.advance(&|| false);
+    raise.levels
+}
+
+/// **The cover's coarser levels, made a row at a time** (docs/46 row 118): each texel the
+/// mean, by area on the sphere, of those beneath it (`pyramid::beneath`, the one rule), down
+/// to one texel. Made in one piece it was a third of a second on a body's own grid.
+pub struct CoverRaise {
+    /// The levels whole so far, the first as given.
+    pub levels: Vec<CoverLevel>,
+    /// The level being made, and its rows made.
+    next: Option<(CoverLevel, usize)>,
+}
+
+impl CoverRaise {
+    pub fn new(first: CoverLevel) -> CoverRaise {
+        CoverRaise {
+            levels: vec![first],
+            next: None,
         }
-        let (nw, nh) = ((below.w / 2).max(1), (below.h / 2).max(1));
-        // Each texel the mean, by area on the sphere, of those beneath it: the one rule
-        // (`pyramid::beneath`), with a row's area as the band it covers.
-        let band = |row: u32| {
-            let edge = |r: u32| (90.0 - 180.0 * f64::from(r) / below.h as f64).to_radians();
-            edge(row).sin() - edge(row + 1).sin()
-        };
-        let halved = |from: &Vec<[f32; 4]>| {
-            let mut out = Vec::with_capacity(nw * nh);
-            for y in 0..nh {
-                for x in 0..nw {
+    }
+
+    /// Make rows until every level is whole or `stop()` says to leave the rest (asked after
+    /// each row). Whether every level is whole.
+    pub fn advance(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        loop {
+            let below = self.levels.last().expect("a level");
+            if self.next.is_none() {
+                if below.w == 1 && below.h == 1 {
+                    return true;
+                }
+                let (w, h) = ((below.w / 2).max(1), (below.h / 2).max(1));
+                let made = || Vec::with_capacity(w * h);
+                self.next = Some((
+                    CoverLevel {
+                        w,
+                        h,
+                        means: [made(), made(), made()],
+                    },
+                    0,
+                ));
+            }
+            let (next, rows) = self.next.as_mut().expect("made above");
+            let band = |row: u32| {
+                let edge = |r: u32| (90.0 - 180.0 * f64::from(r) / below.h as f64).to_radians();
+                edge(row).sin() - edge(row + 1).sin()
+            };
+            while *rows < next.h {
+                for x in 0..next.w {
                     let kids = crate::terra::pyramid::beneath(
                         (below.w as u32, below.h as u32),
-                        (nw as u32, nh as u32),
+                        (next.w as u32, next.h as u32),
                         x as u32,
-                        y as u32,
+                        *rows as u32,
                         band,
                     );
                     let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
-                    let mut sum = [0.0f64; 4];
+                    let mut sum = [[0.0f64; 4]; 3];
                     for ((fx, fy), a) in kids {
-                        let t = from[fy as usize * below.w + fx as usize];
-                        for c in 0..4 {
-                            sum[c] += f64::from(t[c]) * a / total;
+                        let at = fy as usize * below.w + fx as usize;
+                        for (which, sum) in sum.iter_mut().enumerate() {
+                            let t = below.means[which][at];
+                            for c in 0..4 {
+                                sum[c] += f64::from(t[c]) * a / total;
+                            }
                         }
                     }
-                    out.push(sum.map(|v| v as f32));
+                    for (which, sum) in sum.iter().enumerate() {
+                        next.means[which].push(sum.map(|v| v as f32));
+                    }
+                }
+                *rows += 1;
+                if *rows < next.h && stop() {
+                    return false;
                 }
             }
-            out
-        };
-        let next = CoverLevel {
-            w: nw,
-            h: nh,
-            means: [
-                halved(&below.means[0]),
-                halved(&below.means[1]),
-                halved(&below.means[2]),
-            ],
-        };
-        levels.push(next);
+            let (next, _) = self.next.take().expect("in hand");
+            self.levels.push(next);
+            if stop() {
+                let last = self.levels.last().expect("a level");
+                return last.w == 1 && last.h == 1;
+            }
+        }
     }
 }
 

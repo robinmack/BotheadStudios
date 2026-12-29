@@ -1395,6 +1395,32 @@ mod app {
         /// Each texel's mean gradient (east, north) and the slope variance beneath it.
         mean_slope: Vec<[f32; 2]>,
         slope_var: Vec<f32>,
+        /// What the body's measured cover says of each texel, where this far field was made
+        /// on the cover's own grid (docs/46 row 118): `canopy::CoverLevel`'s three means,
+        /// then `[liquid share, unmapped share]`. `None` where the body has no cover, or it
+        /// had not come to cover the body: then no plant stands and the ground has no
+        /// plants' look.
+        cover: Option<(crate::terra::canopy::CoverLevel, Vec<[f32; 2]>)>,
+    }
+
+    /// What the plants' shares at a point are read from (`Terra::cover_mixture`).
+    struct PlantCover<'a> {
+        cover: Option<&'a crate::terra::cover::Store>,
+        channels: &'a [Vec<(usize, f32)>],
+        foliage: Vec<usize>,
+        liquid: usize,
+        texel_m: f64,
+    }
+
+    /// The cover's means being gathered as a far field is sampled (`GlobeLook::cover`).
+    struct CoverGather {
+        /// The foliage material of each kind of plant the look counts, the liquid's material,
+        /// and every material's colour at the season's two ends.
+        foliage: Vec<usize>,
+        liquid: usize,
+        ends: Vec<[[f32; 3]; 2]>,
+        first: crate::terra::canopy::CoverLevel,
+        more: Vec<[f32; 2]>,
     }
 
     impl GlobeLook {
@@ -1861,6 +1887,8 @@ mod app {
         /// The cover's means by level (`canopy::cover_levels`) and the plants' tables
         /// (`CanopyUniforms`): what the ground reads its plants' shares from.
         cover: wgpu::TextureView,
+        /// Whether those means are a body's measured cover (else the single empty texel).
+        cover_is_the_bodys: bool,
         canopy: wgpu::Buffer,
         /// The looks, both ends of the season (read-only storage; `CANOPY_END`).
         canopy_table: wgpu::Buffer,
@@ -2093,6 +2121,7 @@ mod app {
                 globe_before,
                 patch,
                 cover,
+                cover_is_the_bodys: false,
                 canopy,
                 canopy_table,
                 bind,
@@ -8828,6 +8857,10 @@ mod app {
         /// Whether the height field and the cover map covered the body when it began.
         heights: bool,
         cover: bool,
+        /// The cover's means, gathered a texel at a time where this grid is the cover's own;
+        /// then their coarser levels, a row at a time.
+        gather: Option<CoverGather>,
+        cover_raise: Option<(crate::terra::canopy::CoverRaise, Vec<[f32; 2]>)>,
         spent_ms: f64,
         frames: u32,
         worst_ms: f64,
@@ -10777,6 +10810,10 @@ mod app {
                 self.landcover.is_some(),
                 land_frac,
             );
+            // A device gate's Earth is the body's own data: the rig's one host answers for
+            // it here, so no gate stands plants on anything else (docs/46 row 118).
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            crate::native_render_tests::rig_host(self);
             Ok(())
         }
 
@@ -11193,7 +11230,7 @@ mod app {
                 channels: vec![None; self.cover_kinds.len()],
             });
             move |s, la, lo| {
-                if s.is_water || n_kinds == 0 {
+                if n_kinds == 0 {
                     return (water_albedo, water_idx as u16);
                 }
                 let mut r = row.borrow_mut();
@@ -11226,14 +11263,19 @@ mod app {
                         }
                     })
                 };
-                let albedo = self.land_albedo(la, lo, s.class, |k| match memo[k] {
-                    Some(a) => a,
-                    None => {
-                        let a = colour_of(&self.kinds[k]);
-                        memo[k] = Some(a);
-                        a
-                    }
-                });
+                // Under the heights' liquid the cover is still asked (`appearance_of`).
+                let albedo = if s.is_water {
+                    water_albedo
+                } else {
+                    self.land_albedo(la, lo, s.class, |k| match memo[k] {
+                        Some(a) => a,
+                        None => {
+                            let a = colour_of(&self.kinds[k]);
+                            memo[k] = Some(a);
+                            a
+                        }
+                    })
+                };
                 let albedo =
                     self.cover_over(la, lo, s.footprint_m, albedo, |c| match cover_memo[c] {
                         Some(a) => a,
@@ -11266,13 +11308,19 @@ mod app {
             epoch_s: f64,
             water_idx: usize,
         ) -> ([f32; 3], u16) {
-            if s.is_water || self.kinds.is_empty() {
+            if self.kinds.is_empty() {
                 return (self.mats[water_idx].albedo, water_idx as u16);
             }
             let turned = crate::solar::senescence_fraction(lat, epoch_s);
-            let albedo = self.land_albedo(lat, lon, s.class, |k| {
-                materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned)
-            });
+            // ★ Where the cover is mapped it says what the ground shows, the liquid too; the
+            // heights' rule answers under it for the share it does not map (docs/46 row 118).
+            let albedo = if s.is_water {
+                self.mats[water_idx].albedo
+            } else {
+                self.land_albedo(lat, lon, s.class, |k| {
+                    materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned)
+                })
+            };
             let albedo = self.cover_over(lat, lon, s.footprint_m, albedo, |c| {
                 materials::aggregate_albedo_turned(&self.cover_kinds[c], &self.mats, turned)
             });
@@ -12935,6 +12983,63 @@ mod app {
             built
         }
 
+        /// A gate's reading of the far field's texel over a point: `[each of three kinds'
+        /// share, the share not liquid, the liquid's share, the unmapped share, the colour
+        /// (three), 1 where its material is the liquid]`, shares of the whole texel. Empty
+        /// where the far field shown holds no cover.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_cover_at(&self, lat: f64, lon: f64) -> Vec<f64> {
+            let Some((g, (cover, more))) = self
+                .appearance_globe_look
+                .as_ref()
+                .and_then(|g| Some((g, g.cover.as_ref()?)))
+            else {
+                return Vec::new();
+            };
+            let x = (((lon + 180.0) / 360.0 * g.w as f64).floor() as usize).min(g.w - 1);
+            let y = (((90.0 - lat) / 180.0 * g.h as f64).floor() as usize).min(g.h - 1);
+            let i = y * g.w + x;
+            let m = cover.means[0][i];
+            let liquid = materials::index_of(&self.mats, "water");
+            let mut out: Vec<f64> = m.iter().map(|&v| f64::from(v)).collect();
+            out.extend(more[i].iter().map(|&v| f64::from(v)));
+            out.extend(g.albedo[i].iter().map(|&v| f64::from(v)));
+            out.push(f64::from(u8::from(usize::from(g.material[i]) == liquid)));
+            out
+        }
+
+        /// A gate's reading of the body's cover channels as the body's definition mixes
+        /// them: each channel's `(material id, share)` list, and its colour in the season
+        /// at a latitude.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn cover_channels(&self, lat: f64) -> String {
+            let turned = crate::solar::senescence_fraction(lat, self.celestial_epoch_s());
+            let all: Vec<serde_json::Value> = self
+                .cover_kinds
+                .iter()
+                .map(|mix| {
+                    let named: Vec<(String, f32)> = mix
+                        .iter()
+                        .map(|&(m, f)| (self.mats[m].id.to_string(), f))
+                        .collect();
+                    serde_json::json!({
+                        "mix": named,
+                        "colour": materials::aggregate_albedo_turned(mix, &self.mats, turned),
+                    })
+                })
+                .collect();
+            serde_json::Value::Array(all).to_string()
+        }
+
+        /// The foliage material of each kind of plant the ground's look counts, by id.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn plant_foliage_ids(&self) -> Vec<String> {
+            self.plant_foliage()
+                .iter()
+                .map(|&m| self.mats[m].id.to_string())
+                .collect()
+        }
+
         /// The far field shown, for a gate: its grid's width and height, then every texel's
         /// colour, material and slopes as bits. Empty when there is none.
         #[cfg(not(target_arch = "wasm32"))]
@@ -12967,6 +13072,8 @@ mod app {
             let mut b = match self.appearance_globe_build.take() {
                 Some(b) if b.day == day && b.grid == (w, h) => b,
                 _ => GlobeBuild {
+                    gather: self.cover_gather((w, h)),
+                    cover_raise: None,
                     day,
                     grid: (w, h),
                     raising: crate::terra::pyramid::Raising::new(window),
@@ -12996,6 +13103,14 @@ mod app {
                         // The same rule as a detail window (docs/46 row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
+                        if let Some(g) = b.gather.as_mut() {
+                            let (means, more) = self
+                                .cover_means_at(lat, lon, footprint, &g.foliage, g.liquid, &g.ends);
+                            for (to, m) in g.first.means.iter_mut().zip(means) {
+                                to.push(m);
+                            }
+                            g.more.push(more);
+                        }
                         b.row.push(crate::terra::pyramid::Sample {
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
@@ -13015,7 +13130,16 @@ mod app {
             // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
             let t_sampled = crate::clock::now_seconds();
             let mut whole = false;
-            let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
+            let mut raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
+            // The cover's means by the same rule, a row at a time.
+            if raised {
+                if let Some(g) = b.gather.take() {
+                    b.cover_raise = Some((crate::terra::canopy::CoverRaise::new(g.first), g.more));
+                }
+                if let Some((raise, _)) = b.cover_raise.as_mut() {
+                    raised = raise.advance(&spent);
+                }
+            }
             let t_raised = crate::clock::now_seconds();
             if raised {
                 let p = &b.raising.pyramid;
@@ -13088,7 +13212,48 @@ mod app {
                 material: std::mem::take(&mut l0.material),
                 mean_slope: std::mem::take(&mut l0.mean_slope),
                 slope_var: std::mem::take(&mut l0.slope_var),
+                cover: None,
             });
+            // ★ What the ground reads of its plants is the body's measured cover, a texel of
+            // the far field the mean of what lies under it (docs/46 row 118). A far field
+            // made without the cover (a body with none, or before it has come) has no
+            // plants' look, and no plant stands by it.
+            let had = self.appearance.cover_is_the_bodys;
+            match b.cover_raise.take() {
+                Some((raise, more)) => {
+                    let began = crate::clock::now_seconds();
+                    let mut levels = raise.levels;
+                    self.appearance
+                        .set_cover(&self.device, &self.queue, &levels);
+                    self.appearance.cover_is_the_bodys = true;
+                    log::info!(
+                        "cover: its means at {} levels from {} by {}, to the device in {:.1} ms",
+                        levels.len(),
+                        levels[0].w,
+                        levels[0].h,
+                        (crate::clock::now_seconds() - began) * 1000.0
+                    );
+                    if let Some(look) = self.appearance_globe_look.as_mut() {
+                        look.cover = Some((levels.swap_remove(0), more));
+                    }
+                }
+                None if had => {
+                    self.appearance.set_cover(
+                        &self.device,
+                        &self.queue,
+                        &crate::terra::canopy::cover_levels(
+                            &[0],
+                            1,
+                            1,
+                            &[[0.0; 4]],
+                            &[[0.0; 4]],
+                            &[[0.0; 4]],
+                        ),
+                    );
+                    self.appearance.cover_is_the_bodys = false;
+                }
+                None => {}
+            }
             let before =
                 std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
             // ★ A far field that took frames to build ARRIVES over frames (docs/46 row 115):
@@ -17389,8 +17554,7 @@ mod app {
             let volume = crate::damage::crater_volume(a.energy_j, strength);
             let reach_m = crate::damage::crater_radius(volume).clamp(0.05, 5_000.0);
 
-            let biome_mix = &self.biome_mix;
-            let landcover = self.landcover.as_ref();
+            let plant_cover = self.plant_cover();
             let sited = crate::terra::flora::scatter(
                 crate::world::metres_per_degree(self.planet_radius),
                 lat,
@@ -17398,7 +17562,7 @@ mod app {
                 reach_m,
                 &self.flora_kinds,
                 &self.mats,
-                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
+                |la, lo| Self::cover_mixture(&plant_cover, la, lo),
                 0.05,
                 4_000,
             );
@@ -17857,11 +18021,17 @@ mod app {
                 );
             }
 
+            let cover_grid = self
+                .appearance_globe_look
+                .as_ref()
+                .and_then(|l| l.cover.as_ref())
+                .map_or((0.0, 0.0), |(c, _)| (c.w as f32, c.h as f32));
             let mut u = CanopyUniforms {
                 dims: [
                     if ready { kinds as f32 } else { 0.0 },
-                    self.landcover.as_ref().map_or(0.0, |r| r.w as f32),
-                    self.landcover.as_ref().map_or(0.0, |r| r.h as f32),
+                    // The cover's means are on the far field's own grid; none, no look.
+                    cover_grid.0,
+                    cover_grid.1,
                     // The liquid's material, by its index plus one: nothing grows under it.
                     (materials::index_of(&self.mats, "water") + 1) as f32,
                 ],
@@ -17936,29 +18106,6 @@ mod app {
                     }
                 }
             }
-            // The cover's means by level, from these tables: what a pixel reads of its plants
-            // over its own footprint (`canopy::cover_levels`).
-            let tables = [u.share, u.bare, u.bare_other];
-            if self.cover_made_for.as_deref() != Some(&tables) {
-                let began = crate::clock::now_seconds();
-                let levels = match &self.landcover {
-                    Some(r) => {
-                        let classes: Vec<u8> = r.data.chunks_exact(r.chans).map(|t| t[0]).collect();
-                        canopy::cover_levels(&classes, r.w, r.h, &u.share, &u.bare, &u.bare_other)
-                    }
-                    None => canopy::cover_levels(&[0], 1, 1, &[[0.0; 4]], &[[0.0; 4]], &[[0.0; 4]]),
-                };
-                self.appearance
-                    .set_cover(&self.device, &self.queue, &levels);
-                self.cover_made_for = Some(Box::new(tables));
-                log::info!(
-                    "cover: its means made at {} levels from {} by {} in {:.1} ms",
-                    levels.len(),
-                    levels[0].w,
-                    levels[0].h,
-                    (crate::clock::now_seconds() - began) * 1000.0
-                );
-            }
             // The season by latitude: made again when the hour or the pin changes.
             let epoch_s = self.celestial_epoch_s();
             let made_for = (
@@ -17988,7 +18135,7 @@ mod app {
         /// place: the cover's share of the kind's foliage over one crown's ground.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_kinds_a_m2(&self, lat: f64, lon: f64) -> Vec<f64> {
-            let mix = Self::cover_mixture(self.landcover.as_ref(), &self.biome_mix, lat, lon);
+            let mix = self.cover_mixture_at(lat, lon);
             self.flora_kinds
                 .iter()
                 .map(|k| {
@@ -18187,61 +18334,170 @@ mod app {
             ]
         }
 
-        /// **What grows at a point, as the plants are scattered from it**: the mixture of the
-        /// class the land cover gives there, and nothing under a liquid.
+        /// **What grows at a point, as the plants are scattered from it**: the cover's shares
+        /// there, and nothing under a liquid.
         fn plant_mixture_at(&self, lat: f64, lon: f64) -> Vec<(usize, f32)> {
-            // Nothing grows in open water, whatever the biome raster says.
+            // Where a plant may stand is the heights' answer, as contact is (docs/46 row 118:
+            // the cover held whole says how much of a texel is liquid, not where in it).
             if self.surface_here(lat, lon, GROUND_DETAIL_FLOOR_M).is_water {
                 return Vec::new();
             }
             self.cover_mixture_at(lat, lon)
         }
 
-        /// The land cover's mixture at a point, whatever lies over it (`Self::cover_mixture`).
+        /// The cover's shares at a point, whatever lies over it (`Self::cover_mixture`).
         fn cover_mixture_at(&self, lat: f64, lon: f64) -> Vec<(usize, f32)> {
-            Self::cover_mixture(self.landcover.as_ref(), &self.biome_mix, lat, lon)
+            Self::cover_mixture(&self.plant_cover(), lat, lon)
         }
 
-        /// ★ **THE COVER FRACTIONS AT A POINT, as the plants stand by them** (docs/46 row 118;
-        /// docs/73 §8 rule 4): each material's share of the ground, interpolated between the
-        /// four land-cover samples around the point by the same weights, over the same land
-        /// samples, as the ground's colour is (`land_albedo`). So where the ground's colour
-        /// goes over from one class to the next, the plants thin and thicken with it, and no
-        /// sample's square edge is drawn in trees. At a sample's centre it is that sample's
-        /// class alone. With no land sample around, nothing grows.
+        /// The foliage material of each kind of plant the ground's look counts.
+        fn plant_foliage(&self) -> Vec<usize> {
+            self.flora_kinds
+                .iter()
+                .take(CANOPY_KINDS)
+                .map(|k| materials::index_of(&self.mats, &k.foliage))
+                .collect()
+        }
+
+        /// What [`Self::cover_mixture`] reads: the body's cover held whole, its channels'
+        /// mixtures, the kinds' foliage, the liquid, and the whole level's texel, metres.
+        fn plant_cover(&self) -> PlantCover<'_> {
+            let cover = self.cover.as_ref().filter(|c| c.covers_the_body());
+            let rows = cover.and_then(|c| c.whole_grid()).map_or(1, |g| g.1);
+            PlantCover {
+                cover,
+                channels: &self.cover_kinds,
+                foliage: self.plant_foliage(),
+                liquid: materials::index_of(&self.mats, "water"),
+                texel_m: std::f64::consts::PI * self.planet_radius / f64::from(rows),
+            }
+        }
+
+        /// ★ **EACH KIND OF PLANT'S SHARE OF THE GROUND AT A POINT, as the plants stand by it**
+        /// (docs/46 row 118; docs/73 §8 rule 4): the body's measured cover over the footprint
+        /// of its own whole level, read between that level's four samples around the point,
+        /// each kind's share over the share that is not liquid. It is what the far field's
+        /// texels hold of the same level (`cover_means_at`) and the ground's shader reads
+        /// between them (`cover_shares` in `globe.wgsl`), so the plants drawn, the plants an
+        /// impact meets and the look of the plants too far to draw are one answer. It asks
+        /// the cover and not the far field: what stands does not wait for a picture.
+        /// `(a kind's foliage material, its share)`, by kind.
         ///
-        /// One function: the plants drawn and the plants an impact meets are scattered from
-        /// it, and the ground's share of each kind is read from it.
-        fn cover_mixture(
-            landcover: Option<&crate::terra::raster::Raster>,
-            biome_mix: &[Vec<(usize, f32)>],
+        /// Where the body has no cover, or it has not come to cover the body, nothing grows.
+        /// The class raster is not asked: it was a second answer to what covers the ground.
+        fn cover_mixture(of: &PlantCover, lat: f64, lon: f64) -> Vec<(usize, f32)> {
+            let Some(cover) = of.cover else {
+                return Vec::new();
+            };
+            let f = cover.fractions_at(lat, lon, Some(of.texel_m));
+            let (means, _) = Self::cover_sorted(&f, of.channels, &of.foliage, of.liquid, None);
+            let m = means[0];
+            if m[3] <= 0.0 {
+                return Vec::new();
+            }
+            of.foliage
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| m[k] > 0.0)
+                .map(|(k, &fm)| (fm, m[k] / m[3]))
+                .collect()
+        }
+
+        /// What gathers the cover's means as a far field on `grid` is sampled: something only
+        /// where that grid is the grid of the cover's own whole level and the cover covers
+        /// the body.
+        fn cover_gather(&self, grid: (u32, u32)) -> Option<CoverGather> {
+            let cover = self.cover.as_ref().filter(|c| c.covers_the_body())?;
+            if cover.whole_grid() != Some(grid) {
+                return None;
+            }
+            let n = grid.0 as usize * grid.1 as usize;
+            let made = || Vec::with_capacity(n);
+            Some(CoverGather {
+                foliage: self.plant_foliage(),
+                liquid: materials::index_of(&self.mats, "water"),
+                ends: self
+                    .mats
+                    .iter()
+                    .map(|m| [m.albedo_when_turned(0.0), m.albedo_when_turned(1.0)])
+                    .collect(),
+                first: crate::terra::canopy::CoverLevel {
+                    w: grid.0 as usize,
+                    h: grid.1 as usize,
+                    means: [made(), made(), made()],
+                },
+                more: Vec::with_capacity(n),
+            })
+        }
+
+        /// ★ **WHAT THE BODY'S MEASURED COVER SAYS OF ONE FAR TEXEL** (docs/46 row 118): its
+        /// fractions over the texel, each channel as the mixture the body's definition says
+        /// it is, sorted into what the ground's look reads: each kind of plant's share of the
+        /// texel and the share that is not liquid; the colour of what is neither foliage nor
+        /// liquid, at the season's two ends, by its share; then the liquid's share and the
+        /// share the cover does not map. Shares of the whole texel. The unmapped share adds
+        /// to none of the others: no plant's look comes from ground the cover says nothing
+        /// of. Channels that claim more than the whole between them are each taken in
+        /// proportion (`cover::Fractions::over`'s declared rule).
+        fn cover_means_at(
+            &self,
             lat: f64,
             lon: f64,
-        ) -> Vec<(usize, f32)> {
-            let Some(cover) = landcover else {
-                return biome_mix.first().cloned().unwrap_or_default();
+            footprint_m: f64,
+            foliage: &[usize],
+            liquid: usize,
+            ends: &[[[f32; 3]; 2]],
+        ) -> ([[f32; 4]; 3], [f32; 2]) {
+            let Some(cover) = self.cover.as_ref() else {
+                return ([[0.0; 4]; 3], [0.0, 1.0]);
             };
-            let mut out: Vec<(usize, f32)> = Vec::new();
-            let mut total = 0.0f32;
-            for (class, w) in cover.samples_around(lat, lon, 0) {
-                let (w, mix) = (w as f32, biome_mix.get(class as usize));
-                let Some(mix) = mix.filter(|m| w > 0.0 && !m.is_empty()) else {
+            let f = cover.fractions_at(lat, lon, Some(footprint_m));
+            Self::cover_sorted(&f, &self.cover_kinds, foliage, liquid, Some(ends))
+        }
+
+        /// A footprint's cover fractions sorted into what the ground's look reads
+        /// (`cover_means_at`); the colours only where `ends` is given.
+        fn cover_sorted(
+            f: &crate::terra::cover::Fractions,
+            channels: &[Vec<(usize, f32)>],
+            foliage: &[usize],
+            liquid: usize,
+            ends: Option<&[[[f32; 3]; 2]]>,
+        ) -> ([[f32; 4]; 3], [f32; 2]) {
+            let mut means = [[0.0f32; 4]; 3];
+            let total: f64 = (0..f.n)
+                .filter(|&c| !channels[c].is_empty())
+                .map(|c| f.area[c].max(0.0) as f64)
+                .sum();
+            let scale = (if total > 1.0 { 1.0 / total } else { 1.0 }) * f.say;
+            let mut wet = 0.0f32;
+            for c in 0..f.n {
+                let a = (f.area[c].max(0.0) as f64 * scale) as f32;
+                if a <= 0.0 {
                     continue;
-                };
-                total += w;
-                for &(mat, frac) in mix {
-                    match out.iter_mut().find(|(m, _)| *m == mat) {
-                        Some(o) => o.1 += frac * w,
-                        None => out.push((mat, frac * w)),
+                }
+                for &(m, share) in &channels[c] {
+                    let part = a * share;
+                    if m == liquid {
+                        wet += part;
+                        continue;
+                    }
+                    means[0][3] += part;
+                    match (foliage.iter().position(|&fm| fm == m), ends) {
+                        (Some(k), _) => means[0][k] += part,
+                        (None, Some(ends)) => {
+                            for (end, to) in [1usize, 2].into_iter().enumerate() {
+                                for ch in 0..3 {
+                                    means[to][ch] += part * ends[m][end][ch];
+                                }
+                                means[to][3] += part;
+                            }
+                        }
+                        (None, None) => {}
                     }
                 }
             }
-            if total > 0.0 {
-                for o in out.iter_mut() {
-                    o.1 /= total;
-                }
-            }
-            out
+            (means, [wet, (1.0 - f.say * f.mapped) as f32])
         }
 
         /// ★ **How many plants the device can draw inside the frame**, from what it has been
@@ -18575,10 +18831,11 @@ mod app {
                 f.stage = match f.stage {
                     FloraStage::Scatter(mut walk) => {
                         let mats = &self.mats;
+                        let plant_cover = self.plant_cover();
                         let done = walk.advance_where(
                             &self.flora_kinds,
                             mats,
-                            |la, lo| self.cover_mixture_at(la, lo),
+                            |la, lo| Self::cover_mixture(&plant_cover, la, lo),
                             |la, lo| self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water,
                             more,
                         );
@@ -19323,8 +19580,7 @@ mod app {
         /// of the kind's foliage at the middle.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn stand_census(&self, lat: f64, lon: f64, radius_m: f64) -> String {
-            let biome_mix = &self.biome_mix;
-            let landcover = self.landcover.as_ref();
+            let plant_cover = self.plant_cover();
             let sited = crate::terra::flora::scatter(
                 crate::world::metres_per_degree(self.planet_radius),
                 lat,
@@ -19332,12 +19588,12 @@ mod app {
                 radius_m,
                 &self.flora_kinds,
                 &self.mats,
-                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
+                |la, lo| Self::cover_mixture(&plant_cover, la, lo),
                 radius_m,
                 10_000_000,
             );
             let disc = std::f64::consts::PI * radius_m * radius_m;
-            let mix = Self::cover_mixture(landcover, biome_mix, lat, lon);
+            let mix = Self::cover_mixture(&plant_cover, lat, lon);
             let named: Vec<(String, f32)> = mix
                 .iter()
                 .map(|&(m, f)| (self.mats[m].id.to_string(), f))
@@ -19384,8 +19640,7 @@ mod app {
         /// the place, one after the other.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn stand_feet(&self, lat: f64, lon: f64, radius_m: f64, kind: usize) -> Vec<f64> {
-            let biome_mix = &self.biome_mix;
-            let landcover = self.landcover.as_ref();
+            let plant_cover = self.plant_cover();
             let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
             crate::terra::flora::scatter(
                 m_per_deg,
@@ -19394,7 +19649,7 @@ mod app {
                 radius_m,
                 &self.flora_kinds,
                 &self.mats,
-                |la, lo| Self::cover_mixture(landcover, biome_mix, la, lo),
+                |la, lo| Self::cover_mixture(&plant_cover, la, lo),
                 radius_m,
                 10_000_000,
             )
@@ -24989,6 +25244,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_table_counted_at_build_time_stands_in_for_the_count() {
+        own_host();
         let (json, lm, ev, lc) = shipped_earth();
         let (key, file) = app::canopy_table_file();
         let picture = |given: Option<&[u8]>| {
@@ -28223,6 +28479,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_descent_by_altitude_band() {
+        own_host();
         let moon = std::env::var("BODY").is_ok_and(|b| b == "moon");
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
         let dir = std::env::var("MOON_HEIGHTS_DIR")
@@ -29027,6 +29284,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_far_field_does_not_move_when_the_mesh_does() {
+        own_host();
         the_picture_moved_with_the_mesh(30_000.0, true);
     }
 
@@ -29078,6 +29336,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_far_field_stands_on_the_bodys_coarsest_whole_grid() {
+        own_host();
         let (json, lm, ev, lc) = shipped_earth();
         let earth = || {
             let mut terra =
@@ -29148,6 +29407,245 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             (1440, 720),
             "the Moon: its heights' whole level"
         );
+    }
+
+    /// ★ **A FAR TEXEL IS THE COVER'S OWN TEXEL: colour, each kind's share, the liquid's
+    /// share and the unmapped share alike** (docs/46 row 118, the one-cover gate). At a
+    /// pasture, half a degree east of it (a lake in the texel) and on a coast, what the far
+    /// field holds is worked out here from the hosted tile's own bytes: the mapped share,
+    /// each channel's share of the mapped ground, each channel as the body's definition
+    /// mixes it. Where the far field stood on the class raster's grid and the plants' look
+    /// on the class raster, the same three places were 0.5 to 17 points from it.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_far_texel_is_the_covers_own_texel() {
+        own_host();
+        let cover_dir = "/var/www/integrity/bodies/earth/cover";
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch(1_768_500_000.0);
+        terra.place_camera(53.5, -8.5, 8.0e6, 0.0, -1.5);
+        feed_body_data(
+            &mut terra,
+            "/var/www/integrity/bodies/earth/height",
+            cover_dir,
+        );
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{cover_dir}/manifest.json")).expect("a manifest"),
+        )
+        .expect("json");
+        let coarsest = manifest["levels"]
+            .as_array()
+            .and_then(|l| l.last())
+            .expect("a level");
+        let level = coarsest["level"].as_i64().expect("its number");
+        let (gw, gh) = (1890usize, 945usize);
+        let foliage = terra.plant_foliage_ids();
+        let water = crate::materials::load()
+            .into_iter()
+            .find(|m| m.id == "water")
+            .expect("water")
+            .albedo;
+        let mut worst = 0.0f64;
+        for (name, lat, lon) in [
+            ("the pasture", 53.5, -8.5),
+            ("half a degree east", 53.5, -8.0),
+            ("the coast", 54.5, -8.5),
+        ] {
+            let got = terra.far_cover_at(lat, lon);
+            assert_eq!(
+                got.len(),
+                10,
+                "{name}: the far field holds the cover's means"
+            );
+            let x = ((lon + 180.0) / 360.0 * gw as f64).floor() as usize;
+            let y = ((90.0 - lat) / 180.0 * gh as f64).floor() as usize;
+            let path = format!("{cover_dir}/{level}/{}/{}.png", y / 256, x / 256);
+            let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                .read_info()
+                .expect("a png");
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let info = reader.next_frame(&mut buf).expect("a frame");
+            assert_eq!(info.width, 257);
+            let bytes = info.buffer_size() / (info.width * info.height) as usize;
+            // Row 0 of each plane is the row north of the tile.
+            let plane = |p: usize| {
+                f64::from(buf[((p * 257 + 1 + y % 256) * 257 + x % 256) * bytes]) / 255.0
+            };
+            let channels: Vec<(Vec<(String, f32)>, [f32; 3])> =
+                serde_json::from_str::<Vec<serde_json::Value>>(&terra.cover_channels(lat))
+                    .expect("json")
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            serde_json::from_value(c["mix"].clone()).expect("a mixture"),
+                            serde_json::from_value(c["colour"].clone()).expect("a colour"),
+                        )
+                    })
+                    .collect();
+            let mapped = plane(0);
+            let area: Vec<f64> = (0..channels.len())
+                .map(|c| {
+                    if channels[c].0.is_empty() {
+                        0.0
+                    } else {
+                        mapped * plane(c + 1)
+                    }
+                })
+                .collect();
+            let total: f64 = area.iter().sum();
+            let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+            let mut want = [0.0f64; 6];
+            let mut colour = [0.0f64; 3];
+            for (c, (mix, col)) in channels.iter().enumerate() {
+                let a = area[c] * scale;
+                for k in 0..3 {
+                    colour[k] += a * f64::from(col[k]);
+                }
+                for (id, share) in mix {
+                    let part = a * f64::from(*share);
+                    if id == "water" {
+                        want[4] += part;
+                        continue;
+                    }
+                    want[3] += part;
+                    if let Some(k) = foliage.iter().position(|f| f == id) {
+                        want[k] += part;
+                    }
+                }
+            }
+            want[5] = 1.0 - mapped;
+            let covered = total * scale;
+            println!(
+                "{name}: mapped {mapped:.3}, channels claim {total:.3}; far texel kinds {:.4} \
+                 {:.4} {:.4}, not liquid {:.4}, liquid {:.4}, unmapped {:.4}; the tile says \
+                 {:.4} {:.4} {:.4}, {:.4}, {:.4}, {:.4}",
+                got[0],
+                got[1],
+                got[2],
+                got[3],
+                got[4],
+                got[5],
+                want[0],
+                want[1],
+                want[2],
+                want[3],
+                want[4],
+                want[5]
+            );
+            for k in 0..6 {
+                worst = worst.max((got[k] - want[k]).abs());
+                assert!(
+                    (got[k] - want[k]).abs() < 1e-4,
+                    "{name}: value {k} is {} and the cover's own texel says {}",
+                    got[k],
+                    want[k]
+                );
+            }
+            // The colour: the channels' by their shares, and the heights' rule under what
+            // they leave. Checked where that rule's answer is known here: the liquid (by
+            // the heights at the texel's centre), or nothing left to answer for.
+            let left = 1.0 - covered;
+            let centre = (
+                90.0 - (y as f64 + 0.5) * 180.0 / gh as f64,
+                (x as f64 + 0.5) * 360.0 / gw as f64 - 180.0,
+            );
+            let under_liquid = terra.appearance_at(centre.0, centre.1).1;
+            if under_liquid || left < 1e-6 {
+                for k in 0..3 {
+                    let want = colour[k] + left * f64::from(water[k]);
+                    println!("  colour {k}: {:.5} against {want:.5}", got[6 + k]);
+                    assert!(
+                        (got[6 + k] - want).abs() < 1e-4,
+                        "{name}: colour {k} is {} and the cover's own texel gives {want}",
+                        got[6 + k]
+                    );
+                }
+            } else {
+                println!(
+                    "  colour not checked here: {left:.4} of the texel is the class map's land"
+                );
+            }
+        }
+        println!("the far texel from the cover's own, at most {worst:.2e}");
+    }
+
+    thread_local! {
+        /// Set by a gate that answers for the body's data itself, or tests a host that does
+        /// not answer: the rig's one host then stays silent (`rig_host`).
+        static RIG_HOST_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A gate that is its own host says so before it loads a world.
+    fn own_host() {
+        RIG_HOST_SILENT.with(|s| s.set(true));
+    }
+
+    /// ★ **THE RIG'S ONE HOST** (docs/46 row 118): every device gate's world is answered
+    /// with the body's own data as it loads, from where the public site serves it: the
+    /// manifests and every tile the body holds whole (its coarsest height and cover
+    /// levels). So a gate that stands plants stands them on the body's measured cover, and
+    /// none can stand them on something else: with no cover no plant stands. Finer tiles,
+    /// which depend on where the eye is, are a gate's own to feed (`feed_body_data`); a
+    /// gate that feeds for itself, or tests a silent host, calls [`own_host`] first.
+    pub(crate) fn rig_host(terra: &mut app::Terra) {
+        if RIG_HOST_SILENT.with(|s| s.get()) {
+            return;
+        }
+        let root = std::env::var("RIG_SITE_DIR").unwrap_or_else(|_| "/var/www/integrity".into());
+        for _ in 0..64 {
+            let wanted: Vec<serde_json::Value> =
+                serde_json::from_str(&terra.data_wanted()).expect("a list of items");
+            let mut asked = 0;
+            for item in wanted {
+                let (id, url, kind) = (
+                    item["id"].as_str().expect("an id"),
+                    item["url"].as_str().expect("a url"),
+                    item["as"].as_str().expect("a decoding"),
+                );
+                if !(id.starts_with("height/") || id.starts_with("cover/")) {
+                    continue;
+                }
+                asked += 1;
+                let path = format!("{root}{url}");
+                if kind == "bytes" {
+                    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                    terra.add_data(id, &bytes, 0);
+                    continue;
+                }
+                let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+                    .read_info()
+                    .expect("a PNG");
+                let mut buf = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut buf).expect("a decoded tile");
+                buf.truncate(info.buffer_size());
+                terra.add_data(id, &buf, info.width);
+            }
+            if asked == 0 {
+                return;
+            }
+        }
     }
 
     /// As [`feed_body_heights`], and the body's cover from a folder written by
@@ -29255,6 +29753,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_ground_takes_its_colour_from_its_measured_cover() {
+        own_host();
         let heights = std::env::var("BODY_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/height".into());
         let cover = std::env::var("BODY_COVER_DIR")
@@ -29441,6 +29940,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_descent_that_never_stops_still_builds_the_ground() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29519,6 +30019,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_bodys_height_field_is_the_ground_beneath_the_rings() {
+        own_host();
         let dir = std::env::var("BODY_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/height".into());
         let (json, lm, ev, lc) = shipped_earth();
@@ -29652,6 +30153,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_frame_draws_the_window_it_was_told_of() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29708,6 +30210,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_pictures_ground_is_the_ground_things_stand_on() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29785,6 +30288,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_body_with_no_measured_ground_is_a_smooth_sphere() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29851,6 +30355,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_moons_window_with_the_ladder_from_the_device() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29900,6 +30405,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn what_a_sample_costs_on_the_moon() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29932,6 +30438,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn no_window_opens_before_the_far_field_holds_the_bodys_ground() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -29989,6 +30496,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_moon_descends_through_the_same_loader() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let out = std::env::var("MOON_OUT").unwrap_or_else(|_| "/tmp/moon-gate".into());
@@ -30387,6 +30895,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_patch_texel_is_the_integral_over_its_footprint() {
+        own_host();
         let (lat, lon) = (53.868f64, -9.829f64); // the yarr page's Clew Bay gun, a shore
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
         std::fs::create_dir_all(&cache).expect("a tile cache directory");
@@ -31249,6 +31758,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_first_far_field_built_in_slices_is_the_one_built_whole() {
+        own_host();
         let (json, lm, ev, lc) = shipped_earth();
         let load = || {
             let mut terra =
@@ -31374,6 +31884,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_far_field_built_over_frames_arrives_over_frames() {
+        own_host();
         let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
         let (json, lm, ev, lc) = shipped_earth();
         terra
@@ -31484,6 +31995,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_slope_sum_changes_only_what_is_generated() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
@@ -31581,6 +32093,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_moons_ground_against_published_lunar_slopes() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -31661,6 +32174,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_moons_generated_slopes_about_tycho() {
+        own_host();
         let dir = std::env::var("MOON_HEIGHTS_DIR")
             .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -32113,6 +32627,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn the_patch_arrives_in_slices_and_no_frame_pays_more_than_one() {
+        own_host();
         let (lat, lon, alt) = (54.34f64, 158.23f64, 7000.0f64);
         let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
         std::fs::create_dir_all(&cache).expect("a tile cache directory");

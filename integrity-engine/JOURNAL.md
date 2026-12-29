@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-29 — one cover, stage 1 built; thirteen gates newly fail
+
+**What.** The far field's texels carry the body's measured cover (kind shares, liquid, unmapped, between-plants colour); the plants are scattered from the cover itself; the rig has one host that answers every gate's world with the body's whole levels.
+
+**Why.** One question, one answer (docs/73 §8.10).
+
+**Verified.** `a_far_texel_is_the_covers_own_texel` passes to 2e-8 after failing. Full chain: 68 of 83 pass; hand-over and rim fail as before and thirteen that passed now fail. Stopped for a decision; nothing merged. docs/46 row 118.
+
 ## 2026-12-29 — a far field's levels halve unevenly
 
 **What.** A far field has levels down to one texel a side on any grid; a coarser texel is the area-weighted mean, on the sphere, of the two or three a side beneath it. On a grid that halves evenly it is the rule as it was.
