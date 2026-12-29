@@ -12819,14 +12819,26 @@ mod app {
             ))
         }
 
-        /// The grid the far field is sampled on: the cover map's own where the body has one,
-        /// otherwise the grid of its height field's whole level, otherwise none.
+        /// **The grid the far field stands on: the grid of the coarsest level of whatever the
+        /// body holds whole** (docs/46 row 118): its measured cover where that covers it,
+        /// otherwise its height field's whole level, and the shipped class raster's grid only
+        /// for a body with neither. A far texel is then one texel of the body's own data,
+        /// and what it shows is that texel's mean and nothing resampled from it: on the
+        /// class raster's grid (19.5 km against the cover's 21.2 km) a far texel read
+        /// between the cover's samples at its centre, which is not the mean of what lies
+        /// under it. Its levels halve unevenly where the grid does (`pyramid::beneath`).
         fn appearance_grid(&self) -> Option<(u32, u32)> {
-            match (self.landcover.as_ref(), self.heights.as_ref()) {
-                (Some(r), _) => Some((r.w as u32, r.h as u32)),
-                (None, Some(h)) if h.covers_the_body() => {
-                    Some((h.whole_grid().w, h.whole_grid().h))
-                }
+            if let Some(g) = self
+                .cover
+                .as_ref()
+                .filter(|c| c.covers_the_body())
+                .and_then(|c| c.whole_grid())
+            {
+                return Some(g);
+            }
+            match (self.heights.as_ref(), self.landcover.as_ref()) {
+                (Some(h), _) if h.covers_the_body() => Some((h.whole_grid().w, h.whole_grid().h)),
+                (_, Some(r)) => Some((r.w as u32, r.h as u32)),
                 _ => None,
             }
         }
@@ -29055,6 +29067,87 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             fed += 1;
         }
         (fed, heights)
+    }
+
+    /// ★ **THE FAR FIELD STANDS ON THE GRID OF THE COARSEST LEVEL THE BODY HOLDS WHOLE**
+    /// (docs/46 row 118): Earth with its measured cover, on the cover's (1890 by 945, where
+    /// it stood on the class raster's 2048 by 1024 and read between the cover's samples);
+    /// Earth with a host that has nothing, on the class raster's as before; the Moon, which
+    /// has heights and no cover, on its heights' whole level (1440 by 720) as before.
+    /// Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn the_far_field_stands_on_the_bodys_coarsest_whole_grid() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let earth = || {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_draw_flora(false);
+            terra.set_epoch(1_768_500_000.0);
+            terra.place_camera(20.0, 0.0, 8.0e6, 0.0, -1.5);
+            terra
+        };
+        let grid = |terra: &app::Terra| {
+            let f = terra.far_field_shown();
+            (f[0], f[1])
+        };
+        let mut fed = earth();
+        feed_body_data(
+            &mut fed,
+            "/var/www/integrity/bodies/earth/height",
+            "/var/www/integrity/bodies/earth/cover",
+        );
+        fed.finish_appearance();
+        fed.render().expect("a frame");
+        let mut bare = earth();
+        bare.render().expect("a frame");
+        answer_no_body_data(&mut bare);
+        bare.finish_appearance();
+        bare.render().expect("a frame");
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let moon_json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut moon = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        moon.load_world(&moon_json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        moon.set_alt_bounds(0.05, 8.0e10);
+        moon.place_camera(-43.3, -11.4, 3.0e6, 0.0, -1.5);
+        feed_body_heights(&mut moon, "/var/www/integrity/bodies/moon/height");
+        moon.finish_appearance();
+        moon.render().expect("a frame");
+        println!(
+            "far field: Earth with its cover {:?}, Earth with none {:?}, the Moon {:?}",
+            grid(&fed),
+            grid(&bare),
+            grid(&moon)
+        );
+        assert_eq!(grid(&fed), (1890, 945), "Earth: its cover's coarsest level");
+        assert_eq!(
+            grid(&bare),
+            (lc.w as u32, lc.h as u32),
+            "Earth with no data: the class raster's"
+        );
+        assert_eq!(
+            grid(&moon),
+            (1440, 720),
+            "the Moon: its heights' whole level"
+        );
     }
 
     /// As [`feed_body_heights`], and the body's cover from a folder written by

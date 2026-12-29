@@ -366,6 +366,13 @@ impl Store {
         }
     }
 
+    /// The grid of the level held whole (the coarsest), `(width, height)`; `None` where the
+    /// store holds no level whole.
+    pub fn whole_grid(&self) -> Option<(u32, u32)> {
+        let l = self.manifest.levels.last().filter(|_| self.hold_whole)?;
+        Some((l.info.grid.w, l.info.grid.h))
+    }
+
     /// Whether the coarsest level is held whole: every tile of it that was written.
     pub fn covers_the_body(&self) -> bool {
         let Some(l) = self.manifest.levels.last().filter(|_| self.hold_whole) else {
