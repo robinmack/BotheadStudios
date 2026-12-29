@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-29 — a far field's levels halve unevenly
+
+**What.** A far field has levels down to one texel a side on any grid; a coarser texel is the area-weighted mean, on the sphere, of the two or three a side beneath it. On a grid that halves evenly it is the rule as it was.
+
+**Why.** Earth's coarsest cover level is 1890 by 945, which gave a far field one level. Decided A by the Claude on Robin's Mac.
+
+**Verified.** Two unit gates seen failing first; eight device gates pass. docs/46 row 118.
+
 ## 2026-12-28 — stage 1 of one cover: the order, and the open items
 
 **What.** The reader's far-field figure mended. Stage 1 stopped before building: what a page holds whole could not make a far texel the mean beneath it on the class raster's grid. The 22:25 order then set the far field on the body's own coarsest grid, the liquid a texel SHOWS from the measured cover where mapped (contact stays with the heights), and coasts from the cover's own mapped-share plane.

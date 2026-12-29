@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Changed:** a body's far field has coarser levels on any grid (the Moon's gains five below 90 by 45), each texel the mean by area of those beneath it.
 - **Fixed:** the page shows the picture the native renderer draws: its canvas is drawn with the display's (sRGB) curve. Every scene is brighter with gentler contrast than before.
 - **Added:** `Terra::detail_window()` says whether a detail window stands, where, and whether the far field is whole.
 - **Changed:** the plants' appearance table is counted when the site is built and shipped with it; the page no longer waits (a minute or more on some devices) before grass and trees appear. A table from another build is refused and the page counts for itself.

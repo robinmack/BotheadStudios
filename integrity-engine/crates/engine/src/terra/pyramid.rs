@@ -115,7 +115,12 @@ impl Window {
             y0: 0,
             w,
             h,
-            levels: sub.trailing_zeros() + 1,
+            // ★ Down to one texel a side, whatever the grid (docs/46 row 118): past the
+            // last level that halves evenly a level is `max(1, side / 2)` texels a side
+            // and each texel the mean, by area on the sphere, of the two or three a side
+            // beneath it (`Pyramid::coarsen_one`). A body's data comes on the grid it
+            // comes on: Earth's coarsest cover level is 1890 by 945, which halves once.
+            levels: w.min(h).max(1).ilog2() + 1,
         }
     }
 
@@ -194,6 +199,25 @@ impl Window {
             "level {l} of a {}-level window",
             self.levels()
         );
+        // Past the levels that halve evenly (a globe's alone go further: `globe`), the
+        // grid itself is halved, unevenly: a whole body at `max(1, side / 2)` texels.
+        let even = self.sub.trailing_zeros();
+        if l > even {
+            let k = l - even;
+            let base = BaseGrid {
+                w: (self.base.w >> k).max(1),
+                h: (self.base.h >> k).max(1),
+            };
+            return Window {
+                base,
+                sub: 1,
+                x0: 0,
+                y0: 0,
+                w: base.w,
+                h: base.h,
+                levels: self.levels - l,
+            };
+        }
         Window {
             base: self.base,
             sub: self.sub >> l,
@@ -532,7 +556,7 @@ impl Pyramid {
     /// is the weighted mean of theirs, which is the integral's linearity; the material is the one with
     /// the largest area among them, ties to the lower index (`globe_mesh::share_order`'s rule).
     fn coarsen(fine: &Level, fine_window: &Window, radius_m: f64) -> Level {
-        let (w, h) = (fine.w / 2, fine.h / 2);
+        let (w, h) = ((fine.w / 2).max(1), (fine.h / 2).max(1));
         let mut out = Level::blank(w, h);
         for y in 0..h {
             for x in 0..w {
@@ -557,20 +581,62 @@ impl Pyramid {
             let t = fine_window.texel_m(radius_m, yy);
             t[0] * t[1]
         };
-        let (a_n, a_s) = (area(2 * y), area(2 * y + 1));
-        let kids = [
-            (fine.idx(2 * x, 2 * y), a_n),
-            (fine.idx(2 * x + 1, 2 * y), a_n),
-            (fine.idx(2 * x, 2 * y + 1), a_s),
-            (fine.idx(2 * x + 1, 2 * y + 1), a_s),
-        ];
+        // The texels beneath this one, each with the area of the sphere the two have in
+        // common. Where the level below is twice this one each way they are four, whole.
+        // Where the halving is uneven (a far field on a grid with an odd side; docs/46
+        // row 118) they are two or three a side, the outer ones in part: a column by the
+        // share of its span, a row by the share of its band's area, which goes as the
+        // difference of the sines of its edges' latitudes.
+        let mut kids: Vec<(usize, f64)> = Vec::with_capacity(9);
+        if fine.w == 2 * out.w && fine.h == 2 * out.h {
+            let (a_n, a_s) = (area(2 * y), area(2 * y + 1));
+            kids.extend([
+                (fine.idx(2 * x, 2 * y), a_n),
+                (fine.idx(2 * x + 1, 2 * y), a_n),
+                (fine.idx(2 * x, 2 * y + 1), a_s),
+                (fine.idx(2 * x + 1, 2 * y + 1), a_s),
+            ]);
+        } else {
+            let (fw, fh, ow, oh) = (
+                u64::from(fine.w),
+                u64::from(fine.h),
+                u64::from(out.w),
+                u64::from(out.h),
+            );
+            let edge = |row: u64, rows: u64| (90.0 - 180.0 * row as f64 / rows as f64).to_radians();
+            let (x, y) = (u64::from(x), u64::from(y));
+            for fy in y * fh / oh..((y + 1) * fh).div_ceil(oh).min(fh) {
+                let whole = fy * oh >= y * fh && (fy + 1) * oh <= (y + 1) * fh;
+                let part = if whole {
+                    1.0
+                } else {
+                    let top = edge(fy, fh).min(edge(y, oh));
+                    let bottom = edge(fy + 1, fh).max(edge(y + 1, oh));
+                    ((top.sin() - bottom.sin()) / (edge(fy, fh).sin() - edge(fy + 1, fh).sin()))
+                        .max(0.0)
+                };
+                let a_row = area(fy as u32) * part;
+                for fx in x * fw / ow..((x + 1) * fw).div_ceil(ow).min(fw) {
+                    let span = ((fx + 1) * ow).min((x + 1) * fw) - (fx * ow).max(x * fw);
+                    if span == 0 || a_row <= 0.0 {
+                        continue;
+                    }
+                    let a = if span == ow {
+                        a_row
+                    } else {
+                        a_row * span as f64 / ow as f64
+                    };
+                    kids.push((fine.idx(fx as u32, fy as u32), a));
+                }
+            }
+        }
         let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
         let mut albedo = [0.0f64; 3];
-        let mut moments = [([0.0f64; 2], 0.0f64, 0.0f64); 4];
-        for (k, &(i, a)) in kids.iter().enumerate() {
+        let mut moments = Vec::with_capacity(kids.len());
+        for &(i, a) in &kids {
             let wgt = a / total;
             let s = fine.mean_slope[i];
-            moments[k] = ([s[0] as f64, s[1] as f64], fine.slope_var[i] as f64, a);
+            moments.push(([s[0] as f64, s[1] as f64], fine.slope_var[i] as f64, a));
             for c in 0..3 {
                 albedo[c] += fine.albedo[i][c] as f64 * wgt;
             }
@@ -801,12 +867,9 @@ impl Raising {
         // Storage set aside, a row made as it is reached: made whole and zeroed here, a
         // body's far field was 34 to 39 ms of one frame in the browser (docs/46 row 115).
         let mut levels = vec![Level::reserved(window.w, window.h)];
-        for _ in 1..window.levels() {
-            let (w, h) = {
-                let below = levels.last().expect("a level");
-                (below.w / 2, below.h / 2)
-            };
-            levels.push(Level::reserved(w, h));
+        for l in 1..window.levels() {
+            let at = window.at_level(l);
+            levels.push(Level::reserved(at.w, at.h));
         }
         Raising {
             pyramid: Pyramid { window, levels },
@@ -1089,7 +1152,7 @@ pub fn dilate_floor(bw: u32, bh: u32, floor: &[u8]) -> Vec<u8> {
 /// its variance is the weighted mean of their variances PLUS the weighted variance of their
 /// means, the term a naive average loses (docs/63). The ONE rule: the appearance pyramid and a
 /// body's height pyramid ([`crate::terra::heights`]) both reduce a level by it.
-pub fn combine_slopes(kids: &[([f64; 2], f64, f64); 4]) -> ([f64; 2], f64) {
+pub fn combine_slopes(kids: &[([f64; 2], f64, f64)]) -> ([f64; 2], f64) {
     let total: f64 = kids.iter().map(|k| k.2).sum::<f64>().max(1e-300);
     let mut mean = [0.0f64; 2];
     for &(s, _, a) in kids {
@@ -2957,6 +3020,166 @@ mod tests {
 
     /// The globe's own window: the shipped raster as the finest of eleven levels over a 2 × 1 base,
     /// its finest texels the raster's own and its coarsest two texels for the planet.
+    /// A far field whose samples are a formula of the place, so nothing here is typed.
+    fn formula_pyramid(w: u32, h: u32) -> Pyramid {
+        Pyramid::from_samples(Window::globe(w, h), 6_371_000.0, |lat, lon| {
+            let (a, b) = (lat.to_radians(), lon.to_radians());
+            Sample {
+                height_m: 900.0 * (3.0 * a).sin() * (5.0 * b).cos(),
+                albedo: [
+                    (0.4 + 0.3 * (7.0 * b).sin() * a.cos()) as f32,
+                    (0.5 + 0.4 * (11.0 * a).cos()) as f32,
+                    (0.3 + 0.2 * (13.0 * b + 2.0 * a).cos()) as f32,
+                ],
+                material: ((lat + 90.0) / 30.0) as u16 + ((lon + 180.0) / 90.0) as u16,
+                slope_var: (0.01 * (1.0 + (9.0 * b).sin())) as f32,
+            }
+        })
+    }
+
+    /// ★ **EVERY COARSER FAR TEXEL IS THE MEAN OF THOSE BENEATH IT, BY THEIR AREA ON THE
+    /// SPHERE** (docs/46 row 118; decided 2026-12-28 by the Claude on Robin's Mac): on a grid
+    /// that halves evenly, on one that does not (Earth's coarsest cover level, 1890 by 945)
+    /// and on one odd in one side only. A body's data comes on whatever grid it comes on;
+    /// a far field that needed sides with a power of two in them had ONE level on that grid
+    /// and nothing to read from orbit. A level is `max(1, side / 2)` texels a side, and a
+    /// texel takes each texel beneath it by the share of the sphere they have in common:
+    /// two or three a side where the halving is uneven, four in all where it is even.
+    #[test]
+    fn a_coarser_far_texel_is_the_mean_of_those_beneath_it_on_any_grid() {
+        for (w, h) in [(256u32, 128u32), (1890, 945), (96, 45)] {
+            let p = formula_pyramid(w, h);
+            let levels = w.min(h).ilog2() + 1;
+            assert_eq!(p.window.levels(), levels, "{w} by {h}: its levels");
+            assert_eq!(p.levels.len() as u32, levels);
+            let mut worst = 0.0f64;
+            for l in 1..levels as usize {
+                let (fine, out) = (&p.levels[l - 1], &p.levels[l]);
+                assert_eq!(
+                    (out.w, out.h),
+                    ((fine.w / 2).max(1), (fine.h / 2).max(1)),
+                    "{w} by {h}: level {l}'s size"
+                );
+                let lat = |row: f64, rows: u32| (90.0 - 180.0 * row / rows as f64).to_radians();
+                for y in 0..out.h {
+                    for x in 0..out.w {
+                        let (mut sum, mut area) = ([0.0f64; 3], 0.0f64);
+                        for fy in 0..fine.h {
+                            // The band the two rows share, as area on the sphere.
+                            let top = lat(f64::from(fy), fine.h).min(lat(f64::from(y), out.h));
+                            let bottom =
+                                lat(f64::from(fy + 1), fine.h).max(lat(f64::from(y + 1), out.h));
+                            if top <= bottom {
+                                continue;
+                            }
+                            let band = top.sin() - bottom.sin();
+                            for fx in 0..fine.w {
+                                // The columns' common span, in units of 1/(fine.w * out.w) of a turn.
+                                let lo = (u64::from(fx) * u64::from(out.w))
+                                    .max(u64::from(x) * u64::from(fine.w));
+                                let hi = (u64::from(fx + 1) * u64::from(out.w))
+                                    .min(u64::from(x + 1) * u64::from(fine.w));
+                                if hi <= lo {
+                                    continue;
+                                }
+                                let a = band * (hi - lo) as f64;
+                                let c = fine.albedo[fine.idx(fx, fy)];
+                                for k in 0..3 {
+                                    sum[k] += a * f64::from(c[k]);
+                                }
+                                area += a;
+                            }
+                        }
+                        let got = out.albedo[out.idx(x, y)];
+                        for k in 0..3 {
+                            worst = worst.max((f64::from(got[k]) - sum[k] / area).abs());
+                        }
+                    }
+                }
+            }
+            println!("{w} by {h}: {levels} levels, a texel from the mean beneath it by at most {worst:.2e}");
+            assert!(
+                worst <= 2.0 * f64::from(f32::EPSILON),
+                "{w} by {h}: {worst:e}"
+            );
+        }
+    }
+
+    /// The combining rule as it stood before a far field halved unevenly: four children,
+    /// each by its row's area. Kept for the gate below alone.
+    fn coarsen_as_it_stood(fine: &Level, fine_window: &Window, radius_m: f64) -> Level {
+        let mut out = Level::blank(fine.w / 2, fine.h / 2);
+        for y in 0..out.h {
+            for x in 0..out.w {
+                let area = |yy: u32| {
+                    let t = fine_window.texel_m(radius_m, yy);
+                    t[0] * t[1]
+                };
+                let (a_n, a_s) = (area(2 * y), area(2 * y + 1));
+                let kids = [
+                    (fine.idx(2 * x, 2 * y), a_n),
+                    (fine.idx(2 * x + 1, 2 * y), a_n),
+                    (fine.idx(2 * x, 2 * y + 1), a_s),
+                    (fine.idx(2 * x + 1, 2 * y + 1), a_s),
+                ];
+                let total: f64 = kids.iter().map(|k| k.1).sum::<f64>().max(1e-300);
+                let mut albedo = [0.0f64; 3];
+                let mut moments = [([0.0f64; 2], 0.0f64, 0.0f64); 4];
+                for (k, &(i, a)) in kids.iter().enumerate() {
+                    let wgt = a / total;
+                    let s = fine.mean_slope[i];
+                    moments[k] = ([s[0] as f64, s[1] as f64], fine.slope_var[i] as f64, a);
+                    for c in 0..3 {
+                        albedo[c] += fine.albedo[i][c] as f64 * wgt;
+                    }
+                }
+                let (mean, var) = combine_slopes(&moments);
+                let mut vote: Vec<(u16, f64)> = Vec::with_capacity(4);
+                for &(i, a) in &kids {
+                    let wgt = a / total;
+                    match vote.iter_mut().find(|(m, _)| *m == fine.material[i]) {
+                        Some((_, acc)) => *acc += wgt,
+                        None => vote.push((fine.material[i], wgt)),
+                    }
+                }
+                let material = vote
+                    .iter()
+                    .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)))
+                    .map_or(0, |&(m, _)| m);
+                let o = out.idx(x, y);
+                out.albedo[o] = [albedo[0] as f32, albedo[1] as f32, albedo[2] as f32];
+                out.mean_slope[o] = [mean[0] as f32, mean[1] as f32];
+                out.slope_var[o] = var as f32;
+                out.material[o] = material;
+            }
+        }
+        out
+    }
+
+    /// ★ **A FAR FIELD ON A GRID THAT HALVES EVENLY IS WHAT IT WAS, TEXEL FOR TEXEL**
+    /// (docs/46 row 118): the Moon's whole height level is 1440 by 720, and every level it
+    /// had (down to 90 by 45) is the bits the rule before uneven halving gave. What is new
+    /// on such a grid is the levels BELOW the last even one (45 rows do not halve): the
+    /// Moon's far field gains five coarser levels, and loses and changes none.
+    #[test]
+    fn a_far_field_on_a_grid_that_halves_evenly_is_what_it_was() {
+        let p = formula_pyramid(1440, 720);
+        assert_eq!(
+            p.window.levels(),
+            10,
+            "five as before, and five below 90 by 45"
+        );
+        for l in 1..5usize {
+            // The window of the level below, as it was named before.
+            let below = Window {
+                levels: 5 - (l as u32 - 1),
+                ..p.window.at_level(l as u32 - 1)
+            };
+            let was = coarsen_as_it_stood(&p.levels[l - 1], &below, 6_371_000.0);
+            assert!(was == p.levels[l], "level {l} is not the bits it was");
+        }
+    }
+
     #[test]
     fn the_globe_is_a_window_of_eleven_levels() {
         let w = Window::globe(2048, 1024);
