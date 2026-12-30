@@ -25630,6 +25630,111 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         }
     }
 
+    /// ★ **A COARSER FAR FIELD SHOWN ON THE WAY IS THE MEAN OF THE BODY'S OWN** (docs/46 row
+    /// 118). A page's far field arrives coarse to fine, each grid shown when whole, each made
+    /// by the one surface rule at its own texel's footprint (the finer one does not exist
+    /// yet). Once the body's own grid is whole, every texel of every coarser grid that was
+    /// shown is held to the mean, by area on the sphere, of the body's texels under it: its
+    /// light (the mean of the three bands) within the level law's bound,
+    /// `2 * canopy::patch_to_patch()`. Where it is not, the picture shifts as a level lands.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_coarser_far_field_shown_on_the_way_is_the_mean_of_the_bodys_own() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(20.0, 0.0, 8.0e6, 0.0, -1.5);
+        // Every far field shown on the way: its grid and each texel's light.
+        let light = |f: &[u32]| -> (usize, usize, Vec<f64>) {
+            let (w, h) = (f[0] as usize, f[1] as usize);
+            let v = (0..w * h)
+                .map(|i| {
+                    let t = &f[2 + i * 7..];
+                    (0..3).map(|c| f64::from(f32::from_bits(t[c]))).sum::<f64>() / 3.0
+                })
+                .collect();
+            (w, h, v)
+        };
+        let mut shown: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+        let mut frames = 0;
+        loop {
+            terra.render().expect("a frame");
+            frames += 1;
+            // The grid alone is asked each frame; the texels only when it changes.
+            let state = terra.far_field_state();
+            let grid = (state[0] as usize, state[1] as usize);
+            if grid.0 > 0 && shown.last().is_none_or(|l| (l.0, l.1) != grid) {
+                shown.push(light(&terra.far_field_shown()));
+            }
+            if grid.0 >= 1024 {
+                break;
+            }
+            assert!(frames < 100_000, "the body's own far field never came");
+        }
+        let (bw, bh, body) = shown.pop().expect("the body's own");
+        assert!(
+            shown.len() >= 3,
+            "the control: coarser grids were shown on the way, {} of them",
+            shown.len()
+        );
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        let mut over = Vec::new();
+        for (w, h, v) in &shown {
+            // The grid before the body's data landed stands on other data: only grids of
+            // the body's own are held (each side the body's, halved a whole number of times).
+            let halved = (0..16).any(|k| (bw >> k, bh >> k) == (*w, *h));
+            if !halved {
+                continue;
+            }
+            let (mut worst, mut n_over) = (0.0f64, 0usize);
+            for y in 0..*h {
+                for x in 0..*w {
+                    let (mut sum, mut area) = (0.0, 0.0);
+                    for by in (y * bh / h)..(((y + 1) * bh).div_ceil(*h)).min(bh) {
+                        let lat = std::f64::consts::FRAC_PI_2
+                            - (by as f64 + 0.5) / bh as f64 * std::f64::consts::PI;
+                        for bx in (x * bw / w)..(((x + 1) * bw).div_ceil(*w)).min(bw) {
+                            sum += body[by * bw + bx] * lat.cos();
+                            area += lat.cos();
+                        }
+                    }
+                    let mean = sum / area;
+                    let off = (v[y * w + x] - mean).abs() / mean.max(1e-6);
+                    worst = worst.max(off);
+                    n_over += usize::from(off > bound);
+                }
+            }
+            println!(
+                "{w}x{h}: {n_over} of {} texels over the bound {bound:.4}, the worst {worst:.3} of its mean",
+                w * h
+            );
+            if n_over > 0 {
+                over.push(format!(
+                    "{w}x{h}: {n_over} of {} texels, worst {worst:.3}",
+                    w * h
+                ));
+            }
+        }
+        assert!(
+            over.is_empty(),
+            "a coarser far field shown on the way is not the mean of the body's own: {over:?}"
+        );
+    }
+
     /// **A page can say whether a detail window stands** (docs/46 row 118). With nothing
     /// built the reader says none; with the window made whole it says one stands, with the
     /// eye inside it and a texel finer than the far field's.
