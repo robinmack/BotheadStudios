@@ -1737,6 +1737,12 @@ impl Filling {
     /// of the window drawn changes nothing a finer level of this one reads. (Asked at every
     /// level, one coarse pass over the whole window was this whole window asked again: 0.4 s
     /// in one frame, in the browser.)
+    ///
+    /// Returns how many texels of this window it asked or read between again: what the
+    /// work cost follows. It is nothing for a piece of ground outside the window, and the
+    /// whole window for a piece that holds it, however few texels the piece is of whatever
+    /// was drawn (docs/46 row 118, 4e: sized by the drawn texels given, a window at 100 m
+    /// was asked again whole in one frame, four times, 54 to 90 ms each).
     #[allow(clippy::too_many_arguments)]
     pub fn reread(
         &mut self,
@@ -1746,7 +1752,8 @@ impl Filling {
         lon_e: f64,
         changed_above_deg: f64,
         unbuilt: impl Fn(f64, f64, f64) -> Unbuilt,
-    ) {
+    ) -> usize {
+        let mut touched = 0usize;
         let asked_from = UNBUILT_COPIED_LEVELS.min(self.levels.len() - 1);
         // The texels of the level above that changed, for a level read between.
         let mut above: Option<Rect> = None;
@@ -1770,6 +1777,7 @@ impl Filling {
                 if let Some(r) = above {
                     for y in r.y..(r.y + r.h).min(reached) {
                         self.ask(l, y, r.x, r.x + r.w, &unbuilt);
+                        touched += r.w as usize;
                     }
                 }
             } else if let Some(c) = above {
@@ -1779,6 +1787,7 @@ impl Filling {
                 let (y0, y1) = ((2 * c.y).saturating_sub(1), (2 * (c.y + c.h) + 1).min(lw.h));
                 for y in y0..y1.min(reached) {
                     self.derive(l, y, k0 as usize, k1 as usize);
+                    touched += 2 * (k1 - k0) as usize;
                 }
                 above = Some(Rect {
                     x: 2 * k0,
@@ -1788,6 +1797,7 @@ impl Filling {
                 });
             }
         }
+        touched
     }
 
     /// The build over the window, nothing in it built yet. Call when [`advance`](Self::advance)
@@ -5219,6 +5229,35 @@ mod tests {
         };
         let mut at_once = Filling::new(w, R);
         assert!(at_once.advance(early, || false));
+        let touched_at_once = at_once.reread(s, n, wl, el, 0.0, late);
+        // docs/46 row 118, 4e: what a piece costs is the texels of THIS window it touches:
+        // nothing for ground outside it, and the more the more of it the piece holds.
+        assert!(touched_at_once > 0);
+        let span = n - s;
+        assert_eq!(
+            at_once.reread(n + 50.0 * span, n + 51.0 * span, wl, el, 0.0, late),
+            0,
+            "a piece of ground outside the window touches none of it"
+        );
+        assert!(
+            at_once.reread(
+                s - 50.0 * span,
+                n + 50.0 * span,
+                wl - 1.0,
+                el + 1.0,
+                0.0,
+                early
+            ) > touched_at_once,
+            "a piece that holds the window touches more of it than a piece inside it"
+        );
+        at_once.reread(
+            s - 50.0 * span,
+            n + 50.0 * span,
+            wl - 1.0,
+            el + 1.0,
+            0.0,
+            late,
+        );
         at_once.reread(s, n, wl, el, 0.0, late);
         let at_once = at_once.finish().pyramid;
         let mut strips = Filling::new(w, R);

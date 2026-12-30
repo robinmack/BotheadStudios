@@ -9559,10 +9559,11 @@ mod app {
         /// What a block of the map of levels cost at the last opening, ms.
         appearance_open_ms: f64,
         /// What the window drawn has built that the window being made ready has not been
-        /// given yet (level and texels of the drawn window), and what giving one drawn texel
-        /// was measured to cost, ms; 0 before any is measured for this window (docs/46 row
-        /// 115).
-        appearance_owed: Vec<(u32, crate::terra::pyramid::Rect)>,
+        /// given yet (level and texels of the drawn window, and how far south of the
+        /// piece's north edge it has been given already, degrees), and what giving one row
+        /// of THE WINDOW BEING MADE READY under the piece now being given was measured to
+        /// cost, ms; 0 before any is measured for that piece (docs/46 rows 115, 118).
+        appearance_owed: Vec<(u32, crate::terra::pyramid::Rect, f64)>,
         appearance_pass_ms: f64,
         /// A window made ready whose opening was put off to this frame: it opens now.
         appearance_open_put_off: bool,
@@ -11876,29 +11877,73 @@ mod app {
             if before.is_none() {
                 owed.clear();
             }
+            // ★ A piece is given by the ground of THIS window under it, a strip of this
+            // window's rows at a time (docs/46 row 118, 4e). It was given by its own rows,
+            // at a cost measured per drawn texel: a window at 100 m lies inside ONE texel of
+            // the window drawn from orbit, so a piece of that held this whole window, and
+            // was this whole window asked again in one frame (54 to 90 ms, four times),
+            // while the pieces that held none of it cost nothing and took the measured cost
+            // to nothing with them. What a strip costs is the texels of this window it
+            // touches (`Filling::reread`); a piece that touches none is done.
             let mut given = 0u32;
-            while let (Some(drawn), Some(&(l, r))) = (before, owed.last()) {
-                let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
-                let rows = if slice_ms > 0.0 {
-                    crate::terra::pyramid::rows_that_fit(left_ms, self.appearance_pass_ms, r)
-                } else {
-                    r.h
-                };
-                if rows == 0 {
-                    break;
-                }
+            let own = filling.window().at_level(0);
+            let own_row = own.deg_per_texel()[1];
+            let (own_north, own_south) = (
+                own.north_deg(),
+                own.north_deg() - f64::from(own.h) * own_row,
+            );
+            // Rows to try while no strip of this piece has touched anything yet.
+            let mut untouched_rows = 1u32;
+            while let (Some(drawn), Some(&(l, r, done_deg))) = (before, owed.last()) {
                 let lw = drawn.window.at_level(l);
                 let dpt = lw.deg_per_texel();
                 let north = lw.north_deg() - r.y as f64 * dpt[1];
                 let west = lw.west_deg() + r.x as f64 * dpt[0];
+                let top = (north - done_deg).min(own_north);
+                let bottom = (north - f64::from(r.h) * dpt[1]).max(own_south);
+                if top <= bottom {
+                    // None of this window lies under what is left of the piece.
+                    owed.pop();
+                    self.appearance_pass_ms = 0.0;
+                    untouched_rows = 1;
+                    continue;
+                }
+                let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
+                let rows_left = (((top - bottom) / own_row).ceil() as u32).max(1);
+                let rows = if slice_ms <= 0.0 {
+                    rows_left
+                } else if left_ms <= 0.0 {
+                    0
+                } else if self.appearance_pass_ms > 0.0 {
+                    crate::terra::pyramid::rows_that_fit(
+                        left_ms,
+                        self.appearance_pass_ms,
+                        crate::terra::pyramid::Rect {
+                            x: 0,
+                            y: 0,
+                            w: 1,
+                            h: rows_left,
+                        },
+                    )
+                } else {
+                    untouched_rows.min(rows_left)
+                };
+                if rows == 0 {
+                    break;
+                }
+                let to = if rows >= rows_left {
+                    bottom
+                } else {
+                    top - f64::from(rows) * own_row
+                };
                 // `Pyramid::read` answers a texel from the drawn level at least as wide as
                 // it: a level of the new window narrower than half this pass's texel reads
                 // levels this pass did not change.
                 let changed_above = if l == 0 { 0.0 } else { dpt[1] * 0.5 };
                 let t0 = crate::clock::now_seconds();
-                filling.reread(
-                    north - rows as f64 * dpt[1],
-                    north,
+                let touched = filling.reread(
+                    to,
+                    top,
                     west,
                     west + r.w as f64 * dpt[0],
                     changed_above,
@@ -11916,20 +11961,20 @@ mod app {
                         })
                     },
                 );
-                self.appearance_pass_ms = ((crate::clock::now_seconds() - t0) * 1000.0
-                    / f64::from(rows * r.w))
-                .max(f64::MIN_POSITIVE);
-                given += rows * r.w;
-                owed.pop();
-                if rows < r.h {
-                    owed.push((
-                        l,
-                        crate::terra::pyramid::Rect {
-                            y: r.y + rows,
-                            h: r.h - rows,
-                            ..r
-                        },
-                    ));
+                if touched > 0 {
+                    self.appearance_pass_ms = ((crate::clock::now_seconds() - t0) * 1000.0
+                        / f64::from(rows))
+                    .max(f64::MIN_POSITIVE);
+                } else {
+                    untouched_rows = untouched_rows.saturating_mul(2);
+                }
+                given += touched as u32;
+                if rows >= rows_left {
+                    owed.pop();
+                    self.appearance_pass_ms = 0.0;
+                    untouched_rows = 1;
+                } else if let Some(piece) = owed.last_mut() {
+                    piece.2 = north - to;
                 }
             }
             crate::clock::look("built texels given", f64::from(given));
@@ -12042,7 +12087,9 @@ mod app {
                 // cost (`fill_appearance_patch`; docs/46 row 115). The latest built is given
                 // last-in first-out; the order does not matter, every piece is asked of the
                 // drawn window as it stands when it is given.
-                self.appearance_owed.extend_from_slice(built);
+                self.appearance_owed
+                    .extend(built.iter().map(|&(l, r)| (l, r, 0.0)));
+                self.appearance_pass_ms = 0.0;
             }
             crate::clock::look("built pieces held to pass on", built.len() as f64);
             self.appearance_filling = Some((filling, day));
@@ -25917,6 +25964,28 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// The engine's own lines about work that ran past its slice ("OVER"), printed: a page
+    /// shows them in its console, and a native gate that times frames wants them too.
+    fn hear_overruns() {
+        struct Ear;
+        impl log::Log for Ear {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = record.args().to_string();
+                if line.contains("OVER") {
+                    println!("  engine: {line}");
+                }
+            }
+            fn flush(&self) {}
+        }
+        static EAR: Ear = Ear;
+        if log::set_logger(&EAR).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+    }
+
     /// ★★ **AT A POSE, NO WORK OF OURS TAKES A FRAME OVER THE BOUND** (docs/46 row 118, 4e;
     /// the gate ordered by the Claude on Robin's Mac, 2026-12-30). Robin's bound is 33.3 ms a
     /// frame on this workstation, and a frame over it is ours or the browser's. This is the
@@ -25937,6 +26006,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[ignore = "needs a GPU adapter; a timing, run alone"]
     fn at_a_pose_no_work_of_ours_takes_a_frame_over_the_bound() {
         const BOUND_MS: f64 = 1000.0 / 30.0;
+        hear_overruns();
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra =
             pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
