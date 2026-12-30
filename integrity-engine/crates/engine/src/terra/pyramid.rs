@@ -405,7 +405,12 @@ impl Level {
     fn ensure_cover(&mut self) {
         let n = self.albedo.len();
         if self.cover[0].len() < n {
+            // The whole level's room at once, as its colours have (`Level::blank`): grown
+            // by doubling, every mean held was copied at rows 128, 256, 512 (docs/46 row
+            // 118, 4e: 24 ms in one row's work).
+            let whole = (self.w as usize) * (self.h as usize);
             for layer in self.cover.iter_mut() {
+                layer.reserve_exact(whole.max(n) - layer.len());
                 layer.resize(n, [0.0; 4]);
             }
         }
@@ -5277,5 +5282,32 @@ mod tests {
         for l in 0..w.levels() as usize {
             assert!(strips.levels[l] == at_once.levels[l], "level {l} differs");
         }
+    }
+
+    /// ★ **A level's cover means have their room once, as its colours do** (docs/46 row 118,
+    /// 4e). The room was made a row at a time and grew by doubling: at rows 128, 256 and 512
+    /// of a 1536-wide level every mean held was copied to the new room in one row's work
+    /// (measured 5.3, 11.8 and 24.2 ms, the one frame over the bound left at a pose). Rows
+    /// After the first row the room is the whole level's.
+    #[test]
+    fn a_levels_cover_means_have_their_room_once() {
+        let mut level = Level::reserved(64, 300);
+        level.grow_rows(1);
+        level.set_cover(0, &[[0.25; 4]; COVER_LAYERS]);
+        for layer in &level.cover {
+            assert!(
+                layer.capacity() >= 64 * 300,
+                "after one row the cover has room for {} texels of {}",
+                layer.capacity(),
+                64 * 300
+            );
+        }
+        for rows in 2..=300 {
+            level.grow_rows(rows);
+            level.set_cover(level.idx(63, rows - 1), &[[0.5; 4]; COVER_LAYERS]);
+        }
+        assert_eq!(level.cover_at(0)[0], [0.25; 4]);
+        assert_eq!(level.cover_at(level.idx(63, 299))[3], [0.5; 4]);
+        assert_eq!(level.cover[0].len(), 64 * 300);
     }
 }
