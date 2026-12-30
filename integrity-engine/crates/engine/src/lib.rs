@@ -11372,16 +11372,22 @@ mod app {
                         }
                     })
                 };
-                let albedo =
-                    self.cover_over(la, lo, s.footprint_m, albedo, |c| match cover_memo[c] {
+                let (albedo, named) = self.cover_over(
+                    la,
+                    lo,
+                    s.footprint_m,
+                    albedo,
+                    water_idx,
+                    |c| match cover_memo[c] {
                         Some(a) => a,
                         None => {
                             let a = colour_of(&self.cover_kinds[c]);
                             cover_memo[c] = Some(a);
                             a
                         }
-                    });
-                (albedo, s.material as u16)
+                    },
+                );
+                (albedo, named.unwrap_or(s.material) as u16)
             }
         }
 
@@ -11417,10 +11423,11 @@ mod app {
                     materials::aggregate_albedo_turned(&self.kinds[k], &self.mats, turned)
                 })
             };
-            let albedo = self.cover_over(lat, lon, s.footprint_m, albedo, |c| {
-                materials::aggregate_albedo_turned(&self.cover_kinds[c], &self.mats, turned)
-            });
-            (albedo, s.material as u16)
+            let (albedo, named) =
+                self.cover_over(lat, lon, s.footprint_m, albedo, water_idx, |c| {
+                    materials::aggregate_albedo_turned(&self.cover_kinds[c], &self.mats, turned)
+                });
+            (albedo, named.unwrap_or(s.material) as u16)
         }
 
         /// ★ **THE LAND'S COLOUR WHERE ITS COVER HAS BEEN MEASURED** (docs/46 row 111, docs/73
@@ -11434,22 +11441,116 @@ mod app {
         /// `of_channel` yields a channel's colour in this latitude's season; it is asked only
         /// for channels with a mixture.
         ///
-        /// ★ OPEN, same row: the MATERIAL index and the mixture the plants are scattered from
-        /// are still the class map's.
+        /// With the colour, the footprint's one material NAME where the cover has the
+        /// larger say (`cover_vote`); `None` where the name stays the caller's.
         fn cover_over(
             &self,
             lat: f64,
             lon: f64,
             footprint_m: Option<f64>,
             before: [f32; 3],
+            liquid: usize,
             mut of_channel: impl FnMut(usize) -> [f32; 3],
-        ) -> [f32; 3] {
+        ) -> ([f32; 3], Option<usize>) {
             let Some(cover) = self.cover.as_ref().filter(|c| !c.is_empty()) else {
-                return before;
+                return (before, None);
             };
-            cover.fractions_at(lat, lon, footprint_m).over(before, |c| {
+            let f = cover.fractions_at(lat, lon, footprint_m);
+            let colour = f.over(before, |c| {
                 (!self.cover_kinds[c].is_empty()).then(|| of_channel(c))
-            })
+            });
+            let named = Self::cover_vote(&f, &self.cover_kinds, liquid).map(|v| v.0);
+            (colour, named)
+        }
+
+        /// ★ **THE MATERIAL VOTE: ONE NAME FOR A FOOTPRINT OF MANY** (docs/46 row 118, 4d;
+        /// decided by the Claude on Robin's Mac, 2026-12-30). A texel holds one material
+        /// name (the grain it is drawn with) and a footprint holds several materials.
+        /// DECLARED: the name is the material with the largest share of the footprint among
+        /// those that are not the liquid, as the cover's channels mix them; the liquid's
+        /// where the cover holds no other; and the caller's (the coarser class map's) where
+        /// the share the cover does not speak for is larger than the winner's. How much of
+        /// the footprint is the liquid is not the name's to say: that is the cover's
+        /// liquid share, a fraction, on the device (`cover_means_at`).
+        ///
+        /// `(the name, its share of the footprint, the share that is not liquid and is
+        /// spoken for)`: the vote's error is the second against the third, and
+        /// `the_lands_name_is_the_covers_largest_share` measures it.
+        fn cover_vote(
+            f: &crate::terra::cover::Fractions,
+            channels: &[Vec<(usize, f32)>],
+            liquid: usize,
+        ) -> Option<(usize, f32, f32)> {
+            if f.say <= 0.0 {
+                return None;
+            }
+            let total: f64 = (0..f.n)
+                .filter(|&c| !channels[c].is_empty())
+                .map(|c| f.area[c].max(0.0) as f64)
+                .sum();
+            let scale = (if total > 1.0 { 1.0 / total } else { 1.0 }) * f.say;
+            // Each material's share, kept in the order first met (a few to a footprint).
+            let mut shares: [(usize, f32); 24] = [(usize::MAX, 0.0); 24];
+            let (mut held, mut wet, mut land) = (0usize, 0.0f32, 0.0f32);
+            for c in 0..f.n {
+                let a = (f.area[c].max(0.0) as f64 * scale) as f32;
+                if a <= 0.0 {
+                    continue;
+                }
+                for &(m, share) in &channels[c] {
+                    let part = a * share;
+                    if m == liquid {
+                        wet += part;
+                        continue;
+                    }
+                    land += part;
+                    match shares[..held].iter().position(|s| s.0 == m) {
+                        Some(i) => shares[i].1 += part,
+                        None if held < shares.len() => {
+                            shares[held] = (m, part);
+                            held += 1;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            let unspoken = (1.0 - wet - land).max(0.0);
+            // The largest; of equals the one met first, so the answer does not turn on order
+            // of arithmetic.
+            let mut best = (liquid, 0.0f32);
+            for s in &shares[..held] {
+                if s.1 > best.1 {
+                    best = *s;
+                }
+            }
+            if held == 0 {
+                best = (liquid, wet);
+            }
+            (best.1 > 0.0 && best.1 >= unspoken).then_some((best.0, best.1, land))
+        }
+
+        /// A gate's reading of the material vote at a point (`cover_vote`): `[the name's
+        /// material index, its share of the footprint, the share not liquid and spoken
+        /// for, the index of the liquid, the name the texel is given]`; empty where the
+        /// cover has not the larger say.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn cover_vote_at(&self, lat: f64, lon: f64, footprint_m: f64) -> Vec<f64> {
+            let liquid = materials::index_of(&self.mats, "water");
+            let Some(cover) = self.cover.as_ref().filter(|c| !c.is_empty()) else {
+                return Vec::new();
+            };
+            let f = cover.fractions_at(lat, lon, (footprint_m > 0.0).then_some(footprint_m));
+            let Some(v) = Self::cover_vote(&f, &self.cover_kinds, liquid) else {
+                return Vec::new();
+            };
+            let named = self.appearance_point(lat, lon, 0.0).1;
+            vec![
+                v.0 as f64,
+                f64::from(v.1),
+                f64::from(v.2),
+                liquid as f64,
+                f64::from(named),
+            ]
         }
 
         /// ★★ **THE COLOUR OF THE LAND AT A POINT — LAND COVER READ AS SAMPLES** (docs/46 row 100).
@@ -25814,6 +25915,97 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**
+    /// (docs/46 row 118, 4d; decided by the Claude on Robin's Mac, 2026-12-30). A texel
+    /// holds one material name and its footprint several materials (`cover_vote`, DECLARED).
+    /// Over Ireland, a point every 0.05 degrees, at the cover's finest level:
+    ///
+    /// 1. where the cover has the larger say, the name a texel is given IS the vote's;
+    /// 2. the name is the liquid only where the cover holds nothing else there;
+    /// 3. the control: names of both sorts are met, and more than a hundred points judged.
+    ///
+    /// Printed, not bounded (it is the declared error, there to be read): the share of the
+    /// spoken-for land that is NOT the named material, its mean and its most.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_lands_name_is_the_covers_largest_share() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.place_camera(53.5, -8.5, 4.0e5, 0.0, -1.5);
+        for _ in 0..40 {
+            terra.render().expect("a frame");
+        }
+        terra.finish_appearance();
+        for _ in 0..40 {
+            terra.render().expect("a frame");
+        }
+        let (mut judged, mut wet_named, mut land_named) = (0usize, 0usize, 0usize);
+        let (mut sum, mut most, mut where_most) = (0.0f64, 0.0f64, (0.0, 0.0));
+        let mut failures = Vec::new();
+        for j in 0..76 {
+            for i in 0..94 {
+                let (lat, lon) = (51.5 + 0.05 * f64::from(j), -10.3 + 0.05 * f64::from(i));
+                let v = terra.cover_vote_at(lat, lon, 0.0);
+                if v.len() < 5 {
+                    continue;
+                }
+                judged += 1;
+                if v[4] != v[0] {
+                    failures.push(format!(
+                        "at ({lat:.2}, {lon:.2}) the texel is named {} and the vote is {}",
+                        v[4], v[0]
+                    ));
+                }
+                if v[0] == v[3] {
+                    wet_named += 1;
+                    if v[2] > 0.0 {
+                        failures.push(format!(
+                            "at ({lat:.2}, {lon:.2}) the name is the liquid with {:.3} of land",
+                            v[2]
+                        ));
+                    }
+                } else {
+                    land_named += 1;
+                    let off = 1.0 - v[1] / v[2];
+                    sum += off;
+                    if off > most {
+                        most = off;
+                        where_most = (lat, lon);
+                    }
+                }
+            }
+        }
+        println!(
+            "the material vote over Ireland: {judged} points where the cover has the larger \
+             say, {land_named} named for land, {wet_named} for the liquid; of the land spoken \
+             for, the share that is not the named material: mean {:.3}, most {most:.3} at \
+             {where_most:?}",
+            sum / land_named.max(1) as f64
+        );
+        failures.truncate(8);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            judged > 100 && wet_named > 0 && land_named > 0,
+            "the control is lost: {judged} judged, {land_named} land, {wet_named} liquid"
+        );
     }
 
     /// ★ **THE TABLE COUNTED AT BUILD TIME STANDS IN FOR THE COUNT, AND ONLY IF IT IS THIS

@@ -9,6 +9,11 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- **Liquid along a coast and over lakes follows the body's measured cover** (docs/46 row 118, 4d):
+  the share of each pixel that is dry is one less the cover's liquid share, a fraction, where the
+  cover maps the ground. It was the class map's name, and showed as squares about 20 km across from
+  400 km and 63 km over Ireland. A texel's material name is now the cover's largest non-liquid share.
+
 ### Changed (work in progress, branch `plants-to-a-pixel`)
 - The far field arrives coarse to fine on a page, each level shown when whole; a frame withheld from the device still builds. A first-paint gate times the page against main's (docs/46 row 118).
 - The far field's coarser levels shown on the way are made of the body's own texels, sampled once in a spread order; when the body's level is whole the levels above are its reduction (docs/73 §8.10).

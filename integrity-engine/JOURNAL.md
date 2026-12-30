@@ -3,6 +3,31 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — 4d: the liquid's share is the cover's, a fraction; the squares along the coast
+
+**What.** From 400 km and 63 km over Ireland the wet ground was whole squares about 20 km across,
+along the coast and over every lake. A window texel's colour came from the body's measured cover
+and its material NAME from the class map's nearest sample (one every 19.5 km); the shader took the
+dry share from the name. Now, where the cover maps a footprint, the dry share is one less the
+cover's liquid share, carried as a fraction and read as the colour is (`cover_liquid`, `dry_of` in
+`globe.wgsl`); the name answers only for the share the cover does not map. The name itself is the
+material vote, declared (`Terra::cover_vote`): the largest share among materials that are not the
+liquid. Contact and footing are untouched.
+
+**Why.** Decided by the Claude on Robin's Mac under Robin's delegation: no threshold and no majority
+for what is shown, since a threshold would only move the squares from 19.5 km to the cover's texel.
+
+**Verified.**
+- The gate's bound restated alone (by the samples each pixel reads). It then PASSED on the squares:
+  they were not in how a level is read but in what the texels held. A third clause was added, alone
+  and seen failing (33 of 1,130 pixels from 400 km; 393 of 3,965 from 63 km): the share shown lies
+  within the cover's own range nearby. After the mend: 0 and 0.
+- The vote's error over Ireland (4,492 points): of the land spoken for, 0.279 in the mean and 0.648
+  at most is not the named material. Its gate was seen failing with the old name.
+- 839 native tests pass. Three neighbouring device gates fail and fail the same before the mend.
+  The browser gate still fails as before (the page did not come up). First paint flaps between two
+  clumps on this display, before the mend and after; not placed.
+
 ## 2026-12-30 — 4b: a set at its bound comes to rest; the gate counts one thing
 
 **What.** The step rule (`clock::Recut`) forgot a step's failures whenever one timing said it fits, so a set whose smallest step straddles the frame's time for plants was cut and opened without end. The wait now doubles for as long as the set stands. Separately, by Mac-Claude's decision, the gate `a_set_cut_small_finds_its_way_back` compares the plants handed to geometry, not the plants drawn (two unlike counts).
