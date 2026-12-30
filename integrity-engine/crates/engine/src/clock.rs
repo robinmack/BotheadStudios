@@ -549,7 +549,8 @@ mod host_tests {
 ///   0.4 s, so readings are not frames: a timing of ten took 4 s there.
 /// - A step closed because it did not fit is tried again only when the frame's time for
 ///   plants has grown by more than the step cost, or after a wait in FRAMES that doubles
-///   each time it fails again. The first wait is as many frames as the timing that closed
+///   each time it fails again, for as long as the set stands: a timing that says it fits
+///   does not begin the wait again. The first wait is as many frames as the timing that closed
 ///   it took: a trial is one timing over the bound, so the share of frames spent over it
 ///   by trials is at most a half, then a third, a fifth, … and falls toward nothing
 ///   while nothing changes.
@@ -628,7 +629,6 @@ impl Recut {
         (self.sum, self.squares, self.n) = (0.0, 0.0, 0);
         let timing_frames = self.frames.max(1);
         // What the step between this opening and the last is now known to cost.
-        let came_by_opening = self.before.is_some_and(|(was, _)| was > self.steps_cut);
         if let Some((was, then)) = self.before.take() {
             let (low, more, less) = if was > self.steps_cut {
                 (self.steps_cut, took, then)
@@ -645,7 +645,12 @@ impl Recut {
             // Over the frame's time: close one step, if any but the top is drawn.
             if let Some(j) = closed {
                 let k = self.steps_cut;
-                self.wait[k] = if came_by_opening && self.wait[k] > 0 {
+                // ★ The wait doubles each time the step fails again, for as long as the
+                // set stands (docs/46 row 118, 4b). It used to begin again whenever one
+                // timing in between said the step fits, so a step whose cost straddles
+                // the time there is was closed and opened without end: one noisy timing
+                // inside the bound forgot every failure before it.
+                self.wait[k] = if self.wait[k] > 0 {
                     self.wait[k].saturating_mul(2)
                 } else {
                     timing_frames
@@ -657,10 +662,6 @@ impl Recut {
                 None
             }
         } else {
-            if came_by_opening {
-                // The step just opened fits: it is no longer one that did not.
-                self.wait[self.steps_cut] = 0;
-            }
             opened.filter(|&j| {
                 if self.wait[j] == 0 {
                     // Never closed for not fitting: open it unless its cost is known and
@@ -751,6 +752,47 @@ mod recut_tests {
         let two = 2 * (Recut::READINGS_AT_MOST + Recut::FRAMES_SKIPPED) as usize;
         run(&mut r, 20.0 + 25.5, two, &by_step);
         assert!(r.steps_cut <= 7, "still at {}", r.steps_cut);
+    }
+
+    /// ★ A step that straddles the frame's time comes to rest (docs/46 row 118, 4b). As
+    /// measured at the pasture: the whole set reads a little over the time there is, the
+    /// set less its smallest step a little under, and a reading is 0.7 ms either way of
+    /// its mean. The step is closed, and tried again at a wait that doubles each time it
+    /// fails again, whether or not one noisy timing in between said it fits.
+    #[test]
+    fn a_step_that_straddles_the_bound_comes_to_rest() {
+        let by_step = [100u64; 10];
+        let mean = |open: usize| {
+            if open == 0 {
+                13.4
+            } else {
+                12.8 - 0.3 * open as f64
+            }
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            1.4 * ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5)
+        };
+        let mut r = Recut::begin(10, 0);
+        let (mut changes_late, mut last) = (0, r.steps_cut);
+        for frame in 0..12_000 {
+            r.tick();
+            r.reading(mean(r.steps_cut) + noise(), 13.3, &by_step);
+            if r.steps_cut != last {
+                last = r.steps_cut;
+                if frame >= 6_000 {
+                    changes_late += 1;
+                }
+            }
+        }
+        assert!(
+            changes_late <= 2,
+            "the set changed {changes_late} times in the last 6,000 frames"
+        );
+        assert!(r.steps_cut <= 1, "cut to {}", r.steps_cut);
     }
 
     #[test]
