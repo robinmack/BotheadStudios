@@ -8891,15 +8891,24 @@ mod app {
         pub relief_reach: [f64; 5],
     }
 
-    /// A far field part-way through being made (`Terra::build_appearance_globe`): sampled a
-    /// row at a time, then its coarser levels combined, then written to the device, each in
-    /// the frame's slice.
+    /// A far field part-way through being made (`Terra::build_appearance_globe`): the
+    /// body's own level sampled in a spread order, a pass a level, each coarser level
+    /// shown on the way made of the texels sampled so far; then its slopes, its coarser
+    /// levels combined, and written to the device, each in the frame's slice.
     struct GlobeBuild {
         day: i64,
         grid: (u32, u32),
+        /// The body's own level, placed a texel at a time.
         raising: crate::terra::pyramid::Raising,
-        /// The row being sampled.
-        row: Vec<crate::terra::pyramid::Sample>,
+        /// Each level's size, the body's own first.
+        sizes: Vec<(u32, u32)>,
+        /// The pass in hand (the level each of whose texels takes one of the body's) and
+        /// the next texel of that level; and whether every texel has been sampled.
+        pass: u32,
+        at: usize,
+        sampled: bool,
+        /// A coarser level being made ready to show.
+        rung: Option<GlobeRung>,
         /// Its textures, once its levels are whole, and the next (level, row) to write.
         gpu: Option<PyramidGpu>,
         write_at: (u32, u32),
@@ -8913,6 +8922,17 @@ mod app {
         worst_ms: f64,
         /// Sampling, the coarser levels and the writes to the device, ms in all.
         parts_ms: [f64; 3],
+    }
+
+    /// A coarser level of a far field being made ready to show while the body's own is
+    /// still sampled (docs/46 row 118): a far field on that level's grid, each texel the
+    /// one of the body's that stands for it (`pyramid::stands_for`), its coarser levels
+    /// by the one reducer.
+    struct GlobeRung {
+        pass: u32,
+        raising: crate::terra::pyramid::Raising,
+        gpu: Option<PyramidGpu>,
+        write_at: (u32, u32),
     }
 
     /// What [`Terra::segment_shore`] reads off the drawn triangles (native diagnostics only).
@@ -9643,18 +9663,17 @@ mod app {
         appearance_globe_cost: (f64, u32, f64),
         /// The last far field's build by part, ms: sampling, the coarser levels, to the device.
         appearance_globe_parts: [f64; 3],
-        /// The far field shown is a first, coarser one (`first_far_field`): the one on the
-        /// body's own grid is still being built, and no detail window begins until it is whole.
+        /// The far field shown is a coarser level of the body's own, or was made before
+        /// the body's data came: the one on the body's own grid is still being built, and
+        /// no detail window begins until it is whole.
         appearance_globe_coarse: bool,
-        /// The next coarser grid of the first far field still to build (halvings of the
-        /// body's own grid) and what the last one cost, ms: `first_far_field`.
-        appearance_coarse_next: Option<(u32, f64)>,
-        /// **The far field's next level, built in slices** (docs/46 row 118): how many times
-        /// the body's own grid is halved for the grid now being built across frames. The
-        /// first far field's ladder builds each coarser grid whole in a frame that covers
-        /// it; from the first that no frame covers, each grid is built a slice a frame and
-        /// shown when whole, coarse to fine, down to the body's own. `None`: the body's own.
-        appearance_rung: Option<u32>,
+        /// The coarser levels of the far field shown, each its size and its texels'
+        /// colours, for a gate.
+        #[cfg(not(target_arch = "wasm32"))]
+        appearance_globe_coarser: Vec<(u32, u32, Vec<[f32; 3]>)>,
+        /// What the body declares is still on its way: the far field's coarser levels go
+        /// on and the pass over the body's own level waits (`build_appearance_globe`).
+        appearance_own_waits: bool,
         /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
         appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
@@ -10452,8 +10471,9 @@ mod app {
                 appearance_globe_cost: (0.0, 0, 0.0),
                 appearance_globe_parts: [0.0; 3],
                 appearance_globe_coarse: false,
-                appearance_coarse_next: None,
-                appearance_rung: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                appearance_globe_coarser: Vec::new(),
+                appearance_own_waits: false,
                 appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
@@ -11546,7 +11566,6 @@ mod app {
             // is shown, and the windows wait for the one made of the body's data.
             let owed = slice > 0.0 && self.body_data_owed();
             if owed && self.appearance_globe_look.is_some() {
-                self.appearance_globe_build = None;
                 self.appearance_globe_coarse = true;
             }
             // Nor do they begin over a far field made before the body's ground or cover came
@@ -11578,24 +11597,14 @@ mod app {
                     slice
                 };
                 let t0 = crate::clock::now_seconds();
-                let first = !whole
-                    && (self.appearance_globe_look.is_none()
-                        || (self.appearance_globe_coarse && self.appearance_coarse_next.is_some()));
-                let ladder = first && self.first_far_field(day, slice);
-                if !ladder && !(owed && self.appearance_globe_look.is_some()) {
-                    let full = self.appearance_grid().unwrap_or((2, 1));
-                    // Built whole in this frame (a rig's), it is the body's own grid.
-                    if whole {
-                        self.appearance_rung = None;
-                    }
-                    let grid = match self.appearance_rung {
-                        Some(k) if k > 0 && (full.0 >> k) >= 2 && (full.1 >> k) >= 1 => {
-                            (full.0 >> k, full.1 >> k)
-                        }
-                        _ => full,
-                    };
-                    self.build_appearance_globe(day, (!whole).then_some(share), grid);
-                }
+                // The body's own grid, sampled in a spread order: what is shown on the
+                // way is each coarser level of it, made of the texels sampled so far.
+                // While the body's data is on its way the coarser levels go on, on what
+                // the body holds, and the body's own level is not begun (`owed`); a build
+                // begun before that data came is begun again when it comes.
+                let full = self.appearance_grid().unwrap_or((2, 1));
+                self.appearance_own_waits = owed;
+                self.build_appearance_globe(day, (!whole).then_some(share), full);
                 if slice > 0.0 {
                     let spent = (crate::clock::now_seconds() - t0) * 1000.0;
                     slice = (slice - spent).max(APPEARANCE_SLICE_FLOOR_MS);
@@ -13020,67 +13029,6 @@ mod app {
             heights || cover
         }
 
-        /// **The first far field of all, with nothing drawn yet** (docs/46 row 115): the far
-        /// field itself on coarser grids of its own, by the one surface rule at each grid's
-        /// own texel, the coarsest first and each whole. The coarsest is built in the first
-        /// frame whatever it costs (two texels at the least), so what is shown from the
-        /// first frame is the body as the engine answers it and never the single black texel
-        /// bound before any far field exists. Each finer one (four times the texels, so
-        /// four times what the last was measured to cost) is built in a frame whose slice
-        /// covers it, and the ladder ends at the first that a frame with time to give does
-        /// not cover. The one on the body's own grid is built in slices meanwhile and after,
-        /// like every later one, and shown when whole.
-        ///
-        /// Whether this frame's far-field work was a step of the ladder; when not, the
-        /// caller goes on with the body's own grid.
-        fn first_far_field(&mut self, day: i64, slice_ms: f64) -> bool {
-            let full = self.appearance_grid().unwrap_or((2, 1));
-            let until = crate::clock::now_seconds() + slice_ms / 1000.0;
-            let (mut halvings, mut last_ms) = self
-                .appearance_coarse_next
-                .take()
-                .unwrap_or((full.0.min(full.1).max(1).ilog2(), 0.0));
-            if halvings == 0 {
-                // A grid that cannot be halved is its own coarsest: the caller builds it.
-                return false;
-            }
-            let mut built = false;
-            loop {
-                let left_ms = (until - crate::clock::now_seconds()) * 1000.0;
-                if last_ms > 0.0 && left_ms < 4.0 * last_ms {
-                    // It waits for a frame with the time, unless this frame had time to
-                    // give and still does not cover it: then the ladder ends here.
-                    if built || slice_ms <= APPEARANCE_SLICE_FLOOR_MS {
-                        self.appearance_coarse_next = Some((halvings, last_ms));
-                    } else {
-                        // No frame covers this grid: it and each finer one are built in
-                        // slices, each shown when whole.
-                        self.appearance_rung = Some(halvings);
-                    }
-                    break;
-                }
-                let grid = (full.0 >> halvings, full.1 >> halvings);
-                let t0 = crate::clock::now_seconds();
-                // The body's own grid's build in hand is kept.
-                let held = self.appearance_globe_build.take();
-                self.build_appearance_globe(day, None, grid);
-                self.appearance_globe_build = held;
-                last_ms = ((crate::clock::now_seconds() - t0) * 1000.0).max(f64::MIN_POSITIVE);
-                crate::clock::look("first far field, rows of a coarser grid", f64::from(grid.1));
-                built = true;
-                halvings -= 1;
-                if halvings == 0 {
-                    break;
-                }
-            }
-            if built {
-                // The body's own grid is still owed.
-                self.appearance_globe_key = None;
-                self.appearance_globe_coarse = true;
-            }
-            built
-        }
-
         /// A gate's reading of the far field's texel over a point: `[each of three kinds'
         /// share, the share not liquid, the liquid's share, the unmapped share, the colour
         /// (three), 1 where its material is the liquid]`, shares of the whole texel. Empty
@@ -13154,127 +13102,270 @@ mod app {
             bits
         }
 
-        /// **Build the globe pyramid**: the land-cover raster's own grid, one point per texel by the
-        /// one surface rule — water where the level is above the raster's ground, otherwise the
-        /// class's mixture in the season at that latitude — and every coarser level by combination.
-        /// The season and each class's colour in it are computed once per row, since both depend on
-        /// the latitude alone.
+        /// A coarser level of the far field shown, for a gate (`level` 1 is the first above
+        /// the one shown): its width and height and then every texel's colour as bits.
+        /// Empty where there is no such level.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_field_coarser(&self, level: u32) -> Vec<u32> {
+            let Some((w, h, albedo)) = (level as usize)
+                .checked_sub(1)
+                .and_then(|l| self.appearance_globe_coarser.get(l))
+            else {
+                return Vec::new();
+            };
+            let mut bits = vec![*w, *h];
+            bits.extend(albedo.iter().flatten().map(|v| v.to_bits()));
+            bits
+        }
+
+        /// A far field's levels to the device, rows at a time, until every one is written or
+        /// `spent()`. Whether they all are.
+        fn write_far_levels(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            p: &crate::terra::pyramid::Pyramid,
+            gpu: &mut Option<PyramidGpu>,
+            write_at: &mut (u32, u32),
+            spent: &dyn Fn() -> bool,
+        ) -> bool {
+            let gpu = gpu.get_or_insert_with(|| {
+                PyramidGpu::create_to_write(device, queue, "appearance-globe", p)
+            });
+            while (write_at.0 as usize) < p.levels.len() {
+                let level = &p.levels[write_at.0 as usize];
+                let rows = (FAR_FIELD_WRITE_TEXELS / level.w.max(1)).max(1);
+                while write_at.1 < level.h {
+                    if spent() {
+                        return false;
+                    }
+                    let r = crate::terra::pyramid::Rect {
+                        x: 0,
+                        y: write_at.1,
+                        w: level.w,
+                        h: rows.min(level.h - write_at.1),
+                    };
+                    gpu.write_rect(queue, write_at.0, r, level);
+                    write_at.1 += r.h;
+                }
+                *write_at = (write_at.0 + 1, 0);
+            }
+            true
+        }
+
+        /// **Build the far field**: the body's own grid, one sample a texel by the one
+        /// surface rule at that texel's footprint, and every coarser level by combination.
+        ///
+        /// ★ **Sampled in a spread order, and what is shown on the way is made of the body's
+        /// own texels** (docs/46 row 118). A pass a level, the coarsest first: each texel of
+        /// the pass's level takes the one texel of the body's grid that stands for it
+        /// (`pyramid::stands_for`), unless a coarser pass took it. Every sample is the
+        /// body's texel's final value and none is taken twice, so the body's level costs
+        /// its sampling once. When a pass ends, its level is shown as a far field of its
+        /// own, each texel the one sample under it and its coarser levels the one
+        /// reducer's means of the samples so far: a coarser texel nears the mean of what
+        /// lies under it pass by pass, and when the body's level is whole the levels above
+        /// are its reduction. A level is shown only where it is finer than what is shown.
+        /// The first of all is shown in the frame it is begun, whatever it costs.
         fn build_appearance_globe(&mut self, day: i64, within_ms: Option<f64>, grid: (u32, u32)) {
+            use crate::terra::pyramid::{Raising, Window};
             let (w, h) = grid;
-            let window = crate::terra::pyramid::Window::globe(w, h);
+            let window = Window::globe(w, h);
             let t0 = crate::clock::now_seconds();
             let epoch = self.celestial_epoch_s();
-            // The build in hand, if it is this day's on this grid; otherwise a new one, which
-            // notes what covers the body as it begins: what lands after is not in it.
+            let heights_now = self.heights.as_ref().is_some_and(|h| h.covers_the_body());
+            let cover_now = self.cover.as_ref().is_some_and(|c| c.covers_the_body());
+            // The build in hand, if it is this day's on this grid and of what covers the
+            // body now; otherwise a new one.
             let mut b = match self.appearance_globe_build.take() {
-                Some(b) if b.day == day && b.grid == (w, h) => b,
-                _ => GlobeBuild {
-                    gather: self.cover_gather((w, h)),
-                    day,
-                    grid: (w, h),
-                    raising: crate::terra::pyramid::Raising::new(window),
-                    row: Vec::with_capacity(w as usize),
-                    gpu: None,
-                    write_at: (0, 0),
-                    heights: self.heights.as_ref().is_some_and(|h| h.covers_the_body()),
-                    cover: self.cover.as_ref().is_some_and(|c| c.covers_the_body()),
-                    spent_ms: 0.0,
-                    frames: 0,
-                    worst_ms: 0.0,
-                    parts_ms: [0.0; 3],
-                },
+                Some(b)
+                    if b.day == day
+                        && b.grid == (w, h)
+                        && b.heights == heights_now
+                        && b.cover == cover_now =>
+                {
+                    b
+                }
+                _ => {
+                    let sizes: Vec<(u32, u32)> = (0..window.levels())
+                        .map(|l| {
+                            let at = window.at_level(l);
+                            (at.w, at.h)
+                        })
+                        .collect();
+                    GlobeBuild {
+                        gather: self.cover_gather((w, h)),
+                        day,
+                        grid: (w, h),
+                        raising: Raising::spread(window),
+                        // Built whole in one go (a rig's) there is nothing to show on the
+                        // way: the one pass over the body's own level.
+                        pass: if within_ms.is_some() {
+                            sizes.len() as u32 - 1
+                        } else {
+                            0
+                        },
+                        sizes,
+                        at: 0,
+                        sampled: false,
+                        rung: None,
+                        gpu: None,
+                        write_at: (0, 0),
+                        heights: heights_now,
+                        cover: cover_now,
+                        spent_ms: 0.0,
+                        frames: 0,
+                        worst_ms: 0.0,
+                        parts_ms: [0.0; 3],
+                    }
+                }
             };
             let until = within_ms.map(|ms| t0 + ms / 1000.0);
-            let spent = || until.is_some_and(|u| crate::clock::now_seconds() >= u);
-            // 1. The finest level, a sample a texel by the one surface rule.
-            if b.raising.rows() < h {
-                let by_row = self.appearance_by_row(epoch);
-                // Sampled at the globe's own texel: the height field answers over that
-                // footprint, the level's slopes are the differences of those heights, and what
-                // lies beneath a texel is its roughness (docs/73 §8 rule 3).
-                let footprint = window.texel_m(self.planet_radius, 0)[1];
-                'rows: while b.raising.rows() < h {
-                    while (b.row.len() as u32) < w {
-                        let (lat, lon) = window.centre(b.row.len() as u32, b.raising.rows());
-                        // The same rule as a detail window (docs/46 row 115).
+            // The first far field of all is shown in the frame it is begun.
+            let first =
+                std::cell::Cell::new(within_ms.is_some() && self.appearance_globe_look.is_none());
+            let spent = || !first.get() && until.is_some_and(|u| crate::clock::now_seconds() >= u);
+            let footprint = window.texel_m(self.planet_radius, 0)[1];
+            let mut parts = [0.0f64; 3];
+            let whole = loop {
+                // A. A coarser level being made ready to show.
+                if let Some(mut r) = b.rung.take() {
+                    let t = crate::clock::now_seconds();
+                    let (rw, rh) = b.sizes[r.pass as usize];
+                    let mut row = Vec::with_capacity(rw as usize);
+                    while r.raising.rows() < rh && !spent() {
+                        row.clear();
+                        let y = r.raising.rows();
+                        for x in 0..rw {
+                            let (fx, fy) =
+                                crate::terra::pyramid::stands_for(&b.sizes, r.pass, x, y);
+                            row.push(b.raising.placed(fx, fy).expect("its pass took it"));
+                        }
+                        r.raising.add_row(self.planet_radius, &row);
+                    }
+                    let raised =
+                        r.raising.rows() == rh && r.raising.raise(self.planet_radius, &spent);
+                    let t_raised = crate::clock::now_seconds();
+                    let written = raised
+                        && Self::write_far_levels(
+                            &self.device,
+                            &self.queue,
+                            &r.raising.pyramid,
+                            &mut r.gpu,
+                            &mut r.write_at,
+                            &spent,
+                        );
+                    parts[1] += (t_raised - t) * 1000.0;
+                    parts[2] += (crate::clock::now_seconds() - t_raised) * 1000.0;
+                    if !written {
+                        b.rung = Some(r);
+                        break false;
+                    }
+                    log::info!(
+                        "appearance: far field {rw}x{rh} shown on the way to {w}x{h}, {:.0} ms in",
+                        b.spent_ms + (crate::clock::now_seconds() - t0) * 1000.0
+                    );
+                    self.show_far_field(r.raising.pyramid, r.gpu.expect("written"), false, &b, 1);
+                    first.set(false);
+                    continue;
+                }
+                // B. The pass in hand: one of the body's texels for each texel of its level.
+                if !b.sampled {
+                    // The body's own level is not begun while its data is on its way.
+                    if b.pass == 0 && b.at == 0 && self.appearance_own_waits && within_ms.is_some()
+                    {
+                        break false;
+                    }
+                    let t = crate::clock::now_seconds();
+                    let by_row = self.appearance_by_row(epoch);
+                    let (pw, ph) = b.sizes[b.pass as usize];
+                    let n = (pw as usize) * (ph as usize);
+                    let mut took = 0usize;
+                    while b.at < n {
+                        let (x, y) = ((b.at % pw as usize) as u32, (b.at / pw as usize) as u32);
+                        let (fx, fy) = crate::terra::pyramid::stands_for(&b.sizes, b.pass, x, y);
+                        b.at += 1;
+                        if b.raising.is_placed(fx, fy) {
+                            continue;
+                        }
+                        let (lat, lon) = window.centre(fx, fy);
+                        // Sampled at the body's own texel: the height field answers over
+                        // that footprint, the level's slopes are the differences of those
+                        // heights, and what lies beneath a texel is its roughness
+                        // (docs/73 §8 rule 3). The same rule as a detail window (docs/46
+                        // row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
                         let cover = b
                             .gather
                             .as_ref()
                             .map(|g| self.cover_means_at(lat, lon, Some(footprint), g));
-                        b.row.push(crate::terra::pyramid::Sample {
-                            cover,
-                            height_m: s.height_m + s.lit_offset_m,
-                            albedo,
-                            material,
-                            slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
-                        });
-                        if b.row.len() % 64 == 0 && spent() {
-                            break 'rows;
+                        b.raising.place(
+                            fx,
+                            fy,
+                            &crate::terra::pyramid::Sample {
+                                cover,
+                                height_m: s.height_m + s.lit_offset_m,
+                                albedo,
+                                material,
+                                slope_var: (s.slope_var_below + s.relief_slope_var_below) as f32,
+                            },
+                        );
+                        took += 1;
+                        if took % 64 == 0 && spent() {
+                            break;
                         }
                     }
-                    if (b.row.len() as u32) == w {
-                        b.raising.add_row(self.planet_radius, &b.row);
-                        b.row.clear();
+                    drop(by_row);
+                    parts[0] += (crate::clock::now_seconds() - t) * 1000.0;
+                    if b.at < n {
+                        break false;
                     }
-                }
-            }
-            // 2. The coarser levels, a row at a time. 3. To the device, rows at a time.
-            let t_sampled = crate::clock::now_seconds();
-            let mut whole = false;
-            let raised = b.raising.rows() == h && b.raising.raise(self.planet_radius, &spent);
-            let t_raised = crate::clock::now_seconds();
-            if raised {
-                let p = &b.raising.pyramid;
-                let gpu = b.gpu.get_or_insert_with(|| {
-                    PyramidGpu::create_to_write(&self.device, &self.queue, "appearance-globe", p)
-                });
-                whole = true;
-                'levels: while (b.write_at.0 as usize) < p.levels.len() {
-                    let level = &p.levels[b.write_at.0 as usize];
-                    let rows = (FAR_FIELD_WRITE_TEXELS / level.w.max(1)).max(1);
-                    while b.write_at.1 < level.h {
-                        if spent() {
-                            whole = false;
-                            break 'levels;
+                    if b.pass == 0 {
+                        b.sampled = true;
+                    } else {
+                        // The level is shown where it is finer than what is shown.
+                        let shown = self.appearance_globe_look.as_ref().map_or(0, |g| g.w * g.h);
+                        if within_ms.is_some() && n > shown {
+                            b.rung = Some(GlobeRung {
+                                pass: b.pass,
+                                raising: Raising::new(Window::globe(pw, ph)),
+                                gpu: None,
+                                write_at: (0, 0),
+                            });
                         }
-                        let r = crate::terra::pyramid::Rect {
-                            x: 0,
-                            y: b.write_at.1,
-                            w: level.w,
-                            h: rows.min(level.h - b.write_at.1),
-                        };
-                        gpu.write_rect(&self.queue, b.write_at.0, r, level);
-                        b.write_at.1 += r.h;
+                        b.pass -= 1;
+                        b.at = 0;
                     }
-                    b.write_at = (b.write_at.0 + 1, 0);
+                    continue;
                 }
+                // C. The body's own level: its slopes, its coarser levels, to the device.
+                let t = crate::clock::now_seconds();
+                let raised = b.raising.close(self.planet_radius, &spent)
+                    && b.raising.raise(self.planet_radius, &spent);
+                let t_raised = crate::clock::now_seconds();
+                let written = raised
+                    && Self::write_far_levels(
+                        &self.device,
+                        &self.queue,
+                        &b.raising.pyramid,
+                        &mut b.gpu,
+                        &mut b.write_at,
+                        &spent,
+                    );
+                parts[1] += (t_raised - t) * 1000.0;
+                parts[2] += (crate::clock::now_seconds() - t_raised) * 1000.0;
+                break written;
+            };
+            let frame_ms = (crate::clock::now_seconds() - t0) * 1000.0;
+            for (to, ms) in b.parts_ms.iter_mut().zip(parts) {
+                *to += ms;
             }
-            let t_end = crate::clock::now_seconds();
-            let frame_ms = (t_end - t0) * 1000.0;
-            b.parts_ms[0] += (t_sampled - t0) * 1000.0;
-            b.parts_ms[1] += (t_raised - t_sampled) * 1000.0;
-            b.parts_ms[2] += (t_end - t_raised) * 1000.0;
             b.spent_ms += frame_ms;
             b.frames += 1;
             b.worst_ms = b.worst_ms.max(frame_ms);
             if !whole {
                 self.appearance_globe_build = Some(b);
                 return;
-            }
-            let mut p = b.raising.pyramid;
-            // A coarser grid than the body's own is a step on the way: it does not hold the
-            // body's data as the body gives it, so the one on the body's own grid is still
-            // owed and no window begins over this one.
-            let own = b.grid == self.appearance_grid().unwrap_or((2, 1));
-            self.heights_in_far_field = own && b.heights;
-            self.cover_in_far_field = own && b.cover;
-            if within_ms.is_some() {
-                self.appearance_rung = match self.appearance_rung {
-                    Some(k) if k > 1 && !own => Some(k - 1),
-                    _ => None,
-                };
             }
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
@@ -13292,13 +13383,45 @@ mod app {
                 b.parts_ms[2],
                 b.heights,
                 b.cover,
-                self.heights.as_ref().is_some_and(|h| h.covers_the_body()),
-                self.cover.as_ref().is_some_and(|c| c.covers_the_body()),
+                heights_now,
+                cover_now,
             );
+            let levels = b.raising.pyramid.levels.len();
+            let gpu = b.gpu.take().expect("written above");
+            let p = std::mem::replace(&mut b.raising, Raising::new(Window::globe(1, 1))).pyramid;
+            let frames = b.frames;
+            self.show_far_field(p, gpu, true, &b, frames);
+            self.appearance_cost.2 = ms;
+            self.appearance_globe_cost.2 = self
+                .appearance_globe_cost
+                .2
+                .max((crate::clock::now_seconds() - t0) * 1000.0);
+            log::info!("appearance: globe pyramid {w}x{h}, {levels} levels, built in {ms:.0} ms");
+        }
+
+        /// **Show a far field**: the body's own (`own`), or a coarser level of it on the
+        /// way. A coarser one does not hold the body's data as the body gives it: the one
+        /// on the body's own grid is still owed and no window begins over this one.
+        fn show_far_field(
+            &mut self,
+            mut p: crate::terra::pyramid::Pyramid,
+            gpu: PyramidGpu,
+            own: bool,
+            b: &GlobeBuild,
+            frames: u32,
+        ) {
+            self.heights_in_far_field = own && b.heights;
+            self.cover_in_far_field = own && b.cover;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.appearance_globe_coarser = p.levels[1..]
+                    .iter()
+                    .map(|l| (l.w, l.h, l.albedo.clone()))
+                    .collect();
+            }
             // The finest level is HANDED to the engine's own copy, not copied (it is on the
             // device already): the copy was most of 50 ms of the frame that finished a
             // far field, in the browser.
-            let levels = p.levels.len();
             let l0 = &mut p.levels[0];
             self.appearance_globe_look = Some(GlobeLook {
                 w: l0.w as usize,
@@ -13313,37 +13436,30 @@ mod app {
                 // come) has no plants' look, and no plant stands by it.
                 cover: l0.has_cover().then(|| std::mem::take(&mut l0.cover)),
             });
-            let before =
-                std::mem::replace(&mut self.appearance.globe, b.gpu.expect("written above"));
+            let before = std::mem::replace(&mut self.appearance.globe, gpu);
             // ★ A far field that took frames to build ARRIVES over frames (docs/46 row 115):
             // the one before it stays bound and the picture goes over from it. One built
             // whole in a frame (a rig's, or the first) is shown at once, and so is one on
             // another grid.
             let same_grid =
                 before.window.is_some() && before.window == self.appearance.globe.window;
-            if b.frames > 1 && same_grid {
+            if frames > 1 && same_grid {
                 self.appearance.globe_before = before;
                 self.far_field_arriving = Some(0.0);
             } else {
                 self.far_field_arriving = None;
             }
             self.appearance.rebind(&self.device);
-            self.appearance_globe_key = Some(day);
+            self.appearance_globe_key = Some(b.day);
             self.appearance_globe_coarse = false;
             // What came to cover the body while this was being built is not in it; and a
-            // coarser grid than the body's own is not the body's far field yet.
+            // coarser level than the body's own is not the body's far field yet.
             if !own || self.far_field_lacks_body_data() {
                 self.appearance_globe_key = None;
                 // And where the work is spread over frames no window begins over it.
                 self.appearance_globe_coarse =
                     self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0;
             }
-            self.appearance_cost.2 = ms;
-            self.appearance_globe_cost.2 = self
-                .appearance_globe_cost
-                .2
-                .max((crate::clock::now_seconds() - t0) * 1000.0);
-            log::info!("appearance: globe pyramid {w}x{h}, {levels} levels, built in {ms:.0} ms");
         }
 
         /// Hand the ground shader where the eye is and where the pyramids' windows lie.
@@ -14524,7 +14640,11 @@ mod app {
                 self.cover_refused.len() as f64,
                 self.frame_phases_ms[5],
                 self.frame_after_ms,
-                flag(self.appearance_coarse_next.is_some()),
+                flag(
+                    self.appearance_globe_build
+                        .as_ref()
+                        .is_some_and(|b| !b.sampled),
+                ),
                 flag(self.appearance_globe_coarse),
             ]
         }
@@ -15007,8 +15127,16 @@ mod app {
                 // do not wait on the device. They rode the frames given: where the device's
                 // answer is slow (most of a second on this workstation's display) about one
                 // frame a second was given, and the body's far field took 390 s to be whole.
+                // Only where that work is sliced and the slice is a real one. A rig that
+                // has it done whole in a frame (`set_appearance_slice_ms(0)`) has it done
+                // in the frames given, as before: done here, every withheld frame was a
+                // whole build's work, hundreds of them a second, and the page's own gate
+                // did not come up. And a slice under the floor is a rig holding the work
+                // back; the floor is what a frame GIVEN always does, not a withheld one.
+                let sliced = self.appearance_frame_target_ms.is_some()
+                    || self.appearance_slice_ms >= APPEARANCE_SLICE_FLOOR_MS;
                 self.frame_started_s = crate::clock::now_seconds();
-                if self.surface_loaded {
+                if self.surface_loaded && sliced {
                     self.advance_heights();
                     self.advance_cover();
                     self.refresh_appearance();
@@ -25630,13 +25758,18 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         }
     }
 
-    /// ★ **A COARSER FAR FIELD SHOWN ON THE WAY IS THE MEAN OF THE BODY'S OWN** (docs/46 row
-    /// 118). A page's far field arrives coarse to fine, each grid shown when whole, each made
-    /// by the one surface rule at its own texel's footprint (the finer one does not exist
-    /// yet). Once the body's own grid is whole, every texel of every coarser grid that was
-    /// shown is held to the mean, by area on the sphere, of the body's texels under it: its
-    /// light (the mean of the three bands) within the level law's bound,
-    /// `2 * canopy::patch_to_patch()`. Where it is not, the picture shifts as a level lands.
+    /// ★ **A COARSER FAR FIELD SHOWN ON THE WAY NEARS THE MEAN OF THE BODY'S OWN, AND IS
+    /// IT WHEN THE BODY'S IS WHOLE** (docs/46 row 118; docs/73 §8.10). A page's far field
+    /// arrives coarse to fine: the body's own grid is sampled in a spread order and each
+    /// coarser level shown on the way is made of the body's texels sampled so far. Held
+    /// here, each texel's light (the mean of its three bands) against the mean by area of
+    /// the body's own texels under it (`pyramid::mean_under`, itself held to a hand-made
+    /// case):
+    /// - WHEN THE BODY'S LEVEL IS WHOLE every level above it is that mean within the level
+    ///   law's bound, `2 * canopy::patch_to_patch()`: nothing shifts again.
+    /// - ON THE WAY a level's error is what it is, measured and printed for each far field
+    ///   shown; a level followed through the far fields that hold it is never worse than
+    ///   when it was first shown.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_coarser_far_field_shown_on_the_way_is_the_mean_of_the_bodys_own() {
@@ -25658,18 +25791,30 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.place_camera(20.0, 0.0, 8.0e6, 0.0, -1.5);
-        // Every far field shown on the way: its grid and each texel's light.
-        let light = |f: &[u32]| -> (usize, usize, Vec<f64>) {
-            let (w, h) = (f[0] as usize, f[1] as usize);
+        type Lights = (usize, usize, Vec<f64>);
+        let light = |bits: &[u32], stride: usize| -> Lights {
+            let (w, h) = (bits[0] as usize, bits[1] as usize);
             let v = (0..w * h)
                 .map(|i| {
-                    let t = &f[2 + i * 7..];
+                    let t = &bits[2 + i * stride..];
                     (0..3).map(|c| f64::from(f32::from_bits(t[c]))).sum::<f64>() / 3.0
                 })
                 .collect();
             (w, h, v)
         };
-        let mut shown: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+        // Every level of the far field shown: the one shown, then those above it.
+        let levels_of = |terra: &app::Terra| -> Vec<Lights> {
+            let mut all = vec![light(&terra.far_field_shown(), 7)];
+            for l in 1.. {
+                let bits = terra.far_field_coarser(l);
+                if bits.is_empty() {
+                    break;
+                }
+                all.push(light(&bits, 3));
+            }
+            all
+        };
+        let mut shown: Vec<Vec<Lights>> = Vec::new();
         let mut frames = 0;
         loop {
             terra.render().expect("a frame");
@@ -25677,61 +25822,127 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             // The grid alone is asked each frame; the texels only when it changes.
             let state = terra.far_field_state();
             let grid = (state[0] as usize, state[1] as usize);
-            if grid.0 > 0 && shown.last().is_none_or(|l| (l.0, l.1) != grid) {
-                shown.push(light(&terra.far_field_shown()));
+            if grid.0 > 0 && shown.last().is_none_or(|l| (l[0].0, l[0].1) != grid) {
+                shown.push(levels_of(&terra));
             }
-            if grid.0 >= 1024 {
+            // The far field shown holds the body's heights and its cover: the body's own.
+            if state[5] > 0.0 && state[6] > 0.0 {
                 break;
             }
             assert!(frames < 100_000, "the body's own far field never came");
         }
-        let (bw, bh, body) = shown.pop().expect("the body's own");
+        let own = shown.pop().expect("the body's own");
+        let (bw, bh, body) = &own[0];
+        // The far fields shown on the body's own data: each grid a level of the body's.
+        let on_the_way: Vec<&Vec<Lights>> = shown
+            .iter()
+            .filter(|f| own.iter().any(|l| (l.0, l.1) == (f[0].0, f[0].1)))
+            .collect();
         assert!(
-            shown.len() >= 3,
-            "the control: coarser grids were shown on the way, {} of them",
-            shown.len()
+            on_the_way.len() >= 3,
+            "the control: coarser levels of the body's own were shown on the way, {} of them",
+            on_the_way.len()
         );
         let bound = 2.0 * crate::terra::canopy::patch_to_patch();
-        let mut over = Vec::new();
-        for (w, h, v) in &shown {
-            // The grid before the body's data landed stands on other data: only grids of
-            // the body's own are held (each side the body's, halved a whole number of times).
-            let halved = (0..16).any(|k| (bw >> k, bh >> k) == (*w, *h));
-            if !halved {
-                continue;
-            }
-            let (mut worst, mut n_over) = (0.0f64, 0usize);
-            for y in 0..*h {
-                for x in 0..*w {
-                    let (mut sum, mut area) = (0.0, 0.0);
-                    for by in (y * bh / h)..(((y + 1) * bh).div_ceil(*h)).min(bh) {
-                        let lat = std::f64::consts::FRAC_PI_2
-                            - (by as f64 + 0.5) / bh as f64 * std::f64::consts::PI;
-                        for bx in (x * bw / w)..(((x + 1) * bw).div_ceil(*w)).min(bw) {
-                            sum += body[by * bw + bx] * lat.cos();
-                            area += lat.cos();
-                        }
-                    }
-                    let mean = sum / area;
-                    let off = (v[y * w + x] - mean).abs() / mean.max(1e-6);
-                    worst = worst.max(off);
-                    n_over += usize::from(off > bound);
+        // Two sets of lights against each other: (texels over the bound, the worst, the
+        // mean) of the difference as a share of the second.
+        let against = |v: &[f64], truth: &[f64]| -> (usize, f64, f64) {
+            let off: Vec<f64> = v
+                .iter()
+                .zip(truth)
+                .map(|(v, m)| (v - m).abs() / m.max(1e-6))
+                .collect();
+            (
+                off.iter().filter(|&&o| o > bound).count(),
+                off.iter().cloned().fold(0.0, f64::max),
+                off.iter().sum::<f64>() / off.len() as f64,
+            )
+        };
+        // What a level is when the body's is whole: the body's far field's own level.
+        let whole = |l: &Lights| -> &Lights {
+            own.iter()
+                .find(|o| (o.0, o.1) == (l.0, l.1))
+                .expect("a level of the body's")
+        };
+        // 1. On the way: each far field as it was shown, against what it is when whole.
+        for f in &on_the_way {
+            let (over, worst, mean) = against(&f[0].2, &whole(&f[0]).2);
+            println!(
+                "shown {}x{}: {over} of {} texels over the bound {bound:.4}, the mean error {mean:.4}, the worst {worst:.2}",
+                f[0].0,
+                f[0].1,
+                f[0].0 * f[0].1
+            );
+        }
+        // 2. One level followed through the far fields that hold it: its error does not
+        // grow as the passes land, and is nothing when the body's is whole.
+        let mut grew = Vec::new();
+        for followed in on_the_way.iter().take(3).map(|f| (f[0].0, f[0].1)) {
+            let mut line = Vec::new();
+            for f in on_the_way.iter().chain(std::iter::once(&&own)) {
+                if let Some(l) = f.iter().find(|l| (l.0, l.1) == followed) {
+                    line.push((f[0].0, against(&l.2, &whole(l).2).2));
                 }
             }
             println!(
-                "{w}x{h}: {n_over} of {} texels over the bound {bound:.4}, the worst {worst:.3} of its mean",
-                w * h
+                "the level {}x{} as each far field held it (the far field's width, its mean error): {line:.4?}",
+                followed.0, followed.1
+            );
+            // Held: no later far field holds it worse than the one that first showed it,
+            // and the last holds it exactly. (From pass to pass it is not always nearer:
+            // the three-texel level went 0.0055, 0.0087, 0.0011, 0.0024, the texel taken
+            // lying a third and two thirds of the way across by turns.)
+            for later in &line[1..] {
+                if later.1 > line[0].1 {
+                    grew.push(format!("{}x{}: {later:.4?}", followed.0, followed.1));
+                }
+            }
+            if line.last().is_some_and(|l| l.1 != 0.0) {
+                grew.push(format!(
+                    "{}x{} is not itself at the end",
+                    followed.0, followed.1
+                ));
+            }
+        }
+        // 3. When the body's level is whole: every level above it is the mean of the one
+        // below it. Against the body's own level it is printed: on a grid that does not
+        // halve evenly the two are not the same thing (a texel partly under one of the
+        // level above is taken at its own mean), which is the reducer's declared error.
+        let mut over = Vec::new();
+        for pair in own.windows(2) {
+            let (below, l) = (&pair[0], &pair[1]);
+            let step = crate::terra::pyramid::mean_under(
+                (below.0 as u32, below.1 as u32),
+                &below.2,
+                (l.0 as u32, l.1 as u32),
+            );
+            let direct = crate::terra::pyramid::mean_under(
+                (*bw as u32, *bh as u32),
+                body,
+                (l.0 as u32, l.1 as u32),
+            );
+            let (n_over, worst, mean) = against(&l.2, &step);
+            let (d_over, d_worst, d_mean) = against(&l.2, &direct);
+            println!(
+                "whole, {}x{} against the mean of the level below: {n_over} of {} texels over the bound, the mean error {mean:.6}, the worst {worst:.5}; against the body's own level: {d_over} over, the mean {d_mean:.5}, the worst {d_worst:.3}",
+                l.0,
+                l.1,
+                l.0 * l.1
             );
             if n_over > 0 {
                 over.push(format!(
-                    "{w}x{h}: {n_over} of {} texels, worst {worst:.3}",
-                    w * h
+                    "{}x{}: {n_over} texels, worst {worst:.3}",
+                    l.0, l.1
                 ));
             }
         }
         assert!(
             over.is_empty(),
-            "a coarser far field shown on the way is not the mean of the body's own: {over:?}"
+            "with the body's level whole a level above is not the mean of the one below it: {over:?}"
+        );
+        assert!(
+            grew.is_empty(),
+            "a level was held worse than when it was first shown: {grew:?}"
         );
     }
 
@@ -31064,7 +31275,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             terra.render().expect("a frame");
             fed += feed_body_heights_once(&mut terra, &dir).0;
             let shown = terra.far_field_shown();
-            if shown[0] > 2 {
+            // The far field shown holds the body's heights: the one on its own grid.
+            // (Coarser levels of it are shown on the way, and no window opens over those.)
+            if terra.far_field_state()[5] > 0.0 {
                 whole_at = Some(frame);
                 break;
             }

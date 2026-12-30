@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — the far field in a spread order: no sample thrown away
+
+**What.** The far field's coarser levels shown on the way were each sampled on their own grid by the surface rule, and a quarter to two thirds of their texels were outside the level law's bound from the mean of the body's own. Now the body's own grid is sampled once, a pass a level from the coarsest, and each level shown on the way is made of the body's texels sampled so far. The far field goes to the device in ten larger writes. The window's wait was asked to be relaxed and was not: by the window's arithmetic the relaxing asked for is the present rule.
+
+**Why.** Mac-Claude's decision on the failing gate: the picture must not shift as levels land, and no level may cost twice.
+
+**Verified.** `a_coarser_far_field_shown_on_the_way_is_the_mean_of_the_bodys_own` passes: whole, every level is the mean of the one below (error 0.000000); on the way the error is printed and falls (0.169 at 59x29 to 0.025 at 945x472). Built in slices the far field is bit for bit the one built whole, in 831 frames where the ladder took 1,017. On the page: whole 20.9 s in (main 17.3 s), first-paint gate passes on five runs. Found and not mended: the reducer on an unevenly halving grid is level to level, not to the body's own. Detail: docs/46 row 118, docs/73 §8.10.
+
 ## 2026-12-30 — the page's far field: withheld frames did no work
 
 **What.** On the branch's page the body's far field took 390 s to be shown. A frame is withheld while the device owes more than one; the finished sign is a read-back that takes most of a second on this workstation's display; and the frame's sliced work was done only in frames given. Now a withheld frame still does its sliced work, the far field is shown coarse to fine with each level whole, and the cover's four layers are one device write.

@@ -729,6 +729,37 @@ is unmapped sea and the centre is land, that 71 % takes the class map's land col
 level a pixel chooses assumes each level's texel is twice the one below; on an uneven grid
 that is true to 0.1 % down to 59 rows and off by up to 23 % at the last (3 by 1).
 
+**When a window may begin (row 115's rule, looked at again 2026-12-30).** A window is made
+ready FROM the far field: its first picture is the far field's own texels under it
+(`fill_appearance_patch`), and past its coarsest level the shader reads the far field. So no
+window begins until the far field on the body's own grid is whole. The reason is row 115's: the
+Moon's first window opened over a two-texel far field, a straight-edged patch of craters set in
+a smooth sphere. Seen again with the wait taken out (2026-12-30,
+`no_window_opens_before_the_far_field_holds_the_bodys_ground`): "frame 49: a window is open
+over a far field of 2x1 texels". A relaxing was asked for: a window may begin once the far
+field is whole at a level whose texel is no coarser than the window's own coarsest level. NOT
+MADE, because by the window's own arithmetic it relaxes nothing: a window stands on the body's
+grid subdivided `sub` times with at most `PATCH_LEVELS` (8) levels, so its coarsest texel is
+the body's texel times `2^(levels-1) / sub`, which is the body's own texel up to 128
+subdivisions and finer beyond. No coarser far field passes that test, and for a window finer
+than 128 subdivisions the body's own does not either. Since the far field now arrives coarse
+to fine the question is still open, and is not this note's to answer: what a window may
+begin over.
+
+**The far field arrives coarse to fine, made of the body's own texels (row 118,
+2026-12-30).** The body's own grid is sampled in a spread order, a pass a level, the coarsest
+first: each texel of the pass's level takes the one texel of the body's grid that stands for
+it (`pyramid::stands_for`), every sample is that texel's final value and none is taken twice.
+When a pass ends its level is shown, each texel the one sample under it and the levels above
+it the reducer's means of the samples so far. When the body's level is whole the levels
+above are its reduction and nothing shifts again. The size of the shift on the way, declared
+(Earth, the mean error of a far field as shown against what its level is when whole, as a
+share of the light): 59x29 0.169; 118x59 0.099; 236x118 0.064; 472x236 0.040; 945x472
+0.025. One level followed as the passes land (118x59): 0.099, 0.048, 0.020, 0.010, 0.
+Declared edge: on a grid that does not halve evenly a level above is the mean of the level
+below it, exactly, and not of the body's own level (rule 3 holds level to level; 59x29 has
+185 of 1,711 texels more than the level law's bound from the body's own mean).
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

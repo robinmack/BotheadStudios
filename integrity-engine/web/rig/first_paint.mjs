@@ -30,10 +30,12 @@ async function run(port) {
   let placed = null;
   p.on('console', (m) => {
     const t = m.text();
-    const far = /appearance: far field (\d+)x(\d+) whole/.exec(t);
+    // Every far field shown counts as a level: the body's own ("whole") and each coarser
+    // level of it shown on the way.
+    const far = /appearance: far field (\d+)x(\d+) (whole|shown on the way)/.exec(t);
     if (far && t0 !== null && seen.whole === null) {
       seen.levels += 1;
-      if (Number(far[1]) >= BODY_GRID) seen.whole = (Date.now() - t0) / 1000;
+      if (far[3] === 'whole' && Number(far[1]) >= BODY_GRID) seen.whole = (Date.now() - t0) / 1000;
     }
     if (placed !== null && seen.ready === null && /appearance: window .* made ready .*this one/.test(t)) {
       seen.ready = (Date.now() - placed) / 1000;

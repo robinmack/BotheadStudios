@@ -11,6 +11,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ### Changed (work in progress, branch `plants-to-a-pixel`)
 - The far field arrives coarse to fine on a page, each level shown when whole; a frame withheld from the device still builds. A first-paint gate times the page against main's (docs/46 row 118).
+- The far field's coarser levels shown on the way are made of the body's own texels, sampled once in a spread order; when the body's level is whole the levels above are its reduction (docs/73 §8.10).
 
 - Changed (work in progress, docs/46 row 118): plants stand by the finest cover level held at
   their place and wait for a finer one that is on its way; the detail window's levels carry
