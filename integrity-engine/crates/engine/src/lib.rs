@@ -25270,8 +25270,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// set of 537,417 plants at eye height was cut to 61,411 and stayed there 50 s with
     /// every frame inside its bound). Standing still at one pose, the device's own budget
     /// in, builds sliced as the browser's: a set that begins from a few plants and a set
-    /// that begins from many must settle to the same set, within two of the steps a set is
-    /// cut by. `WAY_BACK_SIZE="w,h"` looks at another picture size.
+    /// that begins from many must settle (unchanged for a thousand frames) to the same
+    /// set, counted as the plants the eye hands to geometry, within two of the steps a set
+    /// is cut by. `WAY_BACK_SIZE="w,h"` looks at another picture size.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_set_cut_small_finds_its_way_back() {
@@ -25339,23 +25340,30 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         );
                     }
                 }
+                // ★ RESTATED 2026-12-30 (docs/46 row 118, 4b; Mac-Claude's decision). What
+                // is compared is the plants the eye hands to geometry. The plants drawn
+                // are another count on each side: a set drawn whole also counts the half
+                // octave it holds beyond the cut, a cut set does not, so the two were
+                // unlike quantities. The drawn figures are still printed.
+                let by_level = terra.flora_handed_by_level();
+                let handed: f64 = by_level[..by_level.len() - 1].iter().sum();
                 println!(
-                    "way back (begun with {begin_with}) {what}: {last} plants; {}",
+                    "way back (begun with {begin_with}) {what}: {handed} plants handed to geometry, {last} drawn; {}",
                     terra.flora_budget_terms()
                 );
-                last
+                handed
             };
             terra.set_flora_budget(begin_with);
             settle(&mut terra, "as begun");
             terra.set_flora_budget(0);
             settle(&mut terra, "left to the device")
         };
-        let from_few = f64::from(run(2_000));
-        let from_many = f64::from(run(1_000_000));
+        let from_few = run(2_000);
+        let from_many = run(1_000_000);
         let step = 2.0f64.powf(2.0 / app::FLORA_STEPS_AN_OCTAVE);
         assert!(
             from_few >= from_many / (step * step) && from_few <= from_many * step * step,
-            "begun from few the set settles at {from_few} plants and begun from many at {from_many}"
+            "begun from few the set settles at {from_few} plants handed to geometry and begun from many at {from_many}"
         );
     }
 
