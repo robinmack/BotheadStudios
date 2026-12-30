@@ -414,6 +414,57 @@ fn smooth_read(t : texture_2d<f32>, s : sampler, uv : vec2<f32>, level : f32) ->
                  + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), level));
 }
 
+// `smooth_read` for one layer of a level of the cover's means.
+fn smooth_read_layer(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, layer : i32,
+                     level : f32) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(t, i32(level)));
+    let p = uv * dims - vec2<f32>(0.5);
+    let i = floor(p);
+    let f = p - i;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (vec2<f32>(1.0) - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (vec2<f32>(4.0) - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (vec2<f32>(1.0) + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    let h0 = (i - vec2<f32>(0.5) + w1 / g0) / dims;
+    let h1 = (i + vec2<f32>(1.5) + w3 / g1) / dims;
+    return g0.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h0.y), layer, level)
+                 + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h0.y), layer, level))
+         + g1.y * (g0.x * textureSampleLevel(t, s, vec2<f32>(h0.x, h1.y), layer, level)
+                 + g1.x * textureSampleLevel(t, s, vec2<f32>(h1.x, h1.y), layer, level));
+}
+
+// ★ **WHAT THE COVER SAYS OF THE LIQUID AT A LEVEL** (docs/46 row 118, 4d; decided by the Claude
+// on Robin's Mac, 2026-12-30): `(the liquid's share, the share the cover does not map)` of the
+// footprint, shares of the whole of it (layer 3), read as the colour is: smoothly between the
+// samples where the level is drawn larger than its texels, the sampler's own filter
+// otherwise. On the unmapped share, and only there, the name answers. A pyramid with no
+// cover maps nothing.
+fn cover_liquid(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, level : f32,
+                larger : bool) -> vec2<f32> {
+    if (textureDimensions(t).x < 2u) { return vec2<f32>(0.0, 1.0); }
+    if (larger) {
+        let top = f32(textureNumLevels(t)) - 1.0;
+        let l0 = min(floor(level), top);
+        let part = level - floor(level);
+        var c = smooth_read_layer(t, s, uv, 3, l0).xy;
+        if (part > 0.0) {
+            c = mix(c, smooth_read_layer(t, s, uv, 3, min(l0 + 1.0, top)).xy, part);
+        }
+        return c;
+    }
+    return textureSampleLevel(t, s, uv, 3, level).xy;
+}
+
+// The dry share of a footprint: one less the cover's liquid share, and of what the cover
+// does not map, the share the name says is dry.
+fn dry_of(cover : vec2<f32>, by_name : f32) -> f32 {
+    return clamp(1.0 - cover.x - cover.y * (1.0 - by_name), 0.0, 1.0);
+}
+
 // One of the cover's means at a place, over the pixel's footprint: the far field's at its level
 // (`GroundLook.lod`), and inside the detail window the window's own at the level it is read
 // at, by the window's weight, as the colour is. Sums over a footprint, so they mix as sums.
@@ -521,8 +572,17 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     // The window's share and its weight; the far field's share is read after the window, and
     // only where the window does not answer alone (it is sixteen reads where drawn larger
     // than its samples).
+    // ★ Where the cover maps the footprint, its dry share is one less the cover's liquid
+    // share, a fraction, and the name is not asked (docs/46 row 118, 4d). The name was the
+    // class map's nearest sample, one every 19.5 km, held in texels of a kilometre: whole
+    // squares of wet ground along a coast and over every lake.
     var dry_w = 0.0;
     var dry_p = 1.0;
+    var cover_far = vec2<f32>(0.0, 1.0);
+    if (liquid) {
+        cover_far = cover_liquid(g_cover, samp_g, uv_g, lod_g, lod_g_raw < 0.0);
+    }
+    var cover_p = cover_far;
     if (ap.window2.w > 0.5) {
         // Into the patch's texel grid: east of its west edge (a whole turn folded away), south of its
         // north edge.
@@ -596,13 +656,20 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
                 if (w > 0.5 && lod >= l) {
                     out.mat = material_at(p_mat, uv, i32(round(l)));
                 }
-                // Whether it is the liquid IS read between texels, as the colour is.
-                if (liquid) {
-                    dry_p = dry_share(p_mat, uv, l, lod < l, false);
+                // Whether it is the liquid IS read between texels, as the colour is: the
+                // cover's share, and the name for what the cover does not map.
+                if (liquid && textureDimensions(p_cover).x >= 2u) {
+                    cover_p = cover_liquid(p_cover, samp_p, uv, l, lod < l);
                 }
-                if (liquid && lod < l && l > floor(l)) {
-                    dry_p = mix(dry_p, dry_share(p_mat, uv, min(floor(l) + 1.0, ap.window2.z - 1.0), true, false),
-                                l - floor(l));
+                if (liquid && cover_p.y > 0.0) {
+                    dry_p = dry_share(p_mat, uv, l, lod < l, false);
+                    if (lod < l && l > floor(l)) {
+                        dry_p = mix(dry_p, dry_share(p_mat, uv, min(floor(l) + 1.0, ap.window2.z - 1.0), true, false),
+                                    l - floor(l));
+                    }
+                }
+                if (liquid) {
+                    dry_p = dry_of(cover_p, dry_p);
                 }
                 dry_w = w;
             }
@@ -610,10 +677,14 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     }
     out.dry = dry_p;
     if (liquid && dry_w < 1.0) {
-        var dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
-        if (ap.scale.z < 1.0) {
-            dry_far = mix(dry_share(gb_mat, uv_g, lod_g, lod_g_raw < 0.0, true), dry_far, ap.scale.z);
+        var dry_far = 1.0;
+        if (cover_far.y > 0.0) {
+            dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
+            if (ap.scale.z < 1.0) {
+                dry_far = mix(dry_share(gb_mat, uv_g, lod_g, lod_g_raw < 0.0, true), dry_far, ap.scale.z);
+            }
         }
+        dry_far = dry_of(cover_far, dry_far);
         out.dry = mix(dry_far, dry_p, dry_w);
     }
     return out;
