@@ -1563,6 +1563,16 @@ mod app {
     /// enough that a piece is a fraction of a millisecond to encode, so the frame's slice is
     /// overrun by at most one.
     const PATCH_OPEN_CHUNK_TEXELS: u32 = 16_384;
+    /// How many texels of a far field's level go to the device in one write, one write a
+    /// frame (docs/46 row 118). MEASURED, NOT DERIVED, on a page on this workstation
+    /// (2026-12-30; three runs each, the body's 1890 by 945 level with its cover): writes
+    /// of 16,384 texels took 10.5 to 13.3 s in all, of 65,536 took 8.5 s, of 262,144 took
+    /// 2.7 s; with the cover's layers held back 1.4 to 2.6 s; natively, cover and all, 0.4 s.
+    /// The cost on a page does not go by the bytes, so fewer writes is what is ours to
+    /// give. DECLARED: a write of this size is a frame of about a quarter of a second on
+    /// that page, ten of them as the body's far field lands; whether that is the browser's
+    /// or this display's is not placed.
+    const FAR_FIELD_WRITE_TEXELS: u32 = 262_144;
 
     /// The finest level of a window that is sent to the device whole when the window opens: its
     /// texel is half a block of the level-to-look-at map, so what a pixel reads round a point
@@ -9631,6 +9641,8 @@ mod app {
         /// The last far field's build: ms in all, frames it was spread over, and the most
         /// any one of them spent on it.
         appearance_globe_cost: (f64, u32, f64),
+        /// The last far field's build by part, ms: sampling, the coarser levels, to the device.
+        appearance_globe_parts: [f64; 3],
         /// The far field shown is a first, coarser one (`first_far_field`): the one on the
         /// body's own grid is still being built, and no detail window begins until it is whole.
         appearance_globe_coarse: bool,
@@ -10438,6 +10450,7 @@ mod app {
                 appearance_globe_key: None,
                 appearance_globe_build: None,
                 appearance_globe_cost: (0.0, 0, 0.0),
+                appearance_globe_parts: [0.0; 3],
                 appearance_globe_coarse: false,
                 appearance_coarse_next: None,
                 appearance_rung: None,
@@ -11475,8 +11488,8 @@ mod app {
         /// one frame spent on it)`.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn appearance_globe_cost(&self) -> Vec<f64> {
-            let c = self.appearance_globe_cost;
-            vec![c.0, f64::from(c.1), c.2]
+            let (c, p) = (self.appearance_globe_cost, self.appearance_globe_parts);
+            vec![c.0, f64::from(c.1), c.2, p[0], p[1], p[2]]
         }
 
         /// **Keep the appearance pyramids current with their inputs** (docs/73 §2a). The globe is
@@ -13220,7 +13233,7 @@ mod app {
                 whole = true;
                 'levels: while (b.write_at.0 as usize) < p.levels.len() {
                     let level = &p.levels[b.write_at.0 as usize];
-                    let rows = (PATCH_OPEN_CHUNK_TEXELS / level.w.max(1)).max(1);
+                    let rows = (FAR_FIELD_WRITE_TEXELS / level.w.max(1)).max(1);
                     while b.write_at.1 < level.h {
                         if spent() {
                             whole = false;
@@ -13265,6 +13278,7 @@ mod app {
             }
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
+            self.appearance_globe_parts = b.parts_ms;
             log::info!(
                 "appearance: far field {}x{} whole, {:.0} ms over {} frame(s): sampling {:.0}, \
                  coarser levels {:.0}, to the device {:.0}; begun with the body's height field {}, \
