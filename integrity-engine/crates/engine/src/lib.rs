@@ -9429,7 +9429,6 @@ mod app {
         /// The ground that height tiles changed and the picture has not caught up with,
         /// `(south, north, west, east)` degrees, with the frames since the last one landed and
         /// since the first.
-        heights_landed: Vec<(f64, (f64, f64, f64, f64))>,
         heights_quiet_frames: u32,
         heights_waiting_frames: u32,
         /// Whether the far field was built from the height field's coarsest level yet.
@@ -9898,8 +9897,9 @@ mod app {
                 self.render().expect("a frame after the host answered");
             }
             // And from here nothing more is coming: what is asked and not held is not
-            // waited for.
+            // waited for, and what has landed is the ground now.
             self.body_stream_ended = true;
+            self.adopt_heights();
             // The tiles' queued smoothing first, so the patch is built from the finished surface.
             self.tiles.finish_smoothing();
             let resmoothed = self.tiles.take_resmoothed();
@@ -10653,7 +10653,6 @@ mod app {
                     tiles
                 },
                 heights: None,
-                heights_landed: Vec::new(),
                 heights_url: None,
                 tiles_url: None,
                 has_liquid: true,
@@ -14712,14 +14711,16 @@ mod app {
             };
             let n = (crate::terra::heights::TILE_SPAN * crate::terra::heights::TILE_SPAN) as usize;
             let key = crate::terra::heights::TileKey { level, row, col };
-            if !store.insert(key, data, data.len() / n) {
+            // ★ The ground does not change yet (docs/46 row 118, 4a): the tile is held, and
+            // becomes part of the ground with every other landed one in the step that tells
+            // what was built on it (`advance_heights`). It used to be the ground at once,
+            // with the mesh and the window told 6 to 30 frames later and the plants never:
+            // a mesh filled across those frames was part one ground and part another, the
+            // eye stood on a ground the mesh did not show yet, and plants stayed on the
+            // ground that was.
+            if !store.land(key, data, data.len() / n) {
                 return;
             }
-            let (Some(bounds), Some(texel)) = (store.bounds_deg(key), store.texel_m(level)) else {
-                return;
-            };
-            // The picture follows once the stream pauses (`advance_heights`), not once a tile.
-            self.heights_landed.push((texel, bounds));
             self.heights_quiet_frames = 0;
         }
 
@@ -14739,7 +14740,7 @@ mod app {
         ///
         /// A burst of tiles costs one pass, not one each.
         fn advance_heights(&mut self) {
-            if self.heights_landed.is_empty() {
+            if self.heights.as_ref().is_none_or(|h| h.landed() == 0) {
                 return;
             }
             self.heights_quiet_frames += 1;
@@ -14749,9 +14750,32 @@ mod app {
             {
                 return;
             }
-            let landed = std::mem::take(&mut self.heights_landed);
+            // A mesh being filled is finished on the ground it began on: the landed tiles
+            // wait for it, so no mesh is part one ground and part another.
+            if self.segment_filling.is_some() {
+                return;
+            }
+            self.adopt_heights();
+        }
+
+        /// **Every landed height tile becomes part of the ground, and what was built on the
+        /// ground is told, in one step** (docs/46 row 118, 4a): the mesh, the far field, the
+        /// window's texels over the changed ground, and the plants.
+        fn adopt_heights(&mut self) {
+            let Some(store) = self.heights.as_mut() else {
+                return;
+            };
+            let keys = store.adopt();
+            if keys.is_empty() {
+                return;
+            }
+            let landed: Vec<(f64, (f64, f64, f64, f64))> = keys
+                .iter()
+                .filter_map(|&k| Some((store.texel_m(k.level)?, store.bounds_deg(k)?)))
+                .collect();
             self.heights_waiting_frames = 0;
             self.invalidate_segment();
+            self.flora_stale = true;
             if !self.heights_in_far_field
                 && self.heights.as_ref().is_some_and(|h| h.covers_the_body())
             {
@@ -15145,6 +15169,15 @@ mod app {
             }
             self.frame_started_s = crate::clock::now_seconds();
             let _ = crate::clock::take_device_write_s();
+            // ★ The ground changes at the frame's start or not in this frame (docs/46 row
+            // 118, 4a): landed height tiles become the ground BEFORE the eye is seated, the
+            // view is made and the plants and the mesh are built. Later in the frame, the
+            // plants were built on the old ground and the mesh on the new one around a view
+            // of the old: the mesh a pose came to rest on depended on which frame the tiles
+            // came in.
+            if self.surface_loaded {
+                self.advance_heights();
+            }
             let r_disp = self.planet_radius * display_scale(); // = 1.0 for Earth
                                                                // docs/43 Phase 4/5 — the fly camera builds the frame (absolute + camera-relative
                                                                // view·projection, the f64 eye, and the tangent frame). The terrain height under the camera
@@ -15409,7 +15442,6 @@ mod app {
                 if self.mesh_owed.due() {
                     self.invalidate_segment();
                 }
-                self.advance_heights();
                 self.advance_cover();
                 let t1 = crate::clock::now_seconds();
                 // The mesh: shape alone.
@@ -19130,7 +19162,12 @@ mod app {
         /// What the ground the plants stand on is made from, as a number that changes when it
         /// does: the tiles held, and how far relief is exaggerated.
         fn flora_ground_stamp(&self) -> (u64, u64) {
-            (self.tiles.generation(), self.relief_exag.to_bits())
+            // The measured tiles of both kinds: the stream's and the body's own height field.
+            let heights = self.heights.as_ref().map_or(0, |h| h.generation());
+            (
+                self.tiles.generation() ^ heights.rotate_left(32),
+                self.relief_exag.to_bits(),
+            )
         }
 
         /// Carry a plant build on until `until` (seconds on `clock`), stage by stage; `None` when
@@ -27018,6 +27055,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     fn the_ground_does_not_arrive_as_spikes() {
         const W: u32 = 640;
         const H: u32 = 480;
+        // The raster path alone, as this gate says and its bound is derived for: the rig's
+        // host stays silent. (Answered with the body's own heights the steepest edge here
+        // is 0.599, and it is ground: 584.5 m over 975.8 m of measured Alps at 46.5 N 10 E
+        // from 200 m, the generated term -4.4 m of it; docs/46 row 118, 4a. The ground a
+        // host answers with is held by `the_ground_does_not_arrive_as_spikes_when_tiles_do`.)
+        own_host();
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra = pollster::block_on(app::Terra::headless(W, H)).expect("headless Terra");
         terra
@@ -27577,6 +27620,21 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     assert!(arriving < 1_000_000, "the plants never finished arriving");
                 }
                 terra.finish_appearance();
+                terra.render().expect("a frame");
+                // The ground the host answered with has just become the ground (docs/46 row
+                // 118, 4a) and the plants are made again on it: photographed at rest.
+                let mut again = 0;
+                while terra.flora_pending() || {
+                    let cut = terra.flora_cut();
+                    cut[0] != cut[1]
+                } {
+                    terra.render().expect("a frame");
+                    again += 1;
+                    assert!(
+                        again < 1_000_000,
+                        "the plants never came to rest on the ground"
+                    );
+                }
                 for _ in 0..8 {
                     terra.render().expect("a frame");
                 }
@@ -27925,6 +27983,21 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
             terra.finish_appearance();
             terra.render().expect("a frame");
+            // The ground the host answered with has just become the ground (docs/46 row 118,
+            // 4a), and the plants are made again on it: photographed at rest, not one frame
+            // into that build.
+            let mut again = 0;
+            while terra.flora_pending() || {
+                let cut = terra.flora_cut();
+                cut[0] != cut[1]
+            } {
+                terra.render().expect("a frame");
+                again += 1;
+                assert!(
+                    again < 1_000_000,
+                    "the plants never came to rest on the ground"
+                );
+            }
             let with = fnv(&terra.frame_pixels().expect("pixels"));
             terra.set_draw_flora(false);
             terra.render().expect("a frame");

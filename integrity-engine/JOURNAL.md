@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — 4a: the ground changed before what was built on it was told
+
+**What.** A landed tile of the body's height field was the ground at once; the mesh and the window were told 6 to 30 frames later, the plants never, and the eye stood on the new ground under a mesh of the old. Now a landed tile is held until one step, at a frame's start, makes every landed tile the ground and tells the mesh, the far field, the window and the plants; the step waits for a mesh being filled.
+
+**Why.** Mac-Claude's item 4a: a part-built mesh on screen is what Robin sees as fragmenting. One cause served the mesh across frames, the plants not on the ground as it is, and the pasture eye 3.607 m off.
+
+**Verified.** Seen failing on `7118b86`, passing now: `a_mesh_built_across_frames_is_the_mesh_built_in_one`, `ground_that_lands_during_a_build_is_under_the_plants_after_one_more`, `the_eye_stands_on_the_ground_it_sees_at_the_pasture`, `plants_built_across_frames_are_the_plants_built_in_one`. The raster spikes gate met measured Alps (0.599 is ground) and is back on the raster alone. The Galway eye gate passes only because it judges before the finer tiles are the ground: that pass counts for nothing. Detail: docs/46 row 118.
+
 ## 2026-12-30 — the far field in a spread order: no sample thrown away
 
 **What.** The far field's coarser levels shown on the way were each sampled on their own grid by the surface rule, and a quarter to two thirds of their texels were outside the level law's bound from the mean of the body's own. Now the body's own grid is sampled once, a pass a level from the coarsest, and each level shown on the way is made of the body's texels sampled so far. The far field goes to the device in ten larger writes. The window's wait was asked to be relaxed and was not: by the window's arithmetic the relaxing asked for is the present rule.

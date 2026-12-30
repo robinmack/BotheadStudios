@@ -757,8 +757,11 @@ above are its reduction and nothing shifts again. The size of the shift on the w
 share of the light): 59x29 0.169; 118x59 0.099; 236x118 0.064; 472x236 0.040; 945x472
 0.025. One level followed as the passes land (118x59): 0.099, 0.048, 0.020, 0.010, 0.
 Declared edge: on a grid that does not halve evenly a level above is the mean of the level
-below it, exactly, and not of the body's own level (rule 3 holds level to level; 59x29 has
-185 of 1,711 texels more than the level law's bound from the body's own mean).
+below it, exactly, and not of the body's own level (rule 3 holds level to level). Against the
+body's own mean, texels more than the level law's bound off: 472x236: 1,316 of 111,392;
+59x29: 185 of 1,711; 29x14: 106 of 406 (docs/46 row 119, to be mended after row 118's
+open items). And the class map's far field, shown before the body's data comes, is another
+picture than the body's own: 0.057 of the light apart on average (docs/46 row 120).
 
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 

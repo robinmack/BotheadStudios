@@ -486,6 +486,9 @@ pub const TEXEL_PIXELS: f64 = 1.0;
 pub struct Store {
     pub manifest: Manifest,
     tiles: std::collections::HashMap<TileKey, Held>,
+    /// Tiles that have arrived and are not yet part of the ground ([`Store::land`]): held,
+    /// not asked for again, and answering nothing until [`Store::adopt`].
+    landed: std::collections::HashMap<TileKey, Held>,
     generation: u64,
     /// Whether the coarsest level is whole, kept as tiles come and go.
     whole: bool,
@@ -542,6 +545,7 @@ impl Store {
         Store {
             manifest,
             tiles: Default::default(),
+            landed: Default::default(),
             generation: 0,
             whole: false,
         }
@@ -648,12 +652,13 @@ impl Store {
         }
     }
 
-    /// **A tile has arrived**: `TILE_SPAN²` texels of `chans` bytes each, of which the first
-    /// three are read (a browser hands back four). Returns whether it was taken.
-    pub fn insert(&mut self, key: TileKey, bytes: &[u8], chans: usize) -> bool {
+    /// A tile's bytes as it is held: `TILE_SPAN²` texels of `chans` bytes each, of which the
+    /// first three are read (a browser hands back four). `None` where they are not a tile
+    /// of this store's.
+    fn decode(&self, key: TileKey, bytes: &[u8], chans: usize) -> Option<Held> {
         let n = (TILE_SPAN * TILE_SPAN) as usize;
         if chans < 3 || bytes.len() != n * chans || self.info(key.level).is_none() {
-            return false;
+            return None;
         }
         let mut height = Vec::with_capacity(n);
         let mut var = Vec::with_capacity(n);
@@ -661,14 +666,16 @@ impl Store {
             height.push(i16::from_be_bytes([t[0], t[1]]));
             var.push(t[2]);
         }
-        self.tiles.insert(
-            key,
-            Held {
-                height,
-                var,
-                beside: [false; 4],
-            },
-        );
+        Some(Held {
+            height,
+            var,
+            beside: [false; 4],
+        })
+    }
+
+    /// A tile becomes part of the ground.
+    fn place(&mut self, key: TileKey, held: Held) {
+        self.tiles.insert(key, held);
         self.mark_beside(key);
         for k in self.beside(key).into_iter().flatten() {
             self.mark_beside(k);
@@ -677,7 +684,47 @@ impl Store {
         if !self.whole && key.level == self.coarsest().level {
             self.whole = self.coarsest_is_whole();
         }
+    }
+
+    /// **A tile has arrived and is part of the ground at once.** Returns whether it was
+    /// taken.
+    pub fn insert(&mut self, key: TileKey, bytes: &[u8], chans: usize) -> bool {
+        let Some(held) = self.decode(key, bytes, chans) else {
+            return false;
+        };
+        self.landed.remove(&key);
+        self.place(key, held);
         true
+    }
+
+    /// ★ **A tile has arrived, and the ground does not change yet** (docs/46 row 118, 4a):
+    /// it is held, and not asked for again, and no answer reads it until [`adopt`]
+    /// (Self::adopt) makes every landed tile part of the ground in one step. The ground
+    /// changes under whatever was built on it; who holds the store says when, and tells
+    /// what was built in the same step. Returns whether it was taken.
+    pub fn land(&mut self, key: TileKey, bytes: &[u8], chans: usize) -> bool {
+        let Some(held) = self.decode(key, bytes, chans) else {
+            return false;
+        };
+        self.landed.insert(key, held);
+        true
+    }
+
+    /// How many tiles have landed and are not yet part of the ground.
+    pub fn landed(&self) -> usize {
+        self.landed.len()
+    }
+
+    /// Every landed tile becomes part of the ground, in one step. Which they were.
+    pub fn adopt(&mut self) -> Vec<TileKey> {
+        let mut keys: Vec<TileKey> = self.landed.keys().copied().collect();
+        keys.sort_by_key(|k| (std::cmp::Reverse(k.level), k.row, k.col));
+        for k in &keys {
+            if let Some(held) = self.landed.remove(k) {
+                self.place(*k, held);
+            }
+        }
+        keys
     }
 
     fn remove(&mut self, key: TileKey) {
@@ -948,7 +995,7 @@ impl Store {
     pub fn missing(&self, needed: &[TileKey]) -> Vec<TileKey> {
         needed
             .iter()
-            .filter(|k| !self.tiles.contains_key(k))
+            .filter(|k| !self.tiles.contains_key(k) && !self.landed.contains_key(k))
             .copied()
             .collect()
     }
@@ -965,6 +1012,7 @@ impl Store {
         for k in &gone {
             self.remove(*k);
         }
+        self.landed.retain(|k, _| keep.contains(k));
         gone.len()
     }
 }
@@ -1740,6 +1788,51 @@ mod tests {
         assert_eq!(s.manifest.levels.len(), 2);
         // A budget nothing fits leaves the manifest as it is.
         assert_eq!(Store::holding_whole(m, 1).manifest.levels.len(), 4);
+    }
+
+    /// ★ A landed tile is held and says nothing until it is adopted (docs/46 row 118, 4a):
+    /// the ground and its generation are as they were, the tile is not asked for again, and
+    /// after `adopt` the store is the one the tile was inserted into outright.
+    #[test]
+    fn a_landed_tile_is_not_the_ground_until_it_is_adopted() {
+        let (fine, coarse, mut store) = two_levels();
+        for col in 0..2 {
+            feed(&mut store, &coarse, 1, 0, col);
+        }
+        let g = fine.grid;
+        let (lat, lon) = (
+            90.0 - 128.5 * 180.0 / g.h as f64,
+            g.west_deg + 384.5 * 360.0 / g.w as f64,
+        );
+        let key = TileKey {
+            level: 0,
+            row: 0,
+            col: 1,
+        };
+        let before = store.height_at(lat, lon, None).unwrap();
+        let generation = store.generation();
+        let bytes = tile_bytes(&fine, store.manifest.enc, 1, 0);
+        assert!(store.missing(&[key]).contains(&key));
+        assert!(store.land(key, &bytes, 3));
+        assert_eq!(store.landed(), 1);
+        assert_eq!(store.height_at(lat, lon, None).unwrap(), before);
+        assert_eq!(store.generation(), generation);
+        assert!(store.missing(&[key]).is_empty(), "asked for again");
+        assert_eq!(store.adopt(), vec![key]);
+        assert_eq!(store.landed(), 0);
+        assert!(store.generation() > generation);
+        let mut outright = two_levels().2;
+        for col in 0..2 {
+            feed(&mut outright, &coarse, 1, 0, col);
+        }
+        feed(&mut outright, &fine, 0, 0, 1);
+        let adopted = store.height_at(lat, lon, None).unwrap();
+        assert_eq!(adopted, outright.height_at(lat, lon, None).unwrap());
+        assert!((adopted.0 - before.0).abs() > 1.0);
+        // A landed tile that is not kept is let go with the rest.
+        assert!(store.land(key, &bytes, 3));
+        store.keep_only(&[]);
+        assert_eq!(store.landed(), 0);
     }
 
     /// Letting go of a tile takes its say with it, and its neighbour's shared edge fades again.
