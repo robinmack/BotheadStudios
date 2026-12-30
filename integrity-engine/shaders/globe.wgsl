@@ -306,6 +306,12 @@ struct GroundLook {
     // Where in the detail window this is and the level of it read (`window` is its weight).
     p_uv : vec2<f32>,
     p_l : f32,
+    // A gate's instrument (`set_ground_shows_read`): the samples the dry share is read from
+    // here, as one over their spacing east plus one over their spacing north (1/m), the far
+    // field's and the window's by the window's weight; and the width of the window's fade
+    // here, metres (0 outside the window).
+    read_per_m : f32,
+    fade_m : f32,
 };
 
 // The material texel under `uv` at level `l` of an integer pyramid — unfiltered, as a material index
@@ -510,6 +516,8 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     out.lod = max(lod_g_raw, 0.0);
     out.p_uv = vec2<f32>(0.0);
     out.p_l = 0.0;
+    out.read_per_m = (1.0 / g_texel_e + 1.0 / g_texel_n) / exp2(lod_g);
+    out.fade_m = 0.0;
     // The window's share and its weight; the far field's share is read after the window, and
     // only where the window does not answer alone (it is sixteen reads where drawn larger
     // than its samples).
@@ -575,6 +583,9 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
                 out.window_texel_m = texel_n * exp2(l);
                 out.p_uv = uv;
                 out.p_l = l;
+                out.read_per_m = mix(out.read_per_m,
+                                     (1.0 / texel_e + 1.0 / texel_n) / exp2(l), w);
+                out.fade_m = margin * min(texel_e, texel_n);
                 // ★ A material is a NAME, and a name cannot be read between texels (docs/46
                 // row 104). Where the level read is drawn larger than its texels — a window
                 // shown at a coarse level while the finer ones are built — each texel's name
@@ -1391,6 +1402,14 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // the display's curve (bit 1024).
     if ((u32(u.plants.y) & 1024u) != 0u) {
         return vec4<f32>(vec3<f32>(g.dry), 1.0);
+    }
+    // A gate's instrument: where the dry share was read from (bit 1048576). Red: the
+    // spacing of its samples, as log2 of the metres `1 / read_per_m`, over 24. Green: the
+    // width of the window's fade, the same way. Blue: the window's weight.
+    if ((u32(u.plants.y) & 1048576u) != 0u) {
+        return vec4<f32>(clamp(log2(max(1.0 / g.read_per_m, 1.0)) / 24.0, 0.0, 1.0),
+                         clamp(log2(max(g.fade_m, 1.0)) / 24.0, 0.0, 1.0),
+                         g.window, 1.0);
     }
     // The instrument's frames (`plant_shown`): the ground is nothing in them.
     if ((u32(u.plants.y) & 1046528u) != 0u) {

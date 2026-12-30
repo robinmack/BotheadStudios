@@ -9242,6 +9242,9 @@ mod app {
         far_ground_counted: bool,
         /// A gate's control: the ground drawn as its dry share (`set_ground_shows_dry`).
         ground_shows_dry: bool,
+        /// A gate's instrument: the ground drawn as where its dry share was read from
+        /// (`set_ground_shows_read`).
+        ground_shows_read: bool,
         /// How far along the ground from the eye the nearest plant of each kind in the
         /// set stands, m (infinite where the set holds none).
         flora_nearest_m: Vec<f64>,
@@ -10556,6 +10559,7 @@ mod app {
                 // counted look, so any gate or still can be made one against the other.
                 far_ground_counted: std::env::var("FAR_GROUND_COUNTED").is_ok_and(|v| v != "0"),
                 ground_shows_dry: false,
+                ground_shows_read: false,
                 flora_nearest_m: Vec::new(),
                 flora_mean_without: 0,
                 look_view: None,
@@ -18645,6 +18649,11 @@ mod app {
                 + if self.flora_facing { 0.0 } else { 256.0 }
                 + if self.far_ground_counted { 0.0 } else { 512.0 }
                 + if self.ground_shows_dry { 1024.0 } else { 0.0 }
+                + if self.ground_shows_read {
+                    1_048_576.0
+                } else {
+                    0.0
+                }
                 + [
                     0.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0,
                     524288.0,
@@ -20170,6 +20179,16 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_ground_shows_dry(&mut self, on: bool) {
             self.ground_shows_dry = on;
+        }
+
+        /// A gate's instrument (docs/46 row 118, 4d): the ground is drawn as where each
+        /// pixel's dry share was read from. Red: the spacing of the samples read, as log2
+        /// of the metres `1 / (1/east + 1/north)`, over 24 (the far field's and the
+        /// window's by the window's weight). Green: the width of the window's fade there,
+        /// the same way. Blue: the window's weight.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_ground_shows_read(&mut self, on: bool) {
+            self.ground_shows_read = on;
         }
 
         /// The body's radius, m. Native only.
@@ -25494,8 +25513,18 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     ///    smoothly between its samples can: the steepest the cubic B-spline over samples of
     ///    0 and 1 rises in one sample (worked out here from its own weights), times the
     ///    ground one pixel covers (the sphere's own geometry, at the picture's corner, where
-    ///    it is most) over the far field's sample spacing each way. The least step the two
-    ///    codes allow is what is held, so the display's rounding is not charged to it.
+    ///    it is most) over the spacing, each way, of THE SAMPLES THAT PIXEL'S SHARE WAS READ
+    ///    FROM (`set_ground_shows_read`: the far field's level or the window's, by the
+    ///    window's weight); and, where the window is fading into the far field, the most
+    ///    its weight changes over one pixel (1.5 over the fade's width, a smoothstep's
+    ///    steepest) besides. The least step the two codes allow is what is held, so the
+    ///    display's rounding is not charged to it; of the spacing the LARGEST its code
+    ///    allows, so the rounding there is charged to the engine.
+    ///    ★ Restated 2026-12-30 (decided by the Claude on Robin's Mac): the bound stood on
+    ///    the class map's spacing (19.5 km) at every pixel, though a window with texels of
+    ///    1,324 m and 331 m stands at these two heights. It would have passed a window
+    ///    showing squares of its own texels' size, and it would fail a true edge read from
+    ///    the window's finer samples.
     /// 2. The control: both wet and dry ground are in the picture from 400 km, and the
     ///    share is not one value from 63 km. A picture of one value passes anything.
     #[test]
@@ -25561,6 +25590,15 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 terra.render().expect("a frame");
             }
             let px = terra.frame_pixels().expect("a frame to read");
+            // Where each pixel's share was read from: the same frame, as the instrument.
+            terra.set_ground_shows_dry(false);
+            terra.set_ground_shows_read(true);
+            for _ in 0..2 {
+                terra.render().expect("a frame");
+            }
+            let read = terra.frame_pixels().expect("a frame to read");
+            terra.set_ground_shows_read(false);
+            terra.set_ground_shows_dry(true);
             // The ground one pixel covers, at most: along the line from the point under the
             // eye, at the picture's corner. A line of sight `t` off the vertical meets the
             // sphere at the arc `radius * (asin((radius + alt) / radius * sin t) - t)`.
@@ -25569,42 +25607,58 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 + (0.5 * ((w * w + h * h) as f64).sqrt() * one_px.tan()).atan();
             let arc = |t: f64| radius * (((radius + alt) / radius * t.sin()).asin() - t);
             let px_m = (arc(corner) - arc(corner - one_px)).max(arc(one_px));
-            // The far field's samples: the cover's grid. East to west they are closest at
-            // the latitude in the picture farthest from the equator.
-            let north = lat.abs() + (arc(corner) / radius).to_degrees();
-            let sample_n = std::f64::consts::PI * radius / lc.h as f64;
-            let sample_e = std::f64::consts::TAU * radius * north.to_radians().cos() / lc.w as f64;
-            let bound = steepest * px_m * (1.0 / sample_e + 1.0 / sample_n);
+            // The samples a pixel's share was read from, as the metres `1 / (1/east +
+            // 1/north)` (the largest its code allows), and the most the window's fade adds
+            // between two pixels there (nothing where the window's weight is 0 or 1).
+            let metres = |code: u8| (24.0 * light_of(code, 0.5)).exp2();
+            let read_m = |x: usize, y: usize| metres(read[(y * w + x) * 4]);
+            let fade = |x: usize, y: usize| {
+                let i = (y * w + x) * 4;
+                if read[i + 2] == 0 || read[i + 2] == u8::MAX {
+                    0.0
+                } else {
+                    1.5 * px_m / metres(read[i + 1])
+                }
+            };
+            let bound_at =
+                |x: usize, y: usize| (steepest * px_m / read_m(x, y) + fade(x, y)).min(1.0);
             let at = |x: usize, y: usize| px[(y * w + x) * 4];
             let (mut worst, mut where_, mut over) = (0.0f64, (0usize, 0usize), 0usize);
+            let (mut bound, mut finest, mut coarsest) = (0.0f64, f64::MAX, 0.0f64);
             let (mut lo, mut hi) = (u8::MAX, u8::MIN);
             for y in 0..h {
                 for x in 0..w {
                     let c = at(x, y);
                     lo = lo.min(c);
                     hi = hi.max(c);
+                    finest = finest.min(read_m(x, y));
+                    coarsest = coarsest.max(read_m(x, y));
                     for (nx, ny) in [(x + 1, y), (x, y + 1)] {
                         if nx >= w || ny >= h {
                             continue;
                         }
                         let n = at(nx, ny);
                         let (a, b) = (c.min(n), c.max(n));
-                        // The least step the two codes allow.
+                        // The least step the two codes allow, against the smaller of the
+                        // two pixels' bounds.
                         let step = (light_of(b, -0.5) - light_of(a, 0.5)).max(0.0);
-                        if step > worst {
+                        let here = bound_at(x, y).min(bound_at(nx, ny));
+                        if step - here > worst - bound {
                             worst = step;
+                            bound = here;
                             where_ = (x, y);
                         }
-                        if step > bound {
+                        if step > here {
                             over += 1;
                         }
                     }
                 }
             }
             println!(
-                "from {:.0} km: one pixel covers at most {px_m:.0} m of samples {sample_e:.0} m \
-                 by {sample_n:.0} m; the dry share from {:.3} to {:.3}; its largest step \
-                 between neighbours {worst:.3} at {where_:?} against {bound:.3}; {over} pairs over",
+                "from {:.0} km: one pixel covers at most {px_m:.0} m; the share is read from \
+                 samples of {finest:.0} m to {coarsest:.0} m (as 1 / (1/east + 1/north)); the \
+                 dry share from {:.3} to {:.3}; the step farthest over its bound {worst:.3} \
+                 at {where_:?} against {bound:.3}; {over} pairs over",
                 alt / 1000.0,
                 light_of(lo, 0.0),
                 light_of(hi, 0.0),
