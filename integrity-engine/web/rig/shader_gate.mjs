@@ -11,6 +11,12 @@ import { readFileSync } from 'node:fs';
 const PORT = process.env.PORT, OUT = process.env.OUT || '/tmp/gf-browser-gate';
 const b = await chromium.launch({ headless: false, args: ARGS });
 const p = await b.newPage({ viewport: { width: 640, height: 400 } });
+// ★ The gate asks for a window's build whole in a frame (`set_appearance_slice_ms(0)`, below), and
+// on this page that one frame is 109 to 113 s of work (8.4 million texels at 13 µs each, measured
+// 2026-12-30): the page answers nothing meanwhile. A photograph waited 30 s (the tool's own
+// default) and the gate said "the page did not come up" of a page that had (docs/46 row 118).
+// The gate's patience is for the build it asks for; it bounds nothing of the engine's.
+p.setDefaultTimeout(Number(process.env.GATE_PATIENCE_MS || 300000));
 const said = [];
 p.on('console', (m) => {
   const t = m.text();
