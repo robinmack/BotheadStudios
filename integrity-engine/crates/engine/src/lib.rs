@@ -20332,6 +20332,13 @@ mod app {
             more.iter().map(|&v| f64::from(v)).collect()
         }
 
+        /// What the last lighting of the looks' table took, ms, and nothing if none was made
+        /// since this was last asked (a gate's look).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn take_canopy_lit_ms(&mut self) -> f64 {
+            std::mem::take(&mut self.canopy_lit_ms)
+        }
+
         /// The looks' table as the device holds it now, number by number (a gate's look).
         #[cfg(not(target_arch = "wasm32"))]
         pub fn canopy_looks_shown(&self) -> Vec<f32> {
@@ -26062,7 +26069,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// native half, where there is no browser and no display's pause: what is over here is
     /// OUR algorithm. The plants and the mesh are sliced as a page slices them
     /// (`FLORA_SLICE_MS`, `MESH_SLICE_MS`; a native world builds them whole by default), the
-    /// window's build is at its own default, and the rig's host answers as the site does.
+    /// window's build is at its own default, the rig's host answers as the site does, and
+    /// the plants' table counted at build time is given as a page is served it.
     ///
     /// The eye rests 900 frames at the world's first pose, is placed over the pasture at
     /// 100 m, and every `render()` of the next 4,000 frames is timed by the wall clock, its
@@ -26095,6 +26103,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             )
             .expect("the shipped Earth loads");
         terra.set_epoch_sun_over_lon(-8.5);
+        // The table counted at build time, as a page is served it: no count is made here
+        // (its own timing is `where_a_count_is_made_no_frames_share_of_it_is_over_twice_its_slice`).
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
         terra.set_draw_flora(true);
         terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
         terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
@@ -26155,6 +26167,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             by_phase.join(", ")
         );
         assert!(
+            terra.canopy_count()[6] == 1.0,
+            "the control is lost: the table shown is not the one counted at build time"
+        );
+        assert!(
             over == 0,
             "{over} frames over {BOUND_MS:.1} ms at a pose, the worst {worst_frame:.1} ms: {}",
             by_phase.join(", ")
@@ -26198,6 +26214,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             )
             .expect("the shipped Earth loads");
         terra.set_epoch_sun_over_lon(-8.5);
+        // The table counted at build time, as a page is served it: no count is made here
+        // (its own timing is `where_a_count_is_made_no_frames_share_of_it_is_over_twice_its_slice`).
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
         terra.set_draw_flora(true);
         terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
         terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
@@ -26248,6 +26268,99 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             worst[2],
             worst[1],
             worst_at
+        );
+    }
+
+    /// ★ **WHERE A COUNT IS MADE, NO FRAME'S SHARE OF IT IS OVER TWICE ITS SLICE** (docs/46
+    /// row 118, 4e; ordered by the Claude on Robin's Mac, 2026-12-30). A page served the
+    /// table counted at build time makes no count; a build without its table counts the
+    /// stands in the frames it draws, a slice a frame (an eighth of the mesh's). This is
+    /// that path's own timing: a world NOT served the table, the eye at rest at 100 m over
+    /// the pasture, the mesh and the plants sliced as a page slices them, until every line
+    /// is counted until sure.
+    ///
+    /// Held: in no frame do the counting and the lighting of the table together take more
+    /// than twice the count's slice (the engine's own rule for a sliced job, the one its
+    /// "OVER" lines keep). The control: a count was made here, to its end. Printed: the
+    /// worst counting in a frame, the worst lighting, and the frames over 33.3 ms.
+    ///
+    /// A time is this machine's on the day: run it alone.
+    #[test]
+    #[ignore = "needs a GPU adapter; a timing, run alone"]
+    fn where_a_count_is_made_no_frames_share_of_it_is_over_twice_its_slice() {
+        let slice = app::MESH_SLICE_MS / 8.0;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+        terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
+        terra.place_camera(53.5, -8.5, 100.0, 0.0, -0.6);
+        terra.take_canopy_lit_ms();
+        let (mut counting_worst, mut lit_worst, mut lit_n) = (0.0f64, 0.0f64, 0usize);
+        let (mut over_slice, mut worst_share, mut over_bound) = (0usize, 0.0f64, 0usize);
+        let mut spent = terra.canopy_count()[4];
+        let mut frames = 0usize;
+        let ended = loop {
+            let t0 = std::time::Instant::now();
+            terra.render().expect("a frame");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            frames += 1;
+            let c = terra.canopy_count();
+            // The count's own sum begins again when a count does.
+            let counting = (c[4] - spent).max(0.0);
+            spent = c[4];
+            let lit = terra.take_canopy_lit_ms();
+            counting_worst = counting_worst.max(counting);
+            if lit > 0.0 {
+                lit_n += 1;
+                lit_worst = lit_worst.max(lit);
+            }
+            if counting + lit > 2.0 * slice {
+                over_slice += 1;
+            }
+            worst_share = worst_share.max(counting + lit);
+            if frames > 60 && ms > 1000.0 / 30.0 {
+                over_bound += 1;
+            }
+            assert!(
+                c[6] == 0.0,
+                "the table shown is one counted at build time: {c:?}"
+            );
+            if c[2] > 0.0 && c[1] == c[2] {
+                break true;
+            }
+            if frames >= 12_000 {
+                println!("the count did not end in {frames} frames: {c:?}");
+                break false;
+            }
+        };
+        println!(
+            "a count made in the frames, {frames} frames: the worst counting in a frame {counting_worst:.1} ms and the worst lighting {lit_worst:.1} ms ({lit_n} lightings) on a slice of {slice:.1} ms; {over_slice} frames over twice the slice, the worst {worst_share:.1} ms; {over_bound} frames over 33.3 ms after the first 60"
+        );
+        assert!(
+            lit_n > 0,
+            "the control is lost: no table was lit of a count"
+        );
+        assert!(ended, "the count never ended");
+        assert!(
+            worst_share <= 2.0 * slice,
+            "{over_slice} frames gave the count more than twice its {slice:.1} ms slice, the worst {worst_share:.1} ms (counting at most {counting_worst:.1}, lighting at most {lit_worst:.1})"
         );
     }
 
