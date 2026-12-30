@@ -20062,6 +20062,58 @@ mod app {
             )
         }
 
+        /// A gate's look: where on the body's sphere the last frame's pixel `(x, y)` of a
+        /// `w` by `h` picture looks, `[latitude, longitude]` in degrees; empty where its
+        /// line of sight misses the sphere. The relief is not in it.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn pixel_lat_lon(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<f64> {
+            let Some((vp, eye)) = self.look_view else {
+                return Vec::new();
+            };
+            let inv = vp.inverse();
+            let ndc = |z: f32| {
+                inv.project_point3(glam::Vec3::new(
+                    (x as f32 + 0.5) / w as f32 * 2.0 - 1.0,
+                    1.0 - (y as f32 + 0.5) / h as f32 * 2.0,
+                    z,
+                ))
+            };
+            let (a, b) = (ndc(0.25).as_dvec3(), ndc(0.75).as_dvec3());
+            let d = if a.length() > b.length() {
+                a - b
+            } else {
+                b - a
+            }
+            .normalize_or_zero();
+            let along = eye.dot(d);
+            // The view is in the display's units, the eye from the body's centre.
+            let r = self.planet_radius * display_scale();
+            let under = along * along - (eye.length_squared() - r * r);
+            if under < 0.0 || -along - under.sqrt() <= 0.0 {
+                return Vec::new();
+            }
+            let p = (eye + d * (-along - under.sqrt())).normalize_or_zero();
+            vec![
+                p.y.clamp(-1.0, 1.0).asin().to_degrees(),
+                (-p.z).atan2(p.x).to_degrees(),
+            ]
+        }
+
+        /// A gate's reading of the body's measured cover at a point, from the store itself:
+        /// `[the liquid's share, the share the cover does not map]` over a footprint (the
+        /// finest level held there where none is given). Empty where the body has no cover.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn cover_liquid_at(&self, lat: f64, lon: f64, footprint_m: f64) -> Vec<f64> {
+            let Some(cover) = self.cover.as_ref() else {
+                return Vec::new();
+            };
+            let f = cover.fractions_at(lat, lon, (footprint_m > 0.0).then_some(footprint_m));
+            let ask = self.cover_ask();
+            let (_, more) =
+                Self::cover_sorted(&f, &self.cover_kinds, &ask.foliage, ask.liquid, None);
+            more.iter().map(|&v| f64::from(v)).collect()
+        }
+
         /// The looks' table as the device holds it now, number by number (a gate's look).
         #[cfg(not(target_arch = "wasm32"))]
         pub fn canopy_looks_shown(&self) -> Vec<f32> {
@@ -25527,6 +25579,16 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     ///    the window's finer samples.
     /// 2. The control: both wet and dry ground are in the picture from 400 km, and the
     ///    share is not one value from 63 km. A picture of one value passes anything.
+    /// 3. ★ **The share shown is the cover's** (2026-12-30). Clause 1 judges how a level is
+    ///    read; it cannot see what the level holds, and the squares along Ireland's coast
+    ///    were in what the window's texels held (the class map's name, one every 19.5 km,
+    ///    in texels of 1.3 km), read faithfully. So: at every eighth pixel each way, where
+    ///    the body's measured cover maps the ground, the dry share shown lies between the
+    ///    least and the most of one less the cover's liquid share (`cover_liquid_at`, the
+    ///    store itself) over the ground the pixel could have been read from: one pixel
+    ///    and two samples of the level read each way (the cubic's reach), the cover asked
+    ///    in cells an eighth of that across. No tolerance but the display's code. The
+    ///    picture may not show wet or dry ground the cover does not hold nearby.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_liquids_edge_is_a_share_of_the_footprint() {
@@ -25668,6 +25730,70 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     "from {:.0} km the dry share steps by {worst:.3} between neighbouring \
                      pixels at {where_:?}, and a level read between its samples steps by at \
                      most {bound:.3} there ({over} pairs over)",
+                    alt / 1000.0
+                ));
+            }
+            // Clause 3: the share shown against the cover's own, nearby.
+            let (mut judged, mut outside, mut worst_out, mut where_out) =
+                (0usize, 0usize, 0.0f64, (0usize, 0usize, 0.0, 0.0, 0.0));
+            for y in (4..h).step_by(8) {
+                for x in (4..w).step_by(8) {
+                    let at_px = terra.pixel_lat_lon(x, y, w, h);
+                    if at_px.len() < 2 {
+                        continue;
+                    }
+                    // A sample's north side is at most `read_m * (1 + 1 / cos(lat))`.
+                    let sample = read_m(x, y) * (1.0 + 1.0 / at_px[0].to_radians().cos());
+                    let reach = px_m + 2.0 * sample;
+                    let cell = reach / 8.0;
+                    let (mut driest, mut wettest, mut mapped) = (0.0f64, 1.0f64, true);
+                    for j in -8i32..=8 {
+                        for i in -8i32..=8 {
+                            let la = at_px[0] + (f64::from(j) * cell / radius).to_degrees();
+                            let lo_ = at_px[1]
+                                + (f64::from(i) * cell / (radius * la.to_radians().cos()))
+                                    .to_degrees();
+                            let c = terra.cover_liquid_at(la, lo_, cell);
+                            if c.len() < 2 || c[1] > 0.001 {
+                                mapped = false;
+                                continue;
+                            }
+                            driest = driest.max(1.0 - c[0]);
+                            wettest = wettest.min(1.0 - c[0]);
+                        }
+                    }
+                    if !mapped {
+                        continue;
+                    }
+                    judged += 1;
+                    let c = at(x, y);
+                    let out = (light_of(c, -0.5) - driest).max(wettest - light_of(c, 0.5));
+                    if out > 0.0 {
+                        outside += 1;
+                        if out > worst_out {
+                            worst_out = out;
+                            where_out = (x, y, light_of(c, 0.0), wettest, driest);
+                        }
+                    }
+                }
+            }
+            println!(
+                "from {:.0} km: of {judged} pixels on mapped ground, {outside} show a dry share \
+                 the cover does not hold nearby; the farthest by {worst_out:.3} at {where_out:?} \
+                 (x, y, shown, the cover's least, its most)",
+                alt / 1000.0
+            );
+            if judged == 0 {
+                failures.push(format!(
+                    "from {:.0} km no pixel stands on ground the cover maps: clause 3 judged nothing",
+                    alt / 1000.0
+                ));
+            }
+            if outside > 0 {
+                failures.push(format!(
+                    "from {:.0} km {outside} of {judged} pixels show a dry share the cover does \
+                     not hold within reach; the farthest by {worst_out:.3} at {where_out:?} (x, y, \
+                     shown, the cover's least, its most)",
                     alt / 1000.0
                 ));
             }
