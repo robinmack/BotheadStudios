@@ -3,6 +3,27 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — 4e: the window's rebuild keeps its slice; the late "mesh" frames were the plants' table
+
+The timing gate (4,000 frames at 100 m over the pasture, native, plants and mesh sliced as a
+page slices them) stood at 14, 14, 13 frames over 33.3 ms.
+
+The window. One cause: the pieces the drawn window had built were handed to the new window by
+the drawn piece's rows. From orbit one drawn texel is 0.19°; the window at 100 m fits inside
+it, so a piece holding it re-read the whole new window in one frame (54 to 90 ms, four
+times). Now a piece is given in strips of the new window's own rows. 8, 10, 8 over after.
+
+The mesh that was not. Mac-Claude asked what asks for a mesh 78 s after the pose. Nothing
+does: no mesh is begun after the second frame. The 65 ms once every 1.3 s was the plants'
+table being lit whole again each time the count finished a line; the count's first patches
+take 79 s. A page served the build-time table never counts, so for a page this was the rig;
+for a build without its table it is ours, and a line is now lit alone, to the bit the same
+table. 3, 2, 4 over after.
+
+Left: the first frame after a pose (92 ms, unplaced), the table's first whole lighting once
+a count, and now and then a 28 to 34 ms step of the window's own making ready. The gate
+stays failing. docs/46 row 118.
+
 ## 2026-12-30 — 4d: the liquid's share is the cover's, a fraction; the squares along the coast
 
 **What.** From 400 km and 63 km over Ireland the wet ground was whole squares about 20 km across,

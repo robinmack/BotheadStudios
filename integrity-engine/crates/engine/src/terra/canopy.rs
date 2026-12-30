@@ -1004,67 +1004,81 @@ impl Counted {
 /// [`Counted`] of a count's lines (by kind, by line of the table), in a table with room for
 /// `room` kinds. Lines not yet counted are left as nothing.
 pub fn counted(lines: &[Line], room: usize) -> Counted {
-    let per_end = looks_per_end(room);
-    let entries = room * ZENITHS * AZIMUTHS * SHARES.len();
-    let under_each = EYE_SHARES.len().div_ceil(4);
-    let mut looks = vec![[0.0f32; 4]; 2 * per_end];
-    for (at, end, seen) in lines
-        .iter()
-        .enumerate()
-        .flat_map(|(at, ends)| [(at, 0, &ends[0]), (at, 1, &ends[1])])
-    {
-        for ai in 0..AZIMUTHS {
-            for (si, seen) in seen.iter().enumerate() {
-                let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
-                let b = end * per_end + entry * 4;
-                let mut l = seen.look(DVec3::X, table_bearing(ai));
-                // The look's first `vec4` carries the stand's top (m) beside what it hides.
-                looks[b] = [seen.top_m as f32, 0.0, 0.0, l.hidden_per_share as f32];
-                // What the stand hides from an eye inside it, by eye height.
-                for (hi, under) in seen.hidden_under.iter().enumerate() {
-                    looks[end * per_end
-                        + entries * (4 + SUN_HEIGHTS_DEG.len())
-                        + entry * under_each
-                        + hi / 4][hi % 4] = *under as f32;
-                }
-                for (hi, deg) in SUN_HEIGHTS_DEG.iter().enumerate() {
-                    let h = deg.to_radians();
-                    l = seen.look(DVec3::new(h.cos(), h.sin(), 0.0), table_bearing(ai));
-                    looks[end * per_end + entries * 4 + hi * entries + entry] = [
-                        l.direct[0] as f32,
-                        l.direct[1] as f32,
-                        l.direct[2] as f32,
-                        0.0,
-                    ];
-                }
-                for band in 0..3 {
-                    looks[b + 1 + band] = [
-                        l.colour_normal[band][0] as f32,
-                        l.colour_normal[band][1] as f32,
-                        l.colour_normal[band][2] as f32,
-                        l.colour[band] as f32,
-                    ];
-                }
-            }
-        }
+    let mut made = Counted {
+        looks: vec![[0.0f32; 4]; 2 * looks_per_end(room)],
+        beams: vec![0.0f32; room * 2 * SHARES.len() * BEAM_HEIGHTS],
+    };
+    for at in 0..lines.len() {
+        made.line_counted(lines, at, room);
     }
-    // The stand's response by the Sun's height above its ground's plane, counted from
-    // straight above (a kind's first line).
-    let mut beams = vec![0.0f32; room * 2 * SHARES.len() * BEAM_HEIGHTS];
-    for kind in 0..room {
-        let Some(ends) = lines.get(kind * ZENITHS) else {
-            continue;
+    made
+}
+
+impl Counted {
+    /// ★ **One line of the count takes its place in the table, and only that line is lit**
+    /// (docs/46 row 118, 4e): the table as [`counted`] makes it of `lines`, where it held
+    /// the same lines but for the `at`-th. A line's entries are made of that line alone
+    /// (and a kind's response to the Sun of its first line alone), so nothing else of the
+    /// table moves. A count refined a line at a time lit the whole table again at every
+    /// line (measured: 55 to 72 ms in one frame, at each line of the count).
+    pub fn line_counted(&mut self, lines: &[Line], at: usize, room: usize) {
+        let Some(ends) = lines.get(at) else {
+            return;
         };
+        let per_end = looks_per_end(room);
+        let entries = room * ZENITHS * AZIMUTHS * SHARES.len();
+        let under_each = EYE_SHARES.len().div_ceil(4);
+        let looks = &mut self.looks;
         for (end, seen) in ends.iter().enumerate() {
-            for (si, seen) in seen.iter().enumerate() {
-                for h in 0..BEAM_HEIGHTS {
-                    beams[((kind * 2 + end) * SHARES.len() + si) * BEAM_HEIGHTS + h] =
-                        seen.response(beam_height(h)) as f32;
+            for ai in 0..AZIMUTHS {
+                for (si, seen) in seen.iter().enumerate() {
+                    let entry = (at * AZIMUTHS + ai) * SHARES.len() + si;
+                    let b = end * per_end + entry * 4;
+                    let mut l = seen.look(DVec3::X, table_bearing(ai));
+                    // The look's first `vec4` carries the stand's top (m) beside what it hides.
+                    looks[b] = [seen.top_m as f32, 0.0, 0.0, l.hidden_per_share as f32];
+                    // What the stand hides from an eye inside it, by eye height.
+                    for (hi, under) in seen.hidden_under.iter().enumerate() {
+                        looks[end * per_end
+                            + entries * (4 + SUN_HEIGHTS_DEG.len())
+                            + entry * under_each
+                            + hi / 4][hi % 4] = *under as f32;
+                    }
+                    for (hi, deg) in SUN_HEIGHTS_DEG.iter().enumerate() {
+                        let h = deg.to_radians();
+                        l = seen.look(DVec3::new(h.cos(), h.sin(), 0.0), table_bearing(ai));
+                        looks[end * per_end + entries * 4 + hi * entries + entry] = [
+                            l.direct[0] as f32,
+                            l.direct[1] as f32,
+                            l.direct[2] as f32,
+                            0.0,
+                        ];
+                    }
+                    for band in 0..3 {
+                        looks[b + 1 + band] = [
+                            l.colour_normal[band][0] as f32,
+                            l.colour_normal[band][1] as f32,
+                            l.colour_normal[band][2] as f32,
+                            l.colour[band] as f32,
+                        ];
+                    }
+                }
+            }
+        }
+        // The stand's response by the Sun's height above its ground's plane, counted from
+        // straight above (a kind's first line).
+        if at % ZENITHS == 0 && at / ZENITHS < room {
+            let kind = at / ZENITHS;
+            for (end, seen) in ends.iter().enumerate() {
+                for (si, seen) in seen.iter().enumerate() {
+                    for h in 0..BEAM_HEIGHTS {
+                        self.beams[((kind * 2 + end) * SHARES.len() + si) * BEAM_HEIGHTS + h] =
+                            seen.response(beam_height(h)) as f32;
+                    }
                 }
             }
         }
     }
-    Counted { looks, beams }
 }
 
 /// Every line of the table for these kinds (each its mesh at the season's two ends and its
@@ -3307,5 +3321,57 @@ mod tests {
             worst.1,
             bound * 100.0
         );
+    }
+
+    /// ★ **A line counted further is lit alone, and the table is the one lit whole** (docs/46
+    /// row 118, 4e): of lines made up here (no count is needed to ask it), a table lit of
+    /// the lines before, with one line and then a kind's first line put in their places,
+    /// is to the bit the table [`counted`] makes of the lines after; and a line past the
+    /// lines held changes nothing.
+    #[test]
+    fn a_line_counted_further_is_lit_alone_and_the_table_is_the_same() {
+        let room = 2;
+        let seen = |n: usize| Seen {
+            hidden_per_share: 0.1 + 0.01 * n as f64,
+            hidden_under: (0..EYE_SHARES.len())
+                .map(|h| 0.001 * (n + h) as f64)
+                .collect(),
+            top_m: 1.0 + n as f64,
+            colour: [0.2, 0.3 + 0.001 * n as f64, 0.1],
+            colour_normal: [
+                [0.01, 0.2, 0.0],
+                [0.0, 0.3, 0.02 * n as f64],
+                [0.0, 0.1, 0.0],
+            ],
+            facing: vec![
+                Facing {
+                    colour: [0.1, 0.2, 0.05],
+                    normal: DVec3::Y,
+                },
+                Facing {
+                    colour: [0.1, 0.1 + 0.001 * n as f64, 0.05],
+                    normal: DVec3::new(0.6, 0.8, 0.0),
+                },
+            ],
+        };
+        let line = |n: usize| -> Line {
+            [
+                std::array::from_fn(|si| seen(n * 10 + si)),
+                std::array::from_fn(|si| seen(n * 10 + si + 5)),
+            ]
+        };
+        let before: Vec<Line> = (0..room * ZENITHS).map(line).collect();
+        let mut after = before.clone();
+        after[ZENITHS + 3] = line(400);
+        after[ZENITHS] = line(500);
+        let whole = counted(&after, room);
+        assert_ne!(whole, counted(&before, room));
+        let mut made = counted(&before, room);
+        made.line_counted(&after, ZENITHS + 3, room);
+        assert_ne!(made, whole, "the kind's first line is not yet in");
+        made.line_counted(&after, ZENITHS, room);
+        assert_eq!(made, whole);
+        made.line_counted(&after, room * ZENITHS, room);
+        assert_eq!(made, whole);
     }
 }

@@ -18308,6 +18308,8 @@ mod app {
                     frames: 0,
                 });
             }
+            // The line a count has just counted until sure, if it has: it alone is lit below.
+            let mut line_in: Option<usize> = None;
             if let Some(job) = self.canopy_job.as_mut() {
                 let began = crate::clock::now_seconds();
                 let began_at = job.seen.len();
@@ -18408,7 +18410,7 @@ mod app {
                     if let Some(line) = self.canopy_seen.get_mut(at) {
                         *line = job.seen[at].clone();
                     }
-                    self.canopy_lit_for = None;
+                    line_in = Some(at);
                 }
                 // A count that overran its slice says so, with where it was (the recorder's
                 // rule, docs/46 row 104: a long frame names its step).
@@ -18446,11 +18448,24 @@ mod app {
             // 118). Only the direct light turns on the Sun; it follows the rest, a height
             // after another. Nothing is lit again as the Sun moves.
             let lit_for = 0;
-            if ready && self.canopy_lit_for != Some(lit_for) {
+            // ★ A line counted further is lit ALONE, in the table already lit (docs/46 row
+            // 118, 4e; `Counted::line_counted`): the whole table was lit again at every
+            // line of a count, 55 to 72 ms in one frame each.
+            let whole = self.canopy_lit_for != Some(lit_for);
+            if ready && (whole || line_in.is_some()) {
                 self.canopy_lit_for = Some(lit_for);
                 let began_s = crate::clock::now_seconds();
-                let made = match (&self.canopy_shipped, self.canopy_from_shipped) {
-                    (Some(shipped), true) => shipped.clone(),
+                let made = match (
+                    &self.canopy_shipped,
+                    self.canopy_from_shipped,
+                    self.canopy_counted.take().filter(|_| !whole),
+                    line_in,
+                ) {
+                    (Some(shipped), true, ..) => shipped.clone(),
+                    (_, _, Some(mut lit), Some(at)) => {
+                        lit.line_counted(&self.canopy_seen, at, CANOPY_KINDS);
+                        lit
+                    }
                     _ => canopy::counted(&self.canopy_seen, CANOPY_KINDS),
                 };
                 assert_eq!(made.looks.len(), 2 * CANOPY_END);

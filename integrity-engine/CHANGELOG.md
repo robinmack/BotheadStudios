@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- The window's rebuild under landed tiles keeps its slice (a built piece is given in strips of the new window's rows), and a line of the plants' count is lit alone instead of the whole table (docs/46 row 118, 4e).
 - **Liquid along a coast and over lakes follows the body's measured cover** (docs/46 row 118, 4d):
   the share of each pixel that is dry is one less the cover's liquid share, a fraction, where the
   cover maps the ground. It was the class map's name, and showed as squares about 20 km across from
