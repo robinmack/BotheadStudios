@@ -25917,6 +25917,110 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// ★★ **AT A POSE, NO WORK OF OURS TAKES A FRAME OVER THE BOUND** (docs/46 row 118, 4e;
+    /// the gate ordered by the Claude on Robin's Mac, 2026-12-30). Robin's bound is 33.3 ms a
+    /// frame on this workstation, and a frame over it is ours or the browser's. This is the
+    /// native half, where there is no browser and no display's pause: what is over here is
+    /// OUR algorithm. The plants and the mesh are sliced as a page slices them
+    /// (`FLORA_SLICE_MS`, `MESH_SLICE_MS`; a native world builds them whole by default), the
+    /// window's build is at its own default, and the rig's host answers as the site does.
+    ///
+    /// The eye rests 900 frames at the world's first pose, is placed over the pasture at
+    /// 100 m, and every `render()` of the next 4,000 frames is timed by the wall clock, its
+    /// wait on the device included. Held: none is over 33.3 ms. Printed for the placing:
+    /// the frames over, by the phase that took most of each (`frame_phases`: before the
+    /// surface, housekeeping, the mesh, the window, after it), with the worst of each.
+    ///
+    /// A time is this machine's on the day: run it alone, and three times, before a figure
+    /// is quoted. Nothing here is tuned; the bound is Robin's.
+    #[test]
+    #[ignore = "needs a GPU adapter; a timing, run alone"]
+    fn at_a_pose_no_work_of_ours_takes_a_frame_over_the_bound() {
+        const BOUND_MS: f64 = 1000.0 / 30.0;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+        terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
+        for _ in 0..900 {
+            terra.render().expect("a frame");
+        }
+        terra.place_camera(53.5, -8.5, 100.0, 0.0, -0.6);
+        const PHASES: [&str; 5] = [
+            "before the surface",
+            "housekeeping",
+            "the mesh",
+            "the window",
+            "after it",
+        ];
+        let (mut n, mut worst) = ([0usize; 5], [0.0f64; 5]);
+        let (mut over, mut sum_over, mut worst_frame) = (0usize, 0.0f64, 0.0f64);
+        let mut times = Vec::with_capacity(4000);
+        let began = std::time::Instant::now();
+        for i in 0..4000 {
+            let t0 = std::time::Instant::now();
+            terra.render().expect("a frame");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            times.push(ms);
+            if ms > BOUND_MS {
+                over += 1;
+                sum_over += ms;
+                worst_frame = worst_frame.max(ms);
+                let p = terra.frame_phases();
+                let mut k = 0;
+                for j in 1..5 {
+                    if p[j] > p[k] {
+                        k = j;
+                    }
+                }
+                n[k] += 1;
+                worst[k] = worst[k].max(p[k]);
+                if over <= 40 {
+                    println!(
+                        "  frame {i}, {:.2} s after the pose: {ms:.1} ms; phases {:.1?} on a window slice of {:.1}; mesh pending {}",
+                        began.elapsed().as_secs_f64(),
+                        &p[..5],
+                        p[5],
+                        terra.mesh_pending()
+                    );
+                }
+            }
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).expect("a time"));
+        let by_phase: Vec<String> = (0..5)
+            .filter(|&k| n[k] > 0)
+            .map(|k| format!("{} {} (worst {:.1} ms)", PHASES[k], n[k], worst[k]))
+            .collect();
+        println!(
+            "4,000 frames in {:.1} s: p50 {:.1} ms, p99 {:.1}; {over} over {BOUND_MS:.1} ms, {sum_over:.0} ms in all, the worst {worst_frame:.1}; by the phase that took most: {}",
+            began.elapsed().as_secs_f64(),
+            times[2000],
+            times[3960],
+            by_phase.join(", ")
+        );
+        assert!(
+            over == 0,
+            "{over} frames over {BOUND_MS:.1} ms at a pose, the worst {worst_frame:.1} ms: {}",
+            by_phase.join(", ")
+        );
+    }
+
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**
     /// (docs/46 row 118, 4d; decided by the Claude on Robin's Mac, 2026-12-30). A texel
     /// holds one material name and its footprint several materials (`cover_vote`, DECLARED).
