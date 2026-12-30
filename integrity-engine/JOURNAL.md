@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — 4b: a set at its bound comes to rest; the gate counts one thing
+
+**What.** The step rule (`clock::Recut`) forgot a step's failures whenever one timing said it fits, so a set whose smallest step straddles the frame's time for plants was cut and opened without end. The wait now doubles for as long as the set stands. Separately, by Mac-Claude's decision, the gate `a_set_cut_small_finds_its_way_back` compares the plants handed to geometry, not the plants drawn (two unlike counts).
+
+**Why.** Mac-Claude's item 4b. After 4a the other two 4b gates passed with no change: the plants had never been told of landed ground.
+
+**Verified.** Unit test: 34 changes in the last 6,000 frames before, at most 2 now. Gate seen failing for not settling, then settling three runs in a row, then passing three runs in a row restated (29,442; 24,857; 31,760 against 29,442). Open: rows 118 (the same device time for unlike sets) and 123 (a set never remade smaller).
+
 ## 2026-12-30 — 4a: the ground changed before what was built on it was told
 
 **What.** A landed tile of the body's height field was the ground at once; the mesh and the window were told 6 to 30 frames later, the plants never, and the eye stood on the new ground under a mesh of the old. Now a landed tile is held until one step, at a frame's start, makes every landed tile the ground and tells the mesh, the far field, the window and the plants; the step waits for a mesh being filled.
