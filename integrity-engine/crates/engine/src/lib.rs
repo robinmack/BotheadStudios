@@ -20921,6 +20921,19 @@ mod native_render_tests {
     #[test]
     #[ignore]
     fn the_eye_stands_on_the_ground_it_sees() {
+        the_eye_stands_on_the_ground_it_sees_at(53.10, -9.45, "Galway");
+    }
+
+    /// The same check on the pasture (53.5, -8.5), which the measured heights call land.
+    /// The gate above stands at (53.10, -9.45), which the measured 1.85 km heights put 34 m
+    /// under Galway Bay; it stays, failing, until its site is decided (docs/46 row 118).
+    #[test]
+    #[ignore]
+    fn the_eye_stands_on_the_ground_it_sees_at_the_pasture() {
+        the_eye_stands_on_the_ground_it_sees_at(53.5, -8.5, "the pasture");
+    }
+
+    fn the_eye_stands_on_the_ground_it_sees_at(lat: f64, lon: f64, place: &str) {
         let (w, h) = (480u32, 320u32);
         let mut terra = match pollster::block_on(crate::app::Terra::headless(w, h)) {
             Ok(t) => t,
@@ -20945,14 +20958,14 @@ mod native_render_tests {
             )
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(-9.45);
+        terra.set_epoch_sun_over_lon(lon);
         terra.set_draw_flora(false);
         // Galway, looking at the zenith: the segment centres on the nadir, so its centre vertex is
         // the ground directly under the eye — the one point where "what I stand on" and "what I see"
         // can be compared without interpolation. (The shipped Earth's relief exaggeration is 1.0, so
         // metres of ground and metres of mesh are the same metres.)
         let alt_m = 2.0;
-        terra.place_camera(53.10, -9.45, alt_m, 0.0, 1.5533);
+        terra.place_camera(lat, lon, alt_m, 0.0, 1.5533);
         for _ in 0..3 {
             terra.render().expect("settle the placement");
         }
@@ -20966,7 +20979,7 @@ mod native_render_tests {
         ) = terra.ground_relief_inputs_at_eye();
         let (_, rise_m, n_under) = terra.segment_rise_within_m(&[0.35])[0];
         println!(
-            "galway @ {a} m: ground {ground_m:.3} m (measured {e:.3} + relief {relief_model:+.3}) · \
+            "{place} @ {a} m: ground {ground_m:.3} m (measured {e:.3} + relief {relief_model:+.3}) · \
              probe measured {meas:.3} mesh {mesh_gen:+.3} model {model_gen:+.3} · vertex underfoot \
              {rise_m:+.3} m vs eye ({n_under} within 0.35 m)"
         );
@@ -20974,7 +20987,7 @@ mod native_render_tests {
             "  inputs — model: {mat_model} slope {slope_model:.6} base {base_model:.1} m · mesh: \
              {mat_mesh} slope {slope_mesh:.6} base {base_mesh:.1} m"
         );
-        assert!(land, "Galway is land");
+        assert!(land, "{place} is land");
         assert!(
             n_under >= 1,
             "no drawn vertex within 0.35 m of the eye's foot — the segment is not centred under a \
@@ -21487,6 +21500,19 @@ first undrawable member at {:?}",
     #[test]
     #[ignore]
     fn the_grass_at_galway_is_in_the_picture() {
+        the_grass_at_galway_is_in_the_picture_at(53.10, -9.45, "Galway");
+    }
+
+    /// The same check on the pasture (53.5, -8.5), which the measured heights call land.
+    /// The gate above stands at (53.10, -9.45), which the measured 1.85 km heights put 34 m
+    /// under Galway Bay; it stays, failing, until its site is decided (docs/46 row 118).
+    #[test]
+    #[ignore]
+    fn the_grass_at_the_pasture_is_in_the_picture() {
+        the_grass_at_galway_is_in_the_picture_at(53.5, -8.5, "the pasture");
+    }
+
+    fn the_grass_at_galway_is_in_the_picture_at(lat: f64, lon: f64, place: &str) {
         const W: u32 = 480;
         const H: u32 = 320;
         let (json, lm, ev, lc) = shipped_earth();
@@ -21506,9 +21532,9 @@ first undrawable member at {:?}",
             )
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(-9.45); // daylight at Galway
-                                             // Crouched in the meadow, looking just below the horizon — where the plants are.
-        terra.place_camera(53.10, -9.45, 0.4, 0.0, -0.10);
+        terra.set_epoch_sun_over_lon(lon); // daylight at Galway
+                                           // Crouched in the meadow, looking just below the horizon — where the plants are.
+        terra.place_camera(lat, lon, 0.4, 0.0, -0.10);
         // A few frames: the segment mesh and the flora both build on the frame that needs them.
         for _ in 0..4 {
             terra.render().expect("a frame");
@@ -21516,7 +21542,7 @@ first undrawable member at {:?}",
 
         assert!(
             terra.flora_count() > 0,
-            "no plants resolved at Galway at all"
+            "no plants resolved at {place} at all"
         );
 
         let with_plants = terra
@@ -21552,8 +21578,8 @@ first undrawable member at {:?}",
         let near = changed(H / 2, H); // the ground half of the frame
         let sky = changed(0, H / 4); // where no plant can be, so it must be ~0
         println!(
-            "galway: sun {:.1}° up · {} plants · plants changed {:.0}% of the ground half and {:.1}% of the sky",
-            terra.sun_elevation_deg(53.10, -9.45),
+            "{place}: sun {:.1}° up · {} plants · plants changed {:.0}% of the ground half and {:.1}% of the sky",
+            terra.sun_elevation_deg(lat, lon),
             terra.flora_count(),
             near * 100.0,
             sky * 100.0
@@ -27303,6 +27329,23 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_dense_small_kind_near_the_ground_is_a_set_the_memory_allows() {
+        a_dense_small_kind_near_the_ground_is_a_set_the_memory_allows_at(53.10, -9.45, "Galway");
+    }
+
+    /// The same check on the pasture (53.5, -8.5), which the measured heights call land.
+    /// The gate above stands at (53.10, -9.45), which the measured 1.85 km heights put 34 m
+    /// under Galway Bay; it stays, failing, until its site is decided (docs/46 row 118).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_dense_small_kind_near_the_ground_at_the_pasture_is_a_set_the_memory_allows() {
+        a_dense_small_kind_near_the_ground_is_a_set_the_memory_allows_at(53.5, -8.5, "the pasture");
+    }
+
+    fn a_dense_small_kind_near_the_ground_is_a_set_the_memory_allows_at(
+        lat: f64,
+        lon: f64,
+        place: &str,
+    ) {
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra = pollster::block_on(app::Terra::headless(480, 320)).expect("headless Terra");
         terra
@@ -27320,8 +27363,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             )
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(-9.45);
-        terra.place_camera(53.10, -9.45, 0.4, 0.0, -0.10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.place_camera(lat, lon, 0.4, 0.0, -0.10);
         let mut settle = |terra: &mut app::Terra| {
             for _ in 0..4 {
                 terra.render().expect("a frame");
@@ -27348,7 +27391,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         }
         let (held, cut_held) = settle(&mut terra);
         println!(
-            "galway from 0.4 m: {free:.0} plants with the host's own memory (it allows {by_host:.0}), cut {cut_free:.5} rad; \
+            "{place} from 0.4 m: {free:.0} plants with the host's own memory (it allows {by_host:.0}), cut {cut_free:.5} rad; \
              told {told} bytes are free the memory allows {bound:.0} and the set is {held:.0}, cut {cut_held:.5} rad"
         );
         assert!(
@@ -29732,6 +29775,30 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     continue;
                 }
                 let path = format!("{root}{url}");
+                // A diagnosis: `RIG_HOST_REFUSE_FINER=cover|height|both` answers that the
+                // host has no tile finer than the coarsest level it holds of that kind, to
+                // tell what a gate owes to the finer tiles from what it owes to the engine.
+                if kind != "bytes"
+                    && std::env::var("RIG_HOST_REFUSE_FINER")
+                        .is_ok_and(|v| v == "both" || id.starts_with(v.as_str()))
+                {
+                    let level = |name: &str| name.parse::<u32>().ok();
+                    let mut parts = id.split('/');
+                    let (set, mine) = (parts.next().expect("a kind"), parts.next().and_then(level));
+                    let levels = std::path::Path::new(&path)
+                        .ancestors()
+                        .find(|a| a.file_name().is_some_and(|n| n == set))
+                        .expect("the kind's directory");
+                    let coarsest = std::fs::read_dir(levels)
+                        .expect("the levels")
+                        .filter_map(|e| level(&e.ok()?.file_name().to_string_lossy()))
+                        .max();
+                    // The coarsest level carries the largest number.
+                    if mine < coarsest {
+                        terra.add_data(id, &[], 0);
+                        continue;
+                    }
+                }
                 if kind == "bytes" {
                     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
                     terra.add_data(id, &bytes, 0);
@@ -33170,6 +33237,19 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore]
     fn a_shot_breaks_the_grass_it_lands_in() {
+        a_shot_breaks_the_grass_it_lands_in_at(53.10, -9.45, "Galway");
+    }
+
+    /// The same check on the pasture (53.5, -8.5), which the measured heights call land.
+    /// The gate above stands at (53.10, -9.45), which the measured 1.85 km heights put 34 m
+    /// under Galway Bay; it stays, failing, until its site is decided (docs/46 row 118).
+    #[test]
+    #[ignore]
+    fn a_shot_breaks_the_grass_it_lands_in_at_the_pasture() {
+        a_shot_breaks_the_grass_it_lands_in_at(53.5, -8.5, "the pasture");
+    }
+
+    fn a_shot_breaks_the_grass_it_lands_in_at(lat: f64, lon: f64, place: &str) {
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
         terra
@@ -33187,8 +33267,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             )
             .expect("the shipped Earth loads");
         terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(-9.45);
-        terra.place_camera(53.10, -9.45, 1.5, 0.0, -0.10);
+        terra.set_epoch_sun_over_lon(lon);
+        terra.place_camera(lat, lon, 1.5, 0.0, -0.10);
         for _ in 0..4 {
             terra.render().expect("a frame");
         }
