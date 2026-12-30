@@ -14441,6 +14441,36 @@ mod app {
             }
         }
 
+        /// **Where the far field stands, for a rig on a page**: the grid shown (w, h), the
+        /// grid being built (w, h; 0 when none) and the ms spent on it, whether the one
+        /// shown was made of the heights and of the cover, whether each covers the body,
+        /// whether body data is still owed, and how many height and cover tiles were refused.
+        pub fn far_field_state(&self) -> Vec<f64> {
+            let shown = self
+                .appearance_globe_look
+                .as_ref()
+                .map_or((0, 0), |g| (g.w, g.h));
+            let build = self
+                .appearance_globe_build
+                .as_ref()
+                .map_or((0, 0, 0.0), |b| (b.grid.0, b.grid.1, b.spent_ms));
+            let flag = |b: bool| f64::from(u8::from(b));
+            vec![
+                shown.0 as f64,
+                shown.1 as f64,
+                f64::from(build.0),
+                f64::from(build.1),
+                build.2,
+                flag(self.heights_in_far_field),
+                flag(self.cover_in_far_field),
+                flag(self.heights.as_ref().is_some_and(|h| h.covers_the_body())),
+                flag(self.cover.as_ref().is_some_and(|c| c.covers_the_body())),
+                flag(self.body_data_owed()),
+                self.heights_refused.len() as f64,
+                self.cover_refused.len() as f64,
+            ]
+        }
+
         /// How many cover tiles are held.
         pub fn cover_tile_count(&self) -> usize {
             self.cover.as_ref().map_or(0, |c| c.len())
