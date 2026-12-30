@@ -9258,6 +9258,7 @@ mod app {
         /// level, and what the plants' pixels report in place of light (0 light, 1 their
         /// cosine to the Sun, 2 the line of sight and the Sun).
         flora_level_only: Option<usize>,
+        flora_kinds_not_drawn: u32,
         flora_reports: u8,
         /// An instrument's (native): the plants' places as last handed to the device are
         /// kept, with the anchor they are stated about (m).
@@ -10560,6 +10561,7 @@ mod app {
                 look_view: None,
                 flora_solids: true,
                 flora_level_only: None,
+                flora_kinds_not_drawn: 0,
                 flora_reports: 0,
                 flora_keep: false,
                 flora_kept: None,
@@ -18557,6 +18559,10 @@ mod app {
             let mut runs = self
                 .flora_buckets
                 .runs(alt, moved, px, self.flora_steps_cut, 0.0);
+            // An instrument's control: the kinds named are not drawn.
+            if self.flora_kinds_not_drawn != 0 {
+                runs.retain(|r| self.flora_kinds_not_drawn & (1 << r.kind) == 0);
+            }
             // An instrument's control: every plant that has blades at one level.
             if let Some(level) = self.flora_level_only {
                 for run in &mut runs {
@@ -20174,6 +20180,15 @@ mod app {
 
         pub fn set_flora_facing(&mut self, on: bool) {
             self.flora_facing = on;
+        }
+
+        /// An instrument's control (docs/46 row 118, 4c): no plant of the kinds in `kinds`
+        /// (bit `k` for the `k`-th kind) is drawn. With [`set_flora_mean_without`]
+        /// (Self::set_flora_mean_without) of the same kinds, a stand of one kind is held
+        /// against its own mean where a few whole plants of another stand in the picture.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_flora_kinds_not_drawn(&mut self, kinds: u32) {
+            self.flora_kinds_not_drawn = kinds;
         }
 
         /// An instrument's control: every plant that has blades is drawn at `level` (0 its
@@ -28238,6 +28253,19 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         expected[*k] < 1.0 && heights[*k] / alt / (fov / h as f64) >= 1.0
                     })
                     .fold(0u32, |m, (k, _)| m | 1 << k);
+                // A look, not the gate (docs/46 row 118, 4c): `LEVEL_KINDS_OUT=mask` leaves
+                // the kinds named out of the mean AND out of the picture, so one kind is
+                // held against its own mean.
+                let without = match std::env::var("LEVEL_KINDS_OUT")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                {
+                    Some(mask) => {
+                        terra.set_flora_kinds_not_drawn(mask);
+                        mask
+                    }
+                    None => without,
+                };
                 terra.set_flora_mean_without(without);
                 // Held against its own plants: a kind with plants drawn here.
                 checked |= by_kind
