@@ -14444,7 +14444,10 @@ mod app {
         /// **Where the far field stands, for a rig on a page**: the grid shown (w, h), the
         /// grid being built (w, h; 0 when none) and the ms spent on it, whether the one
         /// shown was made of the heights and of the cover, whether each covers the body,
-        /// whether body data is still owed, and how many height and cover tiles were refused.
+        /// whether body data is still owed, how many height and cover tiles were refused,
+        /// the slice the last frame gave the appearance, what the last frame spent after it,
+        /// whether the first far field's ladder still has a step, and whether the one shown
+        /// is the coarser.
         pub fn far_field_state(&self) -> Vec<f64> {
             let shown = self
                 .appearance_globe_look
@@ -14468,6 +14471,10 @@ mod app {
                 flag(self.body_data_owed()),
                 self.heights_refused.len() as f64,
                 self.cover_refused.len() as f64,
+                self.frame_phases_ms[5],
+                self.frame_after_ms,
+                flag(self.appearance_coarse_next.is_some()),
+                flag(self.appearance_globe_coarse),
             ]
         }
 
