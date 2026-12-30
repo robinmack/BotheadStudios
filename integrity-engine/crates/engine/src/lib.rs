@@ -9161,6 +9161,12 @@ mod app {
         /// The plant build's stage as the last frame's slice began ×10 + as it ended
         /// (1 siting, 2 placing, 3 handing to the device, 0 none): for rigs.
         flora_stage_code: f64,
+        /// The piece of a plant build between two looks at the clock that was longest against
+        /// the slice its frame was given, since it was last asked for: its ms, the step it
+        /// was in (1 siting, 1.5 siting to placing, 2 placing, 2.5 placing to handing over,
+        /// 3 handing over) and that slice, ms. A slice cannot end inside a piece, so a piece
+        /// longer than the slice is an overrun of ours (docs/46 row 118).
+        flora_piece: [f64; 3],
         /// Draw the plants as instances of one mesh a kind (the default), or as one mesh with
         /// every plant's vertices placed in it — the reference the instances are held to.
         flora_instanced: bool,
@@ -10515,6 +10521,7 @@ mod app {
                 flora_filling: None,
                 flora_stale: false,
                 flora_stage_code: 0.0,
+                flora_piece: [0.0; 3],
                 flora_instanced: true,
                 mesh_owed: Settling::default(),
                 flora_pipeline,
@@ -19318,7 +19325,23 @@ mod app {
                 None => 0.0,
             };
             let began = code(Some(&filling));
-            self.flora_filling = self.advance_flora(filling, until);
+            // [the last look at the clock, the longest piece, its step, the step now].
+            let piece = std::cell::Cell::new([t0, 0.0, 0.0, began]);
+            self.flora_filling = self.advance_flora(filling, until, &piece);
+            let [last, longest, step, now] = piece.get();
+            let tail = crate::clock::now_seconds() - last;
+            let (longest, step) = if tail > longest {
+                (tail, now)
+            } else {
+                (longest, step)
+            };
+            let given_ms = (until - t0) * 1000.0;
+            if until.is_finite()
+                && (self.flora_piece[2] <= 0.0
+                    || longest * 1000.0 * self.flora_piece[2] > self.flora_piece[0] * given_ms)
+            {
+                self.flora_piece = [longest * 1000.0, step, given_ms];
+            }
             self.flora_stage_code = began * 10.0 + code(self.flora_filling.as_ref());
             self.flora_spent_ms = (crate::clock::now_seconds() - t0) * 1000.0;
             // A build's frame that ran past twice its slice names its step (docs/46 row 118).
@@ -19352,8 +19375,28 @@ mod app {
         /// it is finished and drawn, else the build to carry on with next frame. Every stage reads
         /// only what was fixed when the build began or what `flora_ground_stamp` covers, so the
         /// mesh is the one a build with no deadline makes — which is what `until = ∞` is.
-        fn advance_flora(&mut self, mut f: FloraFilling, until: f64) -> Option<FloraFilling> {
-            let more = || crate::clock::now_seconds() < until;
+        fn advance_flora(
+            &mut self,
+            mut f: FloraFilling,
+            until: f64,
+            piece: &std::cell::Cell<[f64; 4]>,
+        ) -> Option<FloraFilling> {
+            // Every look at the clock ends a piece of the work (`flora_piece`).
+            let more = || {
+                let t = crate::clock::now_seconds();
+                let [last, longest, step, now] = piece.get();
+                piece.set(if t - last > longest {
+                    [t, t - last, now, now]
+                } else {
+                    [t, longest, step, now]
+                });
+                t < until
+            };
+            let step_is = |step: f64| {
+                let mut p = piece.get();
+                p[3] = step;
+                piece.set(p);
+            };
             let mut fresh = f.fresh;
             let (lat, lon, turned, radius_m) = (fresh.lat, fresh.lon, fresh.turned, f.radius_m);
             let ds = display_scale();
@@ -19374,6 +19417,7 @@ mod app {
                             f.stage = FloraStage::Scatter(walk);
                             return Some(f);
                         }
+                        step_is(1.5);
                         let mut sited = walk.finish();
                         // ★ The cut was sized by the cover under the eye; the ground around
                         // may grow more (docs/46 row 118). Where the plants found are more
@@ -19547,6 +19591,8 @@ mod app {
                             }
                             if next == 0 {
                                 self.flora_nearest_m = vec![f64::INFINITY; self.flora_kinds.len()];
+                            } else {
+                                step_is(2.0);
                             }
                             let s = &sited[next];
                             next += 1;
@@ -19660,6 +19706,7 @@ mod app {
                             }
                             combined.indices.extend(m.indices.iter().map(|i| i + base));
                         }
+                        step_is(2.5);
                         let (vb, ib) = (
                             std::mem::size_of_val(&combined.vertices[..]) as u64,
                             std::mem::size_of_val(&combined.indices[..]) as u64,
@@ -19708,6 +19755,7 @@ mod app {
                         mut places_buf,
                         mut handed,
                     } => {
+                        step_is(3.0);
                         // The whole plants' matrices into one run and its sum, a megabyte at
                         // a time between looks at the clock.
                         const PIECE: usize = 1 << 14;
@@ -20049,6 +20097,13 @@ mod app {
                     }
                 };
             }
+        }
+
+        /// The piece of a sliced plant build longest against its frame's slice since this was
+        /// last asked: its ms, its step, that slice in ms (`flora_piece`); asking begins again.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn take_flora_longest_piece(&mut self) -> Vec<f64> {
+            std::mem::take(&mut self.flora_piece).to_vec()
         }
 
         /// Milliseconds a frame may spend building the plants; 0 (the default off the web) builds
@@ -26103,6 +26158,96 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             over == 0,
             "{over} frames over {BOUND_MS:.1} ms at a pose, the worst {worst_frame:.1} ms: {}",
             by_phase.join(", ")
+        );
+    }
+
+    /// ★★ **NO PIECE OF A PLANT BUILD IS LONGER THAN TWICE ITS SLICE** (docs/46 row 118, 4e;
+    /// the measure and its bound ruled by the Claude on Robin's Mac, 2026-12-30). A sliced
+    /// build looks at the clock between pieces of its work and cannot stop inside one, so
+    /// the longest piece is what the slice cannot hold: ours, whatever a browser then makes
+    /// of it (on the page the step from siting to placing took 20 to 43 ms on an 8 ms
+    /// slice; here it is the same algorithm without the browser). The bound is twice the
+    /// slice "until cut finer".
+    ///
+    /// The eye comes down over the pasture from 3 km to 2 m as a wheel brings it, the plants
+    /// and the mesh sliced as a page slices them, and the longest piece of every plant
+    /// build on the way is kept with its step (`take_flora_longest_piece`). Held: it is
+    /// under twice the slice its own frame was given (`FLORA_SLICE_MS`, or half of it in a
+    /// frame where the mesh is building too); the control: plants were built on the way.
+    ///
+    /// A time is this machine's on the day: run it alone, three times.
+    #[test]
+    #[ignore = "needs a GPU adapter; a timing, run alone"]
+    fn no_piece_of_a_plant_build_is_longer_than_twice_its_slice() {
+        hear_overruns();
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.set_flora_slice_ms(app::FLORA_SLICE_MS);
+        terra.set_mesh_slice_ms(app::MESH_SLICE_MS);
+        for _ in 0..900 {
+            terra.render().expect("a frame");
+        }
+        terra.place_camera(53.5, -8.5, 3000.0, 0.0, -0.6);
+        for _ in 0..600 {
+            terra.render().expect("a frame");
+        }
+        terra.take_flora_longest_piece();
+        let mut worst = [0.0f64, 0.0, 1.0];
+        let mut worst_at = 0.0;
+        let mut by_step = std::collections::BTreeMap::<i64, (usize, f64)>::new();
+        let mut most_plants = 0u32;
+        for _ in 0..3600 {
+            if terra.altitude_m() > 2.0 {
+                terra.zoom_alt(-0.02);
+            }
+            terra.render().expect("a frame");
+            let p = terra.take_flora_longest_piece();
+            most_plants = most_plants.max(terra.flora_count());
+            if p[2] <= 0.0 {
+                continue;
+            }
+            if p[0] > p[2] {
+                let e = by_step.entry((p[1] * 10.0) as i64).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 = e.1.max(p[0] / p[2]);
+            }
+            if p[0] * worst[2] > worst[0] * p[2] {
+                worst = [p[0], p[1], p[2]];
+                worst_at = terra.altitude_m();
+            }
+        }
+        println!(
+            "the piece of a plant build longest against its slice, 3 km to 2 m: {:.1} ms on a slice of {:.1} ms, in step {} at {:.1} m; frames with a piece over its slice, by step x10 (how many, the most slices one took): {:.1?}; most plants held {}",
+            worst[0], worst[2], worst[1], worst_at, by_step, most_plants
+        );
+        assert!(
+            most_plants > 0,
+            "no plants were built on the way: nothing was asked"
+        );
+        assert!(
+            worst[0] <= 2.0 * worst[2],
+            "a piece of a plant build took {:.1} ms on a slice of {:.1} ms, in step {} at {:.1} m",
+            worst[0],
+            worst[2],
+            worst[1],
+            worst_at
         );
     }
 
