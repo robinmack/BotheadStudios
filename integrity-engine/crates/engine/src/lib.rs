@@ -1861,7 +1861,7 @@ mod app {
             gpu
         }
 
-        /// One rect of one level's cover means, a layer at a time.
+        /// One rect of one level's cover means, its four layers in one write.
         fn write_cover(
             queue: &wgpu::Queue,
             tex: &wgpu::Texture,
@@ -1869,31 +1869,36 @@ mod app {
             r: crate::terra::pyramid::Rect,
             data: &crate::terra::pyramid::Level,
         ) {
-            for layer in 0..crate::terra::pyramid::COVER_LAYERS {
-                queue.write_texture_t(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: tex,
-                        mip_level: level,
-                        origin: wgpu::Origin3d {
-                            x: r.x,
-                            y: r.y,
-                            z: layer as u32,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &crate::terra::pyramid::encode_cover_rect(data, r, layer),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(8 * r.w),
-                        rows_per_image: Some(r.h),
-                    },
-                    wgpu::Extent3d {
-                        width: r.w,
-                        height: r.h,
-                        depth_or_array_layers: 1,
-                    },
-                );
+            // One write for the four layers, one under another: a write a layer was most of
+            // what a far field's last level cost a page (13 s of 20, docs/46 row 118).
+            let layers = crate::terra::pyramid::COVER_LAYERS;
+            let mut bytes = Vec::with_capacity((r.w * r.h) as usize * 8 * layers);
+            for layer in 0..layers {
+                bytes.extend_from_slice(&crate::terra::pyramid::encode_cover_rect(data, r, layer));
             }
+            queue.write_texture_t(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d {
+                        x: r.x,
+                        y: r.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8 * r.w),
+                    rows_per_image: Some(r.h),
+                },
+                wgpu::Extent3d {
+                    width: r.w,
+                    height: r.h,
+                    depth_or_array_layers: layers as u32,
+                },
+            );
         }
 
         /// Write the level-to-look-at map (`pyramid::Build::floor_for_device`).
@@ -9632,6 +9637,12 @@ mod app {
         /// The next coarser grid of the first far field still to build (halvings of the
         /// body's own grid) and what the last one cost, ms: `first_far_field`.
         appearance_coarse_next: Option<(u32, f64)>,
+        /// **The far field's next level, built in slices** (docs/46 row 118): how many times
+        /// the body's own grid is halved for the grid now being built across frames. The
+        /// first far field's ladder builds each coarser grid whole in a frame that covers
+        /// it; from the first that no frame covers, each grid is built a slice a frame and
+        /// shown when whole, coarse to fine, down to the body's own. `None`: the body's own.
+        appearance_rung: Option<u32>,
         /// The globe's finest level, kept for a new window's unbuilt texels (see [`GlobeLook`]).
         appearance_globe_look: Option<GlobeLook>,
         /// Measured: the last patch build (ms, texels) and the last globe build (ms).
@@ -10429,6 +10440,7 @@ mod app {
                 appearance_globe_cost: (0.0, 0, 0.0),
                 appearance_globe_coarse: false,
                 appearance_coarse_next: None,
+                appearance_rung: None,
                 appearance_globe_look: None,
                 appearance_cost: (0.0, 0, 0.0),
                 cam_pose: None,
@@ -11558,7 +11570,17 @@ mod app {
                         || (self.appearance_globe_coarse && self.appearance_coarse_next.is_some()));
                 let ladder = first && self.first_far_field(day, slice);
                 if !ladder && !(owed && self.appearance_globe_look.is_some()) {
-                    let grid = self.appearance_grid().unwrap_or((2, 1));
+                    let full = self.appearance_grid().unwrap_or((2, 1));
+                    // Built whole in this frame (a rig's), it is the body's own grid.
+                    if whole {
+                        self.appearance_rung = None;
+                    }
+                    let grid = match self.appearance_rung {
+                        Some(k) if k > 0 && (full.0 >> k) >= 2 && (full.1 >> k) >= 1 => {
+                            (full.0 >> k, full.1 >> k)
+                        }
+                        _ => full,
+                    };
                     self.build_appearance_globe(day, (!whole).then_some(share), grid);
                 }
                 if slice > 0.0 {
@@ -13017,6 +13039,10 @@ mod app {
                     // give and still does not cover it: then the ladder ends here.
                     if built || slice_ms <= APPEARANCE_SLICE_FLOOR_MS {
                         self.appearance_coarse_next = Some((halvings, last_ms));
+                    } else {
+                        // No frame covers this grid: it and each finer one are built in
+                        // slices, each shown when whole.
+                        self.appearance_rung = Some(halvings);
                     }
                     break;
                 }
@@ -13225,8 +13251,18 @@ mod app {
                 return;
             }
             let mut p = b.raising.pyramid;
-            self.heights_in_far_field = b.heights;
-            self.cover_in_far_field = b.cover;
+            // A coarser grid than the body's own is a step on the way: it does not hold the
+            // body's data as the body gives it, so the one on the body's own grid is still
+            // owed and no window begins over this one.
+            let own = b.grid == self.appearance_grid().unwrap_or((2, 1));
+            self.heights_in_far_field = own && b.heights;
+            self.cover_in_far_field = own && b.cover;
+            if within_ms.is_some() {
+                self.appearance_rung = match self.appearance_rung {
+                    Some(k) if k > 1 && !own => Some(k - 1),
+                    _ => None,
+                };
+            }
             let ms = b.spent_ms;
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
             log::info!(
@@ -13280,8 +13316,9 @@ mod app {
             self.appearance.rebind(&self.device);
             self.appearance_globe_key = Some(day);
             self.appearance_globe_coarse = false;
-            // What came to cover the body while this was being built is not in it.
-            if self.far_field_lacks_body_data() {
+            // What came to cover the body while this was being built is not in it; and a
+            // coarser grid than the body's own is not the body's far field yet.
+            if !own || self.far_field_lacks_body_data() {
                 self.appearance_globe_key = None;
                 // And where the work is spread over frames no window begins over it.
                 self.appearance_globe_coarse =
@@ -14951,6 +14988,17 @@ mod app {
                 > 1
             {
                 self.frames_withheld += 1;
+                // ★ A frame withheld from the device still does the frame's own sliced work
+                // (docs/46 row 118): the far field and the window are built on the CPU and
+                // do not wait on the device. They rode the frames given: where the device's
+                // answer is slow (most of a second on this workstation's display) about one
+                // frame a second was given, and the body's far field took 390 s to be whole.
+                self.frame_started_s = crate::clock::now_seconds();
+                if self.surface_loaded {
+                    self.advance_heights();
+                    self.advance_cover();
+                    self.refresh_appearance();
+                }
                 return Ok(());
             }
             self.frame_started_s = crate::clock::now_seconds();

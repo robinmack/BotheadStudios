@@ -9,6 +9,9 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+### Changed (work in progress, branch `plants-to-a-pixel`)
+- The far field arrives coarse to fine on a page, each level shown when whole; a frame withheld from the device still builds. A first-paint gate times the page against main's (docs/46 row 118).
+
 - Changed (work in progress, docs/46 row 118): plants stand by the finest cover level held at
   their place and wait for a finer one that is on its way; the detail window's levels carry
   the body's cover as the far field's do.

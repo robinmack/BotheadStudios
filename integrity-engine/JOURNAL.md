@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — the page's far field: withheld frames did no work
+
+**What.** On the branch's page the body's far field took 390 s to be shown. A frame is withheld while the device owes more than one; the finished sign is a read-back that takes most of a second on this workstation's display; and the frame's sliced work was done only in frames given. Now a withheld frame still does its sliced work, the far field is shown coarse to fine with each level whole, and the cover's four layers are one device write.
+
+**Why.** A visitor waited six and a half minutes for a globe. The withholding rule is this branch's own; main never had it.
+
+**Verified.** On the page (this rig, one run each): whole at 390 s before, 30.9 s after; main 17 to 19 s; 945x472 is shown 3.5 s after the first frame. `web/rig/first_paint.mjs` was seen failing before and still fails its first part by about a second; its second part (a window at 100 m) passes. Seven native far-field and window gates pass. What is left is the last level's device writes (10 to 13 s against main's 1.2 s), not placed between the cover's bytes and this display. Detail: docs/46 row 118.
+
 ## 2026-12-29 — one cover, stage 2: the finest level held, and the window's own levels
 
 **What.** A plant's place asks the cover store at the finest level held there, and no plant
