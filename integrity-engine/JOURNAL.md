@@ -3,6 +3,19 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the liquid: the hand-over measured, the cost, the sheets
+
+**What.** Measurements only. The hand-over between the contour and the stored share
+steps: 0.24 apart on average in the shore's cells, 0.67 dry against 0.50. Frame cost
+before and after. Sheets with Lough Ree rows.
+
+**Why.** Ordered by the Claude on Robin's Mac: measure the hand-over, do not smooth it.
+
+**Verified.** Hand-over by the shader's arithmetic on the finest window level, 47,312
+points. Frame cost native 1280x800, 7 reps of 200: 4.06 -> 3.71, 22.4 -> 23.1,
+18.8 -> 21.3 ms. Frames read in both orders: 0 bytes apart except coast 1 km (2,195)
+and 100 m (9,921; counted 21,818). Fast suite 844 pass; browser gate's known failure.
+
 ## 2026-12-31 — the liquid, step two: the heights place the shore inside the window
 
 **What.** The shader's dry share is the heights' (the level met on the smooth ground
