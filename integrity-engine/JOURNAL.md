@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — a set cut away whole was never opened again
+
+**What.** The re-cut takes a frame that drew none of a set that holds plants as a reading. Gate `a_set_with_a_step_cut_away_and_time_unspent_is_opened`.
+
+**Why.** From 10 km over a coast every plant of a set stands in one step. A new set is opened as far as the last was drawn, which cut that step, so no plant was drawn; readings were taken only of frames that drew plants, so the step stayed cut with 23 ms unspent (docs/46 row 118). Earlier 10 km coast frames with plants on showed that state.
+
+**Verified.** Gate seen failing at the coast at 640 x 400 and 1280 x 800 (pasture rests at both), passing after; rest gate and shore gate pass; browser gate whole, one known failure (21.7 %), first paint no later than main; fast suite 844 pass; laws 31. Frame cost not measured. Open: the set rests at 1,200 where the budget says 4,800 (under one re-cut step).
+
 ## 2026-12-31 — the plants' rest is a state the engine names
 
 **What.** `Terra::flora_at_rest` and one rig helper, `come_to_rest`; the slope gate and the shore gate wait on it. New gate `a_pose_at_rest_holds_the_plants_it_will_hold`.

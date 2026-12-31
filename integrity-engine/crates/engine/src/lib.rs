@@ -15888,9 +15888,16 @@ mod app {
                 // how large each plant was to the eye that asked, and the device is given
                 // the largest steps only, as many plants as what it says they took allows.
                 // The ground takes back the share of the rest (`plants_uniform`).
+                // ★ A frame that drew NONE of a set that holds plants is a reading too
+                // (docs/46 row 118, 2026-12-31). Readings were taken only of frames that
+                // drew plants. A new set is opened as far as the last was drawn; where its
+                // plants all stand in one step (a coast from 10 km: trees of one angular
+                // size) that cut the whole set away, no reading came, and the step was
+                // never opened with 23 ms of the frame unspent.
+                let set_holds = self.flora_at.is_some_and(|b| b.n > 0) && self.draw_flora;
                 let under: Vec<f64> = said
                     .iter()
-                    .filter(|&&(_, _, plants, _)| plants > 0 && plants == drawn_now)
+                    .filter(|&&(_, _, plants, _)| (plants > 0 || set_holds) && plants == drawn_now)
                     .map(|&(_, ms, _, _)| short * ms)
                     .collect();
                 if let (false, Some(rest)) = (under.is_empty(), self.device_bare_ms) {
@@ -28428,6 +28435,92 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 terra.flora_rest_reading()
             );
         }
+    }
+
+    /// ★ **A SET WITH A STEP CUT AWAY AND THE FRAME'S TIME UNSPENT IS OPENED** (docs/46 row
+    /// 118; ordered by the Claude on Robin's Mac, 2026-12-31). Found by the rest state:
+    /// from 10 km over a coast the second set, 4,800 strong, was opened only as far as the
+    /// first was drawn, which cut its one occupied step away and drew no plant; the re-cut
+    /// took readings only of frames that drew plants, so none came, the step was never
+    /// opened and no larger set was asked for, with 23 ms of the frame unspent. Held, at a
+    /// coast and a pasture from 10 km, in pictures of 640 x 400 and 1280 x 800: the plants
+    /// are at rest (`Terra::flora_at_rest`) within 2,000 rounds of a rig's coming to rest,
+    /// with no step cut away. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_set_with_a_step_cut_away_and_time_unspent_is_opened() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut failed = Vec::new();
+        for (w, h) in [(640u32, 400u32), (1280, 800)] {
+            for (site, lat, lon) in [("coast", 53.35f64, -6.08f64), ("pasture", 53.5, -8.5)] {
+                let mut terra =
+                    pollster::block_on(app::Terra::headless(w, h)).expect("headless Terra");
+                terra
+                    .load_world(
+                        &json,
+                        &lm.data,
+                        lm.w as u32,
+                        lm.h as u32,
+                        &ev.data,
+                        ev.w as u32,
+                        ev.h as u32,
+                        &lc.data,
+                        lc.w as u32,
+                        lc.h as u32,
+                    )
+                    .expect("the shipped Earth loads");
+                terra.set_alt_bounds(0.05, 8.0e10);
+                terra.set_epoch_sun_over_lon(lon);
+                let (key, table) = app::canopy_table_file();
+                terra.add_data(&format!("canopy/{key}"), &table, 0);
+                terra.set_draw_flora(true);
+                terra.place_camera(lat, lon, 1.0e4, 0.0, -1.2);
+                let mut rounds = 0;
+                let rested = loop {
+                    terra.render().expect("a frame");
+                    while terra.flora_pending() {
+                        terra.render().expect("a frame");
+                    }
+                    terra.finish_appearance();
+                    terra.render().expect("a frame");
+                    rounds += 1;
+                    if terra.flora_at_rest() && !terra.appearance_pending() {
+                        break true;
+                    }
+                    if rounds >= 2_000 {
+                        break false;
+                    }
+                };
+                println!(
+                    "{site} from 10 km at {w} x {h}: at rest {rested} after {rounds} rounds, {} plants; {}; {}",
+                    terra.flora_count(),
+                    terra.flora_rest_reading(),
+                    terra.flora_budget_reading()
+                );
+                if !rested {
+                    failed.push(format!(
+                        "{site} at {w} x {h}: {}",
+                        terra.flora_rest_reading()
+                    ));
+                    continue;
+                }
+                // And the rest is one: three hundred frames on, the same plants.
+                let plants = terra.flora_count();
+                for _ in 0..300 {
+                    terra.render().expect("a frame");
+                }
+                if terra.flora_count() != plants || !terra.flora_at_rest() {
+                    failed.push(format!(
+                        "{site} at {w} x {h}: {plants} plants at rest, {} three hundred frames on",
+                        terra.flora_count()
+                    ));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "not at rest within 2,000 rounds: {failed:#?}"
+        );
     }
 
     /// ★ **A POSE A RIG HAS BROUGHT TO REST HOLDS THE PLANTS IT WILL HOLD** (docs/46 row
