@@ -220,6 +220,39 @@ at each pixel before means are taken (level gate, slope gate, rim gate). A band 
 held to chance at its own number of plants and the level law together; each drawn level, pooled over
 places with no plant in common, to the level law. Not judged yet: plants drawn as their own blades.
 
+**Which kinds a window can be held to its mean for (the level gate's holding test; 2026-12-30,
+ordered by the Claude on Robin's Mac, written here before it is used).** A stand's mean is right as a
+mean; a window of ground holds whole plants. A kind whose foliage the cover gives a share `s` of the
+ground, with crowns of `c` m², is expected `n = s·A/c` times on a window of `A` m². Each cell of the
+kind's lattice holds a plant or not by its own draw, so the number present is off from `n` by chance
+by about `sqrt(n)` (one standard deviation; `sqrt(n·(1 − s))` exactly, which is less), and the share of
+the window the kind's crowns stand on is off from `s` by `s / sqrt(n)`. Nothing a kind hides or shows
+can differ between the plants and their mean by more than the share of ground it stands on, so that
+is the most its chance can move the gate's two figures apart. The gate bounds them at the level
+law, 0.0472. So:
+
+> a kind is HELD in a window where three standard deviations of its chance are within the level law:
+> `3 · s / sqrt(n) ≤ 0.0472`, with `n = s·A/c`; otherwise it is left out of the mean AND of the picture.
+
+Three, because the census that the same day settled placing is sized by three (docs/46 row 118, 4c):
+one rule for "chance is under the bound". ★ DECLARED: the three is a choice (a figure three deviations
+out is met about once in 370 windows); it is not chosen for a stand, and at the pasture it decides
+nothing (below, both trees are out at one deviation too).
+
+The numbers at the gate's pasture window (53.5 N, 8.5 W, 61 m straight down, `A` = 1,389 m²):
+
+| kind | `s` | `c`, m² | `n` | `3·s/sqrt(n)` | held |
+|---|---|---|---|---|---|
+| oak | 0.1431 | 254.5 | 0.78 | 0.486 | no |
+| spruce | 0.0647 | 63.6 | 1.41 | 0.163 | no |
+| grass | 0.7520 | 0.016 | 64,661 | 0.0089 | yes |
+
+What it replaces: "a kind is held where it stands at least once in the window" (`n ≥ 1`), by which a
+kind expected 1.41 times was held though it is, in any one window, a few whole plants or none (five
+spruce stood within 30 m of the point, their crowns on 0.1125 of that disc against a share of 0.064:
+chance, by the census). A kind too small to be drawn as plants (under a pixel) is the mean in both
+pictures and is not asked. Every kind must still be held at some stand of the gate.
+
 ### 2c. What the renderer asks the model, and never recomputes (docs/68 §7)
 
 Everything crossing the boundary is asked for. The protocol is small and most of it exists:
