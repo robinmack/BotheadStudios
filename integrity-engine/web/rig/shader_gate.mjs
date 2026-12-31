@@ -89,20 +89,32 @@ try {
       const d = g.getImageData(0, 0, c.width, c.height).data;
       const n = Uint8Array.from(atob(nat), (ch) => ch.charCodeAt(0));
       if (n.length !== d.length) return { sized: [d.length, n.length] };
-      let worst = 0, over = 0;
+      // The sky is where the native frame says nothing is drawn in front of it (its
+      // fourth byte, 255: the frame with no plant and no ground is the same there). What
+      // stands in front of the sky is a set of plants a page builds by its own frame time,
+      // and is counted apart (docs/46 row 118, 2026-12-31).
+      let worst = 0, over = 0, sky = 0, front = 0, frontOver = 0, frontWorst = 0;
       const sum = [0, 0, 0, 0, 0, 0];
       for (let i = 0; i < d.length; i += 4) {
         let px = 0;
         for (let k = 0; k < 3; k++) { px = Math.max(px, Math.abs(d[i + k] - n[i + k])); sum[k] += d[i + k]; sum[3 + k] += n[i + k]; }
-        worst = Math.max(worst, px);
-        if (px > 1) over++;
+        if (n[i + 3] === 255) {
+          sky++;
+          worst = Math.max(worst, px);
+          if (px > 1) over++;
+        } else {
+          front++;
+          frontWorst = Math.max(frontWorst, px);
+          if (px > 1) frontOver++;
+        }
       }
-      return { worst, over, pixels: d.length / 4, mean: sum.map((v) => +(v / (d.length / 4)).toFixed(1)) };
+      return { worst, over, sky, front, frontOver, frontWorst, pixels: d.length / 4, mean: sum.map((v) => +(v / (d.length / 4)).toFixed(1)) };
     }, [held, native.toString('base64')]);
     if (off.sized) failed.push(`the page's frame is ${off.sized[0]} bytes, the native one ${off.sized[1]}`);
     else {
-      console.log(`browser gate: the page's frame against the native one: worst ${off.worst} codes, ${off.over} of ${off.pixels} pixels over one; means page ${off.mean.slice(0, 3)} native ${off.mean.slice(3)}`);
-      if (off.over > 0) failed.push(`the page's frame is not the native one: ${off.over} pixels over one code, worst ${off.worst}`);
+      console.log(`browser gate: the page's sky against the native one: worst ${off.worst} codes, ${off.over} of ${off.sky} sky pixels over one; in front of the sky (the plants a page holds, counted apart) ${off.frontOver} of ${off.front} pixels over one, worst ${off.frontWorst}; means page ${off.mean.slice(0, 3)} native ${off.mean.slice(3)}`);
+      if (off.sky === 0) failed.push('the native frame marks no sky: nothing was held to it');
+      if (off.over > 0) failed.push(`the page's frame is not the native one: ${off.over} sky pixels over one code, worst ${off.worst}`);
     }
   }
   // ★ THE GROUND BEFORE ITS WINDOW STANDS IS THE GROUND WITH IT STANDING (docs/46 row 118,

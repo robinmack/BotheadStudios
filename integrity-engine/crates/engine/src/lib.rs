@@ -27135,7 +27135,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// renderer gives one picture, and the gates judge this one. (A page showed light as
     /// codes with no display curve; the same ground was code 88 there and 159 here.)
     ///
-    /// It is the SKY because nothing in it waits on what a page builds over time or is
+    /// It is the SKY, marked pixel by pixel as what has nothing drawn in front of it,
+    /// because nothing in it waits on what a page builds over time or is
     /// served: the ground at any height is the far field's, which is built coarse and
     /// refined (`Terra::detail_window`'s last figure), and the same place read 144, 160 and
     /// 181 in red at three stages of it.
@@ -27164,18 +27165,53 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(-8.5);
         terra.place_camera(53.5, -8.5, 1.7, 0.0, 0.9);
-        let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
-        while (same < 20 || frames < 80) && frames < 3000 {
-            terra.render().expect("a frame");
-            let px = terra.frame_pixels().expect("a frame to read");
-            same = if px == last { same + 1 } else { 0 };
-            last = px;
-            frames += 1;
+        // A rig's look (docs/46 row 118): the set of plants a page was seen to hold, to
+        // tell a page's own set from a difference in how a plant is drawn.
+        if let Some(n) = std::env::var("PAGE_FRAME_PLANTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            terra.set_flora_budget(n);
         }
-        assert!(same >= 20, "the frame never came to rest");
+        let rest = |terra: &mut app::Terra| {
+            let (mut same, mut last, mut frames) = (0, Vec::new(), 0);
+            while (same < 20 || frames < 80) && frames < 3000 {
+                terra.render().expect("a frame");
+                let px = terra.frame_pixels().expect("a frame to read");
+                same = if px == last { same + 1 } else { 0 };
+                last = px;
+                frames += 1;
+            }
+            assert!(same >= 20, "the frame never came to rest");
+            (last, frames)
+        };
+        let (mut last, frames) = rest(&mut terra);
         assert!(
             last.chunks_exact(4).any(|q| q[..3] != last[..3]),
             "the frame is one colour"
+        );
+        // ★ THE SKY IS WHERE NOTHING IS DRAWN IN FRONT OF IT (docs/46 row 118, 2026-12-31;
+        // decided by the Claude on Robin's Mac). Three trees stood in the frame the check
+        // called the sky, and every pixel a page was over on was on one. The same frame
+        // with no plant and no ground: a pixel that is the same in both is sky, and says
+        // so in its fourth byte (255; else 0). A page's canvas is held to those.
+        terra.set_draw_flora(false);
+        terra.set_ground_unseen(true);
+        let (sky, _) = rest(&mut terra);
+        let mut marked = 0;
+        for (q, k) in last.chunks_exact_mut(4).zip(sky.chunks_exact(4)) {
+            let is_sky = q[..3] == k[..3];
+            q[3] = if is_sky { 255 } else { 0 };
+            marked += usize::from(is_sky);
+        }
+        println!(
+            "PAGE FRAME: {marked} of {} pixels are sky; {} plants held",
+            last.len() / 4,
+            terra.flora_count()
+        );
+        assert!(
+            marked > last.len() / 16 && marked < last.len() / 4 - 1,
+            "the frame's sky is all or none of it: {marked} pixels"
         );
         if let Ok(out) = std::env::var("PAGE_FRAME_OUT") {
             std::fs::write(&out, &last).expect("the frame written");
