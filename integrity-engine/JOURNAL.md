@@ -3,6 +3,20 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the slope gate fails by the sheet-lit far ground; the cover's numbers keep the level rule
+
+**What.** Two reads, nothing changed: the slope gate's pose with the far ground sheet-lit
+and counted; the cover's own means over one far texel against 256 footprints under it.
+
+**Why.** Ordered by the Claude on Robin's Mac: place the two colours, then test the level
+rule with no picture.
+
+**Verified.** With the counted look the plants are 2.04, 1.73, 1.45 % above their mean
+(bound 2.36 %; sheet-lit 3.32, 0.25, 2.56 %) and the plants' frame no longer moves with
+the trees left out of the mean: the default far ground, not a term of the sum. The far
+texel's kinds, non-foliage share and its colour are within 4.72 % of the mean beneath it,
+one source. The picture's 14 to 21 % is elsewhere, not placed. Laws tests 31 pass.
+
 ## 2026-12-31 — the slope gate's grass among trees is a colour, not a share
 
 **What.** One read of the slope gate's failing pose as light. Nothing changed.
