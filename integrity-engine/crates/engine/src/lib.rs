@@ -29108,6 +29108,141 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         }
     }
 
+    /// ★ **BEYOND THE WINDOW NO PLANT IS SHOWN ON LIQUID A FAR TEXEL FROM DRY GROUND** (docs/46
+    /// row 118, docs/73 §8.11; ordered by the Claude on Robin's Mac, 2026-12-31). The far
+    /// field's dry share was the cover's means read smoothly and then multiplied (the
+    /// unmapped share by the share the heights call wet): a product of two smoothed means,
+    /// over the sixteen texels about the point, so liquid two texels from any dry ground
+    /// was read a fifth dry and, with the far ground carrying the plants' counted look,
+    /// was drawn the plants' colour.
+    ///
+    /// Held, from 1 km over a coast looking along it (down 0.5 rad) and out over the liquid
+    /// (down 0.1 rad, where the view reaches a texel and a half from the land), with the
+    /// counted look on and the plants at rest: a pixel beyond the window (the where-read
+    /// instrument), drawn larger than the far field's texels (its footprint under half a
+    /// texel), whose ground the heights put under the level, and about which the four far
+    /// texels hold no dry ground by the heights (a hundred points each), is not dry at all
+    /// (`set_ground_shows_dry`: code 0), so nothing of the plants' look is in it. This is
+    /// not a sharp far shore: within a texel of dry ground the far field still cannot say
+    /// where the shore lies. DECLARED: where a pixel's footprint is a texel or more the
+    /// sampler's own filter answers, over the footprint, and is not held here.
+    ///
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn beyond_the_window_no_plant_is_shown_on_liquid_a_far_texel_from_dry_ground() {
+        const W: usize = 320;
+        const H: usize = 200;
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut terra =
+            pollster::block_on(app::Terra::headless(W as u32, H as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        terra.set_far_ground_counted(true);
+        let radius_m = terra.planet_radius_m();
+        let metres = |a: &[f64], b: &[f64]| -> f64 {
+            let r = radius_m;
+            let (dlat, dlon) = ((a[0] - b[0]).to_radians(), (a[1] - b[1]).to_radians());
+            r * dlat.hypot(dlon * a[0].to_radians().cos())
+        };
+        let (mut held, mut failed, mut worst) = (0usize, 0usize, 0u8);
+        for (heading, pitch) in [(0.0f64, -0.5f64), (std::f64::consts::FRAC_PI_2, -0.1)] {
+            terra.place_camera(lat, lon, 1.0e3, heading, pitch);
+            come_to_rest(&mut terra);
+            terra.set_ground_shows_dry(true);
+            come_to_rest(&mut terra);
+            let dry = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_dry(false);
+            terra.set_ground_shows_read(true);
+            come_to_rest(&mut terra);
+            let read = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_read(false);
+            let td = terra.far_texel_deg();
+            assert_eq!(td.len(), 2, "a far field is shown");
+            let texel_m = (td[0] * lat.to_radians().cos()).min(td[1]).to_radians() * radius_m;
+            // Whether a far texel holds dry ground by the heights, asked once a texel.
+            let mut dry_in: std::collections::HashMap<(i64, i64), bool> = Default::default();
+            let (mut here, mut bad) = (0usize, 0usize);
+            let (mut beyond, mut larger, mut wet) = (0usize, 0usize, 0usize);
+            for y in (2..H).step_by(2) {
+                for x in (0..W - 2).step_by(2) {
+                    let i = y * W + x;
+                    if read[i * 4 + 2] != 0 {
+                        continue;
+                    }
+                    let at = terra.pixel_ground_lat_lon(x, y, W, H);
+                    let up = terra.pixel_ground_lat_lon(x, y - 1, W, H);
+                    let by = terra.pixel_ground_lat_lon(x + 1, y, W, H);
+                    if at.len() < 2 || up.len() < 2 || by.len() < 2 {
+                        continue;
+                    }
+                    beyond += 1;
+                    if metres(&at, &up).max(metres(&at, &by)) >= 0.5 * texel_m {
+                        continue;
+                    }
+                    larger += 1;
+                    if !terra.surface_probe(at[0], at[1]).2 {
+                        continue;
+                    }
+                    wet += 1;
+                    let fx = ((at[1] + 180.0) / td[0] - 0.5).floor() as i64;
+                    let fy = ((90.0 - at[0]) / td[1] - 0.5).floor() as i64;
+                    let mut any_dry = false;
+                    for (tx, ty) in [(fx, fy), (fx + 1, fy), (fx, fy + 1), (fx + 1, fy + 1)] {
+                        any_dry |= *dry_in.entry((tx, ty)).or_insert_with(|| {
+                            (0..100).any(|n| {
+                                let la =
+                                    90.0 - (ty as f64 + (f64::from(n / 10) + 0.5) / 10.0) * td[1];
+                                let lo =
+                                    (tx as f64 + (f64::from(n % 10) + 0.5) / 10.0) * td[0] - 180.0;
+                                !terra.surface_probe(la, lo).2
+                            })
+                        });
+                    }
+                    if any_dry {
+                        continue;
+                    }
+                    here += 1;
+                    if dry[i * 4] != 0 {
+                        bad += 1;
+                        worst = worst.max(dry[i * 4]);
+                    }
+                }
+            }
+            println!(
+                "FAR SHORE heading {heading:.2} pitch {pitch:.2}: {beyond} pixels beyond the window, {larger} drawn larger than a far texel, {wet} on liquid by the heights; {here} pixels on liquid a far texel from dry ground, {bad} of them part dry (the driest code {worst})"
+            );
+            held += here;
+            failed += bad;
+        }
+        assert!(
+            held >= 200,
+            "the scene holds such pixels to judge by: {held}"
+        );
+        assert_eq!(
+            failed, 0,
+            "{failed} of {held} pixels on liquid, a far texel from any dry ground, are read part dry (the driest code {worst} of 255)"
+        );
+    }
+
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**
     /// (docs/46 row 118, 4d; decided by the Claude on Robin's Mac, 2026-12-30). A texel
     /// holds one material name and its footprint several materials (`cover_vote`, DECLARED).

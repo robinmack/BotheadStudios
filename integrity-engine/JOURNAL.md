@@ -3,6 +3,16 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — a product of two smoothed means
+
+Open sea a texel and a half from Ireland read a fifth dry. The far texel there stores a
+dry share of nought. The shader smoothed the cover's means over sixteen texels and then
+multiplied two of them, and a product of means is not the mean of the products. Each
+texel's own share is now read between the four about the point.
+
+The gate's first run passed nothing and failed nothing: its view never reached such a
+pixel. It failed on its own count of what it had judged, which is why that count is in it.
+
 ## 2026-12-31 — the mean was redder in the picture, and mostly not in the light
 
 The mean alone read 19 % redder than the plants drawn. I expected a crown counted wrongly.

@@ -494,6 +494,46 @@ fn dry_of(cover : vec4<f32>, by_name : f32) -> f32 {
     return clamp(1.0 - cover.x - cover.y * (1.0 - by_name), 0.0, 1.0);
 }
 
+// ★ **THE FAR FIELD'S DRY SHARE WHERE IT IS DRAWN LARGER THAN ITS TEXELS** (docs/46 row 118,
+// docs/73 §8.11; ordered by the Claude on Robin's Mac, 2026-12-31). Each texel's own dry
+// share (`dry_of` its own means), read between the FOUR texels about the point, level at
+// each texel's centre. It was `dry_of` the means read smoothly: a product of two smoothed
+// means (the unmapped share by the share the heights call wet), which is not the mean of
+// the texels' products, taken over the sixteen about the point; liquid two texels from
+// any dry ground read a fifth dry and carried the plants' look. The four about the point
+// are as far as a texel's share is carried: a far texel says nothing of where in it the
+// shore lies, and nothing at all of the texel beyond its neighbour. DECLARED: the weights
+// are the smooth step between two centres (level at each, so no crease at a centre); the
+// sum over a body of the shares so read is the sum of the texels' own.
+fn dry_far_between(t : texture_2d_array<f32>, uv : vec2<f32>, level : f32) -> f32 {
+    let top = i32(textureNumLevels(t)) - 1;
+    let l0 = clamp(i32(floor(level)), 0, top);
+    let part = clamp(level - floor(level), 0.0, 1.0);
+    var out = 0.0;
+    for (var n = 0; n < 2; n++) {
+        let l = min(l0 + n, top);
+        let dims = vec2<i32>(textureDimensions(t, l));
+        let p = uv * vec2<f32>(dims) - vec2<f32>(0.5);
+        let i = floor(p);
+        let f = p - i;
+        let s = f * f * (vec2<f32>(3.0) - 2.0 * f);
+        var sum = 0.0;
+        for (var k = 0; k < 4; k++) {
+            let o = vec2<i32>(k & 1, k >> 1);
+            var q = vec2<i32>(i) + o;
+            // The far field goes round the body.
+            q.x = q.x - dims.x * i32(floor(f32(q.x) / f32(dims.x)));
+            q.y = clamp(q.y, 0, dims.y - 1);
+            let c = textureLoad(t, q, 3, l);
+            sum += select(1.0 - s.x, s.x, o.x == 1) * select(1.0 - s.y, s.y, o.y == 1)
+                 * dry_of(c, c.z);
+        }
+        out += sum * select(1.0 - part, part, n == 1);
+        if (part <= 0.0) { break; }
+    }
+    return out;
+}
+
 // One of the cover's means at a place, over the pixel's footprint: the far field's at its level
 // (`GroundLook.lod`), and inside the detail window the window's own at the level it is read
 // at, by the window's weight, as the colour is. Sums over a footprint, so they mix as sums.
@@ -722,6 +762,9 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
             // answer, by the share of the texel they call dry, for what the cover does not
             // map. The name is not asked. DECLARED: one height sample a far texel.
             dry_far = dry_of(cover_far, cover_far.z);
+            if (lod_g_raw < 0.0) {
+                dry_far = dry_far_between(g_cover, uv_g, lod_g);
+            }
         } else {
             if (cover_far.y > 0.0) {
                 dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
