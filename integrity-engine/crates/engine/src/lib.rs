@@ -12837,9 +12837,12 @@ mod app {
                         crate::terra::pyramid::Sample {
                             // ★ The window's texel asks the cover over its own footprint,
                             // as the far field's does over its own (docs/46 row 118).
-                            cover: cover_ask
-                                .as_ref()
-                                .map(|a| self.cover_means_at(la, lo, s.footprint_m, a)),
+                            cover: cover_ask.as_ref().map(|a| {
+                                Self::placed_by_the_heights(
+                                    self.cover_means_at(la, lo, s.footprint_m, a),
+                                    &s,
+                                )
+                            }),
                             height_m: s.height_m + s.lit_offset_m,
                             albedo,
                             material,
@@ -13512,10 +13515,12 @@ mod app {
                         // row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
-                        let cover = b
-                            .gather
-                            .as_ref()
-                            .map(|g| self.cover_means_at(lat, lon, Some(footprint), g));
+                        let cover = b.gather.as_ref().map(|g| {
+                            Self::placed_by_the_heights(
+                                self.cover_means_at(lat, lon, Some(footprint), g),
+                                &s,
+                            )
+                        });
                         b.raising.place(
                             fx,
                             fy,
@@ -17151,6 +17156,17 @@ mod app {
             vec![f64::from(x), f64::from(y), la, lo]
         }
 
+        /// The centre `[lat, lon]` of the window's texel `(x, y)` of `level`; none where no
+        /// window is in hand.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_texel_centre(&self, level: u32, x: u32, y: u32) -> Vec<f64> {
+            let Some(b) = self.appearance_build.as_ref() else {
+                return Vec::new();
+            };
+            let (la, lo) = b.pyramid.level_window(level).centre(x, y);
+            vec![la, lo]
+        }
+
         /// A gate's reading of the plants' shares at a point as they are scattered from
         /// (`cover_mixture_at`): each kind's share of the ground that is not liquid, by kind.
         #[cfg(not(target_arch = "wasm32"))]
@@ -19092,6 +19108,30 @@ mod app {
                 Some(&ask.ends),
             );
             [m[0], m[1], m[2], [more[0], more[1], 0.0, 0.0]]
+        }
+
+        /// ★ **WHERE THE LIQUID IS, BY THE HEIGHTS, BESIDE THE COVER'S MEANS** (docs/73
+        /// §8.11, docs/46 row 118; decided by the Claude on Robin's Mac, 2026-12-31). The
+        /// heights place the shore wherever the body has a level: a sample is dry or it is
+        /// under the level, and how far its ground stands from the level is a height, which
+        /// can be read smoothly between samples where a share cannot. Held in the two
+        /// places the cover's liquid left free: `[3][2]` the share that is dry by the
+        /// heights (1 or 0 at a sample; the mean of those beneath at every level above),
+        /// `[3][3]` the ground's height over the level, metres (negative under it; where
+        /// the body has no level, dry and far above). Neither source is altered.
+        fn placed_by_the_heights(
+            mut means: crate::terra::pyramid::CoverMeans,
+            s: &SurfaceHere,
+        ) -> crate::terra::pyramid::CoverMeans {
+            /// "Far above": no shore within any footprint, and inside a half float.
+            const NO_LEVEL_M: f32 = 3.0e4;
+            means[3][2] = if s.is_water { 0.0 } else { 1.0 };
+            means[3][3] = match s.level_m {
+                Some(level) if s.is_water => (s.elev_m - level) as f32,
+                Some(level) => (s.height_m - level) as f32,
+                None => NO_LEVEL_M,
+            };
+            means
         }
 
         /// A footprint's cover fractions sorted into what the ground's look reads
@@ -27976,6 +28016,161 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             same(&read, &dry) < read.len() / 2,
             "the two instruments' frames are one frame"
         );
+    }
+
+    /// ★ **THE LIQUID'S SHARE: PLACED BY THE HEIGHTS, AND EVERY LEVEL THE MEAN OF THE ONE
+    /// BENEATH** (docs/73 §8.11, docs/46 row 118; decided by the Claude on Robin's Mac,
+    /// 2026-12-31). Where the liquid is was two answers: the cover's share, and under what
+    /// the cover does not map the NAME of a texel, a vote over a class map at another
+    /// grid. At a sea coast the cover maps almost nothing and the name's shore is not the
+    /// heights' (its island is smaller). The rule: the heights place the shore wherever
+    /// the body has a level; the cover's liquid above the level (a lake) is a share.
+    ///
+    /// What is held, for a window over a coast (53.35 N, 6.08 W) and over a lake above
+    /// the level (Lough Ree, 53.52 N, 7.98 W), from 10 km:
+    ///
+    /// 1. At the finest level each texel's dry share by the heights is all or nothing and
+    ///    is the heights' own answer at the texel's centre (`surface_probe`); the coast
+    ///    holds both, the lake only dry ground.
+    /// 2. At every coarser level a texel's dry share by the heights, and its cover's
+    ///    liquid share, are the mean of the four beneath to within the level law's bound.
+    /// 3. The lake is there: at the finest level the cover's liquid share passes a half
+    ///    somewhere over Lough Ree, where the heights call everything dry.
+    ///
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_liquids_share_is_placed_by_the_heights_and_keeps_the_level_rule() {
+        const LEVEL_LAW: f64 = 0.0472;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        let mut failures = Vec::new();
+        for (site, lat, lon, a_shore) in [
+            ("coast", 53.35f64, -6.08f64, true),
+            ("lake", 53.52, -7.98, false),
+        ] {
+            terra.place_camera(lat, lon, 1.0e4, 0.0, -1.5);
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            assert!(
+                !terra.appearance_pending(),
+                "{site}: the window is not finished"
+            );
+            let sizes = terra.window_cover_levels();
+            assert!(!sizes.is_empty(), "{site}: the window holds no cover means");
+            let levels = sizes[0] as usize;
+            let size = |l: usize| (sizes[1 + 2 * l] as usize, sizes[2 + 2 * l] as usize);
+            // Each level's dry share by the heights (the fifteenth of a texel's sixteen
+            // means) and its cover's liquid share (the thirteenth).
+            let read = |l: usize| -> (Vec<f64>, Vec<f64>) {
+                let c = terra.window_cover_level(l as u32);
+                (
+                    c.chunks(16).map(|t| f64::from(t[14])).collect(),
+                    c.chunks(16).map(|t| f64::from(t[12])).collect(),
+                )
+            };
+            let (dry0, wet0) = read(0);
+            let (w0, h0) = size(0);
+            // 1. All or nothing, and the heights' own answer.
+            let part = dry0.iter().filter(|d| **d != 0.0 && **d != 1.0).count();
+            if part > 0 {
+                failures.push(format!(
+                    "{site}: {part} finest texels are part dry by the heights"
+                ));
+            }
+            let (dry_n, wet_n) = (
+                dry0.iter().filter(|d| **d == 1.0).count(),
+                dry0.iter().filter(|d| **d == 0.0).count(),
+            );
+            if a_shore && (dry_n == 0 || wet_n == 0) {
+                failures.push(format!(
+                    "{site}: the finest level holds {dry_n} dry texels and {wet_n} under the level; a shore has both"
+                ));
+            }
+            if !a_shore && wet_n > 0 {
+                failures.push(format!("{site}: {wet_n} finest texels are under the level"));
+            }
+            let mut other = 0;
+            let mut asked = 0;
+            for j in 0..24 {
+                for i in 0..24 {
+                    let (x, y) = ((i * w0 + w0 / 2) / 24, (j * h0 + h0 / 2) / 24);
+                    // The centre of this texel, from the window's own account of it.
+                    let c = terra.window_texel_centre(0, x as u32, y as u32);
+                    let liquid = terra.surface_probe(c[0], c[1]).2;
+                    asked += 1;
+                    if (dry0[y * w0 + x] == 0.0) != liquid {
+                        other += 1;
+                    }
+                }
+            }
+            if other > 0 {
+                failures.push(format!(
+                    "{site}: at {other} of {asked} texel centres the share held is not the heights' answer"
+                ));
+            }
+            // 3. The lake.
+            if !a_shore {
+                let most = wet0.iter().cloned().fold(0.0f64, f64::max);
+                if most <= 0.5 {
+                    failures.push(format!(
+                        "{site}: the cover's liquid share reaches {most:.3} at the finest level; the lake is not there"
+                    ));
+                }
+            }
+            // 2. The level rule.
+            let (mut below_dry, mut below_wet, mut below) = (dry0, wet0, (w0, h0));
+            for l in 1..levels {
+                let (dry, wet) = read(l);
+                let (w, h) = size(l);
+                let (mut worst_dry, mut worst_wet) = (0.0f64, 0.0f64);
+                if (w * 2, h * 2) == below {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let kids = [
+                                (2 * y) * below.0 + 2 * x,
+                                (2 * y) * below.0 + 2 * x + 1,
+                                (2 * y + 1) * below.0 + 2 * x,
+                                (2 * y + 1) * below.0 + 2 * x + 1,
+                            ];
+                            let mean = |v: &[f64]| kids.iter().map(|&k| v[k]).sum::<f64>() / 4.0;
+                            worst_dry = worst_dry.max((dry[y * w + x] - mean(&below_dry)).abs());
+                            worst_wet = worst_wet.max((wet[y * w + x] - mean(&below_wet)).abs());
+                        }
+                    }
+                } else {
+                    failures.push(format!("{site}: level {l} does not halve the one beneath"));
+                }
+                println!(
+                    "{site} level {l} ({w}x{h}): from the mean beneath, dry by the heights {worst_dry:.5}, the cover's liquid {worst_wet:.5}"
+                );
+                if worst_dry > LEVEL_LAW || worst_wet > LEVEL_LAW {
+                    failures.push(format!(
+                        "{site} level {l}: {worst_dry:.4} / {worst_wet:.4} from the mean beneath (bound {LEVEL_LAW})"
+                    ));
+                }
+                (below_dry, below_wet, below) = (dry, wet, (w, h));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**

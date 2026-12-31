@@ -3,6 +3,21 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the liquid, step one: the heights' share held beside the cover's means
+
+**What.** Each texel's cover means now hold the share that is dry by the heights and the
+ground's height over the liquid's level (`placed_by_the_heights`). Nothing reads them
+yet: no picture changes. The window-levels gate restated for the one mean that is a
+height (its own commit).
+
+**Why.** docs/73 §8.11, second form, confirmed by the Claude on Robin's Mac.
+
+**Verified.** `the_liquids_share_is_placed_by_the_heights_and_keeps_the_level_rule`
+failed before (no texel dry by the heights; 228 of 576 centres not the heights' answer
+at the coast) and passes after: worst 0.00012 from the mean beneath at the coast.
+`a_far_texel_is_the_covers_own_texel` and `a_window_a_rig_has_finished_is_finished` pass.
+Laws tests pass.
+
 ## 2026-12-31 — the cover's straight runs are in the read; instruments with the plants off
 
 **What.** The rectangle's straight sides are the store reading straight lines between
