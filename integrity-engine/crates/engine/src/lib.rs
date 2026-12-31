@@ -26700,7 +26700,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             ),
             (
                 "at a slant, 50 degrees from straight down",
-                22.0,
+                20.0,
                 -0.7,
                 &[16, 64],
             ),
