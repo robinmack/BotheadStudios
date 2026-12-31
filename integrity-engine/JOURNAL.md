@@ -3,6 +3,18 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the mean was redder in the picture, and mostly not in the light
+
+The mean alone read 19 % redder than the plants drawn. I expected a crown counted wrongly.
+In light each tall kind alone agrees with its own plants to 1 %, share and look both. Two
+things remain. Between kinds, the mixture gives the first kind all of the ground that both
+hide, and the picture shares it: 5.4 % in red, over the level law. And the displayed
+picture takes its curve pixel by pixel, so bright crowns beside darker ground do not
+display as their mean does: that is most of the 19 %, and it is not the count's.
+
+The first probe hung for an hour waiting on a rest that never came. A wait in a probe
+gets a bound and prints what it was waiting for.
+
 ## 2026-12-31 — a set cut away whole was never opened again
 
 **What.** The re-cut takes a frame that drew none of a set that holds plants as a reading. Gate `a_set_with_a_step_cut_away_and_time_unspent_is_opened`.
