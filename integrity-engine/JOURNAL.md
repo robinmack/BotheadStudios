@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — one slice for a plant piece; the pale ground is the display curve; no blades, no grain
+
+**What.** The plant-piece gate's bound became one slice and failed on siting. Three
+uninterruptible lumps were found by timing and cut: the clock asked once a row, the kinds'
+meshes made all at once, and the sited list doubling (27 to 31 MB copied in one push). A
+preview exposure by the 18 % card rule was added as a look, off by default.
+
+**Why.** Rulings by the Claude on Robin's Mac on the report at 2ad71fd.
+
+**Verified.** The gate passes three of three (longest piece 7 to 9 ms on 16). Light before
+the curve at 100 m: the bare ground is 1.2 times main's with the same hue, so the pale
+picture is the display curve over the shipped gain. On the page the plant set sits at its
+floor of 1,200, so blades are sited and then cut in favour of trees; the ground's grain is
+absent (0.013 against main's 0.044 at 100 m, measured in light), not washed out. Browser
+gate whole, twice: only its three known checks fail.
+
 ## 2026-12-31 — 4c: the census passes, the level gate passes, and what the pale ground is not
 
 The census Mac-Claude asked for, with nothing drawn: each kind's crowns against the cover's

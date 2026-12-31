@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- A plant build no longer holds a frame past its slice while siting (the list of plants has its room from the start; the clock is asked at each cell). A preview exposure exists as a look for rigs, off by default.
 - A level's cover means have their room set aside once (the window's build no longer copies them at each doubling), and the browser gate waits out the whole build it asks for (docs/46 row 118, 4e).
 - The window's rebuild under landed tiles keeps its slice (a built piece is given in strips of the new window's rows), and a line of the plants' count is lit alone instead of the whole table (docs/46 row 118, 4e).
 - **Liquid along a coast and over lakes follows the body's measured cover** (docs/46 row 118, 4d):
