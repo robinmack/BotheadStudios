@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the variation that did not fall is one picture holding many directions
+
+**What.** The footprint look extended: plant pixels, ground between and their share apart;
+the same patch as the counted look and with no plants; the cover's share and tilt under
+each footprint; half the pixels; the June Sun; 256 tufts. Nothing in the engine changed.
+
+**Why.** Ordered by the Claude on Robin's Mac before any design: place the variation that
+hardly fell over 4,096 times the ground.
+
+**Verified.** It is a smooth change across the picture (98.6 % of the variance at 64 tufts),
+the counted look has the same change, and the bare ground does not carry it. With it taken
+out the drawn stand is left varying 0.150, 0.069, 0.0155 at 4, 16, 64 tufts across, the
+counted look 0.030, 0.028, 0.0084, the bare ground 0.065, 0.059, 0.0113. The counted look
+already keeps the ground between's look at its open share; it lacks the plants' own part
+(about 0.147, 0.05, 0.013), which is facing, not number. A third of the 2 m figure is the
+picture's own sampling.
+
 ## 2026-12-31 — the grain measured: counting does not predict the drawn stand
 
 **What.** A look that prints, `a_look_at_how_a_drawn_stand_varies_between_footprints`: the

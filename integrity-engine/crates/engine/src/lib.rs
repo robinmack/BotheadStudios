@@ -26645,162 +26645,270 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     #[ignore = "needs a GPU adapter; a look that prints"]
     fn a_look_at_how_a_drawn_stand_varies_between_footprints() {
         let (json, lm, ev, lc) = shipped_earth();
-        const W: usize = 2048;
-        const H: usize = 2048;
         let (lat, lon) = (53.5f64, -8.5f64);
-        let mut terra = pollster::block_on(app::Terra::headless_light(W as u32, H as u32))
-            .expect("headless Terra");
-        terra
-            .load_world(
-                &json,
-                &lm.data,
-                lm.w as u32,
-                lm.h as u32,
-                &ev.data,
-                ev.w as u32,
-                ev.h as u32,
-                &lc.data,
-                lc.w as u32,
-                lc.h as u32,
-            )
-            .expect("the shipped Earth loads");
-        terra.set_alt_bounds(0.05, 8.0e10);
-        terra.set_epoch_sun_over_lon(lon);
-        let (key, table) = app::canopy_table_file();
-        terra.add_data(&format!("canopy/{key}"), &table, 0);
-        terra.set_draw_flora(true);
-        terra.set_flora_budget(3_000_000);
-        terra.set_flora_fade(false);
-        terra.set_flora_solids(false);
-        // The grass alone: the kind with the smallest crown.
-        let grass = terra.kind_census(lat, lon, 1.0, 0)[5] as usize - 1;
-        let others = (0..grass).fold(0u32, |m, k| m | 1 << k);
-        terra.set_flora_kinds_not_drawn(others);
-        terra.set_flora_mean_without(others);
-        let census = terra.kind_census(lat, lon, 1.0, grass);
-        let (crown_m2, share) = (census[3], census[4]);
-        let cell_m = crown_m2.sqrt();
-        let p = crate::terra::canopy::plant_to_plant();
-        let m_lat = crate::world::metres_per_degree(crate::planet::earth().radius());
-        let m_lon = m_lat * lat.to_radians().cos();
-        println!(
-            "grass: crown {crown_m2} m2, a cell {cell_m:.4} m, the cover's share here {share:.4}, a crown's size varies by {p:.4}; the Sun {:.1} deg up",
-            terra.sun_elevation_deg(lat, lon)
-        );
-        let down = -std::f64::consts::FRAC_PI_2;
-        let views: [(&str, f64, f64, &[usize]); 6] = [
-            ("straight down", 12.0, down, &[1, 4, 16]),
-            ("straight down", 33.5, down, &[16, 64]),
-            ("straight down", 80.0, down, &[64]),
-            (
-                "at a slant, 50 degrees from straight down",
-                8.0,
-                -0.7,
-                &[1, 4, 16],
-            ),
-            (
-                "at a slant, 50 degrees from straight down",
-                20.0,
-                -0.7,
-                &[16, 64],
-            ),
-            (
-                "at a slant, 50 degrees from straight down",
-                55.0,
-                -0.7,
-                &[64],
-            ),
-        ];
-        for (what, alt, pitch, acrosses) in views {
-            terra.place_camera(lat, lon, alt, 0.0, pitch);
-            let settle = |terra: &mut app::Terra| {
-                let mut waited = 0;
-                for round in 0..2 {
-                    for _ in 0..4 {
-                        terra.render().expect("a frame");
-                    }
-                    while terra.flora_pending() {
-                        terra.render().expect("a frame");
-                        waited += 1;
-                        assert!(waited < 200_000, "the plant build never finished");
-                    }
-                    if round == 0 {
-                        terra.finish_appearance();
-                    }
-                }
-                terra.render().expect("a frame");
-                terra.frame_light().expect("a frame of light")
-            };
-            terra.set_flora_reports(0);
-            let light = settle(&mut terra);
-            terra.set_flora_reports(5);
-            let mask = settle(&mut terra);
-            terra.set_flora_reports(0);
-            // Each pixel's place on the ground, metres east and north of the site.
-            let mut at = vec![(f64::NAN, f64::NAN); W * H];
-            for y in 0..H {
-                for x in 0..W {
-                    let ll = terra.pixel_lat_lon(x, y, W, H);
-                    if ll.len() == 2 {
-                        at[y * W + x] = ((ll[1] - lon) * m_lon, (ll[0] - lat) * m_lat);
-                    }
-                }
+        // The picture's side in pixels and the instant: the site's own Sun, the same at
+        // half the pixels (what the two agree on is the stand's, the rest the picture's),
+        // and the June solstice's noon.
+        for (side_px, epoch) in [(2048usize, None), (2048, Some(1_782_045_240.0))] {
+            let (w, h) = (side_px, side_px);
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            if let Some(t) = epoch {
+                terra.set_epoch(t);
             }
-            let (mut lp, mut lb, mut np, mut nb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for i in 0..W * H {
-                let g = f64::from(light[i * 4 + 1]);
-                if mask[i * 4 + 2] == 1.0 {
-                    lp += g;
-                    np += 1.0;
-                } else {
-                    lb += g;
-                    nb += 1.0;
-                }
-            }
-            let (lp, lb, drawn_on) = (lp / np.max(1.0), lb / nb.max(1.0), np / (np + nb));
-            let mean_light = lp * drawn_on + lb * (1.0 - drawn_on);
+            terra.set_epoch_sun_over_lon(lon);
+            let (key, table) = app::canopy_table_file();
+            terra.add_data(&format!("canopy/{key}"), &table, 0);
+            terra.set_flora_budget(3_000_000);
+            terra.set_flora_fade(false);
+            terra.set_flora_solids(false);
+            // The grass alone: the last kind, the one with the smallest crown.
+            let kinds = terra.kind_census(lat, lon, 1.0, 0)[5] as usize;
+            let grass = kinds - 1;
+            let others = (0..grass).fold(0u32, |m, k| m | 1 << k);
+            let every = (0..kinds).fold(0u32, |m, k| m | 1 << k);
+            terra.set_flora_kinds_not_drawn(others);
+            let census = terra.kind_census(lat, lon, 1.0, grass);
+            let (crown_m2, share) = (census[3], census[4]);
+            let cell_m = crown_m2.sqrt();
+            let p = crate::terra::canopy::plant_to_plant();
+            let m_lat = crate::world::metres_per_degree(crate::planet::earth().radius());
+            let m_lon = m_lat * lat.to_radians().cos();
             println!(
-                "{what}, eye {alt} m: {} tufts held, drawn by level {:?}; plants are drawn on {drawn_on:.4} of the picture; green light on them {lp:.4}, on the ground between {lb:.4}, of the picture {mean_light:.4}",
-                terra.flora_count(),
-                terra.flora_drawn_by_level()
+                "PICTURE {side_px} pixels a side; the Sun {:.1} deg up. grass: crown {crown_m2:.5} m2, a cell {cell_m:.4} m, the cover's share at the site {share:.4}, a crown's size varies by {p:.4}",
+                terra.sun_elevation_deg(lat, lon)
             );
-            for &across in acrosses {
-                let side = cell_m * across as f64;
-                let mut bins: std::collections::HashMap<(i64, i64), [f64; 3]> =
-                    std::collections::HashMap::new();
-                for i in 0..W * H {
-                    let (e, n) = at[i];
-                    if !e.is_finite() {
-                        continue;
+            let down = -std::f64::consts::FRAC_PI_2;
+            let views: [(&str, f64, f64, &[usize]); 4] = [
+                ("straight down", 12.0, down, &[4, 16]),
+                ("straight down", 80.0, down, &[16, 64]),
+                ("at a slant", 8.0, -0.7, &[4, 16]),
+                ("at a slant", 55.0, -0.7, &[16, 64]),
+            ];
+            for (what, alt, pitch, acrosses) in views {
+                terra.place_camera(lat, lon, alt, 0.0, pitch);
+                let settle = |terra: &mut app::Terra| {
+                    let mut waited = 0;
+                    for round in 0..2 {
+                        for _ in 0..4 {
+                            terra.render().expect("a frame");
+                        }
+                        while terra.flora_pending() {
+                            terra.render().expect("a frame");
+                            waited += 1;
+                            assert!(waited < 400_000, "the plant build never finished");
+                        }
+                        if round == 0 {
+                            terra.finish_appearance();
+                        }
                     }
-                    let b = bins
-                        .entry(((e / side).floor() as i64, (n / side).floor() as i64))
-                        .or_insert([0.0; 3]);
-                    b[0] += f64::from(light[i * 4 + 1]);
-                    b[1] += if mask[i * 4 + 2] == 1.0 { 1.0 } else { 0.0 };
-                    b[2] += 1.0;
-                }
-                // Whole footprints only, and those seen at ample pixels: within a fifth of
-                // the most pixels any footprint has.
-                let most = bins.values().map(|b| b[2]).fold(0.0, f64::max);
-                let kept: Vec<&[f64; 3]> = bins.values().filter(|b| b[2] >= 0.8 * most).collect();
-                let stat = |f: &dyn Fn(&[f64; 3]) -> f64| {
-                    let n = kept.len().max(1) as f64;
-                    let m = kept.iter().map(|b| f(b)).sum::<f64>() / n;
-                    let v = kept.iter().map(|b| (f(b) - m).powi(2)).sum::<f64>() / n;
-                    (m, v.sqrt() / m.max(1e-12))
+                    for _ in 0..3 {
+                        terra.render().expect("a frame");
+                    }
+                    terra.frame_light().expect("a frame of light")
                 };
-                let (l_mean, l_var) = stat(&|b| b[0] / b[2]);
-                let (f_mean, f_var) = stat(&|b| b[1] / b[2]);
-                let cells = (across * across) as f64;
-                let counted = ((p * p + 1.0 - share) / (share * cells)).sqrt();
-                // What that variation of ground stood on is in light, by the two lights.
-                let counted_light = counted * f_mean * (lp - lb).abs() / l_mean.max(1e-12);
-                println!(
-                    "   footprints {across:>2} tufts across ({side:.3} m, {} of them, {:.0} pixels each): light {l_mean:.4} varies {l_var:.4}; drawn on {f_mean:.4} varies {f_var:.4}; counting says the ground stood on varies {counted:.4}, which in light is {counted_light:.4}",
-                    kept.len(),
-                    most
-                );
+                // The stand drawn; which pixels plants are drawn on; the same ground with
+                // no plant drawn (the stand's counted look); the ground with no plants at
+                // all, drawn or counted.
+                terra.set_draw_flora(true);
+                terra.set_flora_mean_without(others);
+                terra.set_flora_reports(0);
+                let light = settle(&mut terra);
+                let held = terra.flora_count();
+                let by_level = terra.flora_drawn_by_level();
+                terra.set_flora_reports(5);
+                let mask = settle(&mut terra);
+                terra.set_flora_reports(0);
+                // No plant its own geometry: one is held, at no share of its own.
+                terra.set_flora_budget(1);
+                let counted = settle(&mut terra);
+                terra.set_flora_mean_without(every);
+                let bare = settle(&mut terra);
+                terra.set_flora_mean_without(others);
+                terra.set_flora_budget(3_000_000);
+                let mut at = vec![(f64::NAN, f64::NAN); w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let ll = terra.pixel_lat_lon(x, y, w, h);
+                        if ll.len() == 2 {
+                            at[y * w + x] = ((ll[1] - lon) * m_lon, (ll[0] - lat) * m_lat);
+                        }
+                    }
+                }
+                println!("{what}, eye {alt} m: {held} tufts held, drawn by level {by_level:?}");
+                for &across in acrosses {
+                    let side = cell_m * across as f64;
+                    // pixels, plant pixels, light on plant pixels, light on the others,
+                    // the counted look's light, the bare ground's light
+                    let mut bins: std::collections::HashMap<(i64, i64), [f64; 6]> =
+                        std::collections::HashMap::new();
+                    for i in 0..w * h {
+                        let (e, n) = at[i];
+                        if !e.is_finite() {
+                            continue;
+                        }
+                        let b = bins
+                            .entry(((e / side).floor() as i64, (n / side).floor() as i64))
+                            .or_insert([0.0; 6]);
+                        let g = f64::from(light[i * 4 + 1]);
+                        b[0] += 1.0;
+                        if mask[i * 4 + 2] == 1.0 {
+                            b[1] += 1.0;
+                            b[2] += g;
+                        } else {
+                            b[3] += g;
+                        }
+                        b[4] += f64::from(counted[i * 4 + 1]);
+                        b[5] += f64::from(bare[i * 4 + 1]);
+                    }
+                    // Whole footprints only: within a fifth of the most pixels any has.
+                    let most = bins.values().map(|b| b[0]).fold(0.0, f64::max);
+                    let kept: Vec<(&(i64, i64), &[f64; 6])> =
+                        bins.iter().filter(|(_, b)| b[0] >= 0.8 * most).collect();
+                    let n = kept.len().max(1) as f64;
+                    let stat = |v: &[f64]| {
+                        let c = v.len().max(1) as f64;
+                        let m = v.iter().sum::<f64>() / c;
+                        let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / c;
+                        (m, var)
+                    };
+                    // The share of `y`'s variance a straight line in `xs` explains.
+                    let explains = |xs: &[Vec<f64>], y: &[f64]| -> f64 {
+                        let (ym, yv) = stat(y);
+                        if yv <= 0.0 || y.len() < 4 {
+                            return f64::NAN;
+                        }
+                        let k = xs.len();
+                        let ms: Vec<f64> = xs.iter().map(|x| stat(x).0).collect();
+                        let mut a = vec![vec![0.0f64; k + 1]; k];
+                        for i in 0..y.len() {
+                            for r in 0..k {
+                                for c in 0..k {
+                                    a[r][c] += (xs[r][i] - ms[r]) * (xs[c][i] - ms[c]);
+                                }
+                                a[r][k] += (xs[r][i] - ms[r]) * (y[i] - ym);
+                            }
+                        }
+                        let rhs: Vec<f64> = a.iter().map(|r| r[k]).collect();
+                        for c in 0..k {
+                            if a[c][c].abs() < 1e-300 {
+                                return f64::NAN;
+                            }
+                            for r in 0..k {
+                                if r != c {
+                                    let f = a[r][c] / a[c][c];
+                                    for j in 0..=k {
+                                        a[r][j] -= f * a[c][j];
+                                    }
+                                }
+                            }
+                        }
+                        let told: f64 = (0..k).map(|c| a[c][k] / a[c][c] * rhs[c]).sum();
+                        told / (yv * y.len() as f64)
+                    };
+                    let whole: Vec<f64> = kept.iter().map(|(_, b)| (b[2] + b[3]) / b[0]).collect();
+                    let f: Vec<f64> = kept.iter().map(|(_, b)| b[1] / b[0]).collect();
+                    let on_plants: Vec<f64> = kept
+                        .iter()
+                        .filter(|(_, b)| b[1] > 0.0)
+                        .map(|(_, b)| b[2] / b[1])
+                        .collect();
+                    let between: Vec<f64> = kept
+                        .iter()
+                        .filter(|(_, b)| b[0] > b[1])
+                        .map(|(_, b)| b[3] / (b[0] - b[1]))
+                        .collect();
+                    let as_counted: Vec<f64> = kept.iter().map(|(_, b)| b[4] / b[0]).collect();
+                    let as_bare: Vec<f64> = kept.iter().map(|(_, b)| b[5] / b[0]).collect();
+                    let cv = |v: &[f64]| {
+                        let (m, var) = stat(v);
+                        (m, var.sqrt() / m.abs().max(1e-12))
+                    };
+                    let (l_m, l_cv) = cv(&whole);
+                    let (f_m, f_cv) = cv(&f);
+                    let (p_m, p_cv) = cv(&on_plants);
+                    let (g_m, g_cv) = cv(&between);
+                    let (c_m, c_cv) = cv(&as_counted);
+                    let (b_m, b_cv) = cv(&as_bare);
+                    let lv = stat(&whole).1.max(1e-300);
+                    // What each part alone would give of the whole's variance.
+                    let from_f = (p_m - g_m).powi(2) * stat(&f).1 / lv;
+                    let from_p = f_m.powi(2) * stat(&on_plants).1 / lv;
+                    let from_g = (1.0 - f_m).powi(2) * stat(&between).1 / lv;
+                    let counting =
+                        ((p * p + 1.0 - share) / (share * (across * across) as f64)).sqrt();
+                    println!(
+                        "   {across:>3} tufts across ({side:.2} m; {} footprints of {:.0} pixels): the stand drawn {l_m:.4} varies {l_cv:.4} | plant pixels are {f_m:.4} of a footprint, varying {f_cv:.4}; light on them {p_m:.4} varies {p_cv:.4}; on the ground between {g_m:.4} varies {g_cv:.4} | of the variance: the share alone {from_f:.3}, the plants' light alone {from_p:.3}, the ground between's alone {from_g:.3} | no plant drawn, the counted look {c_m:.4} varies {c_cv:.4}; no plants at all {b_m:.4} varies {b_cv:.4} | the bare ground's light explains {:.3} of the drawn stand's variance, the counted look's {:.3} | counting says the ground stood on varies {counting:.4}",
+                        kept.len(),
+                        most,
+                        explains(&[as_bare.clone()], &whole),
+                        explains(&[as_counted.clone()], &whole),
+                    );
+                    // Per footprint, what is under it: the cover's share of grass at its
+                    // middle and the ground's tilt east and north (heights at five points).
+                    if across >= 16 && kept.len() <= 4000 {
+                        let (mut sh, mut te, mut tn) = (Vec::new(), Vec::new(), Vec::new());
+                        for (k, _) in &kept {
+                            let (e, nn) = ((k.0 as f64 + 0.5) * side, (k.1 as f64 + 0.5) * side);
+                            let (la, lo) = (lat + nn / m_lat, lon + e / m_lon);
+                            sh.push(terra.kind_census(la, lo, 0.01, grass)[4]);
+                            let hts = terra.ground_heights_about(la, lo, side / 2.0, 3);
+                            te.push((hts[5] - hts[3]) / side);
+                            tn.push((hts[1] - hts[7]) / side);
+                        }
+                        let tilt = (stat(&te).1 + stat(&tn).1).sqrt();
+                        println!(
+                            "       under them: the cover's share of grass {:.4} varies {:.4}; the ground's tilt varies by {tilt:.4} (rise over run) | of the variance between footprints the share explains {:.3} of the drawn stand's, {:.3} of the counted look's; the tilt {:.3} of the drawn stand's, {:.3} of the bare ground's, {:.3} of the counted look's; share and tilt together {:.3} of the drawn stand's",
+                            cv(&sh).0,
+                            cv(&sh).1,
+                            explains(&[sh.clone()], &whole),
+                            explains(&[sh.clone()], &as_counted),
+                            explains(&[te.clone(), tn.clone()], &whole),
+                            explains(&[te.clone(), tn.clone()], &as_bare),
+                            explains(&[te.clone(), tn.clone()], &as_counted),
+                            explains(&[sh.clone(), te.clone(), tn.clone()], &whole),
+                        );
+                    }
+                    // The same with what changes smoothly across the picture taken out
+                    // (a surface of the second degree in the footprint's place): what a
+                    // stand looks like changes with the direction it is seen from, and one
+                    // picture holds many directions.
+                    let place: Vec<Vec<f64>> = (0..5)
+                        .map(|t| {
+                            kept.iter()
+                                .map(|(k, _)| {
+                                    let (e, nn) = (k.0 as f64 + 0.5, k.1 as f64 + 0.5);
+                                    [e, nn, e * e, nn * nn, e * nn][t]
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let left = |v: &[f64]| {
+                        let r2 = explains(&place, v);
+                        (r2, cv(v).1 * (1.0 - r2).max(0.0).sqrt())
+                    };
+                    let (lw, lb, lc) = (left(&whole), left(&as_bare), left(&as_counted));
+                    println!(
+                        "       across the picture: its smooth change explains {:.3} of the drawn stand's variance, leaving it varying {:.4}; {:.3} of the bare ground's, leaving {:.4}; {:.3} of the counted look's, leaving {:.4}",
+                        lw.0, lw.1, lb.0, lb.1, lc.0, lc.1
+                    );
+                    let _ = n;
+                }
             }
         }
     }
