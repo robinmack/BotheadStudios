@@ -3,6 +3,20 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the slope gate reads a window part-built, and no state says settled
+
+**What.** Five reads at the slope gate's pose, nothing changed. Descent sheets (native,
+default against the counted look, two sites, five heights) kept in the scratchpad.
+
+**Why.** Ordered by the Claude on Robin's Mac: name what the first plants frame lacks.
+
+**Verified.** Not the plants' cut, arrival, re-cut, stale flag or count; not the stands'
+count; not the far field's arrival. After the second `finish_appearance` the window is
+built again over four frames (618 to 2,962 texels a frame), each a different picture; the
+gate reads the first. `appearance_pending` is true on every frame of that world, so
+nothing readable means settled. The gate is not restated. The counted look changes
+nothing above 10 km and most of the picture at 1 km. Laws tests 31 pass.
+
 ## 2026-12-31 — CORRECTION: the slope gate fails on its first plants frame, not by the far ground
 
 **What.** The entry below placed the slope gate's failure in the sheet-lit far ground.
