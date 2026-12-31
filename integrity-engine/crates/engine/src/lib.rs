@@ -33227,6 +33227,13 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
         // 2. Each coarser level is the mean of the one beneath.
         let bound = 1e-5;
+        // ★ Restated 2026-12-31 (docs/46 row 118): fifteen of a texel's sixteen means are
+        // shares and colours, no larger than one, and "what an `f32` holds" was written
+        // for them as a plain difference. The sixteenth is now a HEIGHT in metres (the
+        // ground over the liquid's level, `placed_by_the_heights`), hundreds where the
+        // others are parts of one: its difference is taken as a part of the height, which
+        // is what an `f32` holds of it. The others are read as they were.
+        let of = |c: usize, value: f32| if c == 15 { value.abs().max(1.0) } else { 1.0 };
         let mut worst = (0.0f32, 0usize, 0usize);
         for l in 1..levels {
             let (fw, fh) = size(l - 1);
@@ -33243,7 +33250,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                             all[l - 1][((2 * y + dy) * fw + 2 * x + dx) * 16 + c]
                         };
                         let mean = 0.25 * (kid(0, 0) + kid(1, 0) + kid(0, 1) + kid(1, 1));
-                        let d = (all[l][(y * cw + x) * 16 + c] - mean).abs();
+                        let d = (all[l][(y * cw + x) * 16 + c] - mean).abs() / of(c, mean);
                         if d > worst.0 {
                             worst = (d, l, c);
                         }
@@ -33267,7 +33274,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         }
                     }
                     let mean = sum / (span * span) as f64;
-                    let d = (f64::from(all[levels - 1][(y * tw + x) * 16 + c]) - mean).abs();
+                    let d = (f64::from(all[levels - 1][(y * tw + x) * 16 + c]) - mean).abs()
+                        / f64::from(of(c, mean as f32));
                     accumulated = accumulated.max(d);
                 }
             }
