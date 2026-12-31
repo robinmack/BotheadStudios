@@ -3,6 +3,19 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the slope gate's 0.338 is the order of its frames
+
+**What.** In the preview exposure the stars take the preview's exposure. A page console
+line, `__terra.flora_budget_reading()`, says what the plant budget reads on that display.
+
+**Why.** Rulings by the Claude on Robin's Mac on df0225a; this rig's display pins the
+page's budget at its floor, so plants on a page are not evidence from here.
+
+**Verified.** The slope's light is x1.023 on plants and x1.008 on the ground between, inside
+the bound. The gate's 0.338 came from the first plants picture of a world (ground between
+at 1.93) against later ones (2.71), whichever way the switch is set. Which state is true is
+not placed. Browser gate whole: the same two checks fail; first paint 21.0 s.
+
 ## 2026-12-31 — first paint's slow clump was a mesh waiting on the device
 
 **What.** A frame withheld from the device now fills a ground mesh in flight.

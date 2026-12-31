@@ -1208,6 +1208,10 @@ mod app {
     /// frames. A scheduling budget, not a physical quantity: the mesh it produces is the same mesh.
     pub const MESH_SLICE_MS: f64 = 16.0;
 
+    /// The plants a set is first asked for, before the device has timed one, and the
+    /// fewest the time budget ever asks for (`Terra::flora_budget_by_time`).
+    pub const FLORA_BUDGET_FIRST: usize = 1200;
+
     /// ★ **What the mesh may take of this frame** (docs/46 row 105): its budget, halved while
     /// the detail window has work of its own, less what the plants took, and never under an
     /// eighth of [`MESH_SLICE_MS`]. The mesh is filled before the window in a frame, and took
@@ -13751,6 +13755,34 @@ mod app {
             ]
         }
 
+        /// ★ **What the plant budget reads on THIS display, in one line for a console**
+        /// (docs/46 row 118; asked for by the Claude on Robin's Mac, 2026-12-31): on a page,
+        /// `__terra.flora_budget_reading()`. The frame with no plant in it as the device
+        /// timed it, against the frame's bound; what a plant costs; the budget now and
+        /// what bounds it; its first size, which is also its floor; and what is held. On
+        /// the workstation's rig a bare frame read 170 to 265 ms and the set stayed at its
+        /// floor, which says nothing of another display.
+        pub fn flora_budget_reading(&self) -> String {
+            let by_time = self.flora_budget_by_time(FLORA_BUDGET_FIRST);
+            let by_memory = self.flora_memory_bound();
+            format!(
+                "bare frame {} ms of a {:.1} ms bound; a plant {} ms; the plants' pass last {:.2} ms; budget now {:.0} plants (by time {:.0}, by memory {:.0}); its first size and floor {}; held {}, {} steps cut away; the device times its passes: {}",
+                self.device_bare_ms
+                    .map_or("not read".to_string(), |v| format!("{v:.2}")),
+                FRAME_TARGET_MS,
+                self.device_ms_a_plant
+                    .map_or("not read".to_string(), |v| format!("{v:.5}")),
+                self.device_plants_ms_last,
+                by_time.min(by_memory),
+                by_time,
+                by_memory,
+                FLORA_BUDGET_FIRST,
+                self.flora_at.map_or(0, |b| b.n),
+                self.flora_steps_cut,
+                self.device_probe.is_some(),
+            )
+        }
+
         /// A look at what the plant budget is made of this frame (a gate's, and the
         /// console's in a browser).
         pub fn flora_budget_terms(&self) -> String {
@@ -16108,7 +16140,10 @@ mod app {
                         1_000.0,
                         self.config.width as f32,
                         self.config.height as f32,
-                        80.0,
+                        // In the preview the stars are shown at the preview's exposure too
+                        // (ruled 2026-12-31: stars at noon tell the eye nothing); as
+                        // shipped this factor is one and the stars' exposure is their own.
+                        80.0 * self.sun_gain() / crate::atmosphere::SUN_GAIN,
                         Some((
                             sky_up,
                             sky_alt_m,
@@ -19179,7 +19214,7 @@ mod app {
             let fidelity = Fidelity::of_view(
                 crate::terra::fly_camera::DEFAULT_FOV_Y,
                 self.config.height as f64,
-                1200,
+                FLORA_BUDGET_FIRST,
             );
             let alt = self.fly.alt_m;
             // Resolve while ANY kind is still worth resolving from here — the tallest decides, and the
