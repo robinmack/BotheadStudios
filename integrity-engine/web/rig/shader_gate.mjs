@@ -7,7 +7,7 @@
 // `scripts/test.sh` runs.
 import { chromium } from 'playwright';
 import { ARGS } from './_launch.mjs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, copyFileSync, mkdirSync } from 'node:fs';
 const PORT = process.env.PORT, OUT = process.env.OUT || '/tmp/gf-browser-gate';
 const b = await chromium.launch({ headless: false, args: ARGS });
 const p = await b.newPage({ viewport: { width: 640, height: 400 } });
@@ -75,6 +75,17 @@ try {
     const now = (await p.locator('canvas').first().screenshot({ path: `${OUT}/held.png` })).toString('base64');
     if (now === before) { held = now; break; }
     before = now;
+  }
+  // Every run's held frame is kept beside the native one it was held to (docs/46 row 118):
+  // the plants a page holds on the workstation's display come and go between runs, and the
+  // frame of the one run that held trees was overwritten before it could be placed.
+  if (held) {
+    try {
+      mkdirSync(`${OUT}/kept`, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      copyFileSync(`${OUT}/held.png`, `${OUT}/kept/held-${stamp}.png`);
+      copyFileSync(process.env.PAGE_FRAME_OUT, `${OUT}/kept/native-${stamp}.rgba`);
+    } catch (e) { console.log('browser gate: the held frame was not kept: ' + String(e).slice(0, 200)); }
   }
   if (!held) failed.push('the frame held to the native one never came to rest');
   else {

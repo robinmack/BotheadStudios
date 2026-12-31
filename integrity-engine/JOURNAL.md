@@ -3,6 +3,20 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the ground before its window: the light by decision, and 15 % not placed
+
+**What.** Three native probes of the browser gate's two frames as light, nothing changed.
+The gate's rig keeps every run's held frame. Row 125 carries a reading and an open
+question on whether a thin leaf passes light.
+
+**Why.** Ordered by the Claude on Robin's Mac: say whether the 21.8 % is the light, the
+cover, or a reading before something landed.
+
+**Verified.** Sheet-lit far ground 45.3 % from the ground with its window; counted look
+outside the window 15.4 %. Not early (unchanged 200 frames on), not the cover (what plants
+hide agrees within 2 %). Left at equal cover: bare ground 7.7 %, the stand's counted light
+5 to 18 %. The slope was tried and refuted. Laws tests 31 pass.
+
 ## 2026-12-31 — the page is native's frame when both hold the same set; the redder stand placed
 
 **What.** Two placements, nothing changed. The page's frame against native holding no
