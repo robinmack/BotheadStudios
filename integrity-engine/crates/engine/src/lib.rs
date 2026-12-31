@@ -29563,6 +29563,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         const W: usize = 320;
         const H: usize = 200;
         const GRADE: f64 = 0.105; // six degrees
+                                  // The tilt is this gate's ground: the host serves no measured heights over it.
+        RIG_HOST_HAS_NO_HEIGHTS.with(|s| s.set(true));
         let (lat, lon) = (-10.0f64, -60.0f64);
         let (elevation, range) = crate::terra::raster::shipped::earth_elevation();
         let (json, lm, _, lc) = shipped_earth();
@@ -29657,8 +29659,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 let mut frames = Vec::new();
                 for slope_light in [true, false] {
                     terra.set_flora_slope_light(slope_light);
-                    // Every plant its own geometry.
-                    terra.set_flora_budget(0);
+                    // Every plant its own geometry: more than stand in the picture, named
+                    // (as the level gate names it), so that the set is not cut to what the
+                    // device draws in a frame. Unnamed, the set was its floor of 1,200 and
+                    // the gate held the mean against the mean.
+                    terra.set_flora_budget(3_000_000);
                     terra.set_flora_fade(false);
                     let plants = mean(&settle(&mut terra));
                     let n = terra.flora_count();
@@ -31321,6 +31326,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         /// Set by a gate that wants the cover's tiles held back for a while: the host
         /// leaves cover items unanswered (the heights it still answers).
         static RIG_HOST_HOLDS_COVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// A gate that puts its own ground into the world's elevation samples (a tilt) is
+        /// served no height tiles: the body's measured heights would be its ground, and the
+        /// gate's ground would be nowhere (the slope gate judged level ground, docs/46 row
+        /// 118).
+        static RIG_HOST_HAS_NO_HEIGHTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// A gate that is its own host says so before it loads a world.
@@ -31379,7 +31389,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 // A diagnosis: `RIG_HOST_ONLY=cover` answers that the host has no heights,
                 // to tell what a gate owes to the cover from what it owes to the ground.
                 if id.starts_with("height/")
-                    && std::env::var("RIG_HOST_ONLY").is_ok_and(|v| v == "cover")
+                    && (std::env::var("RIG_HOST_ONLY").is_ok_and(|v| v == "cover")
+                        || RIG_HOST_HAS_NO_HEIGHTS.with(|s| s.get()))
                 {
                     terra.add_data(id, &[], 0);
                     continue;
