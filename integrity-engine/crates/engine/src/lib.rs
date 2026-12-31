@@ -7485,7 +7485,7 @@ mod app {
                     self.air_column.tau[1] as f32,
                     self.air_column.tau[2] as f32,
                 ],
-                gain: crate::atmosphere::SUN_GAIN,
+                gain: self.sun_gain(),
                 twilight: self.atm_twilight as f32,
                 scale_height_m: self.air_column.scale_height as f32,
                 radius_m: self.air_column.radius as f32,
@@ -9246,6 +9246,9 @@ mod app {
         /// Whether the ground beyond the window shows its plants' counted look (it does; off
         /// is a gate's control and the look before: the texel's colour lit as a sheet).
         far_ground_counted: bool,
+        /// A PREVIEW, off by default: the exposure by the photographic rule
+        /// (`atmosphere::preview_sun_gain`), not the one every view has shared.
+        preview_exposure: bool,
         /// A gate's control: the ground drawn as its dry share (`set_ground_shows_dry`).
         ground_shows_dry: bool,
         /// A gate's instrument: the ground drawn as where its dry share was read from
@@ -10566,6 +10569,7 @@ mod app {
                 // merge until those are mended. `FAR_GROUND_COUNTED=1` starts with the
                 // counted look, so any gate or still can be made one against the other.
                 far_ground_counted: std::env::var("FAR_GROUND_COUNTED").is_ok_and(|v| v != "0"),
+                preview_exposure: false,
                 ground_shows_dry: false,
                 ground_shows_read: false,
                 flora_nearest_m: Vec::new(),
@@ -15510,7 +15514,7 @@ mod app {
                         self.fly.alt_m.max(0.0),
                         up,
                         sun_dir,
-                        crate::atmosphere::SUN_GAIN as f64,
+                        self.sun_gain() as f64,
                         6,
                         12,
                     );
@@ -15917,7 +15921,7 @@ mod app {
                         mu_s,
                         cos_th,
                         self.air_column.tau,
-                        crate::atmosphere::SUN_GAIN as f64,
+                        self.sun_gain() as f64,
                         self.atm_twilight,
                     );
                     let tr = crate::atmosphere::rayleigh_transmit(mu_v, mu_s, self.air_column.tau);
@@ -16060,6 +16064,7 @@ mod app {
                     sky_alt_m,
                     sun_light,
                     &self.air_column,
+                    self.sun_gain(),
                 );
                 // THEN THE STARS THROUGH IT. Terra's world frame is Earth-FIXED, so the inertial
                 // catalogue is turned by Greenwich sidereal time: the stars wheel overhead once per
@@ -16088,7 +16093,13 @@ mod app {
                         self.config.width as f32,
                         self.config.height as f32,
                         80.0,
-                        Some((sky_up, sky_alt_m, sun_light, &self.air_column)),
+                        Some((
+                            sky_up,
+                            sky_alt_m,
+                            sun_light,
+                            &self.air_column,
+                            self.sun_gain(),
+                        )),
                     );
                 }
                 if self.surface_loaded {
@@ -20538,6 +20549,28 @@ mod app {
         /// texel's colour lit as a sheet (`false`), not its plants' counted look.
         pub fn set_far_ground_counted(&mut self, on: bool) {
             self.far_ground_counted = on;
+        }
+
+        /// ★ A PREVIEW, a look only, off by default (docs/46 row 118; asked for by the
+        /// Claude on Robin's Mac, 2026-12-31): the scene is shown at the exposure of the
+        /// photographic rule (an 18 % card under an overhead Sun at 18 % of display white,
+        /// `atmosphere::preview_sun_gain`) and not at the gain every view has shared. Which
+        /// exposure the engine ships is Robin's open choice; this changes no default. The
+        /// stars keep their own exposure, so against this sky they are brighter than they
+        /// would be at one exposure for both.
+        pub fn set_preview_exposure(&mut self, on: bool) {
+            self.preview_exposure = on;
+            // What was lit at the other exposure is lit again.
+            self.sky_light_for = None;
+        }
+
+        /// The exposure this scene is shown at.
+        fn sun_gain(&self) -> f32 {
+            if self.preview_exposure {
+                crate::atmosphere::preview_sun_gain()
+            } else {
+                crate::atmosphere::SUN_GAIN
+            }
         }
 
         /// A gate's control (docs/46 row 118): the ground is drawn as the share of each
