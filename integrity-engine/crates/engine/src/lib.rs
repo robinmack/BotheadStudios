@@ -30978,30 +30978,30 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 .expect("the tilted Earth loads");
             terra.set_alt_bounds(0.05, 8.0e10);
             terra.pin_plant_season(Some(0.0));
+            // ★ The picture is read when the engine says nothing is on its way (docs/46 row
+            // 118): no plant build pending and no appearance work owed, after a finish. It
+            // was read after a count of frames, twice lengthened, and was still a window
+            // part-way through being built again (the ground between the plants 1.93, then
+            // 2.33, where the settled picture reads 2.30). A finish is now finished
+            // (`a_window_a_rig_has_finished_is_finished`), and the plants made again on the
+            // ground it changed are waited for by name.
             let settle = |terra: &mut app::Terra| {
-                for _ in 0..3 {
-                    terra.render().expect("a frame");
-                }
                 let mut waited = 0;
-                while terra.flora_pending() {
+                loop {
                     terra.render().expect("a frame");
+                    while terra.flora_pending() {
+                        terra.render().expect("a frame");
+                        waited += 1;
+                        assert!(waited < 100_000, "the plant build never finished");
+                    }
+                    terra.finish_appearance();
+                    terra.render().expect("a frame");
+                    if !terra.flora_pending() && !terra.appearance_pending() {
+                        break;
+                    }
                     waited += 1;
-                    assert!(waited < 100_000, "the plant build never finished");
+                    assert!(waited < 100_000, "the picture never came to rest");
                 }
-                terra.finish_appearance();
-                // What the finished far field and window change is drawn, and a set of
-                // plants made again on them is waited for (docs/46 row 118): read one
-                // frame after, the first picture of a world was not the settled one (the
-                // ground between the plants 1.93 where every later picture read 2.71).
-                for _ in 0..3 {
-                    terra.render().expect("a frame");
-                }
-                while terra.flora_pending() {
-                    terra.render().expect("a frame");
-                    waited += 1;
-                    assert!(waited < 100_000, "the plant build never finished");
-                }
-                terra.render().expect("a frame");
                 terra.frame_pixels().expect("pixels")
             };
             for sun_east in [20.0, 70.0] {
