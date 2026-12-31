@@ -3,6 +3,19 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the page is native's frame when both hold the same set; the redder stand placed
+
+**What.** Two placements, nothing changed. The page's frame against native holding no
+plant in view; the slope gate's plants against their mean, split by kind.
+
+**Why.** Rulings 3 and 4 of the Claude on Robin's Mac on the report at 5a63aac.
+
+**Verified.** Page against native, neither holding a plant in view: 0 of 256,000 pixels
+over one code. The 44,453 pixels that once differed on three trees are not placed: this
+rig's page held the trees on one run and none on the next. Slope gate: the trees alone are
+within the bound of their mean (+1.4 % red); with the grass's counted look in both frames
+the drawn trees are 3.2 % redder. The gate stays failing.
+
 ## 2026-12-31 — the grain parked: the mesh makes the stand's geometry, not its texture
 
 **What.** A third look that prints: the pasture's stand drawn, and the same stand made with
