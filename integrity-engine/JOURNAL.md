@@ -3,6 +3,24 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — 4c: the census passes, the level gate passes, and what the pale ground is not
+
+The census Mac-Claude asked for, with nothing drawn: each kind's crowns against the cover's
+share over ground big enough for chance to be small. Oak +4.3 %, spruce +2.5 %, grass
++3.3 %, all inside 4.72 %. Placing is sound; five spruce in a 30 m disc were chance. All
+three run 2 % over because a crown goes as the square of a plant's size.
+
+The level gate now leaves a kind out of the picture when it leaves it out of the mean, and
+holds a kind only where three standard deviations of its chance fit inside the level law
+(written in docs/73 first). It passes: the pasture's grass is 0.022 from its mean.
+
+The pale ground at 100 m is not the counted look and not the plants: the bare ground with
+neither is already the pale picture, 2.6 times main's light, and the trees are pale with it.
+That points at the display curve and exposure, which wait for Robin. Not yet separated by
+measuring the light before the curve.
+
+Found failing and not placed: the slope gate's own control.
+
 ## 2026-12-30 — 4e closed out natively; the browser gate comes up again
 
 Mac-Claude's rulings on bc561d2, carried out.
