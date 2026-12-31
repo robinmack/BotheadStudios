@@ -29254,6 +29254,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     }
                     None => without,
                 };
+                // ★ A kind left out of the mean is left out of the picture too (docs/46 row
+                // 118, 4c; decided 2026-12-30 by the Claude on Robin's Mac): left drawn, a
+                // whole plant of it in the window stood against a mean that had none.
+                terra.set_flora_kinds_not_drawn(without);
                 terra.set_flora_mean_without(without);
                 // Held against its own plants: a kind with plants drawn here.
                 checked |= by_kind
