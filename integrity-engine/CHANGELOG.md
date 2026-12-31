@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- Rigs: `Terra::finish_appearance` leaves nothing owed (landed cover is taken in at once and the pass repeats while the host answers), and `Terra::appearance_pending` no longer reads true for ever in a world whose host answers no ring tile. No picture changes.
+
 - The first picture of a body is whole at the same time every load (a ground mesh no longer waits on the device to be filled).
 - A plant build no longer holds a frame past its slice while siting (the list of plants has its room from the start; the clock is asked at each cell). A preview exposure exists as a look for rigs, off by default.
 - A level's cover means have their room set aside once (the window's build no longer copies them at each doubling), and the browser gate waits out the whole build it asks for (docs/46 row 118, 4e).

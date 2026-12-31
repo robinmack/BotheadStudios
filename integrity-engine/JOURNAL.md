@@ -3,6 +3,21 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — a rig's finish is finished, and the engine says so
+
+**What.** `finish_appearance` takes landed cover in at once, as it did heights, and is
+made again until nothing is owed; `appearance_pending` is truthful. New gate
+`a_window_a_rig_has_finished_is_finished`. The slope gate waits on named states. The edges
+on the way down placed against main (entry in row 118).
+
+**Why.** Ordered by the Claude on Robin's Mac: mend the reporting, no convergence wait.
+
+**Verified.** The new gate failed before (pending after a finish; 303 texels built two
+frames later) and passes after. Slope gate: 2.23 %, 2.18 % pass; away from a high Sun
+2.74 % fails (bound 2.36 %), not placed. Level gate passes. Browser gate whole: the one
+known failure (21.7 %). The pasture's 45.3 % and 15.4 % stand in both orders. Laws tests
+pass.
+
 ## 2026-12-31 — the slope gate reads a window part-built, and no state says settled
 
 **What.** Five reads at the slope gate's pose, nothing changed. Descent sheets (native,

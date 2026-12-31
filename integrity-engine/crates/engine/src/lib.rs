@@ -9865,6 +9865,10 @@ mod app {
                 || self.appearance_window_wanted
                 || self.appearance_just_opened
                 || self.appearance_globe_coarse
+                // Data that has landed and is held back is work the picture still owes.
+                || self.landed_and_not_adopted()
+                // And a far field on its way in: the picture is still going over to it.
+                || self.far_field_arriving.is_some()
                 || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
                     && (self.body_data_owed() || self.far_field_lacks_body_data()))
             {
@@ -9873,7 +9877,15 @@ mod app {
             self.appearance_build.as_ref().is_some_and(|b| {
                 b.pending()
                     || self.appearance_opening.is_some()
-                    || !self.tiles.settled()
+                    // A tile asked for is on its way until the stream has ended (a rig's
+                    // finish says so): after that it is not coming, and it was counted as
+                    // work for ever in a world whose host answers no ring tile (docs/46 row
+                    // 118).
+                    || if self.body_stream_ended {
+                        !self.tiles.smoothed()
+                    } else {
+                        !self.tiles.settled()
+                    }
                     || self
                         .tiles
                         .held_nearest_first()
@@ -9907,7 +9919,37 @@ mod app {
 
         /// **Finish the patch build now**, however long it takes — what a rig calls so that it reads
         /// a complete patch (the browser never does; its frames each take a slice).
+        ///
+        /// ★ Finished means nothing more is owed (docs/46 row 118). One pass answers what
+        /// was asked of the host before the window stood; the window, standing, asks for the
+        /// finer data under it in the frame after, and what lands is built into it in the
+        /// frames after that. So a pass is followed by a frame, and made again while that
+        /// frame's asking is answered or leaves texels to build: a rig that read after one
+        /// pass read a window part-way through being built again.
         pub fn finish_appearance(&mut self) {
+            self.finish_appearance_pass();
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            for _ in 0..64 {
+                if !self.surface_loaded {
+                    break;
+                }
+                self.render().expect("a frame after the finish");
+                let answered = crate::native_render_tests::rig_host(self);
+                if answered == 0
+                    && !self.landed_and_not_adopted()
+                    && self.far_field_arriving.is_none()
+                    && !self.appearance_build.as_ref().is_some_and(|b| b.pending())
+                    && self.appearance_opening.is_none()
+                    && self.appearance_filling.is_none()
+                    && !self.appearance_just_opened
+                {
+                    break;
+                }
+                self.finish_appearance_pass();
+            }
+        }
+
+        fn finish_appearance_pass(&mut self) {
             // A gate's host answers as the site does (docs/46 row 118): every tile this
             // pose asks of the body, the finer ones too, before the window is made whole.
             #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -9921,6 +9963,9 @@ mod app {
             // waited for, and what has landed is the ground now.
             self.body_stream_ended = true;
             self.adopt_heights();
+            // The cover's landed tiles too (docs/46 row 118): they waited for quiet frames
+            // as on a page, and were built into the window after the rig had read it.
+            self.adopt_cover();
             // The tiles' queued smoothing first, so the patch is built from the finished surface.
             self.tiles.finish_smoothing();
             let resmoothed = self.tiles.take_resmoothed();
@@ -14870,6 +14915,16 @@ mod app {
             {
                 return;
             }
+            self.adopt_cover();
+        }
+
+        /// **Every landed cover tile becomes part of the picture in one step**, as
+        /// [`adopt_heights`](Self::adopt_heights) does for the ground: what a frame does once
+        /// no tile has landed for a while, and what a rig's finish does at once.
+        fn adopt_cover(&mut self) {
+            if self.cover_landed.is_empty() {
+                return;
+            }
             let landed = std::mem::take(&mut self.cover_landed);
             self.cover_waiting_frames = 0;
             // The far field, the first time the cover's whole level is in.
@@ -14878,6 +14933,12 @@ mod app {
                 self.appearance_globe_key = None;
             }
             self.rebuild_window_under(landed);
+        }
+
+        /// Whether data has landed that the picture has not yet caught up with: height or
+        /// cover tiles held back until no more has landed for a while.
+        fn landed_and_not_adopted(&self) -> bool {
+            !self.cover_landed.is_empty() || self.heights.as_ref().is_some_and(|h| h.landed() > 0)
         }
 
         /// Build again the texels of the window in hand that lie under each of these boxes
@@ -27763,6 +27824,79 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             ratio.join(", "),
             both.join(", "),
             plain.join(", ")
+        );
+    }
+
+    /// ★ **A WINDOW A RIG HAS FINISHED IS FINISHED, AND THE ENGINE SAYS SO** (docs/46 row 118;
+    /// ordered by the Claude on Robin's Mac, 2026-12-31). A rig reads a picture after
+    /// [`finish_appearance`](app::Terra::finish_appearance). One finish answered what was
+    /// asked of the host before the window stood; the window, standing, asked for the finer
+    /// cover under it, which the host answered only at the next finish, and the texels over
+    /// it were then built again across the frames that followed (618 to 2,962 a frame), each
+    /// a different picture. A gate read the first of them, and `appearance_pending` read
+    /// true on every frame, settled or not: the ring's tiles, which no native host answers,
+    /// were counted as on their way after the stream had been said to have ended. So after
+    /// ONE finish: nothing is pending, the frames that follow build no texel and are one
+    /// picture, and a second finish changes nothing. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_window_a_rig_has_finished_is_finished() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        // The sky's instant is held: two pictures a moment apart are under one Sun.
+        terra.set_epoch_sun_over_lon(-40.0);
+        terra.place_camera(-10.0, -60.0, 5_500.0, 0.0, -std::f64::consts::FRAC_PI_2);
+        for _ in 0..3 {
+            terra.render().expect("a frame");
+        }
+        terra.finish_appearance();
+        assert!(
+            !terra.appearance_pending(),
+            "one finish, and the engine says the window is still on its way"
+        );
+        terra.render().expect("a frame");
+        let first = terra.frame_pixels().expect("pixels");
+        for k in 0..6 {
+            terra.render().expect("a frame");
+            let built = terra.appearance_last_slice().1;
+            assert_eq!(
+                built, 0,
+                "{built} texels of the finished window built in frame {k} after the finish"
+            );
+            assert!(
+                !terra.appearance_pending(),
+                "frame {k} after the finish: the window is on its way again"
+            );
+        }
+        let later = terra.frame_pixels().expect("pixels");
+        let moved = first.iter().zip(&later).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            moved, 0,
+            "{moved} bytes of the picture moved after one finish"
+        );
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+        let again = terra.frame_pixels().expect("pixels");
+        let moved = first.iter().zip(&again).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            moved, 0,
+            "a second finish moved {moved} bytes of the picture"
         );
     }
 
