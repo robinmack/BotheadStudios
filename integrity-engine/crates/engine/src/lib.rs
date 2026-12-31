@@ -29683,6 +29683,18 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     assert!(waited < 100_000, "the plant build never finished");
                 }
                 terra.finish_appearance();
+                // What the finished far field and window change is drawn, and a set of
+                // plants made again on them is waited for (docs/46 row 118): read one
+                // frame after, the first picture of a world was not the settled one (the
+                // ground between the plants 1.93 where every later picture read 2.71).
+                for _ in 0..3 {
+                    terra.render().expect("a frame");
+                }
+                while terra.flora_pending() {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 100_000, "the plant build never finished");
+                }
                 terra.render().expect("a frame");
                 terra.frame_pixels().expect("pixels")
             };
