@@ -26641,6 +26641,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// what counting alone says: a cell holds a tuft with the cover's share `s` and a tuft's
     /// crown goes as the square of its size (`canopy::plant_to_plant`), so the ground `n`
     /// cells' tufts stand on varies by `sqrt((p² + 1 − s) / (s n))`.
+    ///
+    /// ★ ITS FOOTPRINTS ARE SIZED ON THE DATUM (row 125): a pixel is placed where its line
+    /// meets the body's datum, and over ground that stands above it a footprint is smaller
+    /// than it is called (0.146 of its width from 12 m over this site's 70 m). What it found
+    /// that does not rest on a size stands.
     #[test]
     #[ignore = "needs a GPU adapter; a look that prints"]
     fn a_look_at_how_a_drawn_stand_varies_between_footprints() {
@@ -26911,6 +26916,853 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 }
             }
         }
+    }
+
+    /// ★ **A LOOK, NOT A GATE: WHAT THE FACINGS A KIND'S MESH HOLDS SAY OF ITS STAND'S
+    /// VARIATION** (docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31, before
+    /// any design). A plant drawn as fewer, broader blades shows the stand's counted light
+    /// times its blade's share by facing (`facing_share` in `globe.wgsl`). The engine holds
+    /// every facing a kind has: its mesh at that level. So, with no picture: over every turn
+    /// a plant can stand at, the spread of that share across the mesh's faces (each by how
+    /// broad it looks to the eye), the spread of a whole plant's share between turns, and
+    /// from it what footprints of `n` cells should vary by (plants standing by the cover's
+    /// share, each weighed by its size squared). Beside it the picture: the share itself read
+    /// off every broad blade's pixel, and the light on plant pixels, between footprints, with
+    /// what changes smoothly across the picture taken out. Any kind: the grass is the one
+    /// measured.
+    ///
+    /// ★ WHAT IT FOUND (row 125): the stand this look draws is every plant's OWN facets
+    /// (`set_flora_solids(false)`), lit facet by facet, so the share is read on almost no
+    /// pixel (0.04 %) and its picture side says nothing of the share. Its footprints are
+    /// also sized on the datum, not the ground. Kept for what the mesh says.
+    ///
+    /// STATED BEFORE THE RUN. It PREDICTS if, at 4, 16 and 64 tufts across, what the mesh
+    /// says is within a third of what the picture shows of the share (between 0.67 and 1.5
+    /// of it: a third of the 2 m figure was the picture's own sampling), and the share
+    /// explains at least half of the variance of the plants' light between footprints. It
+    /// is REFUTED if either fails at any of the three.
+    #[test]
+    #[ignore = "needs a GPU adapter; a look that prints"]
+    fn a_look_at_what_a_kinds_facings_say_of_its_stand() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.5f64, -8.5f64);
+        let (w, h) = (2048usize, 2048usize);
+        let stat = |v: &[f64]| {
+            let c = v.len().max(1) as f64;
+            let m = v.iter().sum::<f64>() / c;
+            (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / c)
+        };
+        // The share of `y`'s variance a straight line in `xs` explains.
+        let explains = |xs: &[Vec<f64>], y: &[f64]| -> f64 {
+            let (ym, yv) = stat(y);
+            if yv <= 0.0 || y.len() < 3 * xs.len() + 3 {
+                return f64::NAN;
+            }
+            let k = xs.len();
+            let ms: Vec<f64> = xs.iter().map(|x| stat(x).0).collect();
+            let mut a = vec![vec![0.0f64; k + 1]; k];
+            for i in 0..y.len() {
+                for r in 0..k {
+                    for c in 0..k {
+                        a[r][c] += (xs[r][i] - ms[r]) * (xs[c][i] - ms[c]);
+                    }
+                    a[r][k] += (xs[r][i] - ms[r]) * (y[i] - ym);
+                }
+            }
+            let rhs: Vec<f64> = a.iter().map(|r| r[k]).collect();
+            for c in 0..k {
+                if a[c][c].abs() < 1e-300 {
+                    return f64::NAN;
+                }
+                for r in 0..k {
+                    if r != c {
+                        let f = a[r][c] / a[c][c];
+                        for j in 0..=k {
+                            a[r][j] -= f * a[c][j];
+                        }
+                    }
+                }
+            }
+            let told: f64 = (0..k).map(|c| a[c][k] / a[c][c] * rhs[c]).sum();
+            told / (yv * y.len() as f64)
+        };
+        // What the mesh says, looking straight down under a Sun `sun_up` above the
+        // horizon whose light on a facing blade is `r` times the sky's: [the spread of
+        // the share across faces, the spread of a plant's share between turns].
+        let said = |mesh: &crate::mesher::Mesh, sun_up: f64, r: f64| -> [f64; 2] {
+            let l = glam::DVec3::new(sun_up.cos(), sun_up.sin(), 0.0);
+            const TURNS: usize = 64;
+            let (mut sw, mut sf, mut sff) = (0.0, 0.0, 0.0);
+            let mut plants = vec![(0.0f64, 0.0f64); TURNS];
+            for t in mesh.indices.chunks_exact(3) {
+                let p = |i: u32| glam::DVec3::from(glam::Vec3::from(mesh.vertices[i as usize].pos));
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                let cross = (b - a).cross(c - a);
+                let area = cross.length() / 2.0;
+                if area <= 0.0 {
+                    continue;
+                }
+                let n = cross / (2.0 * area);
+                let e = n.y.clamp(-1.0, 1.0);
+                let flat = (1.0 - e * e).max(0.0).sqrt();
+                let at = n.z.atan2(n.x);
+                let lit = |turn: f64| {
+                    let nk =
+                        glam::DVec3::new(flat * (at + turn).cos(), e, flat * (at + turn).sin());
+                    r * nk.dot(l).abs() + 1.0
+                };
+                // The shader's sixteen turns: straight down every turn looks as broad.
+                let mean16 = (0..16)
+                    .map(|k| lit((k as f64 + 0.5) * std::f64::consts::TAU / 16.0 - at))
+                    .sum::<f64>()
+                    / 16.0;
+                let looks = area * e.abs();
+                for (k, pl) in plants.iter_mut().enumerate() {
+                    let f = lit(k as f64 / TURNS as f64 * std::f64::consts::TAU) / mean16;
+                    sw += looks;
+                    sf += looks * f;
+                    sff += looks * f * f;
+                    pl.0 += looks;
+                    pl.1 += looks * f;
+                }
+            }
+            let m = sf / sw.max(1e-300);
+            let faces = (sff / sw.max(1e-300) - m * m).max(0.0).sqrt() / m;
+            let per: Vec<f64> = plants.iter().map(|p| p.1 / p.0.max(1e-300)).collect();
+            let (pm, pv) = stat(&per);
+            [faces, pv.sqrt() / pm]
+        };
+        let mats = crate::materials::load();
+        let kinds_grown = crate::terra::flora::grown();
+        for epoch in [None, Some(1_782_045_240.0)] {
+            let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("the shipped Earth loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            if let Some(t) = epoch {
+                terra.set_epoch(t);
+            }
+            terra.set_epoch_sun_over_lon(lon);
+            let (key, table) = app::canopy_table_file();
+            terra.add_data(&format!("canopy/{key}"), &table, 0);
+            terra.set_draw_flora(true);
+            terra.set_flora_budget(3_000_000);
+            terra.set_flora_fade(false);
+            terra.set_flora_solids(false);
+            let kinds = terra.kind_census(lat, lon, 1.0, 0)[5] as usize;
+            let kind = kinds - 1;
+            let others = (0..kind).fold(0u32, |m, k| m | 1 << k);
+            terra.set_flora_kinds_not_drawn(others);
+            terra.set_flora_mean_without(others);
+            let census = terra.kind_census(lat, lon, 1.0, kind);
+            let (crown_m2, share) = (census[3], census[4]);
+            let cell_m = crown_m2.sqrt();
+            let sun_up = terra.sun_elevation_deg(lat, lon).to_radians();
+            let m_lat = crate::world::metres_per_degree(crate::planet::earth().radius());
+            let m_lon = m_lat * lat.to_radians().cos();
+            // A plant weighs by its size squared; sizes even over the scatter's span.
+            let (s0, s1) = (
+                crate::terra::flora::SCALE_LEAST,
+                crate::terra::flora::SCALE_LEAST + crate::terra::flora::SCALE_SPAN,
+            );
+            let moment = |k: i32| (s1.powi(k + 1) - s0.powi(k + 1)) / ((k + 1) as f64 * (s1 - s0));
+            let sizes = moment(4) / moment(2).powi(2);
+            println!(
+                "THE SUN {:.1} deg up; the kind's cell {cell_m:.4} m, the cover's share {share:.4}; plants weigh unevenly by {sizes:.4}",
+                sun_up.to_degrees()
+            );
+            let down = -std::f64::consts::FRAC_PI_2;
+            let views: [(f64, &[usize]); 2] = [(12.0, &[4, 16]), (80.0, &[16, 64])];
+            for (alt, acrosses) in views {
+                terra.place_camera(lat, lon, alt, 0.0, down);
+                let settle = |terra: &mut app::Terra| {
+                    let mut waited = 0;
+                    for round in 0..2 {
+                        for _ in 0..4 {
+                            terra.render().expect("a frame");
+                        }
+                        while terra.flora_pending() {
+                            terra.render().expect("a frame");
+                            waited += 1;
+                            assert!(waited < 400_000, "the plant build never finished");
+                        }
+                        if round == 0 {
+                            terra.finish_appearance();
+                        }
+                    }
+                    for _ in 0..3 {
+                        terra.render().expect("a frame");
+                    }
+                    terra.frame_light().expect("a frame of light")
+                };
+                terra.set_flora_reports(0);
+                let light = settle(&mut terra);
+                terra.set_flora_reports(5);
+                let mask = settle(&mut terra);
+                // A broad blade's pixel holds its share and the Sun's light over the sky's.
+                terra.set_flora_reports(3);
+                let shares = settle(&mut terra);
+                terra.set_flora_reports(0);
+                let mut at = vec![(f64::NAN, f64::NAN); w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let ll = terra.pixel_lat_lon(x, y, w, h);
+                        if ll.len() == 2 {
+                            at[y * w + x] = ((ll[1] - lon) * m_lon, (ll[0] - lat) * m_lat);
+                        }
+                    }
+                }
+                // Over the whole picture: the share's spread across broad blades' pixels.
+                let (mut np, mut nb, mut f1, mut f2, mut rs, mut g1, mut g2) =
+                    (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for i in 0..w * h {
+                    if mask[i * 4 + 2] != 1.0 {
+                        continue;
+                    }
+                    np += 1.0;
+                    let g = f64::from(light[i * 4 + 1]);
+                    g1 += g;
+                    g2 += g * g;
+                    if shares[i * 4 + 2] == 1.0 && shares[i * 4 + 3] == 1.0 {
+                        let f = f64::from(shares[i * 4]);
+                        nb += 1.0;
+                        f1 += f;
+                        f2 += f * f;
+                        rs += f64::from(shares[i * 4 + 1]);
+                    }
+                }
+                let r = rs / nb.max(1.0);
+                let px_share = (f2 / nb.max(1.0) - (f1 / nb.max(1.0)).powi(2))
+                    .max(0.0)
+                    .sqrt()
+                    / (f1 / nb.max(1.0)).max(1e-12);
+                let px_light = (g2 / np.max(1.0) - (g1 / np.max(1.0)).powi(2))
+                    .max(0.0)
+                    .sqrt()
+                    / (g1 / np.max(1.0)).max(1e-12);
+                println!(
+                    "straight down, eye {alt} m: {} plants held, drawn by level {:?}; {:.4} of plant pixels are broad blades'; the Sun's light on a facing blade is {r:.3} times the sky's; pixel to pixel the share varies {px_share:.4} (mean {:.4}) and the light on plant pixels {px_light:.4}",
+                    terra.flora_count(),
+                    terra.flora_drawn_by_level(),
+                    nb / np.max(1.0),
+                    f1 / nb.max(1.0)
+                );
+                // What the kind's meshes say under this Sun and this light.
+                let tuft = crate::assembly::compiled::parse(crate::assembly::compiled::GRASS_TUFT);
+                let ((_, sectors0), sides0) = crate::terra::flora::rung_cut(0);
+                let (round, sides) = crate::terra::flora::rung_cut(0);
+                let mut by_level = Vec::new();
+                for level in 0..=crate::terra::flora::BLADES_FOR_ONE.len() {
+                    let mesh = if level == 0 {
+                        crate::terra::flora::kind_mesh(&kinds_grown[kind], &mats, 0, 0.0)
+                    } else {
+                        tuft.mesh_fewer_broader(
+                            &mats,
+                            sides,
+                            round,
+                            (sides0, sectors0),
+                            0.0,
+                            crate::terra::flora::BLADES_FOR_ONE[level - 1],
+                        )
+                    };
+                    let [faces, plants] = said(&mesh, sun_up, r);
+                    println!(
+                        "   the mesh at level {level} ({} faces): face to face the share varies {faces:.4}; plant to plant (by its turn) {plants:.4}",
+                        mesh.indices.len() / 3
+                    );
+                    by_level.push(plants);
+                }
+                for &across in acrosses {
+                    let side = cell_m * across as f64;
+                    // pixels, plant pixels, light on them, broad pixels, share on them
+                    let mut bins: std::collections::HashMap<(i64, i64), [f64; 5]> =
+                        std::collections::HashMap::new();
+                    for i in 0..w * h {
+                        let (e, n) = at[i];
+                        if !e.is_finite() {
+                            continue;
+                        }
+                        let b = bins
+                            .entry(((e / side).floor() as i64, (n / side).floor() as i64))
+                            .or_insert([0.0; 5]);
+                        b[0] += 1.0;
+                        if mask[i * 4 + 2] == 1.0 {
+                            b[1] += 1.0;
+                            b[2] += f64::from(light[i * 4 + 1]);
+                            if shares[i * 4 + 2] == 1.0 && shares[i * 4 + 3] == 1.0 {
+                                b[3] += 1.0;
+                                b[4] += f64::from(shares[i * 4]);
+                            }
+                        }
+                    }
+                    let most = bins.values().map(|b| b[0]).fold(0.0, f64::max);
+                    let kept: Vec<(&(i64, i64), &[f64; 5])> = bins
+                        .iter()
+                        .filter(|(_, b)| b[0] >= 0.8 * most && b[3] > 0.0)
+                        .collect();
+                    let on_plants: Vec<f64> = kept.iter().map(|(_, b)| b[2] / b[1]).collect();
+                    let the_share: Vec<f64> = kept.iter().map(|(_, b)| b[4] / b[3]).collect();
+                    let place: Vec<Vec<f64>> = (0..5)
+                        .map(|t| {
+                            kept.iter()
+                                .map(|(k, _)| {
+                                    let (e, nn) = (k.0 as f64 + 0.5, k.1 as f64 + 0.5);
+                                    [e, nn, e * e, nn * nn, e * nn][t]
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    // With what changes smoothly across the picture taken out.
+                    let left = |v: &[f64]| {
+                        let (m, var) = stat(v);
+                        let r2 = explains(&place, v);
+                        (var.sqrt() / m.abs().max(1e-12)) * (1.0 - r2).max(0.0).sqrt()
+                    };
+                    let both: Vec<Vec<f64>> =
+                        place.iter().cloned().chain([the_share.clone()]).collect();
+                    let with = explains(&both, &on_plants);
+                    let without = explains(&place, &on_plants);
+                    let by_share = (with - without) / (1.0 - without).max(1e-12);
+                    let cells = (across * across) as f64;
+                    let says: Vec<String> = by_level
+                        .iter()
+                        .map(|p| format!("{:.4}", p * (sizes / (share * cells)).sqrt()))
+                        .collect();
+                    println!(
+                        "   {across:>3} cells across ({side:.2} m; {} footprints of {most:.0} pixels): between footprints, the smooth change out, the share varies {:.4} and the light on plant pixels {:.4}; the share explains {by_share:.3} of that light's left-over variance | the mesh says the share varies, by level, {}",
+                        kept.len(),
+                        left(&the_share),
+                        left(&on_plants),
+                        says.join(", ")
+                    );
+                }
+            }
+        }
+    }
+
+    /// ★ **A LOOK, NOT A GATE: A STAND DRAWN, AND THE SAME STAND MADE FROM ITS KIND'S MESH
+    /// AND ITS SCATTER WITH NO DEVICE** (docs/46 row 118; ordered by the Claude on Robin's
+    /// Mac, 2026-12-31: the last measurement of the grain for now). The same blades and
+    /// the same law on both sides: every plant its own facets at the mesh's finest level
+    /// (what stands within tens of metres of a 12 m eye with the solids off), each facet
+    /// lit by its own normal, the Sun on the side that faces it and the sky on both. The
+    /// second picture is made here from `flora::kind_mesh` and the plants' own places,
+    /// sizes and turns as the device was told them, through the same pinhole, nearest
+    /// surface kept; the Sun's light over the sky's is the drawn picture's own. Both
+    /// pictures are then read the same way: light on plant pixels by the plant whose foot
+    /// is nearest, and by footprints fixed to the ground, with what changes smoothly across
+    /// the picture taken out. Any kind on any body: the kind is the last grown, the one
+    /// with the smallest crown.
+    ///
+    /// A pixel's place on the ground is its line of sight met with the GROUND, not the
+    /// body's datum (`pixel_lat_lon` meets the datum: the looks before this one sized
+    /// their footprints by it, and from 12 m over ground tens of metres above the datum
+    /// a footprint was several times smaller than it was called).
+    ///
+    /// STATED BEFORE THE RUN. It PREDICTS if the spread between plants, and between
+    /// footprints of 1, 4 and 16 cells across, in the made picture is within a third of
+    /// the drawn one's (0.67 to 1.5 of it). It is REFUTED if the plants' ratio or two of
+    /// the three footprints' fall outside. Anything else is unclear.
+    #[test]
+    #[ignore = "needs a GPU adapter; a look that prints"]
+    fn a_look_at_a_stand_drawn_and_made_from_its_mesh() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.5f64, -8.5f64);
+        let (w, h) = (2048usize, 2048usize);
+        let alt = 12.0f64;
+        let stat = |v: &[f64]| {
+            let c = v.len().max(1) as f64;
+            let m = v.iter().sum::<f64>() / c;
+            (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / c)
+        };
+        // The share of `y`'s variance a straight line in `xs` explains.
+        let explains = |xs: &[Vec<f64>], y: &[f64]| -> f64 {
+            let (ym, yv) = stat(y);
+            if yv <= 0.0 || y.len() < 3 * xs.len() + 3 {
+                return f64::NAN;
+            }
+            let k = xs.len();
+            let ms: Vec<f64> = xs.iter().map(|x| stat(x).0).collect();
+            let mut a = vec![vec![0.0f64; k + 1]; k];
+            for i in 0..y.len() {
+                for r in 0..k {
+                    for c in 0..k {
+                        a[r][c] += (xs[r][i] - ms[r]) * (xs[c][i] - ms[c]);
+                    }
+                    a[r][k] += (xs[r][i] - ms[r]) * (y[i] - ym);
+                }
+            }
+            let rhs: Vec<f64> = a.iter().map(|r| r[k]).collect();
+            for c in 0..k {
+                if a[c][c].abs() < 1e-300 {
+                    return f64::NAN;
+                }
+                for r in 0..k {
+                    if r != c {
+                        let f = a[r][c] / a[c][c];
+                        for j in 0..=k {
+                            a[r][j] -= f * a[c][j];
+                        }
+                    }
+                }
+            }
+            let told: f64 = (0..k).map(|c| a[c][k] / a[c][c] * rhs[c]).sum();
+            told / (yv * y.len() as f64)
+        };
+        let mut terra = pollster::block_on(app::Terra::headless_light(w as u32, h as u32))
+            .expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        terra.set_flora_keep(true);
+        terra.set_flora_budget(600_000);
+        terra.set_flora_fade(false);
+        terra.set_flora_solids(false);
+        let kinds = terra.kind_census(lat, lon, 1.0, 0)[5] as usize;
+        let kind = kinds - 1;
+        let others = (0..kind).fold(0u32, |m, k| m | 1 << k);
+        terra.set_flora_kinds_not_drawn(others);
+        terra.set_flora_mean_without(others);
+        let census = terra.kind_census(lat, lon, 1.0, kind);
+        let (crown_m2, share) = (census[3], census[4]);
+        let cell_m = crown_m2.sqrt();
+        let sun_up = terra.sun_elevation_deg(lat, lon).to_radians();
+        terra.place_camera(lat, lon, alt, 0.0, -std::f64::consts::FRAC_PI_2);
+        let settle = |terra: &mut app::Terra| {
+            let mut waited = 0;
+            for round in 0..2 {
+                for _ in 0..4 {
+                    terra.render().expect("a frame");
+                }
+                while terra.flora_pending() {
+                    terra.render().expect("a frame");
+                    waited += 1;
+                    assert!(waited < 400_000, "the plant build never finished");
+                }
+                if round == 0 {
+                    terra.finish_appearance();
+                }
+            }
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            terra.frame_light().expect("a frame of light")
+        };
+        // The picture; where plants are; the plant's own light in its parts (the Sun's, the
+        // sky's, 1, its colour); the law's cosine, the plain cosine of the mesh's normal,
+        // 1, and 1 where it is turned from the Sun; how high on its plant the surface is.
+        let mut frames = Vec::new();
+        for report in [0u8, 5, 4, 6, 7] {
+            terra.set_flora_reports(report);
+            frames.push(settle(&mut terra));
+        }
+        terra.set_flora_reports(0);
+        let (light, mask, parts, law, high) =
+            (&frames[0], &frames[1], &frames[2], &frames[3], &frames[4]);
+        // The ground's height at the site, and the pixel's place on the GROUND: its place on
+        // the datum drawn in toward the point under the eye by the eye's height over the
+        // eye's height above the datum.
+        let radius = crate::planet::earth().radius();
+        let ground_m = terra.ground_heights_about(lat, lon, 1.0, 3)[4];
+        let m_lat = crate::world::metres_per_degree(radius);
+        let m_lon = m_lat * lat.to_radians().cos();
+        let pixel_m = 2.0 * alt * (0.5 * crate::terra::fly_camera::DEFAULT_FOV_Y).tan() / h as f64;
+        let mid = |x: usize| terra.pixel_lat_lon(x, h / 2, w, h);
+        let (p0, p1) = (mid(w / 2 - 50), mid(w / 2 + 50));
+        let on_datum =
+            (((p1[1] - p0[1]) * m_lon).powi(2) + ((p1[0] - p0[0]) * m_lat).powi(2)).sqrt() / 100.0;
+        let draw_in = pixel_m / on_datum;
+        println!(
+            "the Sun {:.1} deg up; the eye {alt} m (the camera says {:.2}); the ground stands {ground_m:.1} m above the datum; a pixel is {:.2} mm on the ground and {:.2} mm where its line meets the datum: drawn in by {draw_in:.4} (the eye's height over its height above the datum is {:.4}); a cell is {cell_m:.4} m, {:.0} pixels; the cover's share {share:.4}",
+            sun_up.to_degrees(),
+            terra.altitude_m(),
+            pixel_m * 1e3,
+            on_datum * 1e3,
+            alt / (alt + ground_m),
+            (cell_m / pixel_m).powi(2)
+        );
+        let mut at = vec![(f64::NAN, f64::NAN); w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let ll = terra.pixel_lat_lon(x, y, w, h);
+                if ll.len() == 2 {
+                    at[y * w + x] = (
+                        (ll[1] - lon) * m_lon * draw_in,
+                        (ll[0] - lat) * m_lat * draw_in,
+                    );
+                }
+            }
+        }
+        // The plants as the device was told them, about the point of ground under the eye:
+        // east, north, up (m), size (of the kind's mesh), turn.
+        let kept = terra.flora_kept_places();
+        let (anchor, ds) = (glam::DVec3::new(kept[0], kept[1], kept[2]), kept[3]);
+        let (up, north, east) = crate::geo::tangent_frame(lat, lon);
+        let half = pixel_m * w as f64 / 2.0;
+        let mut plants: Vec<[f64; 5]> = Vec::new();
+        let mut under = f64::NAN;
+        for q in kept[4..].chunks_exact(7) {
+            if q[5] as usize != kind {
+                continue;
+            }
+            let p = anchor + glam::DVec3::new(q[0], q[1], q[2]) / ds;
+            let (e, n) = (p.dot(east), p.dot(north));
+            if e.abs() > half + 1.0 || n.abs() > half + 1.0 {
+                continue;
+            }
+            let u = p.dot(up);
+            if e.hypot(n) < 0.3 {
+                under = u;
+            }
+            plants.push([e, n, u, q[3] / ds, q[4]]);
+        }
+        for p in plants.iter_mut() {
+            p[2] -= under;
+        }
+        println!(
+            "{} plants held, {} of this kind about the picture; drawn by level {:?}; the foot under the eye stands {:.1} m from the body's centre less its radius",
+            terra.flora_count(),
+            plants.len(),
+            terra.flora_drawn_by_level(),
+            under - radius
+        );
+        // The Sun's light over the sky's on a facing surface of this kind, from the drawn
+        // picture's own parts.
+        let (mut sun_part, mut cos_col, mut sky_part, mut col_sum) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..w * h {
+            if mask[i * 4 + 2] == 1.0 && parts[i * 4 + 2] == 1.0 && law[i * 4 + 2] == 1.0 {
+                let c = f64::from(parts[i * 4 + 3]);
+                sun_part += f64::from(parts[i * 4]);
+                sky_part += f64::from(parts[i * 4 + 1]);
+                cos_col += f64::from(law[i * 4]) * c;
+                col_sum += c;
+            }
+        }
+        let r = (sun_part / cos_col.max(1e-300)) / (sky_part / col_sum.max(1e-300));
+        println!("the Sun's light on a surface facing it is {r:.3} times the sky's on it");
+        // THE MADE PICTURE: the kind's mesh at each plant's place, through the same pinhole.
+        let mats = crate::materials::load();
+        let mesh =
+            crate::terra::flora::kind_mesh(&crate::terra::flora::grown()[kind], &mats, 0, 0.0);
+        let l = glam::DVec3::new(sun_up.cos(), sun_up.sin(), 0.0);
+        let focal = (h as f64 / 2.0) / (0.5 * crate::terra::fly_camera::DEFAULT_FOV_Y).tan();
+        // per pixel: depth, light, light were both faces lit, turned from the Sun, height
+        let mut made = vec![[f64::INFINITY, 0.0, 0.0, 0.0, 0.0]; w * h];
+        for pl in &plants {
+            let (sn, cs) = pl[4].sin_cos();
+            let place = |v: [f32; 3]| {
+                let (x, y, z) = (f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                glam::DVec3::new(
+                    pl[0] + pl[3] * (cs * x + sn * z),
+                    pl[2] + pl[3] * y,
+                    pl[1] + pl[3] * (-sn * x + cs * z),
+                )
+            };
+            let turn = |v: [f32; 3]| {
+                let (x, y, z) = (f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+                glam::DVec3::new(cs * x + sn * z, y, -sn * x + cs * z)
+            };
+            for t in mesh.indices.chunks_exact(3) {
+                let v = [0, 1, 2].map(|k| mesh.vertices[t[k] as usize]);
+                let p = v.map(|v| place(v.pos));
+                let n = (turn(v[0].nrm) + turn(v[1].nrm) + turn(v[2].nrm)).normalize_or_zero();
+                let colour = f64::from(v[0].col[1] + v[1].col[1] + v[2].col[1]) / 3.0;
+                let facing = n.dot(l);
+                let one = colour * (r * facing.max(0.0) + 1.0);
+                let both = colour * (r * facing.abs() + 1.0);
+                let s = p.map(|p| {
+                    let d = alt - p.y;
+                    (
+                        w as f64 / 2.0 + p.x / d * focal,
+                        h as f64 / 2.0 - p.z / d * focal,
+                        d,
+                    )
+                });
+                let (x0, x1) = (
+                    s.iter()
+                        .map(|q| q.0)
+                        .fold(f64::MAX, f64::min)
+                        .floor()
+                        .max(0.0) as usize,
+                    s.iter()
+                        .map(|q| q.0)
+                        .fold(f64::MIN, f64::max)
+                        .ceil()
+                        .min(w as f64 - 1.0),
+                );
+                let (y0, y1) = (
+                    s.iter()
+                        .map(|q| q.1)
+                        .fold(f64::MAX, f64::min)
+                        .floor()
+                        .max(0.0) as usize,
+                    s.iter()
+                        .map(|q| q.1)
+                        .fold(f64::MIN, f64::max)
+                        .ceil()
+                        .min(h as f64 - 1.0),
+                );
+                if x1 < 0.0 || y1 < 0.0 {
+                    continue;
+                }
+                let area =
+                    (s[1].0 - s[0].0) * (s[2].1 - s[0].1) - (s[2].0 - s[0].0) * (s[1].1 - s[0].1);
+                if area.abs() < 1e-12 {
+                    continue;
+                }
+                for y in y0..=(y1 as usize) {
+                    for x in x0..=(x1 as usize) {
+                        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let b0 =
+                            ((s[1].0 - px) * (s[2].1 - py) - (s[2].0 - px) * (s[1].1 - py)) / area;
+                        let b1 =
+                            ((s[2].0 - px) * (s[0].1 - py) - (s[0].0 - px) * (s[2].1 - py)) / area;
+                        let b2 = 1.0 - b0 - b1;
+                        if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+                            continue;
+                        }
+                        let d = b0 * s[0].2 + b1 * s[1].2 + b2 * s[2].2;
+                        let m = &mut made[y * w + x];
+                        if d < m[0] {
+                            let up_on = (b0 * p[0].y + b1 * p[1].y + b2 * p[2].y) - pl[2];
+                            *m = [d, one, both, if facing < 0.0 { 1.0 } else { 0.0 }, up_on];
+                        }
+                    }
+                }
+            }
+        }
+        // The made picture's pixel on the ground: its line met with the ground under the eye.
+        let made_at = |x: usize, y: usize| {
+            (
+                (x as f64 + 0.5 - w as f64 / 2.0) / focal * alt,
+                -(y as f64 + 0.5 - h as f64 / 2.0) / focal * alt,
+            )
+        };
+        // The plant whose foot is nearest a place on the ground.
+        let mut by_cell: std::collections::HashMap<(i64, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, p) in plants.iter().enumerate() {
+            by_cell
+                .entry((
+                    (p[0] / cell_m).floor() as i64,
+                    (p[1] / cell_m).floor() as i64,
+                ))
+                .or_default()
+                .push(i);
+        }
+        let nearest = |e: f64, n: f64| -> Option<usize> {
+            let (cx, cy) = ((e / cell_m).floor() as i64, (n / cell_m).floor() as i64);
+            let mut best: Option<(f64, usize)> = None;
+            for dx in -2..=2 {
+                for dy in -2..=2 {
+                    for &i in by_cell.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                        let d = (plants[i][0] - e).hypot(plants[i][1] - n);
+                        if best.map_or(true, |b| d < b.0) {
+                            best = Some((d, i));
+                        }
+                    }
+                }
+            }
+            best.map(|b| b.1)
+        };
+        // One picture read: per plant pixel its place, light, turned-from-the-Sun, height.
+        struct Px {
+            e: f64,
+            n: f64,
+            light: f64,
+            turned: f64,
+            high: f64,
+        }
+        let mut pictures: Vec<(&str, Vec<Px>, f64)> = Vec::new();
+        let mut drawn = Vec::new();
+        let mut drawn_plain = Vec::new();
+        let mut all = 0.0f64;
+        for i in 0..w * h {
+            let (e, n) = at[i];
+            if !e.is_finite() {
+                continue;
+            }
+            all += 1.0;
+            if mask[i * 4 + 2] != 1.0 {
+                continue;
+            }
+            let c = f64::from(parts[i * 4 + 3]);
+            let px = |light: f64| Px {
+                e,
+                n,
+                light,
+                turned: f64::from(law[i * 4 + 3]),
+                high: f64::from(high[i * 4]),
+            };
+            drawn.push(px(f64::from(light[i * 4 + 1])));
+            // The same pixels by the plain law: no relief on the facet, no grain.
+            drawn_plain.push(px(c * (r * f64::from(law[i * 4 + 1]).max(0.0) + 1.0)));
+        }
+        pictures.push(("the stand drawn", drawn, all));
+        pictures.push((
+            "the drawn pixels by the plain law (no relief, no grain)",
+            drawn_plain,
+            all,
+        ));
+        for (name, which) in [
+            ("the stand made from its mesh", 1usize),
+            ("made, both faces lit", 2),
+        ] {
+            let mut v = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let m = made[y * w + x];
+                    if m[0].is_finite() {
+                        let (e, n) = made_at(x, y);
+                        v.push(Px {
+                            e,
+                            n,
+                            light: m[which],
+                            turned: m[3],
+                            high: m[4],
+                        });
+                    }
+                }
+            }
+            pictures.push((name, v, (w * h) as f64));
+        }
+        let mut figures: Vec<Vec<f64>> = Vec::new();
+        for (name, px, all) in &pictures {
+            let lights: Vec<f64> = px.iter().map(|p| p.light).collect();
+            let (m, var) = stat(&lights);
+            // By plant: pixels, light, turned, height.
+            let mut per: std::collections::HashMap<usize, [f64; 4]> =
+                std::collections::HashMap::new();
+            for p in px.iter() {
+                if p.e.abs() > half - 0.5 || p.n.abs() > half - 0.5 {
+                    continue;
+                }
+                if let Some(i) = nearest(p.e, p.n) {
+                    let b = per.entry(i).or_insert([0.0; 4]);
+                    b[0] += 1.0;
+                    b[1] += p.light;
+                    b[2] += p.turned;
+                    b[3] += p.high;
+                }
+            }
+            let rows: Vec<(usize, [f64; 4])> =
+                per.into_iter().filter(|(_, b)| b[0] >= 16.0).collect();
+            let y: Vec<f64> = rows.iter().map(|(_, b)| b[1] / b[0]).collect();
+            let place = |pts: &[(f64, f64)]| -> Vec<Vec<f64>> {
+                (0..5)
+                    .map(|t| {
+                        pts.iter()
+                            .map(|&(e, n)| [e, n, e * e, n * n, e * n][t])
+                            .collect()
+                    })
+                    .collect()
+            };
+            let where_: Vec<(f64, f64)> = rows
+                .iter()
+                .map(|(i, _)| (plants[*i][0], plants[*i][1]))
+                .collect();
+            let pl = place(&where_);
+            let r0 = explains(&pl, &y);
+            let (ym, yv) = stat(&y);
+            let between = yv.sqrt() / ym * (1.0 - r0).max(0.0).sqrt();
+            let partial = |x: Vec<f64>| {
+                let both: Vec<Vec<f64>> = pl.iter().cloned().chain([x]).collect();
+                (explains(&both, &y) - r0) / (1.0 - r0).max(1e-12)
+            };
+            let by_size = partial(rows.iter().map(|(i, _)| plants[*i][3]).collect());
+            let by_turned = partial(rows.iter().map(|(_, b)| b[2] / b[0]).collect());
+            let by_high = partial(rows.iter().map(|(_, b)| b[3] / b[0]).collect());
+            let by_seen = partial(
+                rows.iter()
+                    .map(|(i, b)| b[0] / plants[*i][3].powi(2))
+                    .collect(),
+            );
+            println!(
+                "{name}: plant pixels are {:.4} of the picture; pixel to pixel their light varies {:.4}; {:.4} of them are turned from the Sun | {} plants of 16 pixels and more: plant to plant, the smooth change out, the light varies {between:.4}; of that a plant's size explains {by_size:.3}, how much of it is turned from the Sun {by_turned:.3}, how high on it the seen surface is {by_high:.3}, how much of it is seen for its size {by_seen:.3}",
+                px.len() as f64 / all,
+                var.sqrt() / m,
+                px.iter().map(|p| p.turned).sum::<f64>() / px.len().max(1) as f64,
+                rows.len()
+            );
+            let mut row = vec![between];
+            for across in [1usize, 4, 16] {
+                let side = cell_m * across as f64;
+                let mut bins: std::collections::HashMap<(i64, i64), [f64; 2]> =
+                    std::collections::HashMap::new();
+                for p in px.iter() {
+                    if p.e.abs() > half - 0.5 || p.n.abs() > half - 0.5 {
+                        continue;
+                    }
+                    let b = bins
+                        .entry(((p.e / side).floor() as i64, (p.n / side).floor() as i64))
+                        .or_insert([0.0; 2]);
+                    b[0] += 1.0;
+                    b[1] += p.light;
+                }
+                let most = bins.values().map(|b| b[0]).fold(0.0, f64::max);
+                let keep: Vec<(&(i64, i64), &[f64; 2])> =
+                    bins.iter().filter(|(_, b)| b[0] >= 0.25 * most).collect();
+                let v: Vec<f64> = keep.iter().map(|(_, b)| b[1] / b[0]).collect();
+                let pts: Vec<(f64, f64)> = keep
+                    .iter()
+                    .map(|(k, _)| (k.0 as f64 + 0.5, k.1 as f64 + 0.5))
+                    .collect();
+                let r0 = explains(&place(&pts), &v);
+                let (vm, vv) = stat(&v);
+                let left = vv.sqrt() / vm * (1.0 - r0).max(0.0).sqrt();
+                println!(
+                    "      {across:>2} cells across ({side:.3} m; {} footprints, the fullest of {most:.0} plant pixels): the light on plant pixels varies {left:.4}, the smooth change out ({r0:.3} of the variance)",
+                    keep.len()
+                );
+                row.push(left);
+            }
+            figures.push(row);
+        }
+        let ratio: Vec<String> = (0..4)
+            .map(|k| format!("{:.2}", figures[2][k] / figures[0][k]))
+            .collect();
+        let both: Vec<String> = (0..4)
+            .map(|k| format!("{:.2}", figures[3][k] / figures[0][k]))
+            .collect();
+        let plain: Vec<String> = (0..4)
+            .map(|k| format!("{:.2}", figures[1][k] / figures[0][k]))
+            .collect();
+        println!(
+            "MADE OVER DRAWN (plant to plant; 1, 4, 16 cells across): {} | were both faces lit: {} | the drawn pixels by the plain law over the drawn: {}",
+            ratio.join(", "),
+            both.join(", "),
+            plain.join(", ")
+        );
     }
 
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**

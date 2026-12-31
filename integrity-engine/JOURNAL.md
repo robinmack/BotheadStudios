@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the grain parked: the mesh makes the stand's geometry, not its texture
+
+**What.** A third look that prints: the pasture's stand drawn, and the same stand made with
+no device from the kind's mesh and the plants' places, sizes and turns, read the same way.
+The page check's sky is marked from what is drawn. Row 125 holds the grain; nothing built.
+
+**Why.** Ordered by the Claude on Robin's Mac as the last measurement of the grain: a
+design must rest on what the engine can derive, and a refuted or unclear result parks it.
+
+**Verified.** Made over drawn: 0.97 plant to plant, 0.97, 0.65, 0.47 at 1, 4, 16 cells
+across; by the criterion stated before the run, refuted. The made picture matches the drawn
+pixels relit by the plain law to 1 to 8 %, so what it lacks is the material's relief and
+grain. The dark side of the one-sided facet law explains 63 to 68 % of the plant-to-plant
+variation; size and what lies on top explain none. CORRECTED: the earlier looks sized
+footprints on the datum, 70 m under the ground; from 12 m they were 0.146 of the width
+named. Browser gate whole: sky 0 pixels over; the ground before its window fails 21.8 %.
+
 ## 2026-12-31 — the variation that did not fall is one picture holding many directions
 
 **What.** The footprint look extended: plant pixels, ground between and their share apart;
