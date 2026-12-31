@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — CORRECTION: the slope gate fails on its first plants frame, not by the far ground
+
+**What.** The entry below placed the slope gate's failure in the sheet-lit far ground.
+That was wrong. Two more reads, nothing changed.
+
+**Why.** The Claude on Robin's Mac asked why frames with no plant drawn did not move with
+the switch while the plants' frame did. They do not differ by the switch at all.
+
+**Verified.** The window's weight is one on every ground pixel, so the switch mixes
+nothing. Read sheet-lit, sheet-lit, counted, sheet-lit, counted, the plants' frame differs
+only the FIRST time (2.3251 against 2.2962 red), on 95 % of its pixels. Settled, the
+plants are 2.04, 1.73, 1.45 % above their mean, inside the bound: the rig's settling
+again. The edge in the ground-between's colour is refuted at the pasture (every window
+texel holds non-foliage ground, of the far texel's colour). Corrections written beside the
+earlier claims in row 118. Laws tests 31 pass.
+
 ## 2026-12-31 — the slope gate fails by the sheet-lit far ground; the cover's numbers keep the level rule
 
 **What.** Two reads, nothing changed: the slope gate's pose with the far ground sheet-lit
