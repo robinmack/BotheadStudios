@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- A level's cover means have their room set aside once (the window's build no longer copies them at each doubling), and the browser gate waits out the whole build it asks for (docs/46 row 118, 4e).
 - The window's rebuild under landed tiles keeps its slice (a built piece is given in strips of the new window's rows), and a line of the plants' count is lit alone instead of the whole table (docs/46 row 118, 4e).
 - **Liquid along a coast and over lakes follows the body's measured cover** (docs/46 row 118, 4d):
   the share of each pixel that is dry is one less the cover's liquid share, a fraction, where the

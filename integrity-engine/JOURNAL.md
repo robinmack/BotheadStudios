@@ -3,6 +3,28 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-30 — 4e closed out natively; the browser gate comes up again
+
+Mac-Claude's rulings on bc561d2, carried out.
+
+- The plants' step has its own measure: the longest piece of a build between two looks at
+  the clock, against the slice of its frame. Natively the worst is 20 ms on 16, in siting.
+  At the bound ruled (twice the slice) the gate passes with nothing cut. The page's 20 to
+  43 ms is the same pieces at the browser's speed.
+- The timing gates are served the build-time plant table as a page is. The count has its
+  own gate, committed failing.
+- The 92 ms first frame after a pose was the rig: 97 ms of host file reading inside the
+  frame's call. The engine's share was 25.
+- The one frame left over the bound was a buffer growing by doubling: the cover's means
+  were copied whole at rows 128, 256, 512. Reserved once now. The timing gate: 0, 0, 1 over
+  in three runs, where it began at 14, 14, 13.
+- "The page did not come up" was the gate asking for a whole window build in one frame
+  (110 s on the page) and photographing with 30 s of patience. It reaches its checks now.
+- First paint's two clumps: same files, same work; the far field is begun three times, and
+  in slow loads the page spends about 5 s with every frame withheld. Not fully placed.
+
+docs/46 row 118; new row 124 (a texel's material name speaks for 72 % of its land).
+
 ## 2026-12-30 — 4e: the window's rebuild keeps its slice; the late "mesh" frames were the plants' table
 
 The timing gate (4,000 frames at 100 m over the pasture, native, plants and mesh sliced as a
