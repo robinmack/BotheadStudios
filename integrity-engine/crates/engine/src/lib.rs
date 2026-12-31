@@ -18930,8 +18930,17 @@ mod app {
         /// read the same eight numbers, which is what makes the two one plant.
         fn plants_uniform(&self, eye: glam::DVec3) -> [f32; 8] {
             // No plants at all (a gate's control): the ground is its texel's mean, lit flat.
+            // A gate's instruments ride in this word and answer with the plants off too
+            // (docs/46 row 118): sent without them, the frame that came back was the
+            // ordinary picture and was read as the instrument's.
             if !self.draw_flora {
-                return [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let instruments = if self.ground_shows_dry { 1024.0 } else { 0.0 }
+                    + if self.ground_shows_read {
+                        1_048_576.0
+                    } else {
+                        0.0
+                    };
+                return [0.0, 1.0 + instruments, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             }
             // No set drawn: every plant is its share of the ground.
             // The gate's controls hold with no set drawn too (the dark control was lost on a
@@ -27897,6 +27906,75 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(
             moved, 0,
             "a second finish moved {moved} bytes of the picture"
+        );
+    }
+
+    /// ★ **AN INSTRUMENT ANSWERS WITH THE PLANTS OFF TOO** (docs/46 row 118; ordered by the
+    /// Claude on Robin's Mac, 2026-12-31). The dry-share and where-read instruments ride in
+    /// the plants' control word, and with the plants switched off that word was sent
+    /// without them: the frame that came back was the ordinary picture, and a run was read
+    /// as the dry share before the sky's colour in it gave it away. So with no plants
+    /// drawn each instrument's frame is its own: grey where the dry share is written (one
+    /// number a pixel), not the ordinary picture, and not the other instrument's. Needs a
+    /// GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn an_instrument_answers_with_the_plants_off() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(false);
+        terra.place_camera(53.5, -8.5, 6.3e4, 0.0, -1.5);
+        for _ in 0..3 {
+            terra.render().expect("a frame");
+        }
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+        let plain = terra.frame_pixels().expect("pixels");
+        terra.set_ground_shows_dry(true);
+        terra.render().expect("a frame");
+        let dry = terra.frame_pixels().expect("pixels");
+        terra.set_ground_shows_dry(false);
+        terra.set_ground_shows_read(true);
+        terra.render().expect("a frame");
+        let read = terra.frame_pixels().expect("pixels");
+        terra.set_ground_shows_read(false);
+        let px = dry.len() / 4;
+        let grey = dry
+            .chunks(4)
+            .filter(|p| p[0] == p[1] && p[1] == p[2])
+            .count();
+        assert_eq!(
+            grey, px,
+            "looking down, {grey} of {px} pixels of the dry-share frame are one number"
+        );
+        let same = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x == y).count();
+        assert!(
+            same(&dry, &plain) < dry.len() / 2,
+            "the dry-share frame with the plants off is the ordinary picture"
+        );
+        assert!(
+            same(&read, &plain) < read.len() / 2,
+            "the where-read frame with the plants off is the ordinary picture"
+        );
+        assert!(
+            same(&read, &dry) < read.len() / 2,
+            "the two instruments' frames are one frame"
         );
     }
 
