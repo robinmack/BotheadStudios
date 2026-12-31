@@ -3,6 +3,18 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the slope gate's grass among trees is a colour, not a share
+
+**What.** One read of the slope gate's failing pose as light. Nothing changed.
+
+**Why.** Ordered by the Claude on Robin's Mac, after the browser gate's remainder.
+
+**Verified.** Drawn trees cover 0.6526 of the picture, their mean hides 0.6611: not
+hiding, by the criterion stated first. The grass moves red and green opposite ways between
+the two frames (plants over mean 2.0, 1.7, 1.4 % without it; 3.3, 0.25, 2.6 % with it).
+Not the browser gate's cause: one window stands in both frames. Not placed further. Laws
+tests 31 pass.
+
 ## 2026-12-31 — the remainder is the ground between the plants; one texel against nine windows is unclear
 
 **What.** Each kind alone in the mean, before and after a window stands; then one far
