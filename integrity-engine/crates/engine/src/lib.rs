@@ -19462,35 +19462,6 @@ mod app {
                         let anchor_ground = self.ground_disp_at(lat, lon);
                         let anchor_m = crate::geo::dir_from_lat_lon(lat, lon)
                             * (self.planet_radius + anchor_ground / ds);
-                        // ★ One mesh a kind a RUNG (docs/73 §2b rung 2, docs/46 row 118):
-                        // `meshes[kind * rungs + rung]`, the same assembly cut into fewer
-                        // facets for a plant a few pixels tall (`flora::rung_for`).
-                        let rungs = crate::terra::flora::RUNG_SECTORS.len();
-                        let solids = self.flora_solids;
-                        let meshes: Vec<crate::mesher::Mesh> = self
-                            .flora_kinds
-                            .iter()
-                            .flat_map(|k| (0..rungs).map(move |rung| (k, rung)))
-                            .map(|(k, rung)| {
-                                // A kind with a part that is not round has one level
-                                // coarser than its facets: one closed solid
-                                // (`flora::level_for`).
-                                if rung + 1 == rungs && k.part_m.is_some() && solids {
-                                    Self::flora_kind_solid(k)
-                                } else if rung > 0 && k.part_m.is_some() && solids {
-                                    // And between its own blades and the solid, fewer
-                                    // and broader blades (`flora::BLADES_FOR_ONE`).
-                                    Self::flora_kind_fewer(
-                                        k,
-                                        mats,
-                                        crate::terra::flora::BLADES_FOR_ONE[rung - 1],
-                                        turned,
-                                    )
-                                } else {
-                                    Self::flora_kind_mesh(k, mats, rung, turned)
-                                }
-                            })
-                            .collect();
                         // The buckets the plants are sorted into (`flora::Buckets`): out
                         // to the farthest plant, for an eye no lower than the body allows.
                         self.flora_buckets_next = crate::terra::flora::Buckets::new(
@@ -19508,7 +19479,8 @@ mod app {
                         FloraStage::Instance {
                             sited,
                             places: vec![Vec::new(); self.flora_buckets_next.len().max(1)],
-                            meshes,
+                            // Made a mesh a look at the clock, where placing begins.
+                            meshes: Vec::new(),
                             anchor_m,
                             next: 0,
                             combined: crate::mesher::Mesh {
@@ -19519,13 +19491,54 @@ mod app {
                     }
                     FloraStage::Instance {
                         sited,
-                        meshes,
+                        mut meshes,
                         anchor_m,
                         mut next,
                         mut combined,
                         mut places,
                     } => {
                         let mats = &self.mats;
+                        // ★ One mesh a kind a RUNG (docs/73 §2b rung 2, docs/46 row 118):
+                        // `meshes[kind * rungs + rung]`, the same assembly cut into fewer
+                        // facets for a plant a few pixels tall (`flora::rung_for`).
+                        // ★ Made one a look at the clock (docs/46 row 118, 4e): made all at
+                        // once between siting and placing they were 8 to 11 ms no look
+                        // could interrupt, on a slice of 8 or 16.
+                        let rungs = crate::terra::flora::RUNG_SECTORS.len();
+                        let solids = self.flora_solids;
+                        while meshes.len() < self.flora_kinds.len() * rungs {
+                            let (k, rung) = (
+                                &self.flora_kinds[meshes.len() / rungs],
+                                meshes.len() % rungs,
+                            );
+                            // A kind with a part that is not round has one level coarser
+                            // than its facets: one closed solid (`flora::level_for`).
+                            meshes.push(if rung + 1 == rungs && k.part_m.is_some() && solids {
+                                Self::flora_kind_solid(k)
+                            } else if rung > 0 && k.part_m.is_some() && solids {
+                                // And between its own blades and the solid, fewer and
+                                // broader blades (`flora::BLADES_FOR_ONE`).
+                                Self::flora_kind_fewer(
+                                    k,
+                                    mats,
+                                    crate::terra::flora::BLADES_FOR_ONE[rung - 1],
+                                    turned,
+                                )
+                            } else {
+                                Self::flora_kind_mesh(k, mats, rung, turned)
+                            });
+                            if !more() {
+                                f.stage = FloraStage::Instance {
+                                    sited,
+                                    meshes,
+                                    anchor_m,
+                                    next,
+                                    combined,
+                                    places,
+                                };
+                                return Some(f);
+                            }
+                        }
                         let eye = anchor_m * ds;
                         // The one mesh is given its room once: grown by doubling it held up
                         // to three times its own size while it was copied (the memory bound

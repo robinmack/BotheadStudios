@@ -926,6 +926,9 @@ pub struct Scatter {
     /// The kind being walked, and the row of its lattice to resume at (`None`: from its first).
     kind: usize,
     row: Option<i64>,
+    /// Where in `row` the walk was left: the next cell east and the reach the row began
+    /// with (the reach is asked once a row, so a row left and come back to is the same row).
+    col: Option<(i64, f64)>,
     /// Kinds not walked at all ([`Scatter::without`]).
     absent: Vec<bool>,
     /// The most plants the walk is asked to end with ([`Scatter::holding`]).
@@ -952,6 +955,7 @@ impl Scatter {
             theta_min: None,
             kind: 0,
             row: None,
+            col: None,
             absent: Vec::new(),
             at_most: usize::MAX,
             out: Vec::new(),
@@ -980,6 +984,7 @@ impl Scatter {
             theta_min: Some(theta_min.max(1e-12)),
             kind: 0,
             row: None,
+            col: None,
             absent: Vec::new(),
             at_most: usize::MAX,
             out: Vec::new(),
@@ -990,9 +995,21 @@ impl Scatter {
     /// and no limit. Without it the list grows by doubling, and one row's push copies every
     /// plant sited so far: at half a million plants that was 32 MB copied in one frame
     /// (measured 34–40 ms in the siting step at 5 m in a browser, docs/46 row 118).
+    ///
+    /// ★ Where the walk is asked to keep no more than a number (`holding`, called first),
+    /// it has the room for that number from the start (docs/46 row 118, 4e): the last
+    /// walk's count is too few for an eye coming down, and the list then doubled in one
+    /// push, 372,000 to 434,000 plants (27 to 31 MB) copied in 17 to 19 ms where the clock
+    /// cannot be asked. It is room the kept set has anyway, and less than doubling held
+    /// (the old list and the new at once).
     pub fn expecting(mut self, plants: usize) -> Self {
+        let room = if self.at_most == usize::MAX {
+            plants
+        } else {
+            plants.max(self.at_most)
+        };
         self.out
-            .reserve_exact(plants.min(self.at_most.saturating_mul(2)));
+            .reserve_exact(room.min(self.at_most.saturating_mul(2)));
         self
     }
 
@@ -1141,6 +1158,7 @@ impl Scatter {
             let cz1 = ((centre_lat + lat_span) / d_lat).ceil() as i64;
             // A walk that was stopped resumes at the row it had not begun.
             let from = self.row.take().unwrap_or(cz0);
+            let mut left = self.col.take();
             for cz in from..=cz1 {
                 // The row's own latitude — from the ROW INDEX, never from the camera, or the east-west
                 // spacing would drift with the observer exactly the way the whole lattice used to.
@@ -1149,17 +1167,34 @@ impl Scatter {
                 let d_lon = cell_m / m_per_deg_lon;
                 // By angle the reach is asked again each row: the angle rises when the list
                 // is cut to what is wanted (`holding`).
-                let reach_m = match self.theta_min {
-                    Some(theta) => {
+                // A row left part-walked keeps the reach it began with.
+                let at = left.take();
+                let reach_m = match (at, self.theta_min) {
+                    (Some((_, reach)), _) => reach,
+                    (None, Some(theta)) => {
                         let slant = kind.height_m / theta;
                         (slant * slant - self.eye_m * self.eye_m).max(0.0).sqrt()
                     }
-                    None => reach_m,
+                    (None, None) => reach_m,
                 };
                 let lon_span = reach_m / m_per_deg_lon;
-                let cx0 = ((centre_lon - lon_span) / d_lon).floor() as i64;
+                let cx0 = match at {
+                    Some((next, _)) => next,
+                    None => ((centre_lon - lon_span) / d_lon).floor() as i64,
+                };
                 let cx1 = ((centre_lon + lon_span) / d_lon).ceil() as i64;
                 for cx in cx0..=cx1 {
+                    // ★ The clock is asked at each cell (docs/46 row 118, 4e: a piece of
+                    // a plant build no longer than its slice). A row of the smallest kind
+                    // near the ground is thousands of cells, and asked once a row the
+                    // walk ran 1.2 to 1.3 slices between two looks. No count of cells is
+                    // chosen: a look costs less than the cell's two reads of the ground.
+                    if cx > cx0 && !more() {
+                        self.kind = ki;
+                        self.row = Some(cz);
+                        self.col = Some((cx, reach_m));
+                        return false;
+                    }
                     // Jitter inside the cell so a stand is not a lattice — derived from the ABSOLUTE cell,
                     // so a plant's offset is as fixed as the cell it sits in.
                     let jx = cell_unit(cx, cz, salt(SALT_EAST)) - 0.5;
@@ -1534,6 +1569,66 @@ mod tests {
     /// with no bound would rank first** (docs/46 row 118). Grass from an eye 0.4 m up, every
     /// tuft that subtends a pixel of a 480-row frame: tens of thousands here, millions at
     /// its real density over the same ground.
+    /// A walk left at every look at the clock, within its rows too, sites the plants of
+    /// a walk never left (docs/46 row 118, 4e).
+    #[test]
+    fn a_walk_left_within_its_rows_sites_the_same_plants() {
+        let (k, mats) = kinds();
+        let grass = crate::materials::index_of(&mats, "grass");
+        let mix = vec![(grass, 0.2f32)];
+        let (eye, theta) = (0.4, 1.88e-3 * 8.0);
+        let walk = |go_on: bool| {
+            let mut w = Scatter::down_to(EARTH_M_PER_DEG, 53.1, -9.45, eye, theta).holding(2_000);
+            let mut stops = 0usize;
+            while !w.advance_where(&k, &mats, |_, _| mix.clone(), |_, _| false, || go_on) {
+                stops += 1;
+            }
+            (w.finish(), stops)
+        };
+        let (whole, none) = walk(true);
+        let (cut, stops) = walk(false);
+        assert_eq!(none, 0);
+        // The control: the walk was left within rows, not only between them (left once
+        // a row it stops no more often than it has rows, and the reach only shrinks).
+        let rows = (2.0 * 0.4 / (1.88e-3 * 8.0) / 0.106) as usize + 2;
+        assert!(
+            stops > rows,
+            "left {stops} times over about {rows} rows: no row was left part-walked"
+        );
+        assert_eq!(whole.len(), cut.len());
+        for (a, b) in whole.iter().zip(&cut) {
+            assert_eq!(a.id, b.id);
+        }
+    }
+
+    /// A walk that finds more than it expected, and no more than it is asked to keep,
+    /// never copies its list to grow it (docs/46 row 118, 4e).
+    #[test]
+    fn a_walk_asked_to_keep_a_number_has_its_room_from_the_start() {
+        let (k, mats) = kinds();
+        let grass = crate::materials::index_of(&mats, "grass");
+        let mix = vec![(grass, 0.2f32)];
+        let (eye, theta) = (0.4, 1.88e-3 * 8.0);
+        const KEEP: usize = 100_000;
+        let mut w = Scatter::down_to(EARTH_M_PER_DEG, 53.1, -9.45, eye, theta)
+            .holding(KEEP)
+            .expecting(10);
+        let room = w.out.capacity();
+        while !w.advance_where(&k, &mats, |_, _| mix.clone(), |_, _| false, || true) {}
+        // The control: more were found than expected, and no more than asked to keep.
+        assert!(
+            w.out.len() > 1_000 && w.out.len() <= KEEP,
+            "{} plants found: nothing is tested",
+            w.out.len()
+        );
+        assert_eq!(
+            w.out.capacity(),
+            room,
+            "the list grew from room for {room} while {} plants were sited",
+            w.out.len()
+        );
+    }
+
     #[test]
     fn a_walk_holding_no_more_than_it_is_asked_keeps_the_largest_on_screen() {
         let (k, mats) = kinds();
