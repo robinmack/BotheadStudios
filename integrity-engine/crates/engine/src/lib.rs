@@ -28360,16 +28360,24 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     ///    the heights' shore has the drawn shore as near: one shape, so no straight run
     ///    in one that the other does not have. One finest height sample (1,853 m) was the
     ///    distance ordered; a few pixels is far inside it at all three heights.
-    /// 2. A pixel under the level by the heights, with no shore within `REACH` nor
-    ///    within the reach of its own read on the ground, shows no dry ground at all; a dry one as far from a shore is dry by more than a half
+    /// 2. A pixel under the level by the heights, with no shore within `REACH`, shows
+    ///    no dry ground at all; a dry one as far from a shore is dry by more than a half
     ///    (the cover may still map a liquid above the level there, as a share).
     /// 3. No plant stands where the heights' liquid is (`flora_kept_places`).
     ///
     /// Held where the detail window answers alone (the where-read instrument). DECLARED:
-    /// beyond the window the far field answers, whose texel is coarser than any height
-    /// sample held whole; its dry share is the cover's own mean with one height sample a
-    /// texel for what the cover does not map, and the heights' shore is not drawn there.
-    /// Those pixels are counted and printed, not held.
+    /// beyond the window the far field answers, whose texel is coarser than the heights'
+    /// samples; its dry share is the cover's own mean, with the share of the texel's own
+    /// ground that is dry by the heights for what the cover does not map, and no shore is
+    /// drawn sharp there. A far pixel is read against what such a texel can say: the share
+    /// of a box the far texel's size about the pixel's ground that is dry by the heights.
+    /// Counted and printed, not held.
+    ///
+    /// Measured when written (2026-12-31): the shore drawn is at most 62.8 m from the
+    /// heights' at 10 km, 7.5 m at 1 km and 2.0 m at 100 m (0.034, 0.004 and 0.001 of the
+    /// heights' finest sample, 1,853 m), so the one sample ordered holds forty times over
+    /// and `REACH` pixels is the tighter statement. The allowance for a weight that
+    /// reads as the top code excuses 0, 2 and 498 pixels (most 0.0024 dry).
     ///
     /// Needs a GPU. `#[ignore]`.
     #[test]
@@ -28514,35 +28522,6 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 }
                 false
             };
-            // ★ How far a pixel's read reaches, on the ground. A pixel seen at a low angle
-            // is long on the ground and is read at the level whose texel is its LONG side,
-            // so in pixels its read reaches many of them along the short one. The reach is
-            // stated on the ground: the samples read are `spacing` apart (the where-read
-            // instrument's red), the read mixes that level with the one above (texels
-            // twice that), a read between samples reaches one texel and a texel's own mean
-            // half a texel more: two and a half spacings of the upper level's half, taken
-            // as three for the instrument's own rounding (a code is a fifteenth of an
-            // octave).
-            let shore_points: Vec<[f64; 2]> = (0..W * H)
-                .filter(|&i| shore_heights[i])
-                .map(|i| place[i])
-                .collect();
-            let m_per_deg = crate::world::metres_per_degree(terra.planet_radius_m());
-            let reaches_a_shore = |i: usize| -> bool {
-                let v = f64::from(read[i * 4]) / 255.0;
-                let lin = if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                };
-                let spacing = 2f64.powf(lin * 24.0);
-                let [la, lo] = place[i];
-                let east = la.to_radians().cos();
-                shore_points.iter().any(|q| {
-                    let (dn, de) = ((q[0] - la) * m_per_deg, (q[1] - lo) * m_per_deg * east);
-                    (dn * dn + de * de).sqrt() <= 3.0 * spacing
-                })
-            };
             // ★ "Answers alone" is read from a code: the window's weight is written as
             // one of 256, and every weight from half a code under the top reads as the top.
             // Under such a weight the far field still has that much say, and its share is
@@ -28551,6 +28530,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             let (mut lone_drawn, mut lone_heights, mut wet_shown_dry, mut dry_shown_wet) =
                 (0, 0, 0, 0);
             let (mut beyond, mut beyond_off) = (0, 0);
+            let mut beyond_apart = 0.0f64;
+            let far_deg = terra.far_texel_deg();
             let (mut n_drawn, mut n_heights, mut n_wet, mut n_dry) = (0, 0, 0, 0);
             let mut worst_wet = 0.0f64;
             for y in 0..H {
@@ -28562,9 +28543,24 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     // Beyond the window the far field answers: counted, not held (below).
                     if !windowed(i) {
                         beyond += 1;
-                        if !near(&shore_heights, x, y) && dry[i] != (drawn[i] > 0.5) {
+                        // What a far texel can say: how much of a box its own size about
+                        // the pixel's ground is dry by the heights (twenty-five points).
+                        let mut share = 0.0;
+                        for fj in -2..=2 {
+                            for fi in -2..=2 {
+                                let (la, lo) = (
+                                    place[i][0] + f64::from(fj) * 0.2 * far_deg[1],
+                                    place[i][1] + f64::from(fi) * 0.2 * far_deg[0],
+                                );
+                                if !terra.surface_probe(la, lo).2 {
+                                    share += 1.0 / 25.0;
+                                }
+                            }
+                        }
+                        if (share > 0.5) != (drawn[i] > 0.5) {
                             beyond_off += 1;
                         }
+                        beyond_apart += (share - drawn[i]).abs();
                         continue;
                     }
                     if shore_drawn[i] {
@@ -28579,7 +28575,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                             lone_heights += 1;
                         }
                     }
-                    if near(&shore_heights, x, y) || reaches_a_shore(i) {
+                    if near(&shore_heights, x, y) {
                         continue;
                     }
                     if dry[i] {
@@ -28597,7 +28593,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 }
             }
             println!(
-                "{name}: beyond the window {beyond} px, {beyond_off} of them on the other side of a half from the heights"
+                "{name}: beyond the window {beyond} px: {beyond_off} on the other side of a half from the share of a far texel's ground about them that is dry by the heights; on average {:.4} from that share (a far texel {:.4} x {:.4} degrees)",
+                beyond_apart / f64::from(beyond.max(1)),
+                far_deg[0],
+                far_deg[1]
             );
             println!(
                 "{name}: {plants} plants, {in_liquid} in the liquid; the shore drawn {n_drawn} px, {lone_drawn} with no shore of the heights within {REACH}; the heights' shore {n_heights} px, {lone_heights} with none drawn as near; under the level {n_wet} px, {wet_shown_dry} showing dry ground (most {worst_wet:.3}); dry {n_dry} px, {dry_shown_wet} drawn half liquid or more"
