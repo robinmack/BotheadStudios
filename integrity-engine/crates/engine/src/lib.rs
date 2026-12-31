@@ -9393,6 +9393,9 @@ mod app {
         device_marks: std::sync::Arc<std::sync::Mutex<Vec<wgpu::Buffer>>>,
         /// Frames given to the device that it has not said it finished.
         device_unfinished: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        /// What the last frame given asked the ground mesh for: its view, the Sun's light
+        /// and its anchor (a frame withheld fills a mesh in flight on toward it).
+        segment_asked: Option<(crate::terra::fly_camera::View, Vec3, Vec3)>,
         /// A finer set of plants arriving: the cut the picture showed when it came, and the
         /// seconds since.
         flora_arriving: Option<(f64, f64)>,
@@ -10623,6 +10626,7 @@ mod app {
                 flora_made_a_s: None,
                 device_with: (0.0, 0.0),
                 device_unfinished: Default::default(),
+                segment_asked: None,
                 device_finishing: Default::default(),
                 device_whole: (0.0, 0.0),
                 device_busy: (0.0, 0.0),
@@ -15328,6 +15332,17 @@ mod app {
                 if self.surface_loaded && sliced {
                     self.advance_heights();
                     self.advance_cover();
+                    // ★ And a mesh in flight is filled on (docs/46 row 118, first paint): it
+                    // is sampled on the CPU, as the far field is, toward the pose the last
+                    // frame given asked it for. Filled only in frames given, the first mesh
+                    // took 6 s where the device answers once a second, the body's landed
+                    // heights waited on it (`advance_heights`), and the far field, which
+                    // waits on them, was whole 6 to 7 s later in about half the loads.
+                    if self.segment_filling.is_some() {
+                        if let Some((view, sun_light, anchor)) = self.segment_asked {
+                            self.build_segment(&view, sun_light, anchor);
+                        }
+                    }
                     self.refresh_appearance();
                 }
                 return Ok(());
@@ -15610,6 +15625,7 @@ mod app {
                 self.advance_cover();
                 let t1 = crate::clock::now_seconds();
                 // The mesh: shape alone.
+                self.segment_asked = Some((view, sun_light, anchor));
                 self.build_segment(&view, sun_light, anchor);
                 let t2 = crate::clock::now_seconds();
                 // Its appearance LAST of the frame's sliced work (docs/73; docs/46 row 104): the

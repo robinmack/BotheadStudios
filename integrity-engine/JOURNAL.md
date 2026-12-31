@@ -3,6 +3,18 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — first paint's slow clump was a mesh waiting on the device
+
+**What.** A frame withheld from the device now fills a ground mesh in flight.
+
+**Why.** In about half the loads the far field was whole 6 to 7 s late. Landed heights wait
+for a mesh being filled; the mesh was filled only in frames given; this display's device
+acknowledges about one frame a second; and the far field waits on the heights.
+
+**Verified.** A probe page showed the chain (heights landed 32, mesh filling, device owing
+2, for six seconds). After the mend the browser gate's five loads are 20.6 to 21.9 s and
+first paint passes with its allowance untouched. The gate's other two checks fail as before.
+
 ## 2026-12-31 — one slice for a plant piece; the pale ground is the display curve; no blades, no grain
 
 **What.** The plant-piece gate's bound became one slice and failed on siting. Three
