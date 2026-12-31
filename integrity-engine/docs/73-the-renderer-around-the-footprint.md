@@ -981,6 +981,18 @@ texel, and `L`, `D`, `U` the cover's liquid, mapped dry and unmapped shares of i
   from 1 km and 100 m; no plant in the liquid. The Moon's frames at five heights are the
   same to the bit before and after.
 
+**The hand-over between the two reads (2026-12-31).** The height held beside the share
+is the one whose sign the surface rule reads: the lower of the measured ground and the
+ground with its relief, over the level. The ground the eye meets was held at first; relief
+is not laid under a liquid, so that height steps at the shore and its zero, read smoothly,
+lay beside the wet sample (the contour 0.078 drier than the samples over the shore's
+texels). With the rule's own height the two means are 0.019 apart, and texel by texel the
+stored share is 0.098, 0.048, 0.022, 0.009 from the mean drawn beneath it at the finest
+level and the three above. A finest texel still holds its sample's yes or no. Storing the
+contour's own share there needs the neighbours' heights at sampling time and is not built.
+A far texel's share is how much of its own ground is dry (twenty-five points), asked
+where the cover maps part of the texel and not the rest.
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

@@ -12744,6 +12744,10 @@ mod app {
                 let costs = &self.appearance_sample_costs;
                 let looked_at = std::cell::Cell::new(f64::NAN);
                 crate::clock::look("rows' season ready", 0.0);
+                // Each level's texel, degrees `[lon, lat]`: a sample's own ground.
+                let texel_deg: Vec<[f64; 2]> = (0..build.pyramid.levels.len() as u32)
+                    .map(|l| build.pyramid.level_window(l).deg_per_texel())
+                    .collect();
                 let done = build.advance_pieces_timed(
                     |p| {
                         // ★ The ground things stand on, band-limited to this texel: the same
@@ -12852,7 +12856,9 @@ mod app {
                                 self.placed_by_the_heights(
                                     self.cover_means_at(la, lo, s.footprint_m, a),
                                     &s,
-                                    Some((la, lo)),
+                                    (la, lo),
+                                    texel_deg[p.level as usize],
+                                    true,
                                 )
                             }),
                             height_m: s.height_m + s.lit_offset_m,
@@ -13285,6 +13291,15 @@ mod app {
             out
         }
 
+        /// The far field's texel as shown, degrees `[lon, lat]`; none where none is shown.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_texel_deg(&self) -> Vec<f64> {
+            match self.appearance_globe_look.as_ref() {
+                Some(g) => vec![360.0 / g.w as f64, 180.0 / g.h as f64],
+                None => Vec::new(),
+            }
+        }
+
         /// A gate's reading of the body's cover channels as the body's definition mixes
         /// them: each channel's `(material id, share)` list, and its colour in the season
         /// at a latitude.
@@ -13531,7 +13546,9 @@ mod app {
                             self.placed_by_the_heights(
                                 self.cover_means_at(lat, lon, Some(footprint), g),
                                 &s,
-                                None,
+                                (lat, lon),
+                                window.deg_per_texel(),
+                                false,
                             )
                         });
                         b.raising.place(
@@ -19133,45 +19150,97 @@ mod app {
         /// `[3][3]` the ground's height over the level, metres (negative under it; where
         /// the body has no level, dry and far above). Neither source is altered.
         ///
-        /// `window`, the sample's place, is given for a detail window's sample, whose texel
-        /// is finer than the heights' samples, and there the heights place the cover too:
+        /// `in_window` is a detail window's sample, whose texel is finer than the heights'
+        /// samples, and there the heights place the cover too:
         ///
-        /// - a sample under the level holds none of the cover's ground: what the cover maps
-        ///   lies on the dry side, so every level above is the mean of the dry side's
-        ///   composition by the dry side's share;
-        /// - a dry sample holds, as the liquid, only what the cover maps that the heights
+        /// - what the cover maps lies on the dry side: its means are held by the dry
+        ///   share, so every level above is the mean of the dry side's composition by the
+        ///   dry side's share, and a texel wholly under the level holds none;
+        /// - the dry part holds, as the liquid, only what the cover maps that the heights
         ///   have not already placed. The cover's share has no place inside its own texel:
         ///   of a box that size about the sample the heights put `1 - H` under the level,
         ///   and the cover's liquid beyond that, spread over the dry ground `H`, is liquid
         ///   above the level (a lake). Without this the strip of sea the survey mapped
         ///   along a coast was drawn as liquid under the plants standing beside it.
         ///
-        /// A far texel is coarser than any height sample held whole: it keeps the cover's
-        /// own means, and the heights answer there for what the cover does not map.
+        /// A far texel is coarser than the heights' samples: it keeps the cover's own
+        /// means, and its share by the heights is how much of its own ground the rule
+        /// calls dry (`dry_share_of_texel`: all a texel that coarse can say of the shore
+        /// beneath it), which answers there for what the cover does not map.
         fn placed_by_the_heights(
             &self,
             mut means: crate::terra::pyramid::CoverMeans,
             s: &SurfaceHere,
-            window: Option<(f64, f64)>,
+            (lat, lon): (f64, f64),
+            texel_deg: [f64; 2],
+            in_window: bool,
         ) -> crate::terra::pyramid::CoverMeans {
             /// "Far above": no shore within any footprint, and inside a half float.
             const NO_LEVEL_M: f32 = 3.0e4;
-            if let Some((lat, lon)) = window {
-                if s.is_water {
-                    means = [[0.0; 4]; crate::terra::pyramid::COVER_LAYERS];
-                } else if means[3][0] > 0.0 {
+            // ★ A far texel's share is asked of its own ground only where the cover maps
+            // part of it and not the rest: that is where a shore lies under it and the
+            // picture asks the heights (`globe.wgsl`: the heights answer for the unmapped
+            // share). Asked of every texel with any unmapped ground, nine points each,
+            // the far field of a page was whole 45 s in where it had been 21 s (first
+            // paint, main's 17 s). DECLARED: where the cover maps none of a texel (the
+            // open sea; ground no survey reached) the share is its centre's yes or no.
+            let own = if s.is_water { 0.0 } else { 1.0 };
+            let share = if in_window || s.level_m.is_none() {
+                own
+            } else if means[3][1] > 0.0 && means[3][1] < 0.999 {
+                self.dry_share_of_texel(lat, lon, texel_deg)
+            } else {
+                own
+            };
+            if in_window {
+                if share > 0.0 && means[3][0] > 0.0 {
                     let dry = f64::from(self.dry_by_heights_about(lat, lon));
                     let beyond = (f64::from(means[3][0]) - (1.0 - dry)).max(0.0);
                     means[3][0] = (beyond / dry.max(1.0 / 64.0)).min(1.0) as f32;
                 }
+                for layer in &mut means {
+                    for v in layer {
+                        *v *= share;
+                    }
+                }
             }
-            means[3][2] = if s.is_water { 0.0 } else { 1.0 };
+            means[3][2] = share;
+            // ★ The height held is the one whose sign the rule reads (`hydro::surface`): a
+            // point is under the level where its measured ground is, or where its ground
+            // with the generated relief is, so the lower of the two, over the level. The
+            // ground the eye meets was held here at first: relief is not laid under a
+            // liquid, so that height steps at the shore (metres of relief on one side, the
+            // bare measured ground on the other), and the level met on it read smoothly
+            // lay beside the wet sample: 0.08 more of the shore's texels dry than the
+            // samples say.
             means[3][3] = match s.level_m {
-                Some(level) if s.is_water => (s.elev_m - level) as f32,
-                Some(level) => (s.height_m - level) as f32,
+                Some(level) => (s.elev_m.min(s.elev_m + s.relief_m) - level) as f32,
                 None => NO_LEVEL_M,
             };
             means
+        }
+
+        /// **How much of a far texel is dry**, by the surface rule: the share of
+        /// twenty-five points of the texel that are dry, each asked at the heights' own
+        /// resolution, which is finer than the texel. All a texel that coarse can say of
+        /// the shore beneath it.
+        fn dry_share_of_texel(&self, lat: f64, lon: f64, texel_deg: [f64; 2]) -> f32 {
+            const SIDE: usize = 5;
+            let mut dry = 0;
+            for j in 0..SIDE {
+                for i in 0..SIDE {
+                    let (fi, fj) = (
+                        (i as f64 + 0.5) / SIDE as f64 - 0.5,
+                        (j as f64 + 0.5) / SIDE as f64 - 0.5,
+                    );
+                    let at =
+                        self.surface_at(lat + fj * texel_deg[1], lon + fi * texel_deg[0], None);
+                    if !at.is_water {
+                        dry += 1;
+                    }
+                }
+            }
+            dry as f32 / (SIDE * SIDE) as f32
         }
 
         /// The share that is dry by the heights of the box of ground about a point that is
@@ -28550,6 +28619,228 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★ **THE STORED SHARE IS THE MEAN OF THE SHORE DRAWN BENEATH IT** (docs/73 §8.11,
+    /// docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31). Inside the
+    /// window the shore is drawn two ways: where a level is drawn larger than its texels,
+    /// by the level met on the smoothly read ground (the contour); where a pixel is as
+    /// large as a texel, by the texel's stored share. The stored share was a sample's yes
+    /// or no, which puts the shore midway between a dry sample and a wet one; the contour
+    /// puts it where the height meets the level. Measured at the coast from 10 km, in the
+    /// cells the shore crosses: the contour called 0.67 of them dry where the stored share
+    /// called 0.50, and at the footprint of the hand-over the two were 0.24 apart on
+    /// average. Rule 3 (a level agrees with the integral of the one beneath) was not met.
+    ///
+    /// Held on the window's finest level, by the shader's own arithmetic transcribed
+    /// (`dry_by_heights`: the cubic read of the height, its change a texel to each side, a
+    /// ramp one footprint wide), the footprint a quarter of a texel so that what is
+    /// averaged is the shore as drawn beneath:
+    ///
+    /// 1. over every texel the shore touches, the mean of the stored share and the mean of
+    ///    the contour are within the level law of each other;
+    /// 2. texel by texel, each level's stored share is nearer the mean of the contour
+    ///    drawn beneath it than the level below's is, and three levels above the finest
+    ///    (a texel of sixty-four samples) it is within the level law. A finest texel
+    ///    holds its sample's yes or no, so one texel cannot be nearer than a yes or no
+    ///    is: what is held is that the difference is the samples' grain and falls with
+    ///    it, with no part that stays.
+    ///
+    /// Printed, not held: the worst texel, and how far apart the two reads are point by
+    /// point at the footprint of the hand-over (a ramp one texel wide against a read
+    /// between texel means is not the same curve). Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_stored_share_is_the_mean_of_the_shore_drawn_beneath_it() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        terra.place_camera(53.35, -6.08, 1.0e4, 0.0, -1.2);
+        terra.render().expect("a frame");
+        terra.finish_appearance();
+        terra.render().expect("a frame");
+        let dims = terra.window_cover_levels();
+        assert!(dims.len() > 2, "the window holds no cover means");
+        let (w, h) = (i64::from(dims[1]), i64::from(dims[2]));
+        let lv = terra.window_cover_level(0);
+        let at = |x: i64, y: i64, c: usize| {
+            f64::from(lv[((y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) * 16) as usize + c])
+        };
+        let weights = |t: f64| {
+            [
+                (1.0 - t).powi(3) / 6.0,
+                (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0,
+                (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+                t * t * t / 6.0,
+            ]
+        };
+        // `u`, `v` in texels, texel centres at whole numbers.
+        let smooth = |u: f64, v: f64, c: usize| -> f64 {
+            let (x0, y0) = (u.floor(), v.floor());
+            let (wx, wy) = (weights(u - x0), weights(v - y0));
+            let mut sum = 0.0;
+            for (j, wy) in wy.iter().enumerate() {
+                for (i, wx) in wx.iter().enumerate() {
+                    sum += wx * wy * at(x0 as i64 - 1 + i as i64, y0 as i64 - 1 + j as i64, c);
+                }
+            }
+            sum
+        };
+        let between = |u: f64, v: f64, c: usize| -> f64 {
+            let (x0, y0) = (u.floor(), v.floor());
+            let (fx, fy) = (u - x0, v - y0);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            (at(x0, y0, c) * (1.0 - fx) + at(x0 + 1, y0, c) * fx) * (1.0 - fy)
+                + (at(x0, y0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, c) * fx) * fy
+        };
+        let a = terra.window_texel_centre(0, (w / 2) as u32, (h / 2) as u32);
+        let b = terra.window_texel_centre(0, (w / 2) as u32 + 1, (h / 2) as u32 + 1);
+        let m_per_deg = crate::world::metres_per_degree(terra.planet_radius_m());
+        let (te, tn) = (
+            (b[1] - a[1]).abs() * m_per_deg * a[0].to_radians().cos(),
+            (b[0] - a[0]).abs() * m_per_deg,
+        );
+        let contour = |u: f64, v: f64, fp: f64| -> f64 {
+            let z = smooth(u, v, 14);
+            if z <= 0.002 || z >= 0.998 {
+                return z;
+            }
+            let east = smooth(u + 1.0, v, 15) - smooth(u - 1.0, v, 15);
+            let south = smooth(u, v + 1.0, 15) - smooth(u, v - 1.0, 15);
+            let across = ((east / (2.0 * te)).powi(2) + (south / (2.0 * tn)).powi(2)).sqrt() * fp;
+            (0.5 + smooth(u, v, 15) / across.max(1.0e-6)).clamp(0.0, 1.0)
+        };
+        const SIDE: usize = 4;
+        let texel = te.max(tn);
+        let (mut n, mut sum_stored, mut sum_drawn, mut sum_apart, mut worst) =
+            (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut points, mut apart_at_handover) = (0usize, 0.0f64);
+        // What is drawn over each finest texel (its stored share where no shore is near),
+        // and whether the shore touches it: the levels above are read against these.
+        let mut drawn_over: Vec<f64> = (0..w * h).map(|i| at(i % w, i / w, 14)).collect();
+        let mut touched = vec![false; (w * h) as usize];
+        for y in 3..h - 3 {
+            for x in 3..w - 3 {
+                // Texels with no shore within their reach are skipped cheaply: the same
+                // side at the texel and at its eight neighbours, and whole in the store.
+                let own = at(x, y, 15) > 0.0;
+                let stored = at(x, y, 14);
+                let mut same = stored <= 0.0 || stored >= 1.0;
+                for (dx, dy) in [
+                    (-1, -1),
+                    (0, -1),
+                    (1, -1),
+                    (-1, 0),
+                    (1, 0),
+                    (-1, 1),
+                    (0, 1),
+                    (1, 1),
+                ] {
+                    same &= (at(x + dx, y + dy, 15) > 0.0) == own;
+                }
+                if same {
+                    continue;
+                }
+                let mut drawn = 0.0;
+                for j in 0..SIDE {
+                    for i in 0..SIDE {
+                        let (u, v) = (
+                            x as f64 - 0.5 + (i as f64 + 0.5) / SIDE as f64,
+                            y as f64 - 0.5 + (j as f64 + 0.5) / SIDE as f64,
+                        );
+                        drawn += contour(u, v, texel / SIDE as f64);
+                        points += 1;
+                        apart_at_handover += (contour(u, v, texel) - between(u, v, 14)).abs();
+                    }
+                }
+                let drawn = drawn / (SIDE * SIDE) as f64;
+                drawn_over[(y * w + x) as usize] = drawn;
+                touched[(y * w + x) as usize] = true;
+                n += 1;
+                sum_stored += stored;
+                sum_drawn += drawn;
+                sum_apart += (stored - drawn).abs();
+                worst = worst.max((stored - drawn).abs());
+            }
+        }
+        assert!(
+            n > 1000,
+            "only {n} texels at the shore: the pose shows no coast"
+        );
+        let (stored, drawn, apart) = (
+            sum_stored / n as f64,
+            sum_drawn / n as f64,
+            sum_apart / n as f64,
+        );
+        println!(
+            "texel {te:.1} x {tn:.1} m; {n} texels the shore touches: the stored share's mean {stored:.4}, the contour's {drawn:.4}; texel by texel {apart:.4} apart on average, the worst {worst:.4}; at the hand-over's footprint the two reads are {:.4} apart point by point ({points} points)",
+            apart_at_handover / points as f64
+        );
+        // The level law's bound, as the gates beside this one state it.
+        let bound = 0.0472f64;
+        assert!(
+            (stored - drawn).abs() <= bound,
+            "over the shore the stored share is {stored:.4} dry and the contour beneath it {drawn:.4}: {:.4} apart (bound {bound})",
+            (stored - drawn).abs()
+        );
+        // The levels above: each texel against the mean of what is drawn beneath it.
+        let mut ladder = vec![apart];
+        for level in 1..=3u32 {
+            let (lw, lh) = (
+                i64::from(dims[1 + 2 * level as usize]),
+                i64::from(dims[2 + 2 * level as usize]),
+            );
+            let lv = terra.window_cover_level(level);
+            let side = 1i64 << level;
+            let (mut n, mut sum) = (0usize, 0.0f64);
+            for ly in 0..lh {
+                for lx in 0..lw {
+                    let (mut any, mut mean, mut count) = (false, 0.0, 0);
+                    for y in ly * side..((ly + 1) * side).min(h) {
+                        for x in lx * side..((lx + 1) * side).min(w) {
+                            any |= touched[(y * w + x) as usize];
+                            mean += drawn_over[(y * w + x) as usize];
+                            count += 1;
+                        }
+                    }
+                    if !any || count < side * side {
+                        continue;
+                    }
+                    n += 1;
+                    sum += (f64::from(lv[((ly * lw + lx) * 16) as usize + 14])
+                        - mean / count as f64)
+                        .abs();
+                }
+            }
+            ladder.push(sum / n.max(1) as f64);
+        }
+        println!("texel by texel, the stored share from the mean drawn beneath it, the finest level and three above: {ladder:.4?}");
+        for pair in ladder.windows(2) {
+            assert!(
+                pair[1] < pair[0],
+                "a level's texels are no nearer the mean drawn beneath them than the level below: {ladder:.4?}"
+            );
+        }
+        assert!(
+            ladder[3] <= bound,
+            "three levels above the finest a texel is {:.4} from the mean drawn beneath it (bound {bound}): {ladder:.4?}",
+            ladder[3]
+        );
     }
 
     /// ★ **A BODY WITH NO COVER AND NO LIQUID IS NOT TOUCHED BY THE LIQUID'S RULE** (docs/73

@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the liquid: the hand-over's step was the height held, not the share
+
+**What.** The height held for the contour is now the one whose sign the surface rule
+reads. The far texel's share is of its own ground, where the cover maps part of it.
+New gate for the hand-over. Three things placed (Lough Ree's stripes, the 100 m steps,
+the plants at coast 1 km).
+
+**Why.** Ordered by the Claude on Robin's Mac: store the contour's share at each sample.
+Built that way first it made the gate worse (0.104 from 0.078) at four times the build
+cost; the contour was the estimate that was off, because relief is not laid under a
+liquid and the height stepped at the shore.
+
+**Verified.** Gate seen failing (0.418 against 0.497), passing after (0.418 against
+0.437; ladder 0.098, 0.048, 0.022, 0.009). Seven liquid gates pass. Browser gate whole:
+first paint failed with the far share asked everywhere (45.2 s), passes as built
+(23.6 s, main 17.1 s); the one known failure stands (21.7 %). Laws 31.
+
 ## 2026-12-31 — the liquid: the hand-over measured, the cost, the sheets
 
 **What.** Measurements only. The hand-over between the contour and the stored share
