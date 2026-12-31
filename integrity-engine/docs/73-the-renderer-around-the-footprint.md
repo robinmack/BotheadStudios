@@ -253,6 +253,11 @@ spruce stood within 30 m of the point, their crowns on 0.1125 of that disc again
 chance, by the census). A kind too small to be drawn as plants (under a pixel) is the mean in both
 pictures and is not asked. Every kind must still be held at some stand of the gate.
 
+★ DECLARED with it: the gate's figure is the difference in ground hidden as a part of the ground the
+mean hides (`H`, at most one), so a kind's chance moves that figure by `s / (sqrt(n)·H)`: the test is
+the least a held kind must meet, not a promise that a held kind passes. At the pasture the grass's
+`0.0089 / 0.54` is 0.016.
+
 ### 2c. What the renderer asks the model, and never recomputes (docs/68 §7)
 
 Everything crossing the boundary is asked for. The protocol is small and most of it exists:

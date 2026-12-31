@@ -29230,16 +29230,30 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     .iter()
                     .map(|n| n * ground)
                     .collect();
+                // ★ THE HOLDING TEST (docs/73 section 2b, written there first; docs/46 row
+                // 118, 4c; ordered 2026-12-30 by the Claude on Robin's Mac): a kind whose
+                // foliage the cover gives a share `s` of the ground and of which `n` are
+                // expected on the window is held where three standard deviations of its
+                // chance, `3 s / sqrt(n)`, are within the level law (the bound this gate
+                // judges by). It was held where `n >= 1`: a kind expected 1.41 times is a
+                // few whole plants or none.
+                let law = 2.0 * crate::terra::canopy::patch_to_patch();
+                let held: Vec<bool> = expected
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &n)| {
+                        let s = terra.kind_census(lat, lon, 1.0, k)[4];
+                        n > 0.0 && 3.0 * s / n.sqrt() <= law
+                    })
+                    .collect();
                 let without = by_kind
                     .iter()
                     .enumerate()
                     // Left out: a kind big enough to the eye to be drawn here as plants
-                    // (a pixel tall and more at the eye's height above the ground), of
-                    // which the cover says less than one stands on the window's ground. A kind under a
+                    // (a pixel tall and more at the eye's height above the ground) that
+                    // the holding test does not hold on the window's ground. A kind under a
                     // pixel is the mean in both pictures, as the eye has it, and stays.
-                    .filter(|(k, _)| {
-                        expected[*k] < 1.0 && heights[*k] / alt / (fov / h as f64) >= 1.0
-                    })
+                    .filter(|(k, _)| !held[*k] && heights[*k] / alt / (fov / h as f64) >= 1.0)
                     .fold(0u32, |m, (k, _)| m | 1 << k);
                 // A look, not the gate (docs/46 row 118, 4c): `LEVEL_KINDS_OUT=mask` leaves
                 // the kinds named out of the mean AND out of the picture, so one kind is
@@ -29263,7 +29277,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 checked |= by_kind
                     .iter()
                     .enumerate()
-                    .filter(|(k, n)| **n > 0 && expected[*k] >= 1.0)
+                    .filter(|(k, n)| **n > 0 && held[*k])
                     .fold(0u32, |m, (k, _)| m | 1 << k);
                 println!("   KINDS in the set {by_kind:?}, the nearest of each {nearest:.0?} m off; the window's ground is {ground:.0} m2 and the cover says {expected:.2?} of each stand on it; left out of the mean (bit k = kind k): {without:#b}");
                 if si + 1 == total && std::env::var_os("LEVEL_STAND").is_none() {
