@@ -888,6 +888,17 @@ or bring it back. (3) A lake the cover maps above the datum lost or counted twic
 straight edge or a rectangle still in the pairs against main at these five heights. (5)
 Any change to a body with no cover or no level (the Moon bit for bit).
 
+**Read before building (2026-12-31), and the proposal does not stand as written.** At
+10 km the edge, step and rectangle are in the cover store's own mapped dry share (read on
+the CPU, no shader), which reaches one to three kilometres past the heights' shore and
+ends in straight runs; the name is sharp and holds none. [So (a)'s last point is wrong:
+not a centre's name.] By (b)'s rule, the cover governing where it maps, that share would
+still be drawn in the sea: prediction (d) for 10 km is withdrawn. The cover's share of a
+texel is a true mean and does not say WHERE in the texel its ground lies; the heights do.
+Open, and not mine to choose alone: whether a texel's mapped shares are laid on the side
+of the heights' shore the heights call dry. At 100 m the quarter was a display code: the
+share is 0.07 to 0.08, the cover's mapped dry share, on both sides of main's shore.
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

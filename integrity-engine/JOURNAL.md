@@ -3,6 +3,17 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the liquid: two reads before building, and my correction refuted
+
+**What.** The 10 km rectangle is the cover store's own mapped dry share, not a centre's
+name. The quarter at 100 m was a display code; the share is 0.07 to 0.08.
+
+**Why.** Ordered before building: "if they are something else, stop and tell me."
+
+**Verified.** Dry share shown against the store's numbers and the heights at 16,000
+points; frames read twice, 0 bytes apart. A first run with the plants off read the
+ordinary picture and was thrown away. Nothing built. Laws tests pass.
+
 ## 2026-12-31 — where the liquid is: a proposal (docs/73 §8.11)
 
 **What.** A written proposal, nothing built: one liquid share, the cover where it maps
