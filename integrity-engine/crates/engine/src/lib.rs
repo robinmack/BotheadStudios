@@ -20593,11 +20593,12 @@ mod app {
             self.flora_dark = dark;
         }
 
-        /// A gate's control: broad blades each in the stand's one counted colour, not
-        /// shaded by their own facing.
-        #[cfg(not(target_arch = "wasm32"))]
         /// A gate's control, and the picture as it was: the ground beyond the window as its
-        /// texel's colour lit as a sheet (`false`), not its plants' counted look.
+        /// texel's colour lit as a sheet (`false`, the default), not its plants' counted
+        /// look. A rig's on a page too (docs/46 row 118): the attribute of a control that
+        /// once stood above this one had been left on it, so a page could not ask for the
+        /// counted look and the browser's own check could not be made with it. No scene
+        /// calls it and no default is changed.
         pub fn set_far_ground_counted(&mut self, on: bool) {
             self.far_ground_counted = on;
         }
