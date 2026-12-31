@@ -3,6 +3,23 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the grain measured: counting does not predict the drawn stand
+
+**What.** A look that prints, `a_look_at_how_a_drawn_stand_varies_between_footprints`: the
+pasture's grass as geometry, the frame of light reduced to ground footprints of 1, 4, 16
+and 64 tufts across, straight down and at a slant, beside what counting says. Nothing in
+the engine changed. The slope gate now reads a settled picture.
+
+**Why.** Asked for by the Claude on Robin's Mac before any design of the counted look's
+variation, with an order to stop if counting is far from the drawn stand.
+
+**Verified.** It is far. Straight down the light varies 0.268, 0.205, 0.153, 0.140 where
+counting says 0.011, 0.003, 0.0007, 0.0001; at a slant 0.232, 0.151, 0.083, 0.031 against
+0.192, 0.048, 0.012, 0.003. The variation hardly falls with the footprint. Not placed.
+The slope gate, settled, fails by 3.2 % in red (bound 2.36 %); its 0.338 was the rig's.
+The page's frame against native: the sky agrees within one code, every pixel over is on a
+plant.
+
 ## 2026-12-31 — the slope gate's 0.338 is the order of its frames
 
 **What.** In the preview exposure the stars take the preview's exposure. A page console
