@@ -899,6 +899,62 @@ Open, and not mine to choose alone: whether a texel's mapped shares are laid on 
 of the heights' shore the heights call dry. At 100 m the quarter was a display code: the
 share is 0.07 to 0.08, the cover's mapped dry share, on both sides of main's shore.
 
+**The straight runs, placed (2026-12-31): they are in the READ.** Over the 10 km frame
+the store's answer has no step (0.027 at most between points 33 m apart) and every level
+has its whole say; its slope breaks on the finest level's sample lines and nowhere else
+(13 lines east, 7 north, each on a sample line to within a grid step). The store reads
+straight lines between four samples 1,765 m apart (`cover::Store::level_at`), so one
+bright sample is a rectangle with straight sides. Not the source, not the laying of
+levels. Rule 2 asks for a smooth read between samples; this one is continuous and not
+smooth. NOT MENDED: a smooth read changes every plant's place and every window texel, and
+takes sixteen samples where four are taken in the slowest part of the build. Brought to
+the Claude on Robin's Mac with that size.
+
+**The rule in its second form (provisional; decided by the Claude on Robin's Mac,
+2026-12-31: the heights place the shore, the cover's mapped shares lie on the dry side).**
+For a footprint, `h` is the share the heights call dry (the level met on the smooth
+ground, design 1). For the cover's texel it lies in, `H` is the mean of `h` over that
+texel, and `L`, `D`, `U` the cover's liquid, mapped dry and unmapped shares of it.
+
+- The heights' liquid is shown first, where the heights put it: `1 - h` of the footprint.
+- On the dry side the cover's own composition is shown: its mapped dry ground and plants
+  in their own proportions, the unmapped ground as now, and the liquid the cover maps
+  that the heights have not already placed: `max(0, L - (1 - H))` of the texel, spread
+  over `H`, as a share (it has no position; a lake above the level is this).
+- Nothing in either source is altered. Each coarser level is the mean of the one beneath.
+
+*a. Where the two disagree* (each texel of the cover's finest level, the heights read at
+256 points in it):
+
+| | texels | heights give less dry ground than the cover maps dry | heights dry where the cover maps liquid |
+|---|---|---|---|
+| this coast, 53.10 to 53.60 N, 6.43 to 5.73 W | 1,472 (78 hold a shore) | 12 (0.8 %), mean 0.11 of a texel, worst 0.29; 7 of them wholly liquid by the heights | 52 (3.5 %), mean 0.08, worst 0.22 |
+| one lake (Lough Ree, 53.40 to 53.64 N) | 256 (none holds a shore by the heights) | 0 | 104 (40.6 %), mean 0.47, worst 1.00: the lake |
+
+  *Less:* the picture follows the heights for where the ground is; the cover's kinds keep
+  their proportions on what dry ground there is, and the texel shows less mapped ground
+  than the cover's mean by the shortfall. DECLARED. *More:* the picture follows the cover:
+  its liquid is shown on ground the heights call dry, as a share, soft at the cover's
+  1,765 m. DECLARED; a lake's shore is not a contour until its level is known.
+- *b. The name.* The heights place the shore everywhere there is a level, and the name no
+  longer says where the liquid is at all: `dry_share` by name goes, and a texel's name is
+  the grain of its dry part only. Why the heights: the level is the body's own datum and
+  the ground is measured against it; the name is a vote over a map of classes at another
+  grid, which is why its island is smaller. Body-neutral: any body with a liquid and a
+  level; with none, no shore.
+- *c. At 100 m.* Today both sides are 0.07 to 0.08 dry. By the rule: 0 on the side the
+  heights put under the level; on the land side 1 less the cover's liquid not already
+  placed (here none: `L` 0.10 against `1 - H` larger), so the ground and the plants that
+  stand on it are shown whole.
+- *d. What would refute this form.* (1) A level's stored liquid share more than the
+  device format's precision from the mean of the level beneath. (2) The two reads of `h`
+  (contour, and stored mean) more than the level law's bound apart in light where a pixel
+  is one texel across. (3) Lough Ree lost, or drawn where the cover does not map it. (4)
+  A straight run or rectangle left in the pairs against main at the coast. (5) The Moon,
+  or any body with no level, changed by a bit. (6) A plant standing where the picture
+  shows liquid, or liquid shown under a plant's foot. (7) The shortfall or the excess at
+  this coast larger than the table's when counted on the built picture.
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

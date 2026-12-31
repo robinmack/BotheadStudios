@@ -3,6 +3,19 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the cover's straight runs are in the read; instruments with the plants off
+
+**What.** The rectangle's straight sides are the store reading straight lines between
+four samples. The dry-share and where-read instruments now answer with the plants off.
+The liquid's rule written in its second form (docs/73 §8.11), not built.
+
+**Why.** Ordered by the Claude on Robin's Mac, before any build.
+
+**Verified.** Store read on a 33 m grid: no step, slope breaks on sample lines only. Gate
+`an_instrument_answers_with_the_plants_off` failed before, passes after; browser gate
+whole shows the one known failure. Disagreement counted over 1,472 coast texels and 256
+at Lough Ree. Laws tests pass.
+
 ## 2026-12-31 — the liquid: two reads before building, and my correction refuted
 
 **What.** The 10 km rectangle is the cover store's own mapped dry share, not a centre's
