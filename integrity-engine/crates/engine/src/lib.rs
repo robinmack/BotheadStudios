@@ -20221,6 +20221,82 @@ mod app {
             out
         }
 
+        /// ★ **A census of one kind with nothing drawn** (docs/46 row 118, 4c): every plant of
+        /// kind `kind` within `radius_m` of a place, sited by the rule the drawn set is made
+        /// by (the cover's share at each cell, and no plant where a liquid lies), with no
+        /// budget and no eye. `[plants, the ground their crowns stand on over the disc's
+        /// (each crown at its own size), the cover's mean share of the kind's foliage over
+        /// the disc (nothing where a liquid lies; asked at 256 by 256 points), the kind's
+        /// crown in m2, the cover's share at the middle, how many kinds there are]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn kind_census(&self, lat: f64, lon: f64, radius_m: f64, kind: usize) -> Vec<f64> {
+            let plant_cover = self.plant_cover();
+            let m_per_deg = crate::world::metres_per_degree(self.planet_radius);
+            let Some(of) = self.flora_kinds.get(kind) else {
+                return vec![0.0, 0.0, 0.0, 0.0, 0.0, self.flora_kinds.len() as f64];
+            };
+            let fol = crate::materials::index_of(&self.mats, &of.foliage);
+            let share_at = |la: f64, lo: f64| {
+                Self::cover_mixture(&plant_cover, la, lo)
+                    .iter()
+                    .find(|&&(m, _)| m == fol)
+                    .map_or(0.0, |&(_, f)| f64::from(f))
+            };
+            let barren =
+                |la: f64, lo: f64| self.surface_here(la, lo, GROUND_DETAIL_FLOOR_M).is_water;
+            // The other kinds are not walked: a kind with no crown is passed over, and the
+            // kind keeps its own place in the list (its plants' identity turns on it).
+            let mut only = self.flora_kinds.clone();
+            for (k, other) in only.iter_mut().enumerate() {
+                if k != kind {
+                    other.crown_m2 = 0.0;
+                }
+            }
+            let mut walk =
+                crate::terra::flora::Scatter::new(m_per_deg, lat, lon, radius_m, 0.0, usize::MAX);
+            walk.advance_where(
+                &only,
+                &self.mats,
+                |la, lo| Self::cover_mixture(&plant_cover, la, lo),
+                barren,
+                || true,
+            );
+            let sited = walk.finish();
+            let disc = std::f64::consts::PI * radius_m * radius_m;
+            let sizes: f64 = sited
+                .iter()
+                .filter(|s| s.dist_m <= radius_m)
+                .map(|s| s.scale * s.scale)
+                .sum();
+            let plants = sited.iter().filter(|s| s.dist_m <= radius_m).count();
+            const N: i32 = 256;
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            let m_per_deg_lon = m_per_deg * lat.to_radians().cos().abs().max(1e-6);
+            for j in 0..N {
+                for i in 0..N {
+                    let dx = (f64::from(i) + 0.5) / f64::from(N) * 2.0 - 1.0;
+                    let dz = (f64::from(j) + 0.5) / f64::from(N) * 2.0 - 1.0;
+                    if dx * dx + dz * dz > 1.0 {
+                        continue;
+                    }
+                    let la = lat + dz * radius_m / m_per_deg;
+                    let lo = lon + dx * radius_m / m_per_deg_lon;
+                    n += 1;
+                    if !barren(la, lo) {
+                        sum += share_at(la, lo);
+                    }
+                }
+            }
+            vec![
+                plants as f64,
+                sizes * of.crown_m2 / disc,
+                sum / n.max(1) as f64,
+                of.crown_m2,
+                share_at(lat, lon),
+                self.flora_kinds.len() as f64,
+            ]
+        }
+
         /// A gate's look: the plants of one kind standing within `radius_m` of a place by the
         /// rule the drawn set is made by (`flora::scatter`), each as metres east and north of
         /// the place, one after the other.
@@ -26369,6 +26445,91 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(
             worst_share <= 2.0 * slice,
             "{over_slice} frames gave the count more than twice its {slice:.1} ms slice, the worst {worst_share:.1} ms (counting at most {counting_worst:.1}, lighting at most {lit_worst:.1})"
+        );
+    }
+
+    /// ★★ **EACH KIND'S CROWNS STAND ON THE SHARE OF THE GROUND THE COVER GIVES IT** (docs/46
+    /// row 118, 4c; ordered by the Claude on Robin's Mac, 2026-12-30). The level gate's
+    /// window held five spruce within 30 m where the cover's share says fewer: chance, or
+    /// plants standing thicker than the cover says. Settled with nothing drawn: over ground
+    /// large enough that chance is well under the level law, the kind's plants are sited by
+    /// the rule the drawn set is made by, and the ground their crowns stand on (each at its
+    /// own size) is held against the cover's own mean share over the same ground.
+    ///
+    /// The ground: a disc about the pasture (53.5 N, 8.5 W) sized, kind by kind, so that
+    /// the plants expected on it are (3 / 0.0472)^2 = 4,040: a plant stands or not by its
+    /// cell's own draw, so the number on the disc is off by chance by one part in the
+    /// square root of it, and three such parts are then the level law's 0.0472.
+    ///
+    /// Held: each kind's crowns' share is within 0.0472 of the cover's, as a part of it.
+    /// The control: at least two kinds stand there and each has 2,000 plants or more.
+    /// A failure here is a fault in placing and comes before the level gate's kinds.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn each_kinds_crowns_stand_on_the_share_the_cover_gives_it() {
+        const LEVEL_LAW: f64 = 0.0472;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-8.5);
+        terra.set_draw_flora(true);
+        terra.place_camera(53.5, -8.5, 100.0, 0.0, -0.6);
+        for _ in 0..60 {
+            terra.render().expect("a frame");
+        }
+        terra.finish_appearance();
+        let wanted = (3.0 / LEVEL_LAW).powi(2);
+        let (mut judged, mut failures) = (0, Vec::new());
+        let kinds = terra.kind_census(53.5, -8.5, 1.0, 0)[5] as usize;
+        for k in 0..kinds {
+            // The kind's crown and its share under the middle, to size the disc.
+            let at = terra.kind_census(53.5, -8.5, 1.0, k);
+            let (crown_m2, share_here) = (at[3], at[4]);
+            if share_here <= 0.0 {
+                println!("kind {k}: the cover gives it no ground at the pasture");
+                continue;
+            }
+            let radius_m = (wanted * crown_m2 / (share_here * std::f64::consts::PI)).sqrt();
+            let c = terra.kind_census(53.5, -8.5, radius_m, k);
+            let off = c[1] / c[2] - 1.0;
+            println!(
+                "kind {k} (crown {crown_m2:.3} m2) within {radius_m:.1} m: {} plants; their crowns stand on {:.5} of the ground and the cover's share is {:.5} ({:.5} at the middle): {:+.2} % of it",
+                c[0],
+                c[1],
+                c[2],
+                share_here,
+                off * 100.0
+            );
+            if c[0] >= 2000.0 {
+                judged += 1;
+            }
+            if off.abs() > LEVEL_LAW {
+                failures.push(format!(
+                    "kind {k}: crowns on {:.5} of the ground, the cover's share {:.5} ({:+.2} %)",
+                    c[1],
+                    c[2],
+                    off * 100.0
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(
+            judged >= 2,
+            "the control is lost: {judged} kinds with 2,000 plants"
         );
     }
 
