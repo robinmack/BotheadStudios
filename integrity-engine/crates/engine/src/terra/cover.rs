@@ -618,6 +618,11 @@ impl Store {
         })
     }
 
+    /// The finest level's texel, metres north to south; none where no level was written.
+    pub fn finest_texel_m(&self) -> Option<f64> {
+        self.texels.first().copied()
+    }
+
     /// **What covers the ground at a point**, from the finest level held there, each level
     /// fading to the one above toward an edge with nothing held beyond it. `footprint_m`
     /// asks for the share of a footprint instead: no level with a texel smaller than it

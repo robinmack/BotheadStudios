@@ -955,6 +955,32 @@ texel, and `L`, `D`, `U` the cover's liquid, mapped dry and unmapped shares of i
   shows liquid, or liquid shown under a plant's foot. (7) The shortfall or the excess at
   this coast larger than the table's when counted on the built picture.
 
+**Built (2026-12-31), inside the detail window; the far field declared.**
+
+- *Held:* beside the cover's means every texel holds the share that is dry by the heights
+  (1 or 0 at a sample, the mean of those beneath above) and the ground's height over the
+  level, metres (`Terra::placed_by_the_heights`). A window sample under the level holds
+  none of the cover's ground and is the liquid's colour and name alone; a dry one holds,
+  as liquid, only what the cover maps beyond what the heights already put under the
+  level in a box the size of the cover's finest texel about it (`dry_by_heights_about`).
+- *Shown (`globe.wgsl`, `dry_by_heights`):* where a pixel is as large as a texel, the
+  stored mean; where the level is drawn larger than its texels, how far the smooth ground
+  stands from the level over how much its height changes across the pixel. Less the
+  cover's liquid above the level, as a share of the dry ground. A pixel put under the
+  level is lit as the liquid's material. The name is asked only on a body with no cover.
+- *DECLARED, the far field:* its texel (21 km on Earth) is coarser than any height sample
+  held whole (30 km), so the heights cannot place a shore inside it. It keeps the cover's
+  own mean, and the heights' share (one sample a texel) answers for what the cover does
+  not map, where the name did. Beyond the window the heights' shore is therefore not
+  drawn: from 1 km, 3,910 of 36,933 far pixels are on the other side of a half from the
+  heights; from 100 m, 466 of 16,474.
+- *DECLARED:* at a pixel part liquid and as large as a texel, the liquid's part is drawn
+  with the texel's mean colour, which holds the dry part's colour too (as before).
+- *Measured:* from 10 km the shore drawn and the heights' shore are 983 pixels each, none
+  without the other within 4; no dry ground under the level; inside the window the same
+  from 1 km and 100 m; no plant in the liquid. The Moon's frames at five heights are the
+  same to the bit before and after.
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

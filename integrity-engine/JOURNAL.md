@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the liquid, step two: the heights place the shore inside the window
+
+**What.** The shader's dry share is the heights' (the level met on the smooth ground
+where a level is drawn larger than its texels; the stored mean otherwise), less the
+cover's liquid above the level. A window sample under the level is the liquid alone.
+The name is asked only on a body with no cover. The far field declared.
+
+**Why.** docs/73 §8.11; ordered by the Claude on Robin's Mac.
+
+**Verified.** `the_shore_is_where_the_heights_meet_the_level` failed on every count
+before and passes: 10 km, 983 px of shore each way, none apart by more than 4 px. Moon
+digests at five heights identical before and after. Nine older gates pass (liquid's
+edge, window levels, far texel, ground's colour, land's name, crowns, instrument,
+finished window, level gate). Browser gate whole: the one known failure. Laws pass.
+Beyond the window: 3,910 of 36,933 px at 1 km on the wrong side, declared.
+
 ## 2026-12-31 — the liquid, step one: the heights' share held beside the cover's means
 
 **What.** Each texel's cover means now hold the share that is dry by the heights and the

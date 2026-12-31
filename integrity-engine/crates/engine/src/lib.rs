@@ -9668,6 +9668,10 @@ mod app {
         /// The ground of the window in hand that it did not take from the window before: work
         /// for the body's height field if no ring tile measures ground there (docs/46 row 102).
         appearance_field_todo: Vec<crate::terra::pyramid::Rect>,
+        /// The share that is dry by the heights of each box of ground the size of the
+        /// cover's finest texel, as asked for (`dry_by_heights_about`); emptied when the
+        /// heights or the cover change.
+        dry_about: std::cell::RefCell<((u64, u64), std::collections::HashMap<(i64, i64), f32>)>,
         appearance_build_stats: PatchBuildStats,
         /// The window `appearance_build` is over while its textures are still being filled; the
         /// pyramid bound meanwhile is the one before it.
@@ -10529,6 +10533,7 @@ mod app {
                 adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
+                dry_about: Default::default(),
                 appearance_build_stats: PatchBuildStats::default(),
                 appearance_opening: None,
                 frames_since_tile_rebuild: 0,
@@ -12834,13 +12839,20 @@ mod app {
                             c[3] += 1.0;
                         }
                         let (albedo, material) = by_row(&s, la, lo);
+                        // ★ What the heights put under the level shows the liquid alone
+                        // (docs/73 §8.11): the cover's mapped ground is not laid over it.
+                        let (albedo, material) = match cover_ask.as_ref() {
+                            Some(a) if s.is_water => (self.mats[a.liquid].albedo, a.liquid as u16),
+                            _ => (albedo, material),
+                        };
                         crate::terra::pyramid::Sample {
                             // ★ The window's texel asks the cover over its own footprint,
                             // as the far field's does over its own (docs/46 row 118).
                             cover: cover_ask.as_ref().map(|a| {
-                                Self::placed_by_the_heights(
+                                self.placed_by_the_heights(
                                     self.cover_means_at(la, lo, s.footprint_m, a),
                                     &s,
+                                    Some((la, lo)),
                                 )
                             }),
                             height_m: s.height_m + s.lit_offset_m,
@@ -13516,9 +13528,10 @@ mod app {
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
                         let cover = b.gather.as_ref().map(|g| {
-                            Self::placed_by_the_heights(
+                            self.placed_by_the_heights(
                                 self.cover_means_at(lat, lon, Some(footprint), g),
                                 &s,
+                                None,
                             )
                         });
                         b.raising.place(
@@ -19119,12 +19132,39 @@ mod app {
         /// heights (1 or 0 at a sample; the mean of those beneath at every level above),
         /// `[3][3]` the ground's height over the level, metres (negative under it; where
         /// the body has no level, dry and far above). Neither source is altered.
+        ///
+        /// `window`, the sample's place, is given for a detail window's sample, whose texel
+        /// is finer than the heights' samples, and there the heights place the cover too:
+        ///
+        /// - a sample under the level holds none of the cover's ground: what the cover maps
+        ///   lies on the dry side, so every level above is the mean of the dry side's
+        ///   composition by the dry side's share;
+        /// - a dry sample holds, as the liquid, only what the cover maps that the heights
+        ///   have not already placed. The cover's share has no place inside its own texel:
+        ///   of a box that size about the sample the heights put `1 - H` under the level,
+        ///   and the cover's liquid beyond that, spread over the dry ground `H`, is liquid
+        ///   above the level (a lake). Without this the strip of sea the survey mapped
+        ///   along a coast was drawn as liquid under the plants standing beside it.
+        ///
+        /// A far texel is coarser than any height sample held whole: it keeps the cover's
+        /// own means, and the heights answer there for what the cover does not map.
         fn placed_by_the_heights(
+            &self,
             mut means: crate::terra::pyramid::CoverMeans,
             s: &SurfaceHere,
+            window: Option<(f64, f64)>,
         ) -> crate::terra::pyramid::CoverMeans {
             /// "Far above": no shore within any footprint, and inside a half float.
             const NO_LEVEL_M: f32 = 3.0e4;
+            if let Some((lat, lon)) = window {
+                if s.is_water {
+                    means = [[0.0; 4]; crate::terra::pyramid::COVER_LAYERS];
+                } else if means[3][0] > 0.0 {
+                    let dry = f64::from(self.dry_by_heights_about(lat, lon));
+                    let beyond = (f64::from(means[3][0]) - (1.0 - dry)).max(0.0);
+                    means[3][0] = (beyond / dry.max(1.0 / 64.0)).min(1.0) as f32;
+                }
+            }
             means[3][2] = if s.is_water { 0.0 } else { 1.0 };
             means[3][3] = match s.level_m {
                 Some(level) if s.is_water => (s.elev_m - level) as f32,
@@ -19132,6 +19172,39 @@ mod app {
                 None => NO_LEVEL_M,
             };
             means
+        }
+
+        /// The share that is dry by the heights of the box of ground about a point that is
+        /// the size of the cover's finest texel: sixty-four points of the surface rule,
+        /// asked once a box and kept while the heights and the cover stand as they do.
+        fn dry_by_heights_about(&self, lat: f64, lon: f64) -> f32 {
+            let Some(texel_m) = self.cover.as_ref().and_then(|c| c.finest_texel_m()) else {
+                return 1.0;
+            };
+            let step = texel_m / crate::world::metres_per_degree(self.planet_radius);
+            let key = ((lat / step).floor() as i64, (lon / step).floor() as i64);
+            let stamp = self.flora_ground_stamp();
+            let mut kept = self.dry_about.borrow_mut();
+            if kept.0 != stamp {
+                *kept = (stamp, Default::default());
+            }
+            if let Some(&dry) = kept.1.get(&key) {
+                return dry;
+            }
+            const SIDE: usize = 8;
+            let mut dry = 0;
+            for j in 0..SIDE {
+                for i in 0..SIDE {
+                    let la = (key.0 as f64 + (j as f64 + 0.5) / SIDE as f64) * step;
+                    let lo = (key.1 as f64 + (i as f64 + 0.5) / SIDE as f64) * step;
+                    if !self.surface_at(la, lo, None).is_water {
+                        dry += 1;
+                    }
+                }
+            }
+            let dry = dry as f32 / (SIDE * SIDE) as f32;
+            kept.1.insert(key, dry);
+            dry
         }
 
         /// A footprint's cover fractions sorted into what the ground's look reads
@@ -20546,6 +20619,37 @@ mod app {
         /// line of sight misses the sphere. The relief is not in it.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn pixel_lat_lon(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<f64> {
+            self.pixel_lat_lon_over(x, y, w, h, 0.0)
+        }
+
+        /// [`pixel_lat_lon`](Self::pixel_lat_lon) met on what the eye meets and not on the
+        /// datum: the sphere is raised to the surface's height under the point found, three
+        /// times over (a gate's; on ground a few metres over the datum seen at a low angle
+        /// the datum's point is tens of pixels from the ground's).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn pixel_ground_lat_lon(&self, x: usize, y: usize, w: usize, h: usize) -> Vec<f64> {
+            let mut at = self.pixel_lat_lon_over(x, y, w, h, 0.0);
+            for _ in 0..3 {
+                if at.len() < 2 {
+                    break;
+                }
+                let up = self
+                    .surface_here(at[0], at[1], GROUND_DETAIL_FLOOR_M)
+                    .height_m;
+                at = self.pixel_lat_lon_over(x, y, w, h, up * self.relief_exag);
+            }
+            at
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn pixel_lat_lon_over(
+            &self,
+            x: usize,
+            y: usize,
+            w: usize,
+            h: usize,
+            height_m: f64,
+        ) -> Vec<f64> {
             let Some((vp, eye)) = self.look_view else {
                 return Vec::new();
             };
@@ -20566,7 +20670,7 @@ mod app {
             .normalize_or_zero();
             let along = eye.dot(d);
             // The view is in the display's units, the eye from the body's centre.
-            let r = self.planet_radius * display_scale();
+            let r = (self.planet_radius + height_m) * display_scale();
             let under = along * along - (eye.length_squared() - r * r);
             if under < 0.0 || -along - under.sqrt() <= 0.0 {
                 return Vec::new();
@@ -28171,6 +28275,324 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★ **THE SHORE IS WHERE THE HEIGHTS MEET THE LEVEL, AND WHAT IS UNDER THE LEVEL SHOWS
+    /// THE LIQUID ALONE** (docs/73 §8.11, docs/46 row 118; ordered by the Claude on Robin's
+    /// Mac, 2026-12-31). The shore drawn was the name's (a vote over a class map at
+    /// another grid) with the cover's mapped ground reaching kilometres past it in
+    /// straight-sided blocks; at 100 m both sides of the heights' shore were drawn 92 %
+    /// liquid. Judged on the dry share itself (`set_ground_shows_dry`), against the
+    /// heights' own answer at the ground each pixel meets (`pixel_ground_lat_lon`,
+    /// `surface_probe`), over a coast (53.35 N, 6.08 W) from 10 km, 1 km and 100 m:
+    ///
+    /// 1. Every pixel of the shore drawn (the dry share passing a half between
+    ///    neighbours) has the heights' shore within `REACH` pixels, and every pixel of
+    ///    the heights' shore has the drawn shore as near: one shape, so no straight run
+    ///    in one that the other does not have. One finest height sample (1,853 m) was the
+    ///    distance ordered; a few pixels is far inside it at all three heights.
+    /// 2. A pixel under the level by the heights, with no shore within `REACH` nor
+    ///    within the reach of its own read on the ground, shows no dry ground at all; a dry one as far from a shore is dry by more than a half
+    ///    (the cover may still map a liquid above the level there, as a share).
+    /// 3. No plant stands where the heights' liquid is (`flora_kept_places`).
+    ///
+    /// Held where the detail window answers alone (the where-read instrument). DECLARED:
+    /// beyond the window the far field answers, whose texel is coarser than any height
+    /// sample held whole; its dry share is the cover's own mean with one height sample a
+    /// texel for what the cover does not map, and the heights' shore is not drawn there.
+    /// Those pixels are counted and printed, not held.
+    ///
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_shore_is_where_the_heights_meet_the_level() {
+        const W: usize = 320;
+        const H: usize = 200;
+        const REACH: i64 = 4;
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(W as u32, H as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-6.08);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        terra.set_flora_keep(true);
+        let mut failures = Vec::new();
+        for (name, alt, pitch) in [
+            ("10 km", 1.0e4f64, -1.2f64),
+            ("1 km", 1.0e3, -0.5),
+            ("100 m", 100.0, -0.3),
+        ] {
+            terra.place_camera(53.35, -6.08, alt, 0.0, pitch);
+            let mut rounds = 0;
+            loop {
+                terra.render().expect("a frame");
+                while terra.flora_pending() {
+                    terra.render().expect("a frame");
+                }
+                terra.finish_appearance();
+                terra.render().expect("a frame");
+                rounds += 1;
+                if !terra.flora_pending() && !terra.appearance_pending() {
+                    break;
+                }
+                assert!(rounds < 10_000, "{name}: never came to rest");
+            }
+            // 3. The plants' feet.
+            let kept = terra.flora_kept_places();
+            let mut in_liquid = 0;
+            let mut plants = 0;
+            if kept.len() > 4 {
+                let (anchor, ds) = (glam::DVec3::new(kept[0], kept[1], kept[2]), kept[3]);
+                for p in kept[4..].chunks(7) {
+                    let at = (anchor + glam::DVec3::new(p[0], p[1], p[2]) / ds).normalize();
+                    let (la, lo) = (at.y.asin().to_degrees(), (-at.z).atan2(at.x).to_degrees());
+                    plants += 1;
+                    if terra.surface_probe(la, lo).2 {
+                        in_liquid += 1;
+                    }
+                }
+            }
+            if in_liquid > 0 {
+                failures.push(format!(
+                    "{name}: {in_liquid} of {plants} plants stand in the liquid"
+                ));
+            }
+            terra.set_ground_shows_dry(true);
+            terra.render().expect("a frame");
+            let px = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_dry(false);
+            // Where the detail window answers alone (the where-read instrument's blue).
+            terra.set_ground_shows_read(true);
+            terra.render().expect("a frame");
+            let read = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_read(false);
+            let windowed = |i: usize| read[i * 4 + 2] == 255;
+            // Each pixel: is it ground, is it dry as drawn, is it dry by the heights.
+            let mut ground = vec![false; W * H];
+            let mut drawn = vec![0.0f64; W * H];
+            let mut dry = vec![false; W * H];
+            let mut place = vec![[0.0f64; 2]; W * H];
+            for y in 0..H {
+                for x in 0..W {
+                    let at = terra.pixel_ground_lat_lon(x, y, W, H);
+                    let p = &px[(y * W + x) * 4..(y * W + x) * 4 + 3];
+                    if at.len() < 2 || p[0] != p[1] || p[1] != p[2] {
+                        continue;
+                    }
+                    ground[y * W + x] = true;
+                    place[y * W + x] = [at[0], at[1]];
+                    let v = f64::from(p[0]) / 255.0;
+                    drawn[y * W + x] = if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    };
+                    dry[y * W + x] = !terra.surface_probe(at[0], at[1]).2;
+                }
+            }
+            let shore_of = |is: &dyn Fn(usize) -> bool| -> Vec<bool> {
+                let mut out = vec![false; W * H];
+                for y in 0..H {
+                    for x in 0..W {
+                        let i = y * W + x;
+                        if !ground[i] {
+                            continue;
+                        }
+                        for (dx, dy) in [(1i64, 0i64), (0, 1)] {
+                            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                            if nx >= W as i64 || ny >= H as i64 {
+                                continue;
+                            }
+                            let j = ny as usize * W + nx as usize;
+                            if ground[j] && is(i) != is(j) {
+                                out[i] = true;
+                                out[j] = true;
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let shore_drawn = shore_of(&|i| drawn[i] >= 0.5);
+            let shore_heights = shore_of(&|i| dry[i]);
+            let near = |of: &[bool], x: usize, y: usize| -> bool {
+                for dy in -REACH..=REACH {
+                    for dx in -REACH..=REACH {
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        if nx < 0 || ny < 0 || nx >= W as i64 || ny >= H as i64 {
+                            continue;
+                        }
+                        if of[ny as usize * W + nx as usize] {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            // ★ How far a pixel's read reaches, on the ground. A pixel seen at a low angle
+            // is long on the ground and is read at the level whose texel is its LONG side,
+            // so in pixels its read reaches many of them along the short one. The reach is
+            // stated on the ground: the samples read are `spacing` apart (the where-read
+            // instrument's red), the read mixes that level with the one above (texels
+            // twice that), a read between samples reaches one texel and a texel's own mean
+            // half a texel more: two and a half spacings of the upper level's half, taken
+            // as three for the instrument's own rounding (a code is a fifteenth of an
+            // octave).
+            let shore_points: Vec<[f64; 2]> = (0..W * H)
+                .filter(|&i| shore_heights[i])
+                .map(|i| place[i])
+                .collect();
+            let m_per_deg = crate::world::metres_per_degree(terra.planet_radius_m());
+            let reaches_a_shore = |i: usize| -> bool {
+                let v = f64::from(read[i * 4]) / 255.0;
+                let lin = if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                };
+                let spacing = 2f64.powf(lin * 24.0);
+                let [la, lo] = place[i];
+                let east = la.to_radians().cos();
+                shore_points.iter().any(|q| {
+                    let (dn, de) = ((q[0] - la) * m_per_deg, (q[1] - lo) * m_per_deg * east);
+                    (dn * dn + de * de).sqrt() <= 3.0 * spacing
+                })
+            };
+            // ★ "Answers alone" is read from a code: the window's weight is written as
+            // one of 256, and every weight from half a code under the top reads as the top.
+            // Under such a weight the far field still has that much say, and its share is
+            // at most the whole: so much dry ground the instrument cannot tell from none.
+            let fade_unseen = 1.0 - ((254.5f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+            let (mut lone_drawn, mut lone_heights, mut wet_shown_dry, mut dry_shown_wet) =
+                (0, 0, 0, 0);
+            let (mut beyond, mut beyond_off) = (0, 0);
+            let (mut n_drawn, mut n_heights, mut n_wet, mut n_dry) = (0, 0, 0, 0);
+            let mut worst_wet = 0.0f64;
+            for y in 0..H {
+                for x in 0..W {
+                    let i = y * W + x;
+                    if !ground[i] {
+                        continue;
+                    }
+                    // Beyond the window the far field answers: counted, not held (below).
+                    if !windowed(i) {
+                        beyond += 1;
+                        if !near(&shore_heights, x, y) && dry[i] != (drawn[i] > 0.5) {
+                            beyond_off += 1;
+                        }
+                        continue;
+                    }
+                    if shore_drawn[i] {
+                        n_drawn += 1;
+                        if !near(&shore_heights, x, y) {
+                            lone_drawn += 1;
+                        }
+                    }
+                    if shore_heights[i] {
+                        n_heights += 1;
+                        if !near(&shore_drawn, x, y) {
+                            lone_heights += 1;
+                        }
+                    }
+                    if near(&shore_heights, x, y) || reaches_a_shore(i) {
+                        continue;
+                    }
+                    if dry[i] {
+                        n_dry += 1;
+                        if drawn[i] <= 0.5 {
+                            dry_shown_wet += 1;
+                        }
+                    } else {
+                        n_wet += 1;
+                        worst_wet = worst_wet.max(drawn[i]);
+                        if drawn[i] > fade_unseen {
+                            wet_shown_dry += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "{name}: beyond the window {beyond} px, {beyond_off} of them on the other side of a half from the heights"
+            );
+            println!(
+                "{name}: {plants} plants, {in_liquid} in the liquid; the shore drawn {n_drawn} px, {lone_drawn} with no shore of the heights within {REACH}; the heights' shore {n_heights} px, {lone_heights} with none drawn as near; under the level {n_wet} px, {wet_shown_dry} showing dry ground (most {worst_wet:.3}); dry {n_dry} px, {dry_shown_wet} drawn half liquid or more"
+            );
+            if lone_drawn > 0 || lone_heights > 0 {
+                failures.push(format!(
+                    "{name}: {lone_drawn} of {n_drawn} px of the shore drawn and {lone_heights} of {n_heights} px of the heights' shore have no shore of the other within {REACH} px"
+                ));
+            }
+            if wet_shown_dry > 0 {
+                failures.push(format!(
+                    "{name}: {wet_shown_dry} of {n_wet} px under the level show dry ground (as much as {worst_wet:.3})"
+                ));
+            }
+            if dry_shown_wet > 0 {
+                failures.push(format!(
+                    "{name}: {dry_shown_wet} of {n_dry} dry px are drawn half liquid or more"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// ★ **A BODY WITH NO COVER AND NO LIQUID IS NOT TOUCHED BY THE LIQUID'S RULE** (docs/73
+    /// §8.11, docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31). The
+    /// heights' share of the liquid rides in the cover's means, and the shader takes that
+    /// road only where a pyramid holds them. The Moon holds none, in its window or in its
+    /// far field, so its picture is made by the same instructions as before: measured when
+    /// the rule was built, five heights from 400 km to 100 m at (43.3 S, 11.4 W), each
+    /// frame's digest the same before and after to the bit. What is held here is why:
+    /// no cover means in the window, none in the far field. Needs a GPU and the Moon's
+    /// heights. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_body_with_no_cover_is_not_touched_by_the_liquids_rule() {
+        own_host();
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        for alt in [1.0e5f64, 1.0e3] {
+            terra.place_camera(-43.3, -11.4, alt, 0.0, -1.2);
+            feed_body_heights(&mut terra, &dir);
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            assert!(
+                terra.window_cover_levels().is_empty(),
+                "from {alt} m the Moon's window holds cover means"
+            );
+            assert!(
+                terra.far_cover_at(-43.3, -11.4).is_empty(),
+                "from {alt} m the Moon's far field holds cover means"
+            );
+            assert!(
+                !terra.surface_probe(-43.3, -11.4).2,
+                "the Moon holds a liquid at the site"
+            );
+        }
     }
 
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**

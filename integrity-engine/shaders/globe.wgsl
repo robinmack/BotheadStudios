@@ -303,6 +303,9 @@ struct GroundLook {
     lon : f32,
     // The share of this footprint that is not under the body's liquid (`dry_share`).
     dry : f32,
+    // How far the heights placed the liquid here (the window's weight where its layer of the
+    // heights' share answered; 0 where the far field or a name did).
+    placed : f32,
     // Where in the detail window this is and the level of it read (`window` is its weight).
     p_uv : vec2<f32>,
     p_l : f32,
@@ -444,24 +447,50 @@ fn smooth_read_layer(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, lay
 // otherwise. On the unmapped share, and only there, the name answers. A pyramid with no
 // cover maps nothing.
 fn cover_liquid(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, level : f32,
-                larger : bool) -> vec2<f32> {
-    if (textureDimensions(t).x < 2u) { return vec2<f32>(0.0, 1.0); }
+                larger : bool) -> vec4<f32> {
+    if (textureDimensions(t).x < 2u) { return vec4<f32>(0.0, 1.0, 1.0, 0.0); }
     if (larger) {
         let top = f32(textureNumLevels(t)) - 1.0;
         let l0 = min(floor(level), top);
         let part = level - floor(level);
-        var c = smooth_read_layer(t, s, uv, 3, l0).xy;
+        var c = smooth_read_layer(t, s, uv, 3, l0);
         if (part > 0.0) {
-            c = mix(c, smooth_read_layer(t, s, uv, 3, min(l0 + 1.0, top)).xy, part);
+            c = mix(c, smooth_read_layer(t, s, uv, 3, min(l0 + 1.0, top)), part);
         }
         return c;
     }
-    return textureSampleLevel(t, s, uv, 3, level).xy;
+    return textureSampleLevel(t, s, uv, 3, level);
+}
+
+// ★★ **THE SHORE IS WHERE THE GROUND MEETS THE LIQUID'S LEVEL** (docs/73 §8.11, docs/46 row
+// 118; decided by the Claude on Robin's Mac, 2026-12-31). The share of this pixel's footprint
+// that is dry by the body's heights, inside the detail window. `c` is the window's layer 3
+// here: `z` the share of the texel that is dry by the heights (1 or 0 at a sample, the mean of
+// those beneath above), `w` the ground's height over the level, metres. Where the pixel is as
+// large as a texel or larger the stored mean is the answer. Where the level is drawn LARGER
+// than its texels, a share read smoothly is a blur as wide as the samples and the shore has
+// no edge; a HEIGHT read smoothly still meets the level along a line. So there the share is
+// how far the ground stands from the level over how much the ground's height changes across
+// the pixel: the level met on the smooth ground. The height's change is read from the same
+// smooth read a texel to each side.
+fn dry_by_heights(c : vec4<f32>, uv : vec2<f32>, level : f32, larger : bool,
+                  texel_m : vec2<f32>, fp : f32) -> f32 {
+    if (!larger || c.z <= 0.002 || c.z >= 0.998) { return c.z; }
+    let top = f32(textureNumLevels(p_cover)) - 1.0;
+    let l0 = min(floor(level), top);
+    let step = vec2<f32>(1.0) / vec2<f32>(textureDimensions(p_cover, i32(l0)));
+    let east = smooth_read_layer(p_cover, samp_p, uv + vec2<f32>(step.x, 0.0), 3, l0).w
+             - smooth_read_layer(p_cover, samp_p, uv - vec2<f32>(step.x, 0.0), 3, l0).w;
+    let south = smooth_read_layer(p_cover, samp_p, uv + vec2<f32>(0.0, step.y), 3, l0).w
+              - smooth_read_layer(p_cover, samp_p, uv - vec2<f32>(0.0, step.y), 3, l0).w;
+    let run = 2.0 * texel_m * exp2(l0);
+    let across = length(vec2<f32>(east / run.x, south / run.y)) * fp;
+    return clamp(0.5 + c.w / max(across, 1.0e-6), 0.0, 1.0);
 }
 
 // The dry share of a footprint: one less the cover's liquid share, and of what the cover
 // does not map, the share the name says is dry.
-fn dry_of(cover : vec2<f32>, by_name : f32) -> f32 {
+fn dry_of(cover : vec4<f32>, by_name : f32) -> f32 {
     return clamp(1.0 - cover.x - cover.y * (1.0 - by_name), 0.0, 1.0);
 }
 
@@ -569,6 +598,7 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     out.p_l = 0.0;
     out.read_per_m = (1.0 / g_texel_e + 1.0 / g_texel_n) / exp2(lod_g);
     out.fade_m = 0.0;
+    out.placed = 0.0;
     // The window's share and its weight; the far field's share is read after the window, and
     // only where the window does not answer alone (it is sixteen reads where drawn larger
     // than its samples).
@@ -578,7 +608,7 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     // squares of wet ground along a coast and over every lake.
     var dry_w = 0.0;
     var dry_p = 1.0;
-    var cover_far = vec2<f32>(0.0, 1.0);
+    var cover_far = vec4<f32>(0.0, 1.0, 1.0, 0.0);
     if (liquid) {
         cover_far = cover_liquid(g_cover, samp_g, uv_g, lod_g, lod_g_raw < 0.0);
     }
@@ -661,14 +691,22 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
                 if (liquid && textureDimensions(p_cover).x >= 2u) {
                     cover_p = cover_liquid(p_cover, samp_p, uv, l, lod < l);
                 }
-                if (liquid && cover_p.y > 0.0) {
-                    dry_p = dry_share(p_mat, uv, l, lod < l, false);
-                    if (lod < l && l > floor(l)) {
-                        dry_p = mix(dry_p, dry_share(p_mat, uv, min(floor(l) + 1.0, ap.window2.z - 1.0), true, false),
-                                    l - floor(l));
+                if (liquid && textureDimensions(p_cover).x >= 2u) {
+                    // ★ The heights place the shore (docs/73 §8.11): the share that is dry by
+                    // them, less the liquid the cover maps above the level on that dry ground
+                    // (a lake: a share, with no place). The name is not asked.
+                    let h = dry_by_heights(cover_p, uv, l, lod < l, vec2<f32>(texel_e, texel_n), fp);
+                    dry_p = h * (1.0 - clamp(cover_p.x / max(cover_p.z, 1.0e-3), 0.0, 1.0));
+                    out.placed = w;
+                } else if (liquid) {
+                    // A body with no cover: the name, as it was.
+                    if (cover_p.y > 0.0) {
+                        dry_p = dry_share(p_mat, uv, l, lod < l, false);
+                        if (lod < l && l > floor(l)) {
+                            dry_p = mix(dry_p, dry_share(p_mat, uv, min(floor(l) + 1.0, ap.window2.z - 1.0), true, false),
+                                        l - floor(l));
+                        }
                     }
-                }
-                if (liquid) {
                     dry_p = dry_of(cover_p, dry_p);
                 }
                 dry_w = w;
@@ -678,13 +716,21 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
     out.dry = dry_p;
     if (liquid && dry_w < 1.0) {
         var dry_far = 1.0;
-        if (cover_far.y > 0.0) {
-            dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
-            if (ap.scale.z < 1.0) {
-                dry_far = mix(dry_share(gb_mat, uv_g, lod_g, lod_g_raw < 0.0, true), dry_far, ap.scale.z);
+        if (textureDimensions(g_cover).x >= 2u) {
+            // ★ The far field (docs/73 §8.11): its texel is coarser than any height sample
+            // held whole, so how much of it is dry is the cover's own mean, and the heights
+            // answer, by the share of the texel they call dry, for what the cover does not
+            // map. The name is not asked. DECLARED: one height sample a far texel.
+            dry_far = dry_of(cover_far, cover_far.z);
+        } else {
+            if (cover_far.y > 0.0) {
+                dry_far = dry_share(g_mat, uv_g, lod_g, lod_g_raw < 0.0, true);
+                if (ap.scale.z < 1.0) {
+                    dry_far = mix(dry_share(gb_mat, uv_g, lod_g, lod_g_raw < 0.0, true), dry_far, ap.scale.z);
+                }
             }
+            dry_far = dry_of(cover_far, dry_far);
         }
-        dry_far = dry_of(cover_far, dry_far);
         out.dry = mix(dry_far, dry_p, dry_w);
     }
     return out;
@@ -1363,7 +1409,13 @@ fn fs_ground(i : VOut) -> @location(0) vec4<f32> {
     // in the window's margin: there the blended texel is kilometres and every mesh cell passed.
     let t = clamp(log2(max(g.window_texel_m, 1.0e-6) / cell_m), 0.0, 1.0) * g.window;
     let base_n = normalize(mix(n_pyr, n_mesh, t));
-    let light = lit(i, g.mat, g.sigma, base_n);
+    // ★ A pixel the heights put under the level is lit as the liquid (docs/73 §8.11): the
+    // name here is a vote over a coarser map and may be the land's.
+    var lit_as = g.mat;
+    if (g.placed > 0.5 && g.dry < 0.5 && canopy.dims.w > 0.5) {
+        lit_as = u32(canopy.dims.w - 1.0);
+    }
+    let light = lit(i, lit_as, g.sigma, base_n);
     // Level ground's light here, for the far field's plants (below).
     let level = lit_parts(i, g.mat, g.sigma, up);
     let flat = g.albedo * light;
