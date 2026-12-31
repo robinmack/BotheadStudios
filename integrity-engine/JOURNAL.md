@@ -3,6 +3,14 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the plants' rest is a state the engine names
+
+**What.** `Terra::flora_at_rest` and one rig helper, `come_to_rest`; the slope gate and the shore gate wait on it. New gate `a_pose_at_rest_holds_the_plants_it_will_hold`.
+
+**Why.** A rig's rest was "no build under way". The set is made 1,200 strong and grows four times a build as the device times it; natively a build ends in its frame, so the old rest was met between every two sets. Sheets and gates read sets on their way (docs/46 row 118).
+
+**Verified.** Gate seen failing on the old rest (coast 1 km: 1,200 plants, then 76,800 and 116,948 bytes changed); passing on the new (76,800 at 1 km, 93,640 at 100 m; six hundred frames and a finish change nothing). Shore, hand-over, level-rule and Moon gates pass on it. The slope gate still fails at 0.0274 against 0.0236 at true rest: not the growth. The four older gates (ground's colour from its cover, the land's name, a finished window, the instrument) pass at this head. Laws 31.
+
 ## 2026-12-31 — the liquid: the hand-over's step was the height held, not the share
 
 **What.** The height held for the contour is now the one whose sign the surface rule

@@ -9238,6 +9238,9 @@ mod app {
         flora_recut: f64,
         /// The least step of the drawn set given to the device (0 = all of it).
         flora_steps_cut: usize,
+        /// Whether this frame's asking found the set drawn to be the answer still
+        /// (`build_flora`: no build under way, none begun, none waiting on the cover).
+        flora_answered: bool,
         /// A gate's control: the drawn set is never re-cut. Native only.
         flora_recut_on: bool,
         /// A gate's control: the set is held, the ground gives up its share, and no plant
@@ -10612,6 +10615,7 @@ mod app {
                 flora_theta_shown: 0.0,
                 flora_recut: 1.0,
                 flora_steps_cut: 0,
+                flora_answered: false,
                 flora_recut_on: true,
                 flora_unseen: false,
                 flora_dark: false,
@@ -19482,8 +19486,11 @@ mod app {
             {
                 self.flora_at = None;
                 self.flora_filling = None;
+                // No plant is worth resolving from here: none is the answer.
+                self.flora_answered = true;
                 return;
             }
+            self.flora_answered = false;
             // ★ Rebuild when any INPUT to the answer has moved — where we stand, how high the ground
             // under us turned out to be, and how high the eye is. Keyed on position alone this cache
             // outlived a 36 m correction from the elevation tiles and an entire descent (`crate::terra::flora::Built`).
@@ -19576,6 +19583,7 @@ mod app {
                         None => Some("none drawn"),
                     };
                     let Some(why) = why else {
+                        self.flora_answered = true;
                         return;
                     };
                     log::info!(
@@ -21049,6 +21057,58 @@ mod app {
         #[cfg(not(target_arch = "wasm32"))]
         pub fn flora_pending(&self) -> bool {
             self.flora_filling.is_some()
+        }
+
+        /// ★ **Are the plants at rest?** (docs/46 row 118; ordered by the Claude on Robin's
+        /// Mac, 2026-12-31.) A rig's rest was "no build under way". The set is first made
+        /// `FLORA_BUDGET_FIRST` strong and grows by what the device says a plant costs
+        /// (`flora_budget`), a set at a time, so between two sets no build is under way and
+        /// the next is still to come: sheets and gates read sets on their way. At rest:
+        ///
+        /// - this frame's asking found the set drawn to be the answer still, with no build
+        ///   under way, begun or asked for, and none waiting on the cover;
+        /// - and, where plants are drawn and the device times them, the device has said
+        ///   what a plant of the set drawn costs, with the whole set drawn (no step cut
+        ///   away): until it has, the budget holds the set at its size for want of a
+        ///   reading, which is not an answer.
+        ///
+        /// DECLARED: a set the device cannot draw whole stands with steps cut away and its
+        /// steps are tried again for as long as it stands (`clock::Recut`); by this state it
+        /// is never at rest, and a rig on such a device has to say so. A gate that names
+        /// its own number of plants is not re-cut.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_at_rest(&self) -> bool {
+            if self.flora_filling.is_some() || !self.flora_answered {
+                return false;
+            }
+            // A build asked for is begun by the next asking, except where no plant is worth
+            // resolving from the eye: there none is the answer, no set stands, and what was
+            // asked for waits for an eye that can use it.
+            if self.flora_stale && self.flora_at.is_some() {
+                return false;
+            }
+            let drawn = self.flora_at.map_or(0, |b| b.n);
+            if !self.draw_flora || drawn == 0 || self.device_probe.is_none() {
+                return true;
+            }
+            self.flora_steps_cut == 0
+                && self.device_ms_a_plant.is_some()
+                && self.device_with.1 > 0.0
+        }
+
+        /// What [`flora_at_rest`](Self::flora_at_rest) reads, for a rig that did not get there.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_rest_reading(&self) -> String {
+            format!(
+                "a build under way {}; one asked for {}; this frame's asking answered {}; plants in the set {}; steps cut away {}; a plant's cost read {}; readings of the set drawn {}",
+                self.flora_filling.is_some(),
+                self.flora_stale,
+                self.flora_answered,
+                self.flora_at.map_or(0, |b| b.n),
+                self.flora_steps_cut,
+                self.device_ms_a_plant.is_some(),
+                self.device_with.1,
+            )
         }
 
         /// How many frames the plant mesh now drawn took to build.
@@ -28346,6 +28406,89 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// **A rig brings a pose to rest**: frames until the engine names the plants at rest
+    /// (`Terra::flora_at_rest`) and nothing of the appearance pending, the ground's
+    /// appearance finished on the way. No wait on the picture. How many rounds it took.
+    fn come_to_rest(terra: &mut app::Terra) -> usize {
+        let mut rounds = 0;
+        loop {
+            terra.render().expect("a frame");
+            while terra.flora_pending() {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            rounds += 1;
+            if terra.flora_at_rest() && !terra.appearance_pending() {
+                return rounds;
+            }
+            assert!(
+                rounds < 100_000,
+                "the pose never came to rest: {}",
+                terra.flora_rest_reading()
+            );
+        }
+    }
+
+    /// ★ **A POSE A RIG HAS BROUGHT TO REST HOLDS THE PLANTS IT WILL HOLD** (docs/46 row
+    /// 118; ordered by the Claude on Robin's Mac, 2026-12-31). A rig's rest was "no build
+    /// under way and nothing of the appearance pending". The plant set is first made
+    /// 1,200 strong and grows as the device reads what a plant costs: measured at a coast
+    /// from 100 m, 1,200 plants at that rest, 4,800 ten frames on, 156,137 three hundred
+    /// on, and only from there no pixel changing. Every sheet and several gates read a
+    /// set on its way. Held: at the rest `come_to_rest` reaches, six hundred more frames
+    /// change neither the number of plants nor one byte of the picture, and neither does
+    /// a finish. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_pose_at_rest_holds_the_plants_it_will_hold() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-6.08);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        for (name, alt, pitch) in [("1 km", 1.0e3f64, -0.5f64), ("100 m", 100.0, -0.3)] {
+            terra.place_camera(53.35, -6.08, alt, 0.0, pitch);
+            let rounds = come_to_rest(&mut terra);
+            let (plants, picture) = (terra.flora_count(), terra.frame_pixels().expect("pixels"));
+            for _ in 0..600 {
+                terra.render().expect("a frame");
+            }
+            let (later, after) = (terra.flora_count(), terra.frame_pixels().expect("pixels"));
+            let moved = picture.iter().zip(&after).filter(|(a, b)| a != b).count();
+            println!(
+                "{name}: at rest after {rounds} rounds {plants} plants; six hundred frames on {later} plants, {moved} bytes of the picture changed; {}",
+                terra.flora_budget_reading()
+            );
+            assert_eq!(
+                (plants, 0),
+                (later, moved),
+                "{name}: the rest a rig reached was not the plants' rest (plants, bytes changed)"
+            );
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            let again = terra.frame_pixels().expect("pixels");
+            let moved = after.iter().zip(&again).filter(|(a, b)| a != b).count();
+            assert_eq!(moved, 0, "{name}: a finish at rest changed {moved} bytes");
+        }
+    }
+
     /// ★ **THE SHORE IS WHERE THE HEIGHTS MEET THE LEVEL, AND WHAT IS UNDER THE LEVEL SHOWS
     /// THE LIQUID ALONE** (docs/73 §8.11, docs/46 row 118; ordered by the Claude on Robin's
     /// Mac, 2026-12-31). The shore drawn was the name's (a vote over a class map at
@@ -28416,20 +28559,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             ("100 m", 100.0, -0.3),
         ] {
             terra.place_camera(53.35, -6.08, alt, 0.0, pitch);
-            let mut rounds = 0;
-            loop {
-                terra.render().expect("a frame");
-                while terra.flora_pending() {
-                    terra.render().expect("a frame");
-                }
-                terra.finish_appearance();
-                terra.render().expect("a frame");
-                rounds += 1;
-                if !terra.flora_pending() && !terra.appearance_pending() {
-                    break;
-                }
-                assert!(rounds < 10_000, "{name}: never came to rest");
-            }
+            come_to_rest(&mut terra);
             // 3. The plants' feet.
             let kept = terra.flora_kept_places();
             let mut in_liquid = 0;
@@ -31970,23 +32100,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             // 2.33, where the settled picture reads 2.30). A finish is now finished
             // (`a_window_a_rig_has_finished_is_finished`), and the plants made again on the
             // ground it changed are waited for by name.
+            // At the plants' rest as the engine names it (`come_to_rest`).
             let settle = |terra: &mut app::Terra| {
-                let mut waited = 0;
-                loop {
-                    terra.render().expect("a frame");
-                    while terra.flora_pending() {
-                        terra.render().expect("a frame");
-                        waited += 1;
-                        assert!(waited < 100_000, "the plant build never finished");
-                    }
-                    terra.finish_appearance();
-                    terra.render().expect("a frame");
-                    if !terra.flora_pending() && !terra.appearance_pending() {
-                        break;
-                    }
-                    waited += 1;
-                    assert!(waited < 100_000, "the picture never came to rest");
-                }
+                come_to_rest(terra);
                 terra.frame_pixels().expect("pixels")
             };
             for sun_east in [20.0, 70.0] {
