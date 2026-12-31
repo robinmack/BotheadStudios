@@ -801,6 +801,93 @@ body's own mean, texels more than the level law's bound off: 472x236: 1,316 of 1
 open items). And the class map's far field, shown before the body's data comes, is another
 picture than the body's own: 0.057 of the light apart on average (docs/46 row 120).
 
+### 8.11 Where the liquid is: a PROPOSAL, not built (row 118, 2026-12-31)
+
+Asked for by the Claude on Robin's Mac after the descent sheets: at the coast main draws an
+irregular shore; the branch draws a straight edge and a blurred rectangle at 10 km, and at
+1 km and 100 m its liquid is the colour of ground with no plants. Nothing here is built.
+
+**a. What each source says, and how finely (Earth, read at 53.35 N along 6.20 W to 5.96 W).**
+
+- *The cover* (Copernicus land cover, 100 m fraction layers; the channels whose mixture is
+  the body's liquid are its permanent and seasonal water). Finest level held: 1,765 m a
+  texel; then 3,530 m, 7,060 m and 21,180 m. **Over the open sea it maps nothing**: along
+  the transect its unmapped share is 0.85 to 1.00 and its liquid share 0.00 to 0.17, the
+  liquid it does map being the strip the survey reached. So at a sea coast the cover does
+  not say where the liquid is; it says where the survey stopped.
+- *The heights* (GEBCO 2026, sea floor included, 15 arc seconds at source). Finest level
+  held: 1,853 m a texel. With the body's datum for its liquid (the world's definition; 0 m
+  here) the rule is: liquid where the level stands above the ground. Along the transect
+  the ground is 1 m to 26 m under the level at every point.
+- So today's answer at a sea coast is: the cover's small liquid share, plus, under the
+  unmapped share, **the name of the texel's centre, all or nothing** (this section's
+  "known edges" in 8.10; `dry_of`, `dry_share`). The straight edge and the rectangle at
+  10 km are that: whole texels of a coarse level answered by one centre each, then read
+  smoothly. [Row 118 named it "the cover's liquid share at coarse texels": corrected, it
+  is the unmapped share answered at a centre.]
+
+**b. The rule proposed.** One quantity, the liquid's share of a footprint, with one fine
+answer and means above it.
+
+- *The fine answer at a point:* where the cover maps the ground, what the cover says;
+  where it does not, whether the liquid's level stands above the ground. As shares of a
+  texel at the finest level held: `liquid = cover's liquid share + unmapped share x the
+  share of the texel's UNMAPPED part that lies under the level`, the last taken from the
+  height field over the texel (its samples, not its centre).
+- *Every coarser level is the mean by area of the level beneath*, by the reducer that
+  already reduces colour and cover (`Pyramid::coarsen_one`). It is one more mean in the
+  cover's means; the place for it exists and holds 0.
+- *Where both exist the cover governs*, as decided in 8.10: it sees a lake above the
+  datum, which the heights cannot. The heights govern only what the cover does not map.
+- *No measured datum is altered:* both sources are read as they are; the share is derived.
+- *Body-neutral:* a liquid, named in the body's definition, standing at that body's datum
+  level; a body with no such level has no liquid by the heights and nothing changes. Owed
+  with it: `cover_ask` finds the liquid by the name "water" in the engine; it should come
+  from the body's definition.
+- *Between samples (rule 2).* Two designs.
+  1. **The height is reconstructed smoothly and the level is met on it** (my choice).
+     Where a level is drawn larger than its texels the share of a pixel is read from the
+     smooth ground the mesh already has: how far the ground stands from the level, over
+     the ground's slope times the pixel's footprint. A shore is then a contour of the
+     smooth ground, irregular and sharp at any height of eye, which is what main draws.
+     Where the pixel is as large as a texel or larger, the stored mean is read.
+  2. **The share itself is read smoothly**, as the colour is. Simpler, one read. From a
+     1.85 km field the shore is a 1.85 km blur under an eye at 1 km: the sea would have no
+     edge at the two lowest heights.
+  I choose 1 because a share is a step of the height, and the mean of a step is not the
+  step of a mean: smoothing the share smooths away the shore, smoothing the height keeps
+  it. Its risk is the hand-over between the two reads, named under "refute".
+- *Contact, footing and where a plant may stand are untouched:* they stay with the
+  heights, as decided.
+
+**c. The dry share at 100 m, and a wholly liquid pixel.** The cover's finest texel is
+1,765 m and the lower view at 100 m is a few hundred metres across, so the cover gives it
+one value: over 440 m south of the eye its liquid share runs 0.083 to 0.045 and its
+unmapped share 0.850 to 0.919. The dry share shown is `1 - liquid - unmapped x (1 - dry
+by name)`: the mapped dry ground (0.07) plus whatever part of the unmapped share the
+names call dry. It read about a quarter in the instrument's frame; I have not reconciled
+that figure with these numbers to better than that (the frame was read in display codes).
+By the rule a pixel wholly liquid shows the liquid alone: `mix(the liquid's look, the
+ground's, dry)` with dry 0, the liquid's own material under this sky, no plants' look and
+no ground between. A quarter dry mixes a quarter of the plantless ground's look in, which
+is the grey-green.
+
+**d. Predicted, before.** 400 km and 63 km: no change to see (coasts move by less than a
+far texel where a centre had answered for a texel). 10 km at the coast: the straight edge,
+the step and the rectangle go; the shore is the ground's contour, as main's. 1 km and
+100 m at the coast: the liquid side is the liquid's colour to the shore main draws; the
+land side keeps its plants. The pasture: no change at any height (no level above its
+ground; its mapped lakes as now). Cost: no memory (the mean's place exists); the build
+reads heights it already reads; the shader loses sixteen reads of names and gains
+arithmetic on the slope it holds. To be measured, not assumed.
+
+**What would refute it.** (1) Any level's stored share more than the device format's
+precision from the mean of the level beneath. (2) Design 1's two reads more than the level
+law's bound apart in light where a pixel is one texel across, on a coast: then design 2,
+or bring it back. (3) A lake the cover maps above the datum lost or counted twice. (4) A
+straight edge or a rectangle still in the pairs against main at these five heights. (5)
+Any change to a body with no cover or no level (the Moon bit for bit).
+
 ### 8.9 The next body branch: what is still Earth's (found 2026-12-24, docs/74 §12)
 
 Decided for AFTER the relief branch merges. The rule for each: the body's own quantity,

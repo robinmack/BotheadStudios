@@ -3,6 +3,19 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — where the liquid is: a proposal (docs/73 §8.11)
+
+**What.** A written proposal, nothing built: one liquid share, the cover where it maps
+and the heights' level under what it does not, each level the mean of the one beneath; the
+shore met on the smoothly reconstructed height. The descent rows re-read at rest.
+
+**Why.** Asked for by the Claude on Robin's Mac; the liquid is the largest regression
+against main.
+
+**Verified.** One transect at the coast: cover unmapped 0.85 to 1.00 over the sea, heights
+1 m to 26 m under the level. Rows read twice: identical down to 10 km; 100 m differs
+between reads (not placed). Laws tests pass.
+
 ## 2026-12-31 — a rig's finish is finished, and the engine says so
 
 **What.** `finish_appearance` takes landed cover in at once, as it did heights, and is
