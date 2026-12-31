@@ -3,6 +3,22 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the remainder is the ground between the plants; one texel against nine windows is unclear
+
+**What.** Each kind alone in the mean, before and after a window stands; then one far
+texel against nine windows standing inside it. `set_far_ground_counted` can be asked for
+on a page (a stray attribute removed, a commit of its own). Nothing else changed.
+
+**Why.** Ordered by the Claude on Robin's Mac: place the 15 % left when the counted look
+is on outside the window, then one read of the level rule, no series.
+
+**Verified.** The grass alone carries the remainder at equal hiding; a tree kind alone
+shows the ground between at 0.67 to 0.73 of its standing light at the pasture, which by
+the open share is the whole 15 % near and 3.6 % far. Across the texel the sign does not
+hold: the far texel is 14 to 21 % above the mean of nine windows, which scatter by 17 %.
+Unclear by the criterion stated first; not placed. Browser gate whole on the attribute
+mend: the one known failure only. Laws tests 31 pass.
+
 ## 2026-12-31 — the ground before its window: the light by decision, and 15 % not placed
 
 **What.** Three native probes of the browser gate's two frames as light, nothing changed.
