@@ -26261,24 +26261,24 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
-    /// ★★ **NO PIECE OF A PLANT BUILD IS LONGER THAN TWICE ITS SLICE** (docs/46 row 118, 4e;
-    /// the measure and its bound ruled by the Claude on Robin's Mac, 2026-12-30). A sliced
+    /// ★★ **NO PIECE OF A PLANT BUILD IS LONGER THAN ITS SLICE** (docs/46 row 118, 4e; the
+    /// measure ruled by the Claude on Robin's Mac, 2026-12-30, and the bound, one slice,
+    /// 2026-12-31: it was twice the slice, which passed with nothing cut). A sliced
     /// build looks at the clock between pieces of its work and cannot stop inside one, so
     /// the longest piece is what the slice cannot hold: ours, whatever a browser then makes
     /// of it (on the page the step from siting to placing took 20 to 43 ms on an 8 ms
-    /// slice; here it is the same algorithm without the browser). The bound is twice the
-    /// slice "until cut finer".
+    /// slice; here it is the same algorithm without the browser).
     ///
     /// The eye comes down over the pasture from 3 km to 2 m as a wheel brings it, the plants
     /// and the mesh sliced as a page slices them, and the longest piece of every plant
     /// build on the way is kept with its step (`take_flora_longest_piece`). Held: it is
-    /// under twice the slice its own frame was given (`FLORA_SLICE_MS`, or half of it in a
+    /// no longer than the slice its own frame was given (`FLORA_SLICE_MS`, or half of it in a
     /// frame where the mesh is building too); the control: plants were built on the way.
     ///
     /// A time is this machine's on the day: run it alone, three times.
     #[test]
     #[ignore = "needs a GPU adapter; a timing, run alone"]
-    fn no_piece_of_a_plant_build_is_longer_than_twice_its_slice() {
+    fn no_piece_of_a_plant_build_is_longer_than_its_slice() {
         hear_overruns();
         let (json, lm, ev, lc) = shipped_earth();
         let mut terra =
@@ -26346,7 +26346,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             "no plants were built on the way: nothing was asked"
         );
         assert!(
-            worst[0] <= 2.0 * worst[2],
+            worst[0] <= worst[2],
             "a piece of a plant build took {:.1} ms on a slice of {:.1} ms, in step {} at {:.1} m",
             worst[0],
             worst[2],
