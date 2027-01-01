@@ -29367,6 +29367,156 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
+    /// ★ **AT REST THE PICTURE STANDS ON GROUND THE WINDOW HAS BUILT** (docs/46 row 118; ordered
+    /// by the Claude on Robin's Mac, 2026-12-31). Found through the slope gate: in its first
+    /// scene (a plane through a forest site falling eastward, the host serving no measured
+    /// heights), with the plants at rest and no appearance work pending, none of the
+    /// picture's pixels stood on a texel the window had built: the ground drawn was the far
+    /// field's means, taken for texels not yet built, and it stayed so through that scene.
+    /// The same plane rising eastward was built whole. So the slope gate's first rows have
+    /// been read of ground not built.
+    ///
+    /// Held, for a scene of the shipped body made twice in one process (straight down from
+    /// 5.5 km over a pasture) and then for the slope gate's first scene, each at the plants'
+    /// rest: every pixel's ground inside the window stands on a finest texel whose share by
+    /// the heights is exactly 0 or 1, which is what a sample the window has built holds and
+    /// what means read between far texels hold only by chance (one-sided: a texel not built
+    /// may pass; one counted here is not built); and the two scenes of the pasture are one
+    /// picture.
+    ///
+    /// ★ OPEN AND FAILING (2026-12-31), an older fault, gated and not mended: the pasture's
+    /// two scenes are built whole (1,376,256 texels) and are one picture; in the tilted
+    /// scene 4,000 of 4,000 pixels stand on texels not built (0 of 802,816 built). Not
+    /// placed: why that window is not built and nothing is pending.
+    ///
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn at_rest_the_picture_stands_on_ground_the_window_has_built() {
+        const W: usize = 320;
+        const H: usize = 200;
+        const GRADE: f64 = 0.105; // six degrees, as the slope gate's
+        let (json, lm, ev, lc) = shipped_earth();
+        let (elevation, range) = crate::terra::raster::shipped::earth_elevation();
+        let mut pictures = Vec::new();
+        let mut unbuilt = Vec::new();
+        // Two scenes of the shipped body over a pasture, then the slope gate's own first
+        // scene: a plane through a forest site, falling eastward, where the host serves no
+        // measured heights.
+        for scene in 0..3 {
+            let tilted = scene == 2;
+            let (lat, lon) = if tilted {
+                (-10.0f64, -60.0f64)
+            } else {
+                (53.5f64, -8.5f64)
+            };
+            let mut ev = if tilted {
+                elevation.clone()
+            } else {
+                ev.clone()
+            };
+            if tilted {
+                RIG_HOST_HAS_NO_HEIGHTS.with(|s| s.set(true));
+                let m_per_deg =
+                    crate::world::metres_per_degree(crate::planet::body("earth").radius());
+                let (cx, cy) = (
+                    ((lon + 180.0) / 360.0 * ev.w as f64) as i64,
+                    ((90.0 - lat) / 180.0 * ev.h as f64) as i64,
+                );
+                for dy in -3i64..=3 {
+                    for dx in -3i64..=3 {
+                        let (x, y) = ((cx + dx) as usize, (cy + dy) as usize);
+                        let at_lon = (x as f64 + 0.5) / ev.w as f64 * 360.0 - 180.0;
+                        let h =
+                            2_000.0 - GRADE * (at_lon - lon) * m_per_deg * lat.to_radians().cos();
+                        let v = ((h - range[0]) / (range[1] - range[0]) * 65535.0).round() as u32;
+                        let i = (y * ev.w + x) * ev.chans;
+                        ev.data[i] = (v >> 8) as u8;
+                        ev.data[i + 1] = (v & 255) as u8;
+                    }
+                }
+            }
+            let mut terra = pollster::block_on(app::Terra::headless(W as u32, H as u32))
+                .expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            if tilted {
+                terra.pin_plant_season(Some(0.0));
+            }
+            terra.set_epoch_sun_over_lon(lon + 20.0);
+            terra.place_camera(lat, lon, 5_500.0, 0.0, -std::f64::consts::FRAC_PI_2);
+            terra.set_draw_flora(true);
+            come_to_rest(&mut terra);
+            let dims = terra.window_cover_levels();
+            let c = terra.window_cover_level(0);
+            assert!(
+                dims.len() >= 3 && !c.is_empty(),
+                "a window stands with the cover's means"
+            );
+            let w0 = dims[1] as usize;
+            let all = c
+                .chunks_exact(16)
+                .filter(|t| t[14] <= 0.0 || t[14] >= 1.0)
+                .count();
+            let (mut seen, mut not_built) = (0usize, 0usize);
+            for y in (0..H).step_by(4) {
+                for x in (0..W).step_by(4) {
+                    let at = terra.pixel_ground_lat_lon(x, y, W, H);
+                    if at.len() < 2 {
+                        continue;
+                    }
+                    let t = terra.window_texel_at(0, at[0], at[1]);
+                    if t.len() < 2 {
+                        continue;
+                    }
+                    seen += 1;
+                    let z = c[((t[1] as usize) * w0 + t[0] as usize) * 16 + 14];
+                    if z > 0.0 && z < 1.0 {
+                        not_built += 1;
+                    }
+                }
+            }
+            println!(
+                "BUILT AT REST scene {scene}: {seen} pixels inside the window, {not_built} on texels not built; {all} of {} finest texels built; pending {}",
+                c.len() / 16,
+                terra.appearance_pending()
+            );
+            assert!(seen >= 1000, "the picture lies inside the window: {seen}");
+            unbuilt.push((not_built, seen));
+            pictures.push(terra.frame_pixels().expect("pixels"));
+        }
+        RIG_HOST_HAS_NO_HEIGHTS.with(|s| s.set(false));
+        let differ = pictures[0]
+            .iter()
+            .zip(&pictures[1])
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("BUILT AT REST: the two scenes differ in {differ} bytes");
+        for (scene, (not_built, seen)) in unbuilt.iter().enumerate() {
+            assert_eq!(
+                *not_built, 0,
+                "scene {scene}: {not_built} of {seen} pixels at rest stand on texels the window has not built"
+            );
+        }
+        assert_eq!(
+            differ, 0,
+            "the same scene made twice is one picture at rest"
+        );
+    }
+
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**
     /// (docs/46 row 118, 4d; decided by the Claude on Robin's Mac, 2026-12-30). A texel
     /// holds one material name and its footprint several materials (`cover_vote`, DECLARED).

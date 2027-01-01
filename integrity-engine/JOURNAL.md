@@ -3,6 +3,13 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — a gate that passed on ground nobody had built
+
+The slope gate's first two rows pass at 2.2 %. In that scene the window builds none of
+the ground in view, nothing is pending, and the engine says it is at rest. The picture is
+the far field's means. Only the row that fails was measured on built ground. A rest that
+says nothing of whether the ground in view is built is not yet a rest for a picture gate.
+
 ## 2026-12-31 — "nothing reads it" was not checked
 
 I stored the far texel's product where its height over the level had been, and wrote
