@@ -34113,42 +34113,62 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             (0.0, GRADE, "across"),
         ] {
             // A plane through the site, 2,000 m up there, over the samples about it.
-            let mut ev = elevation.clone();
-            let m_per_deg = crate::world::metres_per_degree(crate::planet::body("earth").radius());
-            let (cx, cy) = (
-                ((lon + 180.0) / 360.0 * ev.w as f64) as i64,
-                ((90.0 - lat) / 180.0 * ev.h as f64) as i64,
-            );
-            for dy in -3i64..=3 {
-                for dx in -3i64..=3 {
-                    let (x, y) = ((cx + dx) as usize, (cy + dy) as usize);
-                    let at_lon = (x as f64 + 0.5) / ev.w as f64 * 360.0 - 180.0;
-                    let at_lat = 90.0 - (y as f64 + 0.5) / ev.h as f64 * 180.0;
-                    let h = 2_000.0
-                        + east * (at_lon - lon) * m_per_deg * lat.to_radians().cos()
-                        + north * (at_lat - lat) * m_per_deg;
-                    let v = ((h - range[0]) / (range[1] - range[0]) * 65535.0).round() as u32;
-                    let i = (y * ev.w + x) * ev.chans;
-                    ev.data[i] = (v >> 8) as u8;
-                    ev.data[i + 1] = (v & 255) as u8;
+            // ★ "2,000 m up there" is READ from the engine and not taken from where this
+            // gate writes its samples (2027-01-01, docs/46 row 118): written at the samples'
+            // centres the plane stood 975 m up rising west and 2,992 m rising east, half a
+            // sample of the heights' raster from where the engine reads it, and the row
+            // facing the Sun passed by standing a kilometre lower than the row facing away.
+            let mut lift = 0.0f64;
+            let mut terra = loop {
+                let mut ev = elevation.clone();
+                let m_per_deg =
+                    crate::world::metres_per_degree(crate::planet::body("earth").radius());
+                let (cx, cy) = (
+                    ((lon + 180.0) / 360.0 * ev.w as f64) as i64,
+                    ((90.0 - lat) / 180.0 * ev.h as f64) as i64,
+                );
+                for dy in -3i64..=3 {
+                    for dx in -3i64..=3 {
+                        let (x, y) = ((cx + dx) as usize, (cy + dy) as usize);
+                        let at_lon = (x as f64 + 0.5) / ev.w as f64 * 360.0 - 180.0;
+                        let at_lat = 90.0 - (y as f64 + 0.5) / ev.h as f64 * 180.0;
+                        let h = 2_000.0
+                            + lift
+                            + east * (at_lon - lon) * m_per_deg * lat.to_radians().cos()
+                            + north * (at_lat - lat) * m_per_deg;
+                        let v = ((h - range[0]) / (range[1] - range[0]) * 65535.0).round() as u32;
+                        let i = (y * ev.w + x) * ev.chans;
+                        ev.data[i] = (v >> 8) as u8;
+                        ev.data[i + 1] = (v & 255) as u8;
+                    }
                 }
-            }
-            let mut terra = pollster::block_on(app::Terra::headless(W as u32, H as u32))
-                .expect("headless Terra");
-            terra
-                .load_world(
-                    &json,
-                    &lm.data,
-                    lm.w as u32,
-                    lm.h as u32,
-                    &ev.data,
-                    ev.w as u32,
-                    ev.h as u32,
-                    &lc.data,
-                    lc.w as u32,
-                    lc.h as u32,
-                )
-                .expect("the tilted Earth loads");
+                let mut terra = pollster::block_on(app::Terra::headless(W as u32, H as u32))
+                    .expect("headless Terra");
+                terra
+                    .load_world(
+                        &json,
+                        &lm.data,
+                        lm.w as u32,
+                        lm.h as u32,
+                        &ev.data,
+                        ev.w as u32,
+                        ev.h as u32,
+                        &lc.data,
+                        lc.w as u32,
+                        lc.h as u32,
+                    )
+                    .expect("the tilted Earth loads");
+                let at = terra.ground_heights_about(lat, lon, 10.0, 1)[0];
+                if (at - 2_000.0).abs() < 10.0 {
+                    println!("slope {what:>6}: the ground at the site {at:.1} m, the plane lifted {lift:.1} m");
+                    break terra;
+                }
+                assert!(
+                    lift == 0.0,
+                    "the plane lifted {lift:.1} m still stands {at:.1} m up at the site"
+                );
+                lift = 2_000.0 - at;
+            };
             terra.set_alt_bounds(0.05, 8.0e10);
             terra.pin_plant_season(Some(0.0));
             // ★ The picture is read when the engine says nothing is on its way (docs/46 row
