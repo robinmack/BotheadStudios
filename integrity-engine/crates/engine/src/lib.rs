@@ -9520,6 +9520,11 @@ mod app {
         /// Frames the browser build did not give the device because it still owed more
         /// than one. Each is a missed frame.
         frames_withheld: u32,
+        /// Frames the host called for (`render`), given or withheld, and when the first was.
+        frames_called: u32,
+        first_frame_s: Option<f64>,
+        /// When the far field on the body's own grid was first whole.
+        far_whole_s: Option<f64>,
         /// The marks a browser's frames carry to say when they are finished: where the
         /// eight bytes come from, and the marks not in use.
         #[cfg(target_arch = "wasm32")]
@@ -10845,6 +10850,9 @@ mod app {
                 #[cfg(not(target_arch = "wasm32"))]
                 device_last_given: None,
                 frames_withheld: 0,
+                frames_called: 0,
+                first_frame_s: None,
+                far_whole_s: None,
                 #[cfg(target_arch = "wasm32")]
                 device_mark_from: None,
                 #[cfg(target_arch = "wasm32")]
@@ -14056,6 +14064,10 @@ mod app {
                 return;
             }
             let ms = b.spent_ms;
+            if self.appearance_grid() == Some(b.grid) {
+                self.far_whole_s
+                    .get_or_insert_with(crate::clock::now_seconds);
+            }
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
             self.appearance_globe_parts = b.parts_ms;
             log::info!(
@@ -14276,6 +14288,38 @@ mod app {
         /// (browser builds; natively the frame waits instead). Each is a missed frame.
         pub fn frames_withheld(&self) -> u32 {
             self.frames_withheld
+        }
+
+        /// How many frames the host has called for since the engine stood, given or
+        /// withheld. A reading, for a person at the page's console (docs/46 row 118).
+        pub fn frames_called(&self) -> u32 {
+            self.frames_called
+        }
+
+        /// Seconds from the first frame called for to the far field on the body's own grid
+        /// being whole; negative while it is not.
+        pub fn far_field_whole_s(&self) -> f64 {
+            match (self.first_frame_s, self.far_whole_s) {
+                (Some(first), Some(whole)) => whole - first,
+                _ => -1.0,
+            }
+        }
+
+        /// The loading of the page in one line: frames called for, withheld and given,
+        /// and when the far field was whole.
+        pub fn load_reading(&self) -> String {
+            let whole = self.far_field_whole_s();
+            format!(
+                "frames called for {}, withheld {}, given {}; the far field {}",
+                self.frames_called,
+                self.frames_withheld,
+                self.frames_called - self.frames_withheld,
+                if whole < 0.0 {
+                    "is not whole yet".to_string()
+                } else {
+                    format!("was whole {whole:.2} s after the first frame called for")
+                }
+            )
         }
 
         /// What the step rule last read, ms: `[the frame with no plant in it, the plants'
@@ -15884,6 +15928,9 @@ mod app {
         }
 
         pub fn render(&mut self) -> Result<(), JsValue> {
+            self.frames_called += 1;
+            self.first_frame_s
+                .get_or_insert_with(crate::clock::now_seconds);
             // A gate's host answers between frames, as a page's does.
             #[cfg(all(test, not(target_arch = "wasm32")))]
             crate::native_render_tests::rig_host(self);
@@ -30744,6 +30791,60 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             failed.is_empty(),
             "sixteen Moons at 100 km are not one picture: {failed:?}"
         );
+    }
+
+    /// **The page's loading can be read from the engine** (docs/46 row 118): the frames
+    /// called for are counted, given or withheld, and the time the far field on the body's
+    /// own grid was whole is kept from the first of them. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_loading_of_a_page_is_read_from_the_engine() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        assert_eq!(terra.frames_called(), 0);
+        assert!(terra.far_field_whole_s() < 0.0);
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(53.35, -6.08, 8.0e6, 0.0, -1.5);
+        let before = terra.frames_called();
+        come_to_rest(&mut terra);
+        let called = terra.frames_called();
+        assert!(called > before, "frames were called for");
+        for _ in 0..7 {
+            terra.render().expect("a frame");
+        }
+        assert_eq!(
+            terra.frames_called(),
+            called + 7,
+            "each call is counted once"
+        );
+        assert_eq!(
+            terra.frames_withheld(),
+            0,
+            "a native frame waits, none is withheld"
+        );
+        let whole = terra.far_field_whole_s();
+        assert!(
+            whole >= 0.0,
+            "the far field was whole: {}",
+            terra.load_reading()
+        );
+        terra.render().expect("a frame");
+        assert_eq!(terra.far_field_whole_s(), whole, "kept from the first time");
+        println!("LOAD READING: {}", terra.load_reading());
     }
 
     /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
