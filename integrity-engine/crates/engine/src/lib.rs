@@ -30391,6 +30391,76 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
+    /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
+    /// Robin's Mac, 2027-01-01). The plant set is as many plants as the device is measured
+    /// to have time for, and that measure was two-valued: at one commit and one pose the
+    /// device's own clock gave a plant 0.09 to 0.12 µs in some runs and 0.15 µs in others,
+    /// and the sets at rest ran from 148,505 to 260,211 plants. Placed: the readings were
+    /// taken while the card's clock was still climbing from idle, in the bursts of frames
+    /// a native run draws between its own work.
+    ///
+    /// Held, stated before it was first run: six worlds made afresh, each brought to rest
+    /// at the coast at 1 km looking north (640 x 400, plants drawn), rest at sets whose
+    /// least and most are within 4.72 % of the least (twice `canopy::patch_to_patch`, the
+    /// level law's figure: the share of a picture's light two levels may differ by, taken
+    /// here as the share of a set two runs may). Printed: each run's set, what a plant
+    /// was measured to take and the bare frame. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU: six worlds brought to rest at one pose"]
+    fn six_runs_of_one_pose_rest_at_one_set() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut sets = Vec::new();
+        for run in 0..6 {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(
+                    &json,
+                    &lm.data,
+                    lm.w as u32,
+                    lm.h as u32,
+                    &ev.data,
+                    ev.w as u32,
+                    ev.h as u32,
+                    &lc.data,
+                    lc.w as u32,
+                    lc.h as u32,
+                )
+                .expect("loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(lon);
+            let (key, table) = app::canopy_table_file();
+            terra.add_data(&format!("canopy/{key}"), &table, 0);
+            terra.set_draw_flora(true);
+            terra.place_camera(lat, lon, 1.0e3, 0.0, -0.5);
+            come_to_rest(&mut terra);
+            println!(
+                "ONE SET run {run}: {} plants at rest; {}",
+                terra.flora_count(),
+                terra.flora_budget_reading()
+            );
+            sets.push(terra.flora_count());
+        }
+        let (least, most) = (
+            *sets.iter().min().expect("six"),
+            *sets.iter().max().expect("six"),
+        );
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        let apart = f64::from(most - least) / f64::from(least.max(1));
+        println!("ONE SET: {sets:?}; least {least}, most {most}, apart {apart:.4} of the least (bound {bound:.4})");
+        assert!(
+            least > 1200,
+            "the sets are more than their first size: {sets:?}"
+        );
+        assert!(
+            apart <= bound,
+            "six runs of one pose rest at sets {:.1} % apart (bound {:.2} %): {sets:?}",
+            apart * 100.0,
+            bound * 100.0
+        );
+    }
+
     /// ★ **THE LAND'S NAME IS THE COVER'S LARGEST SHARE, AND ITS ERROR IS MEASURED**
     /// (docs/46 row 118, 4d; decided by the Claude on Robin's Mac, 2026-12-30). A texel
     /// holds one material name and its footprint several materials (`cover_vote`, DECLARED).
