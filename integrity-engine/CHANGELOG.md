@@ -9,6 +9,8 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- The detail window at rest no longer depends on which of its pieces were late: a piece answered from the tile store while the GPU's answer was on its way is sampled again from the GPU before the window rests (docs/74 §10, docs/46 row 118).
+
 - The page can say whether the detail window still has work in hand and who answered for its pieces: `__terra.window_pending()` and `__terra.window_pieces()`, read-only (docs/46 row 118).
 
 - Terra: a ring of finer information about the eye, between the detail window and the far field, holds where the liquid is at the step of the body's finest heights; beyond the window a shore is placed by the heights as it is inside it. A far texel the cover maps part of no longer counts its unmapped ground dry in the whole texel's proportion.

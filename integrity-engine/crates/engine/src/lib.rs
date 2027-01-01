@@ -8290,6 +8290,22 @@ mod app {
         /// Counted for the log: how many pieces ahead the last frame's asking reached.
         asked_ahead: usize,
         asked_n: usize,
+        /// ★ **The store's answer is what is shown while waiting, never what rests**
+        /// (docs/74 §10; docs/46 row 118). Pieces the store answered while the device was
+        /// the route, as rectangles of the window's finest level: owed to the device.
+        owed: Vec<(
+            crate::terra::pyramid::Window,
+            u32,
+            crate::terra::pyramid::Rect,
+        )>,
+        /// Counted for a reading: the pieces the store answered, by the level each was
+        /// sampled at (the last entry holds every coarser level); and of them, how many
+        /// were queued again and how many were let go because their ground was built
+        /// finer since.
+        owed_by_level: [u32; 8],
+        owed_again: [u32; 2],
+        /// Those queued again: a piece within one is taken only with the device's answer.
+        again: Vec<(crate::terra::pyramid::Window, crate::terra::pyramid::Rect)>,
         dropped: usize,
         /// Of `dropped`, those dropped because the window moved on (the rest: the store).
         dropped_window: usize,
@@ -8674,6 +8690,10 @@ mod app {
                 most_in_reach: 0,
                 in_flight: [0.0; 4],
                 asked_n: 0,
+                owed: Vec::new(),
+                owed_by_level: [0; 8],
+                owed_again: [0; 2],
+                again: Vec::new(),
                 dropped: 0,
                 dropped_window: 0,
                 dropped_by: [0; 4],
@@ -12652,6 +12672,40 @@ mod app {
                     return;
                 }
             }
+            // ★ What the store answered is owed to the device (docs/74 §10): once the
+            // build has nothing else in hand those pieces are queued again, and a piece
+            // queued again is taken only with the device's answer. So the window at rest
+            // is the device's throughout, whatever was late while it was being built: the
+            // two answers differ by a step of a 32-bit float, and which a piece got was a
+            // matter of the moment (docs/46 row 118, six texels).
+            if let Some(f) = self.rings_feed.as_mut() {
+                let window = build.pyramid.window;
+                f.owed.retain(|(w, _, _)| *w == window);
+                f.again.retain(|(w, _)| *w == window);
+                if !build.pending() {
+                    f.again.clear();
+                    if self.rings_from_device {
+                        for (w, level, r) in std::mem::take(&mut f.owed) {
+                            // ★ Only a piece at its ground's last level is owed: the
+                            // build samples ground coarse first and finer after, a coarser
+                            // level follows from the finer once that is built, and a piece
+                            // queued again is sampled at that last level. (Every owed
+                            // piece queued again whatever its level made a whole fine
+                            // rebuild of each late coarse piece's ground: on a page a
+                            // window of 1,042 pieces became 2,405, docs/46 row 118.)
+                            if build.floor_over(r) < level {
+                                f.owed_again[1] += 1;
+                                continue;
+                            }
+                            f.owed_again[0] += 1;
+                            build.enqueue(r);
+                            f.again.push((w, r));
+                        }
+                    } else {
+                        f.owed.clear();
+                    }
+                }
+            }
             let was_pending = build.pending();
             let mut stopped_at = f64::NAN;
             let done = if was_pending {
@@ -13170,6 +13224,38 @@ mod app {
                                 };
                                 f.excuse[why] += 1;
                             }
+                        }
+                        // ★ Owed to the device (above): a piece queued again waits for
+                        // its answer in a frame that does not wait, and a piece the store
+                        // answers is owed.
+                        let r0 = crate::terra::pyramid::Rect {
+                            x: rect.x << level,
+                            y: rect.y << level,
+                            w: rect.w << level,
+                            h: rect.h << level,
+                        };
+                        // Only where the device is the route: it holds rings to answer
+                        // from, and the build asks ahead of itself (a sliced frame) or
+                        // waits for it (an unbounded native one). A page's unbounded
+                        // build, a rig's, asks the device nothing: its window is the
+                        // store's throughout, by rule and not by the moment.
+                        let device_is_route = f.sync.on().is_some()
+                            && !f.sync.layout().zooms.is_empty()
+                            && (slice_ms > 0.0 || cfg!(not(target_arch = "wasm32")));
+                        if got.is_none() && device_is_route {
+                            let again = f.again.iter().any(|(w, q)| {
+                                *w == window
+                                    && q.x <= r0.x
+                                    && q.y <= r0.y
+                                    && r0.x + r0.w <= q.x + q.w
+                                    && r0.y + r0.h <= q.y + q.h
+                            });
+                            if again && slice_ms > 0.0 {
+                                taken.set(taken.get() - 1);
+                                return None;
+                            }
+                            f.owed_by_level[(level as usize).min(7)] += 1;
+                            f.owed.push((window, level, r0));
                         }
                         f.pieces[usize::from(got.is_none())] += 1;
                         // A piece the device did not answer is sampled from the store.
@@ -14287,6 +14373,12 @@ mod app {
             }
             self.appearance_build.as_ref().is_some_and(|b| {
                 b.pending()
+                    // What the store answered is owed to the device (docs/74 §10).
+                    || (self.rings_from_device
+                        && self
+                            .rings_feed
+                            .as_ref()
+                            .is_some_and(|f| !f.owed.is_empty() || !f.again.is_empty()))
                     || self.appearance_opening.is_some()
                     // A tile asked for is on its way until the stream has ended (a rig's
                     // finish says so): after that it is not coming, and it was counted as
@@ -14322,6 +14414,9 @@ mod app {
                     format!(
                         "pieces from the device {}, from the store {}; asked of the device {}, taken with the ask in flight {}, put off to wait {}",
                         f.pieces[0], f.pieces[1], f.asked_n, f.late, f.waited
+                    ) + &format!(
+                        "; the store's by level, finest first {:?}; queued again for the device {}, let go as built finer since {}",
+                        f.owed_by_level, f.owed_again[0], f.owed_again[1]
                     )
                 })
         }
@@ -17755,6 +17850,14 @@ mod app {
                 .iter()
                 .map(|fm| mix.iter().find(|(m, _)| m == fm).map_or(0.0, |&(_, s)| s))
                 .collect()
+        }
+
+        /// Pieces the store answered that are still owed to the device (docs/74 §10).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_owed(&self) -> usize {
+            self.rings_feed
+                .as_ref()
+                .map_or(0, |f| f.owed.len() + f.again.len())
         }
 
         /// Pieces of the window sampled with the device's answer, and with the store's own.
@@ -30638,6 +30741,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         ] {
             terra.place_camera(lat, lon, alt, 0.0, pitch);
             come_to_rest(&mut terra);
+            assert_eq!(
+                terra.window_owed(),
+                0,
+                "at rest no piece the store answered is still owed to the device, at {name}"
+            );
             let dims = terra.window_cover_levels();
             let drawn = read(&terra);
             if drawn.is_empty() {
@@ -30782,6 +30890,13 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     terra.render().expect("a frame");
                 }
             }
+            // Beside each Moon's picture, who answered for its window's pieces: if an odd
+            // picture comes again, a different count of the store's says it is a late piece.
+            println!(
+                "SIXTEEN MOONS: this Moon's pieces (device, store) {:?}, still owed {}",
+                terra.rings_feed_pieces(),
+                terra.window_owed()
+            );
             let a = terra.frame_pixels().expect("pixels");
             let state = (
                 terra.mesh_pending(),
