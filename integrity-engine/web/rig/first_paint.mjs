@@ -62,6 +62,20 @@ async function run(port) {
   const [c1, w1] = await withheld();
   const drawn = Math.max(1, c1 - c0 - (w1 - w0));
   const frame_s = (Date.now() - f0) / 1000 / drawn;
+  // Where the build refines its far field after it is whole (its part-mapped texels' own
+  // ground counted then, docs/46 row 118), wait for that before the eye is moved: both
+  // times are the engine's own, seconds from the first frame it was called for.
+  let engine = null;
+  if (seen.whole !== null) {
+    const refines = await p.evaluate(() => typeof window.__terra.far_field_refined_s === 'function');
+    if (refines) {
+      while ((Date.now() - t0) / 1000 < CAP_S) {
+        engine = await p.evaluate(() => [window.__terra.far_field_whole_s(), window.__terra.far_field_refined_s()]);
+        if (engine[1] >= 0) break;
+        await p.waitForTimeout(250);
+      }
+    }
+  }
   if (seen.whole !== null) {
     placed = Date.now();
     await p.evaluate(([la, lo, alt, pitch]) => {
@@ -72,7 +86,7 @@ async function run(port) {
     while (seen.ready === null && (Date.now() - placed) / 1000 < CAP_S) await p.waitForTimeout(250);
   }
   await b.close();
-  return { ...seen, frame_s, calls: c1 - c0, withheld: w1 - w0 };
+  return { ...seen, frame_s, calls: c1 - c0, withheld: w1 - w0, engine };
 }
 
 const median = (v) => {
@@ -86,9 +100,10 @@ for (const [name, port] of [['main', process.env.PORT_MAIN], ['head', process.en
   const runs = [];
   for (let i = 0; i < RUNS; i++) {
     const r = await run(port);
-    console.log(`${name} run ${i + 1}: far field whole ${r.whole ?? 'never'} s after ${r.levels} levels; window at 100 m ${r.ready ?? 'never'} s; a frame ${(r.frame_s * 1000).toFixed(1)} ms (called for ${r.calls} frames, withheld ${r.withheld})`);
+    console.log(`${name} run ${i + 1}: far field whole ${r.whole ?? 'never'} s after ${r.levels} levels; window at 100 m ${r.ready ?? 'never'} s; a frame ${(r.frame_s * 1000).toFixed(1)} ms (called for ${r.calls} frames, withheld ${r.withheld})${r.engine ? `; by the engine's clock whole ${r.engine[0].toFixed(2)} s, refined ${r.engine[1].toFixed(2)} s after its first frame` : ''}`);
     runs.push(r);
   }
+  out[`${name}_runs`] = runs;
   out[name] = {
     whole: median(runs.map((r) => never(r.whole))),
     ready: median(runs.map((r) => never(r.ready))),
@@ -99,6 +114,13 @@ for (const [name, port] of [['main', process.env.PORT_MAIN], ['head', process.en
 const allow = out.head.levels * out.main.frame_s;
 console.log(`medians of ${RUNS}: far field whole main ${out.main.whole} s, head ${out.head.whole} s; window at 100 m main ${out.main.ready} s, head ${out.head.ready} s; allowed ${allow.toFixed(2)} s (${out.head.levels} levels x main's frame ${(out.main.frame_s * 1000).toFixed(1)} ms; this build's frame ${(out.head.frame_s * 1000).toFixed(1)} ms)`);
 const fails = [];
+// ★ A far field refined after it is whole is refined within as long again as it took to be
+// whole (stated before it was run: the refinement's work is part of that work).
+for (const r of out.head_runs ?? []) {
+  if (r.engine && !(r.engine[1] >= 0 && r.engine[1] - r.engine[0] <= r.engine[0])) {
+    fails.push(`the far field was whole ${r.engine[0].toFixed(2)} s in and refined only ${r.engine[1].toFixed(2)} s in`);
+  }
+}
 if (!(out.head.whole <= out.main.whole + allow)) fails.push(`the far field is whole ${out.head.whole} s in, main's ${out.main.whole} s`);
 if (!(out.head.ready <= out.main.ready + allow)) fails.push(`a window stands at 100 m after ${out.head.ready} s, main's after ${out.main.ready} s`);
 if (fails.length) {

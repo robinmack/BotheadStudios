@@ -925,6 +925,21 @@ impl Raising {
         self.heights[i] = s.height_m;
     }
 
+    /// The cover of texel `(x, y)` of the finest level placed again, the rest of it as it
+    /// was: for a texel whose cover was placed by a cheaper answer first.
+    pub fn place_cover(&mut self, x: u32, y: u32, c: &CoverMeans) {
+        let l0 = &mut self.pyramid.levels[0];
+        let i = l0.idx(x, y);
+        l0.set_cover(i, c);
+    }
+
+    /// Raise the coarser levels again from the finest as it now stands
+    /// ([`raise`](Self::raise) then goes over every one, writing each texel anew).
+    pub fn raise_again(&mut self) {
+        self.level = 1;
+        self.row = 0;
+    }
+
     /// Whether a texel has been placed at `(x, y)`.
     pub fn is_placed(&self, x: u32, y: u32) -> bool {
         let i = self.pyramid.levels[0].idx(x, y);
