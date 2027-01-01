@@ -3,6 +3,55 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2027-01-01 — the answer that rests, and three things I read instead of measuring
+
+**What.** Three pieces, on `plants-to-a-pixel` (draft PR #209), all ordered by the Claude on
+Robin's Mac under her delegation.
+
+1. *The 25 points, put after the far field is whole: built, measured, taken out.* A far texel
+   the cover maps in part took its centre's answer first and its own ground's count after.
+   Its gate passed (the far field number for number, the picture pixel for pixel at three
+   heights). On the page it bought 1.0 s of first paint and made the far field rest 12 s
+   later, because the refinement raised and wrote the whole far field a second time. Ruled
+   out and reverted; the ledger keeps the figures.
+2. *First paint's lateness placed: it is the cover.* Each thing the branch asks per far texel
+   that main does not was timed alone, on the page: the cover's 25 points 1.73 s, its means
+   0.68 s, its layers in the coarser levels about 0.4 s, and 97.6 MB to the device against
+   main's 25 MB (our encoding 0.59 s, the browser's copy about 0.2 s). Ruled: nothing is
+   removed; the gate stays failing and honest. Against that, the page shows a far field
+   sixteen times finer each way than main's from 2.2 s until main is whole at 9.3 s.
+3. *The six flipping window texels: one piece answered by the store, and a rule so it does
+   not rest there.* docs/74 §10 now says the store's answer is what is shown while waiting,
+   never what rests: a piece the store answered, at its ground's last level and where the
+   device is the route, is queued again and taken only with the device's answer.
+
+**Why.** The standing criterion is that the picture at rest does not depend on the moment.
+Two answers a float step apart, chosen by which piece's answer was late, broke it even with
+each inside the bound docs/74 derives.
+
+**What I got wrong, each time by reading where a count was to be had.**
+- I ledgered that a piece's points are *named to the device by the piece*. Nothing in the
+  shader knows the piece. One count of pieces by who answered showed it: 547 from the device
+  and one from the store in the build that differed, 548 and none in every build after.
+- I reported that 95 % of a window's pieces on the page were the store's. That was a reading
+  twelve seconds into a build of 108; my rig had no flag to wait on. With the window's own
+  pending flag read on the page it is about a fifth.
+- The first owed-again rule queued every owed piece again whatever its level. The build
+  samples ground coarse first and finer after, so each late coarse piece became a fine
+  rebuild: 2,405 pieces for 1,042 and no rest in 150 s. The native gates all passed with it
+  in; only the page showed it. And a page's unbounded build, which asks the device nothing,
+  owed every piece for ever: the browser gate found that by timing out.
+
+**Verified.** `the_window_drawn_is_the_window_built_whole_from_what_is_held` passes with no
+texel differing at five poses and none owed at rest (it failed on six before); the Moon's
+sixteen are one picture, the store's pieces printed beside each (3 to 6 of about 1,200,
+differing by the moment). On the page, two runs: rest at 10 km 114.2 and 105.9 s (107 to 109
+before), 1 km 23.7 and 24.7 s (26 to 27), 100 m 23.4 and 22.8 s (22); pieces 1,112 and 1,085
+for 1,042. The browser gate is back to its known ground-before-window 21.7 %; first paint
+22.777 s against main's 17.108 s, as before. Far-shore, ring and liquid gates re-run at the
+head read as they did. Not measured: how much later rest comes natively. docs/46 row 118 has
+every figure.
+
 ## 2027-01-01 — four expectations, three of them wrong
 
 **What.** A night of probes on `plants-to-a-pixel`, each with its outcome stated first.
