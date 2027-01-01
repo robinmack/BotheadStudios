@@ -9,9 +9,15 @@
 //
 // Held: this build's median is no later than main's by more than one frame of this rig for
 // each far-field level this build showed on the way (a level is shown in the frame after it
-// is whole). The rig's frame is measured on this build's page: the frames it was called for
-// less the frames it withheld, over the far field's wait. Nothing is tuned here: a run that
-// does not get there inside CAP_S fails as "never".
+// is whole). The rig's frame is the one measured on MAIN's page in the same session: the
+// frames it was called for less the frames it withheld, over the far field's wait. Nothing
+// is tuned here: a run that does not get there inside CAP_S fails as "never".
+//
+// (Restated 2027-01-01, ruled by the Claude on Robin's Mac. The frame was taken on this
+// build's own page, where it read 878 to 902 ms against main's 23 to 25 ms: this build drew
+// some 25 frames in its wait where main drew some 700, so eleven levels allowed it 9.8 s and
+// the lateness excused itself. Each run now also prints the frames the page was called for
+// and the frames it withheld, which say whether a slow frame is long or is not given.)
 //
 // Usage: PORT_MAIN=.. PORT_HEAD=.. [RUNS=5] [CAP_S=120] node rig/first_paint.mjs
 import { chromium } from 'playwright';
@@ -66,7 +72,7 @@ async function run(port) {
     while (seen.ready === null && (Date.now() - placed) / 1000 < CAP_S) await p.waitForTimeout(250);
   }
   await b.close();
-  return { ...seen, frame_s };
+  return { ...seen, frame_s, calls: c1 - c0, withheld: w1 - w0 };
 }
 
 const median = (v) => {
@@ -80,7 +86,7 @@ for (const [name, port] of [['main', process.env.PORT_MAIN], ['head', process.en
   const runs = [];
   for (let i = 0; i < RUNS; i++) {
     const r = await run(port);
-    console.log(`${name} run ${i + 1}: far field whole ${r.whole ?? 'never'} s after ${r.levels} levels; window at 100 m ${r.ready ?? 'never'} s; a frame ${(r.frame_s * 1000).toFixed(1)} ms`);
+    console.log(`${name} run ${i + 1}: far field whole ${r.whole ?? 'never'} s after ${r.levels} levels; window at 100 m ${r.ready ?? 'never'} s; a frame ${(r.frame_s * 1000).toFixed(1)} ms (called for ${r.calls} frames, withheld ${r.withheld})`);
     runs.push(r);
   }
   out[name] = {
@@ -90,8 +96,8 @@ for (const [name, port] of [['main', process.env.PORT_MAIN], ['head', process.en
     frame_s: median(runs.map((r) => r.frame_s)),
   };
 }
-const allow = out.head.levels * out.head.frame_s;
-console.log(`medians of ${RUNS}: far field whole main ${out.main.whole} s, head ${out.head.whole} s; window at 100 m main ${out.main.ready} s, head ${out.head.ready} s; allowed ${allow.toFixed(2)} s (${out.head.levels} levels x ${(out.head.frame_s * 1000).toFixed(1)} ms)`);
+const allow = out.head.levels * out.main.frame_s;
+console.log(`medians of ${RUNS}: far field whole main ${out.main.whole} s, head ${out.head.whole} s; window at 100 m main ${out.main.ready} s, head ${out.head.ready} s; allowed ${allow.toFixed(2)} s (${out.head.levels} levels x main's frame ${(out.main.frame_s * 1000).toFixed(1)} ms; this build's frame ${(out.head.frame_s * 1000).toFixed(1)} ms)`);
 const fails = [];
 if (!(out.head.whole <= out.main.whole + allow)) fails.push(`the far field is whole ${out.head.whole} s in, main's ${out.main.whole} s`);
 if (!(out.head.ready <= out.main.ready + allow)) fails.push(`a window stands at 100 m after ${out.head.ready} s, main's after ${out.main.ready} s`);
