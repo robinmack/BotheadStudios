@@ -17600,6 +17600,16 @@ mod app {
                 .collect()
         }
 
+        /// A gate's: ask for every texel of the window in hand to be built again from what
+        /// is held now. What a window built whole would hold, once nothing is pending.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_built_again_whole(&mut self) {
+            if let Some(build) = self.appearance_build.as_mut() {
+                let (w, h) = (build.pyramid.window.w, build.pyramid.window.h);
+                build.enqueue(crate::terra::pyramid::Rect { x: 0, y: 0, w, h });
+            }
+        }
+
         /// A gate's reading of the window in hand: `[levels, then each level's width and
         /// height]`; nothing where no window is in hand or it carries no cover.
         #[cfg(not(target_arch = "wasm32"))]
@@ -30509,6 +30519,139 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             );
             circumstances(&format!("after {name}"));
         }
+    }
+
+    /// ★ **THE WINDOW DRAWN IS THE WINDOW BUILT WHOLE FROM WHAT IS HELD** (docs/46 row 118;
+    /// a probe ordered by the Claude on Robin's Mac, 2027-01-01, kept as a gate). The
+    /// ring's law, asked of the detail window. A window's texels are built again under
+    /// the tiles that land (`rebuild_window_under`, each tile's own box and a texel), but
+    /// a tile's say fades across 64 of its texels from an edge with nothing held beyond,
+    /// so a tile's coming changes what its NEIGHBOURS say up to 64 texels in; and tiles
+    /// let go are not told to the window at all. Held, at a coast through a descent and a
+    /// climb (320 x 200): at rest at each pose, every level of the window's cover means
+    /// equals, number for number, the same window with every texel built again from what
+    /// is held then; and building it again a second time changes nothing (the control).
+    /// Printed: the texels differing at each level, where they lie and by how much.
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU: the window through a descent and a climb"]
+    fn the_window_drawn_is_the_window_built_whole_from_what_is_held() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let read = |terra: &app::Terra| -> Vec<Vec<f32>> {
+            let levels = terra.window_cover_levels();
+            (0..levels.first().copied().unwrap_or(0))
+                .map(|l| terra.window_cover_level(l))
+                .collect()
+        };
+        let mut failed = Vec::new();
+        for (name, alt, pitch) in [
+            ("10 km", 1.0e4f64, -1.2f64),
+            ("1 km", 1.0e3, -0.5),
+            ("100 m", 100.0, -0.3),
+            ("1 km again", 1.0e3, -0.5),
+            ("10 km again", 1.0e4, -1.2),
+        ] {
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            come_to_rest(&mut terra);
+            let dims = terra.window_cover_levels();
+            let drawn = read(&terra);
+            if drawn.is_empty() {
+                println!("WINDOW WHOLE at {name}: no window with cover in hand");
+                continue;
+            }
+            let counts = terra.store_counts();
+            terra.window_built_again_whole();
+            come_to_rest(&mut terra);
+            assert_eq!(
+                counts,
+                terra.store_counts(),
+                "nothing landed or left meanwhile at {name}"
+            );
+            assert_eq!(
+                dims,
+                terra.window_cover_levels(),
+                "the same window at {name}"
+            );
+            let whole = read(&terra);
+            terra.window_built_again_whole();
+            come_to_rest(&mut terra);
+            let again = read(&terra);
+            let control: usize = whole
+                .iter()
+                .zip(&again)
+                .map(|(a, b)| {
+                    a.chunks_exact(16)
+                        .zip(b.chunks_exact(16))
+                        .filter(|(a, b)| a != b)
+                        .count()
+                })
+                .sum();
+            let back: usize = drawn
+                .iter()
+                .zip(&again)
+                .map(|(a, b)| {
+                    a.chunks_exact(16)
+                        .zip(b.chunks_exact(16))
+                        .filter(|(a, b)| a != b)
+                        .count()
+                })
+                .sum();
+            println!("WINDOW WHOLE at {name}: the window drawn against the one built again twice, {back} differ");
+            let mut differ = Vec::new();
+            for (l, (a, b)) in drawn.iter().zip(&whole).enumerate() {
+                let w = dims[1 + 2 * l] as usize;
+                let (mut n, mut most) = (0usize, 0.0f32);
+                let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+                let mut by_number = [0usize; 16];
+                for (i, (a, b)) in a.chunks_exact(16).zip(b.chunks_exact(16)).enumerate() {
+                    if a != b {
+                        n += 1;
+                        let (x, y) = (i % w, i / w);
+                        (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                        for k in 0..16 {
+                            if a[k] != b[k] {
+                                by_number[k] += 1;
+                                most = most.max((a[k] - b[k]).abs());
+                            }
+                        }
+                    }
+                }
+                if l == 0 && n > 0 {
+                    println!(
+                        "WINDOW WHOLE at {name}: level 0, {n} of {} texels differ, in x {x0}..={x1}, y {y0}..={y1}; by most {most}; of the sixteen numbers {by_number:?}",
+                        a.len() / 16
+                    );
+                }
+                differ.push((n, most));
+            }
+            println!(
+                "WINDOW WHOLE at {name}: texels differing from the window built whole, level by level (count, most) {differ:?}; built again a second time {control} differ; levels {dims:?}"
+            );
+            if control > 0 || differ.iter().any(|(n, _)| *n > 0) {
+                failed.push(format!("{name}: {differ:?}, control {control}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "the window drawn is not the window built whole from what is held: {failed:?}"
+        );
     }
 
     /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
