@@ -3,6 +3,30 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2027-01-01 — four expectations, three of them wrong
+
+**What.** A night of probes on `plants-to-a-pixel`, each with its outcome stated first.
+The plant set's two-valued size did not come again (24 fresh worlds of 24 within 1.2 %),
+nor did the Moon's odd picture at 100 km (48 of 48); both are now gates that pass and
+print what the machine was doing, and every timing run carries those lines. The detail
+window is not stale in a neighbour's fading edge, as I had written from the code: it
+equals the window built whole at every pose but for six texels that flip by one float
+step, and those are the device's relief. First paint's allowance was taken from this
+branch's own slow frame; restated at main's, the check fails by 5.5 s. The slope gate's
+high-Sun misfit is not the slope and not, as I then supposed, the read between held Sun
+heights.
+
+**Why.** Each of these had a cause written beside it that nobody had tested. Three of the
+four causes were mine and were wrong; the gates and the ledger now say what was measured
+instead.
+
+**Verified.** `six_runs_of_one_pose_rest_at_one_set`, `sixteen_moons_at_100_km_are_one_picture`
+and `the_frame_at_three_heights_with_its_circumstances` pass; 
+`the_window_drawn_is_the_window_built_whole_from_what_is_held` fails on six texels and
+passes whole with the relief from the store alone; `web/rig/first_paint.mjs` fails
+(22.6 s against main's 17.1 s, 0.28 s allowed). Native suite 849 pass. Figures in
+docs/46 row 118.
+
 ## 2027-01-01 — a mend that mended, and was not worth it
 
 The ring mended by rectangles passed its gate and I took it out. The gate earned its keep
