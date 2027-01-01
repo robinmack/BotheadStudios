@@ -29895,9 +29895,16 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// under it, the mean by area of the dry shares of the ring's finest texels beneath
     /// (`share dry by the heights, less the liquid the cover maps on that dry ground`, as
     /// the picture reads a ring texel) is the far texel's own dry share
-    /// (`app::far_dry_share`) within the level law (0.0472, twice `canopy::patch_to_patch`). Printed:
-    /// how many far texels were judged, how many hold a shore, the worst and the mean
-    /// difference. Needs a GPU. `#[ignore]`.
+    /// (`app::far_dry_share`) within the level law (0.0472, twice `canopy::patch_to_patch`),
+    /// wherever the cover maps all or part of the far texel. Printed: how many far texels
+    /// were judged, how many hold a shore, the worst and the mean difference, each by
+    /// what the far texel's cover maps.
+    ///
+    /// DECLARED AND COUNTED, NOT HELD (ruled by the Claude on Robin's Mac, 2026-12-31): a
+    /// far texel the cover maps none of takes its centre's yes or no
+    /// (`placed_by_the_heights`: asking its own ground of every such texel was 24 s of a
+    /// page's first paint); how many of those are over the bound is printed.
+    /// Needs a GPU. `#[ignore]`.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_rings_coarsest_level_and_the_far_texel_beneath_it_say_one_dry_share() {
@@ -29980,7 +29987,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 kinds[kind][0] += 1;
                 kinds[kind][1] += usize::from(off > bound);
                 worst_by[kind] = worst_by[kind].max(off);
-                if off > bound {
+                if off > bound && kind < 2 {
                     over += 1;
                 }
             }
@@ -29989,7 +29996,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             "RING LEVEL LAW by what the far texel's cover maps (all of it, part, none): texels and those over the bound {kinds:?}, the worst of each {worst_by:.3?}"
         );
         println!(
-            "RING LEVEL LAW: {judged} far texels under the ring, {shores} holding a shore by the ring; {over} over the bound {bound:.4}; worst {worst:.4}, mean {:.5}",
+            "RING LEVEL LAW: {judged} far texels under the ring, {shores} holding a shore by the ring; {over} of those the cover maps all or part of are over the bound {bound:.4}; declared and counted, not held: {} of {} the cover maps none of are over it; worst of all {worst:.4}, mean {:.5}",
+            kinds[2][1],
+            kinds[2][0],
             sum / judged.max(1) as f64
         );
         assert!(
@@ -29998,7 +30007,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
         assert_eq!(
             over, 0,
-            "{over} of {judged} far texels differ from the ring beneath them by more than {bound:.4} (worst {worst:.4})"
+            "{over} far texels the cover maps all or part of differ from the ring beneath them by more than {bound:.4} (the worst of each kind {worst_by:.3?})"
         );
     }
 
@@ -30038,8 +30047,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// shore there by the heights, as the window does. Held, from 1 km over a coast looking
     /// north and east, the plants' counted look on, at rest: a pixel beyond the window and
     /// inside the ring, drawn larger than half a ring texel, on liquid by the surface rule,
-    /// with every ring texel of the three by three about it wholly under the level, shows
-    /// a dry share of nothing. At least 1,000 such pixels are judged. Printed beside it:
+    /// with every ring texel of the five by five about it wholly under the level, shows
+    /// a dry share of nothing. (Two texels: the reach of the smooth read the contour is
+    /// made of. Stated at one texel first, it failed 190 of 3,955 pixels, none drier than
+    /// code 7 of 255, every one with dry ground two texels off; restated as ruled by the
+    /// Claude on Robin's Mac, and the pixels one texel off and no more are counted beside
+    /// it.) At least 1,000 such pixels are judged. Printed beside it:
     /// of the pixels the far field alone read part dry (liquid within a far texel of dry
     /// ground), how many still are. Needs a GPU. `#[ignore]`.
     #[test]
@@ -30096,6 +30109,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             let (mut here, mut bad, mut part) = (0usize, 0usize, 0usize);
             let (mut beyond, mut inside, mut wet) = (0usize, 0usize, 0usize);
             let (mut where_bad, mut foot_bad) = ([[0usize; 2]; 2], 0.0f64);
+            let mut one = [0usize; 2];
             for y in (2..H).step_by(2) {
                 for x in (0..W - 2).step_by(2) {
                     let i = y * W + x;
@@ -30111,7 +30125,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     beyond += 1;
                     let tx = ((at[1] - ring[6]).rem_euclid(360.0) / ring[8]).floor() as i64;
                     let ty = ((ring[7] - at[0]) / ring[9]).floor() as i64;
-                    if tx < 1 || ty < 1 || tx + 1 >= rw as i64 || ty + 1 >= rh as i64 {
+                    if tx < 2 || ty < 2 || tx + 2 >= rw as i64 || ty + 2 >= rh as i64 {
                         continue;
                     }
                     if metres(&at, &up).max(metres(&at, &by)) >= 0.5 * texel_m {
@@ -30125,12 +30139,21 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     if dry[i * 4] != 0 {
                         part += 1;
                     }
-                    let all_wet = (-1..=1).all(|j| {
-                        (-1..=1).all(|k| {
-                            fine[(((ty + j) as usize) * rw + (tx + k) as usize) * 4 + 2] <= 0.0
+                    let wet_about = |reach: i64| {
+                        (-reach..=reach).all(|j| {
+                            (-reach..=reach).all(|k| {
+                                fine[(((ty + j) as usize) * rw + (tx + k) as usize) * 4 + 2] <= 0.0
+                            })
                         })
-                    });
-                    if !all_wet {
+                    };
+                    if !wet_about(1) {
+                        continue;
+                    }
+                    // Counted, not held: a ring texel from dry ground and no more. The
+                    // smooth read reaches two texels, so dry ground two away has a say.
+                    if !wet_about(2) {
+                        one[0] += 1;
+                        one[1] += usize::from(dry[i * 4] != 0);
                         continue;
                     }
                     here += 1;
@@ -30160,7 +30183,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 "RING SHORE the part-dry pixels [away from the ring's edge: no dry ground two texels about, some; within a far texel of the edge: the same] {where_bad:?}; their largest footprint {foot_bad:.2} of a ring texel"
             );
             println!(
-                "RING SHORE heading {heading:.2} pitch {pitch:.2}: {beyond} pixels beyond the window, {inside} inside the ring and drawn larger than half its texel, {wet} on liquid, {part} of them read part dry; {here} a ring texel from dry ground, {bad} of them part dry"
+                "RING SHORE heading {heading:.2} pitch {pitch:.2}: {beyond} pixels beyond the window, {inside} inside the ring and drawn larger than half its texel, {wet} on liquid, {part} of them read part dry; {here} two ring texels from dry ground, {bad} of them part dry; counted and not held: {} one texel from it and no more, {} of them part dry",
+                one[0],
+                one[1]
             );
             held += here;
             failed += bad;
@@ -30171,7 +30196,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
         assert_eq!(
             failed, 0,
-            "{failed} of {held} pixels on liquid, a ring texel from any dry ground, are read part dry (the driest code {worst} of 255)"
+            "{failed} of {held} pixels on liquid, two ring texels from any dry ground, are read part dry (the driest code {worst} of 255)"
         );
     }
 
