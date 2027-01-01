@@ -13473,23 +13473,12 @@ mod app {
                 }
             };
             let ask = self.cover_ask();
-            let d = wanted.deg_per_texel();
             let mut row = Vec::with_capacity(wanted.w as usize);
             while !ring.whole() {
                 let y = ring.rows();
-                let foot = wanted.texel_m(self.planet_radius, y)[1];
                 row.clear();
                 for x in 0..wanted.w {
-                    let (la, lo) = wanted.centre(x, y);
-                    let s = self.surface_over(la, lo, Some(foot), Some(foot));
-                    let means = self.placed_by_the_heights(
-                        self.cover_means_at(la, lo, Some(foot), &ask),
-                        &s,
-                        (la, lo),
-                        d,
-                        true,
-                    );
-                    row.push(means[3]);
+                    row.push(self.nest_ring_texel(&wanted, &ask, x, y));
                 }
                 ring.add_row(&row);
                 if slice_ms > 0.0 && (crate::clock::now_seconds() - t0) * 1000.0 >= slice_ms {
@@ -13516,6 +13505,48 @@ mod app {
             self.nest_ring_last_ms = std::mem::take(&mut self.nest_ring_ms);
             self.nest_ring_stamps[0] = self.nest_ring_stamps[1];
             self.nest_ring = Some(ring);
+        }
+
+        /// A texel of a ring: the liquid's layer by the window's own texel rule
+        /// (`placed_by_the_heights` of the cover's means over the texel's footprint). The
+        /// one rule, for the ring drawn and for a gate's sampled whole.
+        fn nest_ring_texel(
+            &self,
+            window: &crate::terra::pyramid::Window,
+            ask: &CoverAsk,
+            x: u32,
+            y: u32,
+        ) -> [f32; 4] {
+            let foot = window.texel_m(self.planet_radius, y)[1];
+            let (la, lo) = window.centre(x, y);
+            let s = self.surface_over(la, lo, Some(foot), Some(foot));
+            self.placed_by_the_heights(
+                self.cover_means_at(la, lo, Some(foot), ask),
+                &s,
+                (la, lo),
+                window.deg_per_texel(),
+                true,
+            )[3]
+        }
+
+        /// A gate's: the ring drawn, sampled whole now from what is held, a level of it
+        /// (`nest_ring_level`'s shape). Empty where none stands.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn nest_ring_sampled_whole(&self, level: u32) -> Vec<f32> {
+            let Some(w) = self.nest_ring.as_ref().map(|r| r.window) else {
+                return Vec::new();
+            };
+            let ask = self.cover_ask();
+            let mut ring = crate::terra::nest::Ring::new(w);
+            for y in 0..w.h {
+                let row: Vec<[f32; 4]> = (0..w.w)
+                    .map(|x| self.nest_ring_texel(&w, &ask, x, y))
+                    .collect();
+                ring.add_row(&row);
+            }
+            ring.levels
+                .get(level as usize)
+                .map_or(Vec::new(), |l| l.iter().flatten().copied().collect())
         }
 
         /// The patch pyramid's window: the ground the asked-for tile patch covers, on the land-cover
@@ -30225,6 +30256,108 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(
             failed, 0,
             "{failed} of {held} pixels on liquid, two ring texels from any dry ground, are read part dry (the driest code {worst} of 255)"
+        );
+    }
+
+    /// ★ **THE RING DRAWN IS THE RING SAMPLED WHOLE FROM WHAT IS HELD** (docs/46 row 118;
+    /// ordered by the Claude on Robin's Mac, 2027-01-01). What a ring texel holds is read
+    /// from the height and cover tiles held at its place, and those come and go with the
+    /// eye: a ring is owed again when they change, whichever store changed and whether
+    /// tiles came or were let go, so it does not hold what was read from where the eye
+    /// has been.
+    ///
+    /// Held, on the shipped Earth at the coast, at rest at each of 10 km, 1 km, 100 m, 1 km
+    /// again, 10 km again and 100 km: every level of the ring drawn is, texel for texel,
+    /// the same ring sampled whole there and then. Printed: how many texels differ, level
+    /// by level, where they lie and in which of the four numbers.
+    ///
+    /// (Written as the gate for a ring MENDED by rectangles under the tiles that changed.
+    /// That was built, passed this, and saved nothing, and was taken out: see the ledger.
+    /// What it found stays true of any mend: a tile's coming or going changes its
+    /// neighbours' reading 64 texels in from the shared edge, `heights::EDGE_FADE_TEXELS`.)
+    /// Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU: the ring about the eye through a descent and a climb"]
+    fn the_ring_drawn_is_the_ring_sampled_whole_from_what_is_held() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        let poses = [
+            ("10 km", 1.0e4f64, -1.2f64),
+            ("1 km", 1.0e3, -0.5),
+            ("100 m", 100.0, -0.3),
+            ("1 km again", 1.0e3, -0.5),
+            ("10 km again", 1.0e4, -1.2),
+            ("100 km", 1.0e5, -1.5),
+        ];
+        let mut failed = Vec::new();
+        for (name, alt, pitch) in poses {
+            terra.place_camera(lat, lon, alt, 0.0, pitch);
+            come_to_rest(&mut terra);
+            let ring = terra.nest_ring();
+            assert!(
+                !ring.is_empty(),
+                "a ring stands about the eye at rest at {name}"
+            );
+            let mut differ = Vec::new();
+            for l in 0..ring[2] as u32 {
+                let (drawn, whole) = (terra.nest_ring_level(l), terra.nest_ring_sampled_whole(l));
+                assert_eq!(drawn.len(), whole.len());
+                let n = drawn
+                    .chunks_exact(4)
+                    .zip(whole.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                differ.push(n);
+                if l == 0 && n > 0 {
+                    let w = ring[0] as usize;
+                    let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, usize::MAX, 0usize);
+                    let (mut by, mut most) = ([0usize; 4], [0.0f32; 4]);
+                    for (i, (a, b)) in drawn.chunks_exact(4).zip(whole.chunks_exact(4)).enumerate()
+                    {
+                        if a != b {
+                            let (x, y) = (i % w, i / w);
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                            y0 = y0.min(y);
+                            y1 = y1.max(y);
+                            for c in 0..4 {
+                                if a[c] != b[c] {
+                                    by[c] += 1;
+                                    most[c] = most[c].max((a[c] - b[c]).abs());
+                                }
+                            }
+                        }
+                    }
+                    println!("RING WHOLE at {name}: the finest level's differing texels lie in x {x0}..={x1}, y {y0}..={y1}; by number [cover liquid, unmapped, dry by heights, height] {by:?}, the most apart {most:?}");
+                }
+            }
+            println!(
+                "RING WHOLE at {name}: texels differing from the ring sampled whole, level by level {differ:?}; the ring drawn took {:.0} ms to sample",
+                ring[12]
+            );
+            if differ.iter().any(|n| *n > 0) {
+                failed.push(format!("{name} {differ:?}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "the ring drawn is not the ring sampled whole: {failed:?}"
         );
     }
 

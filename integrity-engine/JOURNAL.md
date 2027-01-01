@@ -3,6 +3,15 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2027-01-01 — a mend that mended, and was not worth it
+
+The ring mended by rectangles passed its gate and I took it out. The gate earned its keep
+first: a tile's coming changes its neighbours, sixty-four texels in, and a mend that
+sampled only under the tile was wrong by a hundred and fifty metres. Then the count: most
+of a ring changes when the eye comes down. And I compared it with the wrong whole, the
+cheap one at 10 km, and said eight per cent; it is a third. The figure I reported decided
+the fall-back. That goes back to be ruled on the right number.
+
 ## 2026-12-31 — the ring judged the far field, not the other way
 
 The ring was built to hold a shore the far field cannot. Its level gate, ring against the
