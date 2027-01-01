@@ -1414,6 +1414,14 @@ mod app {
         cover: Option<[Vec<[f32; 4]>; crate::terra::pyramid::COVER_LAYERS]>,
     }
 
+    /// **The dry share of a far texel, from its stored means** (the liquid's layer): what
+    /// `globe.wgsl` computes of them beyond the window. Stated here for the gate that
+    /// holds a level to the mean of the level below.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn far_dry_share(c: [f64; 4]) -> f64 {
+        (1.0 - c[0] - c[1] * (1.0 - c[2])).clamp(0.0, 1.0)
+    }
+
     /// What the plants' shares at a point are read from (`Terra::cover_mixture`).
     struct PlantCover<'a> {
         cover: Option<&'a crate::terra::cover::Store>,
@@ -13292,6 +13300,23 @@ mod app {
             out.extend(cover[3][i][..2].iter().map(|&v| f64::from(v)));
             out.extend(g.albedo[i].iter().map(|&v| f64::from(v)));
             out.push(f64::from(u8::from(usize::from(g.material[i]) == liquid)));
+            out
+        }
+
+        /// A gate's reading of the far field's finest level: its width and height, then each
+        /// texel's four means of the liquid's layer (`pyramid::Level::cover`, layer 3).
+        /// Empty where the far field shown holds no cover.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn far_liquid_means(&self) -> Vec<f32> {
+            let Some((g, cover)) = self
+                .appearance_globe_look
+                .as_ref()
+                .and_then(|g| Some((g, g.cover.as_ref()?)))
+            else {
+                return Vec::new();
+            };
+            let mut out = vec![g.w as f32, g.h as f32];
+            out.extend(cover[3].iter().flatten());
             out
         }
 
@@ -29124,8 +29149,13 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// texels hold no dry ground by the heights (a hundred points each), is not dry at all
     /// (`set_ground_shows_dry`: code 0), so nothing of the plants' look is in it. This is
     /// not a sharp far shore: within a texel of dry ground the far field still cannot say
-    /// where the shore lies. DECLARED: where a pixel's footprint is a texel or more the
-    /// sampler's own filter answers, over the footprint, and is not held here.
+    /// where the shore lies: such pixels are COUNTED and printed, not held (measured
+    /// 2026-12-31: 2,538 of 2,538 in the first view, on average 0.55 dry; 5,282 of 5,282
+    /// in the second, 0.32). Where a
+    /// pixel's footprint is a texel or more the sampler's own filter answers, over the
+    /// footprint; the level gate on the store
+    /// (`a_far_texels_dry_share_is_the_mean_of_the_dry_shares_beneath_it`) holds that
+    /// read to the mean of what is beneath it.
     ///
     /// Needs a GPU. `#[ignore]`.
     #[test]
@@ -29182,6 +29212,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             let mut dry_in: std::collections::HashMap<(i64, i64), bool> = Default::default();
             let (mut here, mut bad) = (0usize, 0usize);
             let (mut beyond, mut larger, mut wet) = (0usize, 0usize, 0usize);
+            let (mut beside, mut beside_dry, mut beside_sum) = (0usize, 0usize, 0.0f64);
             for y in (2..H).step_by(2) {
                 for x in (0..W - 2).step_by(2) {
                     let i = y * W + x;
@@ -29218,6 +29249,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         });
                     }
                     if any_dry {
+                        // Counted, not held: liquid within a far texel of dry ground.
+                        beside += 1;
+                        if dry[i * 4] != 0 {
+                            beside_dry += 1;
+                            beside_sum += f64::from(dry[i * 4]) / 255.0;
+                        }
                         continue;
                     }
                     here += 1;
@@ -29230,6 +29267,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             println!(
                 "FAR SHORE heading {heading:.2} pitch {pitch:.2}: {beyond} pixels beyond the window, {larger} drawn larger than a far texel, {wet} on liquid by the heights; {here} pixels on liquid a far texel from dry ground, {bad} of them part dry (the driest code {worst})"
             );
+            println!(
+                "FAR SHORE heading {heading:.2} pitch {pitch:.2}, counted and not held: {beside} pixels on liquid within a far texel of dry ground, {beside_dry} of them part dry, on average {:.3} dry",
+                beside_sum / (beside_dry.max(1) as f64)
+            );
             held += here;
             failed += bad;
         }
@@ -29240,6 +29281,89 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(
             failed, 0,
             "{failed} of {held} pixels on liquid, a far texel from any dry ground, are read part dry (the driest code {worst} of 255)"
+        );
+    }
+
+    /// ★ **A FAR TEXEL'S DRY SHARE IS THE MEAN OF THE DRY SHARES BENEATH IT** (docs/73 §8 rule
+    /// 3, §8.11; docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31). A level
+    /// of the far field is the mean, by area, of the level below, and so is anything a
+    /// filter makes of its texels. The dry share was computed of those means as a product
+    /// (the unmapped share by the share the heights call under the liquid), and the mean
+    /// of a product is not the product of the means: wherever a texel of liquid lies
+    /// beside one holding dry ground, the coarser texel over the two, and every read
+    /// between them, said more dry ground than the two hold.
+    ///
+    /// Held over the whole body shown: for every two texels side by side in a row of the
+    /// far field's finest level (equal areas), the dry share computed of the mean of their
+    /// stored means is the mean of their two dry shares, to 1e-5 (the store is in single
+    /// precision). The computation is the picture's own, stated in `app::far_dry_share`.
+    /// Body-neutral: any liquid beside any dry ground.
+    ///
+    /// ★ OPEN AND FAILING (2026-12-31): 14,003 of 893,025 pairs on Earth, the most 0.237
+    /// of a texel more dry than the two hold. A mend was built and withdrawn the same day:
+    /// the product stored in the far texel's fourth place (where its height over the
+    /// level is) passed this gate and moved the slope gate from 2.7 % to 13.2 %, since a
+    /// window's texels not yet built draw their shore by that height. The product needs
+    /// a place of its own (docs/46 row 118).
+    ///
+    /// Needs a GPU (a far field is built by a device's scene). `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_far_texels_dry_share_is_the_mean_of_the_dry_shares_beneath_it() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(53.35, -6.08, 1.0e3, 0.0, -0.5);
+        come_to_rest(&mut terra);
+        let far = terra.far_liquid_means();
+        assert!(far.len() > 2, "the far field holds the cover's means");
+        let (w, h) = (far[0] as usize, far[1] as usize);
+        let at = |x: usize, y: usize| -> [f64; 4] {
+            let i = 2 + (y * w + x) * 4;
+            [far[i], far[i + 1], far[i + 2], far[i + 3]].map(f64::from)
+        };
+        let (mut pairs, mut differ, mut worst, mut part) = (0usize, 0usize, 0.0f64, 0usize);
+        for y in 0..h {
+            for x in (0..w - 1).step_by(2) {
+                let (a, b) = (at(x, y), at(x + 1, y));
+                let mean = [0, 1, 2, 3].map(|c| 0.5 * (a[c] + b[c]));
+                let of_mean = app::far_dry_share(mean);
+                let mean_of = 0.5 * (app::far_dry_share(a) + app::far_dry_share(b));
+                pairs += 1;
+                if mean_of > 0.0 && mean_of < 1.0 {
+                    part += 1;
+                }
+                let d = (of_mean - mean_of).abs();
+                worst = worst.max(d);
+                if d > 1.0e-5 {
+                    differ += 1;
+                }
+            }
+        }
+        println!(
+            "FAR LEVELS: {pairs} pairs of far texels ({w} x {h}), {part} part dry; in {differ} the dry share of their mean is not the mean of their dry shares (the most {worst:.4})"
+        );
+        assert!(
+            part >= 1000,
+            "the body holds liquid beside dry ground to judge by: {part}"
+        );
+        assert_eq!(
+            differ, 0,
+            "{differ} of {pairs} pairs: the dry share of the mean is not the mean of the dry shares (the most {worst:.4})"
         );
     }
 

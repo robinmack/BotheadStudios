@@ -3,6 +3,16 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — "nothing reads it" was not checked
+
+I stored the far texel's product where its height over the level had been, and wrote
+that nothing read that height. A window's unbuilt texels do. The level gate passed and
+the slope gate went from 2.7 % to 13 %. Withdrawn the same evening; the gate stays,
+failing, with its count. Before taking a slot, grep for every reader of it.
+
+I had also recommended the piece as a cure for the cream beside the land. It could not
+be one, and I said so only after the order to build it had come.
+
 ## 2026-12-31 — a product of two smoothed means
 
 Open sea a texel and a half from Ireland read a fifth dry. The far texel there stores a
