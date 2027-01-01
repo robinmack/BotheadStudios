@@ -10009,46 +10009,6 @@ mod app {
             Some((measured, beneath + w * (e - beneath)))
         }
 
-        /// Whether the patch still has texels to build — queued, or owed: tiles held that it has
-        /// not integrated because the stream has not settled yet (docs/46 row 98).
-        pub fn appearance_pending(&self) -> bool {
-            // A window still being made ready is work in hand, whatever the one before holds;
-            // and so is the body's first far field on its own grid, which every window waits
-            // for (docs/46 row 115).
-            if self.appearance_filling.is_some()
-                || self.nest_ring_owed()
-                || self.appearance_window_wanted
-                || self.appearance_just_opened
-                || self.appearance_globe_coarse
-                // Data that has landed and is held back is work the picture still owes.
-                || self.landed_and_not_adopted()
-                // And a far field on its way in: the picture is still going over to it.
-                || self.far_field_arriving.is_some()
-                || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
-                    && (self.body_data_owed() || self.far_field_lacks_body_data()))
-            {
-                return true;
-            }
-            self.appearance_build.as_ref().is_some_and(|b| {
-                b.pending()
-                    || self.appearance_opening.is_some()
-                    // A tile asked for is on its way until the stream has ended (a rig's
-                    // finish says so): after that it is not coming, and it was counted as
-                    // work for ever in a world whose host answers no ring tile (docs/46 row
-                    // 118).
-                    || if self.body_stream_ended {
-                        !self.tiles.smoothed()
-                    } else {
-                        !self.tiles.settled()
-                    }
-                    || self
-                        .tiles
-                        .held_nearest_first()
-                        .iter()
-                        .any(|id| !self.appearance_tiles_built.contains(id))
-            })
-        }
-
         /// How long the last frame spent on the patch build, ms, and how many texels it built.
         pub fn appearance_last_slice(&self) -> (f64, usize) {
             let st = &self.appearance_build_stats;
@@ -14303,6 +14263,67 @@ mod app {
                 (Some(first), Some(whole)) => whole - first,
                 _ => -1.0,
             }
+        }
+
+        /// Whether the patch still has texels to build — queued, or owed: tiles held that it has
+        /// not integrated because the stream has not settled yet (docs/46 row 98).
+        pub fn appearance_pending(&self) -> bool {
+            // A window still being made ready is work in hand, whatever the one before holds;
+            // and so is the body's first far field on its own grid, which every window waits
+            // for (docs/46 row 115).
+            if self.appearance_filling.is_some()
+                || self.nest_ring_owed()
+                || self.appearance_window_wanted
+                || self.appearance_just_opened
+                || self.appearance_globe_coarse
+                // Data that has landed and is held back is work the picture still owes.
+                || self.landed_and_not_adopted()
+                // And a far field on its way in: the picture is still going over to it.
+                || self.far_field_arriving.is_some()
+                || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
+                    && (self.body_data_owed() || self.far_field_lacks_body_data()))
+            {
+                return true;
+            }
+            self.appearance_build.as_ref().is_some_and(|b| {
+                b.pending()
+                    || self.appearance_opening.is_some()
+                    // A tile asked for is on its way until the stream has ended (a rig's
+                    // finish says so): after that it is not coming, and it was counted as
+                    // work for ever in a world whose host answers no ring tile (docs/46 row
+                    // 118).
+                    || if self.body_stream_ended {
+                        !self.tiles.smoothed()
+                    } else {
+                        !self.tiles.settled()
+                    }
+                    || self
+                        .tiles
+                        .held_nearest_first()
+                        .iter()
+                        .any(|id| !self.appearance_tiles_built.contains(id))
+            })
+        }
+
+        /// Whether the picture still has work in hand (`appearance_pending`), for a rig on
+        /// a page to wait on: read-only.
+        pub fn window_pending(&self) -> bool {
+            self.appearance_pending()
+        }
+
+        /// The detail window's pieces by who answered for their relief, since the engine
+        /// stood (docs/74 §10): the device, or the store where the device's answer was not
+        /// back; how many pieces were asked of the device, how many were taken with their
+        /// ask in flight, and how many times the build put a piece off to wait. Read-only.
+        pub fn window_pieces(&self) -> String {
+            self.rings_feed
+                .as_ref()
+                .map_or("no pieces asked of the device".to_string(), |f| {
+                    format!(
+                        "pieces from the device {}, from the store {}; asked of the device {}, taken with the ask in flight {}, put off to wait {}",
+                        f.pieces[0], f.pieces[1], f.asked_n, f.late, f.waited
+                    )
+                })
         }
 
         /// The loading of the page in one line: frames called for, withheld and given,
@@ -30844,6 +30865,24 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
         terra.render().expect("a frame");
         assert_eq!(terra.far_field_whole_s(), whole, "kept from the first time");
+        // The window's own readings: at rest nothing is pending, and a window built over
+        // the coast names its pieces.
+        terra.place_camera(53.35, -6.08, 1.0e4, 0.0, -1.2);
+        terra.render().expect("a frame");
+        assert!(terra.window_pending(), "a window is owed at a new pose");
+        come_to_rest(&mut terra);
+        assert!(!terra.window_pending(), "at rest nothing is pending");
+        let pieces = terra.rings_feed_pieces();
+        assert!(pieces[0] > 0.0, "pieces were answered by the device");
+        assert!(
+            terra.window_pieces().starts_with(&format!(
+                "pieces from the device {}, from the store {};",
+                pieces[0], pieces[1]
+            )),
+            "{}",
+            terra.window_pieces()
+        );
+        println!("LOAD READING: {}", terra.window_pieces());
         println!("LOAD READING: {}", terra.load_reading());
     }
 
