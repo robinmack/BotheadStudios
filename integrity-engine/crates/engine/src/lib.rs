@@ -30654,6 +30654,98 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
+    /// ★ **SIXTEEN MOONS AT 100 KM ARE ONE PICTURE** (docs/46 row 118). The Moon's picture at
+    /// 100 km was two-valued: one run in sixteen, at this branch's head and before its
+    /// ring alike, gave another digest than the rest, the other four heights of the same
+    /// descent never. Held: sixteen worlds made afresh, each brought from 400 km to 100 km
+    /// over the Moon's own heights with the picture's work finished, give one picture,
+    /// pixel for pixel, and each is the same picture again 200 frames later. Printed for
+    /// each: the tiles fed, whether the mesh or the window still had work, the stores'
+    /// counts, the mesh's digest, and where a differing picture differs; and what the
+    /// machine was doing before and after. Needs a GPU and the tiles. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU and the Moon's tiles"]
+    fn sixteen_moons_at_100_km_are_one_picture() {
+        own_host();
+        let dir = "/var/www/integrity/bodies/moon/height".to_string();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json =
+            std::fs::read_to_string(root.join("web/public/worlds/moon/world.json")).expect("moon");
+        let fnv = |px: &[u8]| {
+            px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| {
+                (h ^ u64::from(v)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        };
+        let diff = |x: &[u8], y: &[u8]| {
+            let (mut n, mut x0, mut x1, mut y0, mut y1, mut most) =
+                (0usize, 640usize, 0usize, 400usize, 0usize, 0i32);
+            for (i, (p, q)) in x.chunks_exact(4).zip(y.chunks_exact(4)).enumerate() {
+                if p != q {
+                    n += 1;
+                    let (px, py) = (i % 640, i / 640);
+                    (x0, x1, y0, y1) = (x0.min(px), x1.max(px), y0.min(py), y1.max(py));
+                    for k in 0..3 {
+                        most = most.max((i32::from(p[k]) - i32::from(q[k])).abs());
+                    }
+                }
+            }
+            (
+                n,
+                format!("{n} px differ, x {x0}..={x1}, y {y0}..={y1}, by most {most}"),
+            )
+        };
+        circumstances("before the Moons");
+        let mut first: Option<Vec<u8>> = None;
+        let mut failed = Vec::new();
+        for run in 0..16 {
+            let mut terra =
+                pollster::block_on(app::Terra::headless(640, 400)).expect("headless Terra");
+            terra
+                .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+                .expect("loads");
+            terra.set_alt_bounds(0.05, 8.0e10);
+            terra.set_epoch_sun_over_lon(-11.4 + 60.0);
+            let mut fed = Vec::new();
+            for (alt, pitch) in [(4.0e5f64, -1.5f64), (1.0e5, -1.5)] {
+                terra.place_camera(-43.3, -11.4, alt, 0.0, pitch);
+                fed.push(feed_body_heights(&mut terra, &dir));
+                terra.finish_appearance();
+                for _ in 0..3 {
+                    terra.render().expect("a frame");
+                }
+            }
+            let a = terra.frame_pixels().expect("pixels");
+            let state = (
+                terra.mesh_pending(),
+                terra.appearance_pending(),
+                terra.store_counts(),
+                terra.segment_mesh_digest(),
+            );
+            for _ in 0..200 {
+                terra.render().expect("a frame");
+            }
+            terra.finish_appearance();
+            for _ in 0..3 {
+                terra.render().expect("a frame");
+            }
+            let b = terra.frame_pixels().expect("pixels");
+            let (from_first, said_first) = diff(&a, first.get_or_insert_with(|| a.clone()));
+            let (later, said_later) = diff(&b, &a);
+            println!(
+                "ONE MOON run {run}: fed {fed:?}; digest {:016x}; [mesh pending, window pending, stores, mesh digest] {state:?}; against run 0: {said_first}; 200 frames later against itself: {said_later}",
+                fnv(&a)
+            );
+            if from_first > 0 || later > 0 {
+                failed.push(format!("run {run}: {said_first}; later {said_later}"));
+            }
+        }
+        circumstances("after the Moons");
+        assert!(
+            failed.is_empty(),
+            "sixteen Moons at 100 km are not one picture: {failed:?}"
+        );
+    }
+
     /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
     /// Robin's Mac, 2027-01-01). The plant set is as many plants as the device is measured
     /// to have time for, and that measure was two-valued: at one commit and one pose the
