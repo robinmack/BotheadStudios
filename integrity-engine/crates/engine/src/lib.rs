@@ -30391,6 +30391,126 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
+    /// ★ **A TIMING CARRIES ITS CIRCUMSTANCES** (docs/46 row 118; ruled 2027-01-01). One
+    /// commit at one pose gave a plant two costs on one night and one cost a few hours
+    /// on, and nothing had been written down about the machine either time. So every
+    /// timing run prints, before and after, what the machine was doing: the load average,
+    /// each card's use, clock and power state, and the processes on each card. Read from
+    /// the host (`/proc/loadavg`, `nvidia-smi`); where they cannot be read the line says
+    /// `unrecorded`, and a timing without these lines is to be reported as unrecorded.
+    fn circumstances(label: &str) {
+        let load = std::fs::read_to_string("/proc/loadavg")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unrecorded".into());
+        println!("CIRCUMSTANCES {label}: load average {load}");
+        let said = |args: &[&str]| {
+            std::process::Command::new("nvidia-smi")
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        match said(&[
+            "--query-gpu=index,name,utilization.gpu,clocks.gr,pstate,memory.used",
+            "--format=csv,noheader",
+        ]) {
+            Some(cards) => {
+                for card in cards.lines() {
+                    println!("CIRCUMSTANCES {label}: card [index, name, use, clock, power state, memory] {card}");
+                }
+            }
+            None => println!("CIRCUMSTANCES {label}: cards unrecorded"),
+        }
+        match said(&[]) {
+            Some(all) => {
+                for line in all
+                    .lines()
+                    .skip_while(|l| !l.contains("Processes:"))
+                    .filter(|l| {
+                        l.split_whitespace()
+                            .nth(1)
+                            .is_some_and(|c| c.parse::<u32>().is_ok())
+                    })
+                {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    println!(
+                        "CIRCUMSTANCES {label}: on card {} {}",
+                        words[1],
+                        words[4..words.len().saturating_sub(1)].join(" ")
+                    );
+                }
+            }
+            None => println!("CIRCUMSTANCES {label}: processes on the cards unrecorded"),
+        }
+    }
+
+    /// ★ **THE FRAME AT THREE HEIGHTS, WITH ITS CIRCUMSTANCES** (docs/46 row 118). A
+    /// measure, not a bound: at the coast at 10 km, 1 km and 100 m (1280 x 800, plants
+    /// drawn) the set at rest, the budget's own reading (the bare frame, a plant, the
+    /// plants' pass against the frame bound) and a frame's time over seven reps of 200
+    /// frames drawn back to back, each height between two records of what the machine was
+    /// doing. Held only: a set comes to rest at each. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU: the frame timed at three heights"]
+    fn the_frame_at_three_heights_with_its_circumstances() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra =
+            pollster::block_on(app::Terra::headless(1280, 800)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(-6.08);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        println!("THREE HEIGHTS adapter: {}", terra.adapter_name());
+        for (name, alt, pitch) in [
+            ("10 km", 1.0e4f64, -1.2f64),
+            ("1 km", 1.0e3, -0.5),
+            ("100 m", 100.0, -0.3),
+        ] {
+            circumstances(&format!("before {name}"));
+            terra.place_camera(53.35, -6.08, alt, 0.0, pitch);
+            come_to_rest(&mut terra);
+            assert!(terra.flora_at_rest(), "the set comes to rest at {name}");
+            let _ = terra.frame_pixels();
+            let mut reps = Vec::new();
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                for _ in 0..200 {
+                    terra.render().expect("a frame");
+                }
+                let _ = terra.frame_pixels();
+                reps.push(t.elapsed().as_secs_f64() * 1e3 / 200.0);
+            }
+            reps.sort_by(f64::total_cmp);
+            println!(
+                "THREE HEIGHTS {name}: {} plants in the set, {} drawn, steps cut away {:?}; a frame, 7 reps of 200: least {:.3} ms, middle {:.3}, most {:.3}; {}",
+                terra.flora_count(),
+                terra.flora_drawn_count(),
+                terra.flora_cut(),
+                reps[0],
+                reps[3],
+                reps[6],
+                terra.flora_budget_reading()
+            );
+            circumstances(&format!("after {name}"));
+        }
+    }
+
     /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
     /// Robin's Mac, 2027-01-01). The plant set is as many plants as the device is measured
     /// to have time for, and that measure was two-valued: at one commit and one pose the
@@ -30434,7 +30554,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             terra.add_data(&format!("canopy/{key}"), &table, 0);
             terra.set_draw_flora(true);
             terra.place_camera(lat, lon, 1.0e3, 0.0, -0.5);
+            circumstances(&format!("before run {run}"));
             come_to_rest(&mut terra);
+            circumstances(&format!("after run {run}"));
             println!(
                 "ONE SET run {run}: {} plants at rest; {}",
                 terra.flora_count(),
