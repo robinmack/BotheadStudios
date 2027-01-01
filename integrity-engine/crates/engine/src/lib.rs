@@ -13420,10 +13420,16 @@ mod app {
             }))
         }
 
-        /// What a ring was sampled from: the height store's count of arrivals and
-        /// departures. A ring sampled before the heights under it changed is owed again.
+        /// What a ring was sampled from: the height store's and the cover store's counts
+        /// of arrivals and departures, as one number. A ring sampled before what is held
+        /// under it changed is owed again. (The heights' count alone at first: a ring
+        /// texel reads the cover too, and the gate's statement is "what is held". In
+        /// every run so far the cover's count has moved only when the heights' did, so
+        /// the gate did not catch it; ruled to be watched all the same, 2027-01-01.)
         fn nest_ring_stamp(&self) -> u64 {
-            self.heights.as_ref().map_or(0, |h| h.generation())
+            let heights = self.heights.as_ref().map_or(0, |h| h.generation());
+            let cover = self.cover.as_ref().map_or(0, |c| c.generation());
+            heights.wrapping_mul(0x1_0000_0001).wrapping_add(cover)
         }
 
         /// Whether the ring wanted is not yet the ring drawn.
@@ -13527,6 +13533,16 @@ mod app {
                 window.deg_per_texel(),
                 true,
             )[3]
+        }
+
+        /// A gate's: how many times the height store and the cover store have changed
+        /// what they hold.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn store_counts(&self) -> Vec<u64> {
+            vec![
+                self.heights.as_ref().map_or(0, |h| h.generation()),
+                self.cover.as_ref().map_or(0, |c| c.generation()),
+            ]
         }
 
         /// A gate's: the ring drawn, sampled whole now from what is held, a level of it
@@ -30304,15 +30320,29 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             ("1 km again", 1.0e3, -0.5),
             ("10 km again", 1.0e4, -1.2),
             ("100 km", 1.0e5, -1.5),
+        ]
+        .map(|(name, alt, pitch)| (name, alt, pitch, 0.0f64));
+        // And steps aside at one height, where the cover's tiles may come and go with no
+        // height tile changing: the ring reads both stores.
+        let aside = [
+            ("1 km once more", 1.0e3f64, -0.5f64, 0.0f64),
+            ("1 km, 0.2 deg east", 1.0e3, -0.5, 0.2),
+            ("1 km, 0.6 deg east", 1.0e3, -0.5, 0.6),
+            ("1 km, 1.2 deg east", 1.0e3, -0.5, 1.2),
+            ("1 km, back", 1.0e3, -0.5, 0.0),
         ];
         let mut failed = Vec::new();
-        for (name, alt, pitch) in poses {
-            terra.place_camera(lat, lon, alt, 0.0, pitch);
+        for (name, alt, pitch, east) in poses.into_iter().chain(aside) {
+            terra.place_camera(lat, lon + east, alt, 0.0, pitch);
             come_to_rest(&mut terra);
             let ring = terra.nest_ring();
             assert!(
                 !ring.is_empty(),
                 "a ring stands about the eye at rest at {name}"
+            );
+            println!(
+                "RING WHOLE at {name}: the stores' counts [heights, cover] {:?}",
+                terra.store_counts()
             );
             let mut differ = Vec::new();
             for l in 0..ring[2] as u32 {
