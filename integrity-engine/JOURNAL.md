@@ -3,6 +3,15 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the test that said "built" where nothing was
+
+I wrote that the plane rising eastward was built whole. The test was a share of exactly
+0 or 1, and far from liquid the far field's own share is exactly 1. Counted directly the
+window had sampled nothing in either plane. A one-sided test may say "not built"; it may
+never say "built". The floor the window keeps for itself was there to be read all along.
+And a mend that kept one list a little longer made the page build every window twice:
+the browser gate, run whole, is what said so.
+
 ## 2026-12-31 — a gate that passed on ground nobody had built
 
 The slope gate's first two rows pass at 2.2 %. In that scene the window builds none of

@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- Terra: over a body whose host holds no height field, the detail window is now built from the body's own surface. It stood on the far field's first answer for good, with nothing pending.
 - Terra: beyond the detail window, open liquid more than a far texel from dry ground is no longer read part dry (each far texel's own dry share is read between the four texels about a point, in place of a product of smoothed means). Not a sharp far shore: beside the land the far field still cannot place it.
 - Terra: inside the detail window a shore is drawn where the body's heights meet its liquid's level, sharp at any height of eye; what is under the level shows the liquid alone, and the cover's mapped ground no longer reaches into the sea in straight-sided blocks. A lake the cover maps above the level is still a soft share. Beyond the window the far field's coast is as it was.
 

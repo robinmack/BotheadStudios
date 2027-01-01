@@ -9679,6 +9679,9 @@ mod app {
         /// The ground of the window in hand that it did not take from the window before: work
         /// for the body's height field if no ring tile measures ground there (docs/46 row 102).
         appearance_field_todo: Vec<crate::terra::pyramid::Rect>,
+        /// The list above was held back while the host's answer about its height field was
+        /// awaited (`queue_landed_tiles`).
+        appearance_field_todo_held_back: bool,
         /// The share that is dry by the heights of each box of ground the size of the
         /// cover's finest texel, as asked for (`dry_by_heights_about`); emptied when the
         /// heights or the cover change.
@@ -10544,6 +10547,7 @@ mod app {
                 adapter_name,
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
+                appearance_field_todo_held_back: false,
                 dry_about: Default::default(),
                 appearance_build_stats: PatchBuildStats::default(),
                 appearance_opening: None,
@@ -12252,6 +12256,8 @@ mod app {
                 w: window.w,
                 h: window.h,
             };
+            // A list made now is this window's own: nothing of it was held back.
+            self.appearance_field_todo_held_back = false;
             self.appearance_field_todo = match shared.filter(|_| old_whole) {
                 Some(r) => rect_minus(whole, r),
                 None => vec![whole],
@@ -12321,12 +12327,35 @@ mod app {
             // set (every ring tile void), met neither: it kept the far field's first answer,
             // with no slope, for as long as it stood (measured 2026-12-22: the Moon from
             // 100 km down, flat). So the new ground of such a window is queued from the field.
-            let field_todo = std::mem::take(&mut self.appearance_field_todo);
+            //
+            // ★ **And where no height field is coming, the body's own surface is the ground**
+            // (docs/46 row 118, 2026-12-31). A host that answered that it holds no height
+            // field, or a body that names none, met none of the three: its window stood on
+            // the far field's first answer for good, with nothing owed and nothing pending
+            // (the slope gate's ground: 0 of 802,816 texels sampled at rest). While the
+            // answer is awaited the list is held back; when the answer is a height field it
+            // is spent unbuilt, as it always was (the tiles landing build that ground), and
+            // when the answer is that there is none it is built.
             let held = self.tiles.held_nearest_first();
+            let no_field_is_coming = self.heights.is_none()
+                && (self.heights_url.is_none() || self.heights_manifest_answered);
+            let field_awaited = self.heights.is_none() && !no_field_is_coming;
+            let mut field_todo = if held.is_empty() && field_awaited {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.appearance_field_todo)
+            };
+            if held.is_empty() && field_awaited {
+                self.appearance_field_todo_held_back = true;
+            } else if std::mem::take(&mut self.appearance_field_todo_held_back)
+                && self.heights.is_some()
+            {
+                field_todo.clear();
+            }
             let Some(build) = self.appearance_build.as_mut() else {
                 return;
             };
-            if held.is_empty() && self.heights.is_some() {
+            if held.is_empty() && (self.heights.is_some() || no_field_is_coming) {
                 // In blocks, the middle of the window first: the eye is over it, and a window
                 // a descent replaces before it is whole has at least built what is looked at.
                 const BLOCK: u32 = 128;
@@ -17205,6 +17234,17 @@ mod app {
             };
             (0..l.albedo.len())
                 .flat_map(|i| l.cover_at(i).into_iter().flatten())
+                .collect()
+        }
+
+        /// A gate's reading of the window at a point: the level that may be looked at there
+        /// (`pyramid::Build::floor_at`; 0 is the finest), or none outside the window.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn window_floor_at(&self, lat: f64, lon: f64) -> Vec<u32> {
+            self.appearance_build
+                .as_ref()
+                .and_then(|b| b.floor_at(lat, lon))
+                .into_iter()
                 .collect()
         }
 
@@ -29368,26 +29408,22 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     }
 
     /// ★ **AT REST THE PICTURE STANDS ON GROUND THE WINDOW HAS BUILT** (docs/46 row 118; ordered
-    /// by the Claude on Robin's Mac, 2026-12-31). Found through the slope gate: in its first
-    /// scene (a plane through a forest site falling eastward, the host serving no measured
-    /// heights), with the plants at rest and no appearance work pending, none of the
-    /// picture's pixels stood on a texel the window had built: the ground drawn was the far
-    /// field's means, taken for texels not yet built, and it stayed so through that scene.
-    /// The same plane rising eastward was built whole. So the slope gate's first rows have
-    /// been read of ground not built.
+    /// by the Claude on Robin's Mac, 2026-12-31). Found through the slope gate: over its
+    /// ground (a plane through a forest site, the host serving no measured heights), with
+    /// the plants at rest and no appearance work pending, the window had sampled no texel:
+    /// the ground drawn was the far field's means, taken for texels not yet built, and it
+    /// stayed so. A window's texels were built under a ring tile, when a height tile
+    /// landed, or from a height field held; a host with no height field met none.
     ///
     /// Held, for a scene of the shipped body made twice in one process (straight down from
-    /// 5.5 km over a pasture) and then for the slope gate's first scene, each at the plants'
-    /// rest: every pixel's ground inside the window stands on a finest texel whose share by
-    /// the heights is exactly 0 or 1, which is what a sample the window has built holds and
-    /// what means read between far texels hold only by chance (one-sided: a texel not built
-    /// may pass; one counted here is not built); and the two scenes of the pasture are one
-    /// picture.
+    /// 5.5 km over a pasture) and then for the slope gate's plane falling eastward and
+    /// rising eastward, each at the plants' rest: under every pixel's ground inside the
+    /// window the level that may be looked at (`Terra::window_floor_at`) is the finest; and
+    /// the two scenes of the pasture are one picture.
     ///
-    /// ★ OPEN AND FAILING (2026-12-31), an older fault, gated and not mended: the pasture's
-    /// two scenes are built whole (1,376,256 texels) and are one picture; in the tilted
-    /// scene 4,000 of 4,000 pixels stand on texels not built (0 of 802,816 built). Not
-    /// placed: why that window is not built and nothing is pending.
+    /// Seen failing (2026-12-31) in the plane's scenes, 4,000 of 4,000 pixels on the
+    /// coarsest level, before the window was built from the body's own surface where no
+    /// height field is coming (`queue_landed_tiles`).
     ///
     /// Needs a GPU. `#[ignore]`.
     #[test]
@@ -29400,11 +29436,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         let (elevation, range) = crate::terra::raster::shipped::earth_elevation();
         let mut pictures = Vec::new();
         let mut unbuilt = Vec::new();
-        // Two scenes of the shipped body over a pasture, then the slope gate's own first
-        // scene: a plane through a forest site, falling eastward, where the host serves no
-        // measured heights.
-        for scene in 0..3 {
-            let tilted = scene == 2;
+        // Two scenes of the shipped body over a pasture, then the slope gate's own ground: a
+        // plane through a forest site, falling eastward and then rising eastward, where the
+        // host serves no measured heights.
+        for scene in 0..4 {
+            let tilted = scene >= 2;
+            let sign = if scene == 2 { -1.0 } else { 1.0 };
             let (lat, lon) = if tilted {
                 (-10.0f64, -60.0f64)
             } else {
@@ -29427,8 +29464,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                     for dx in -3i64..=3 {
                         let (x, y) = ((cx + dx) as usize, (cy + dy) as usize);
                         let at_lon = (x as f64 + 0.5) / ev.w as f64 * 360.0 - 180.0;
-                        let h =
-                            2_000.0 - GRADE * (at_lon - lon) * m_per_deg * lat.to_radians().cos();
+                        let h = 2_000.0
+                            + sign * GRADE * (at_lon - lon) * m_per_deg * lat.to_radians().cos();
                         let v = ((h - range[0]) / (range[1] - range[0]) * 65535.0).round() as u32;
                         let i = (y * ev.w + x) * ev.chans;
                         ev.data[i] = (v >> 8) as u8;
@@ -29466,12 +29503,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 dims.len() >= 3 && !c.is_empty(),
                 "a window stands with the cover's means"
             );
-            let w0 = dims[1] as usize;
-            let all = c
-                .chunks_exact(16)
-                .filter(|t| t[14] <= 0.0 || t[14] >= 1.0)
-                .count();
             let (mut seen, mut not_built) = (0usize, 0usize);
+            let mut floors = [0usize; 9];
             for y in (0..H).step_by(4) {
                 for x in (0..W).step_by(4) {
                     let at = terra.pixel_ground_lat_lon(x, y, W, H);
@@ -29483,15 +29516,18 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         continue;
                     }
                     seen += 1;
-                    let z = c[((t[1] as usize) * w0 + t[0] as usize) * 16 + 14];
-                    if z > 0.0 && z < 1.0 {
+                    let floor = terra
+                        .window_floor_at(at[0], at[1])
+                        .first()
+                        .map_or(8, |&f| (f as usize).min(8));
+                    floors[floor] += 1;
+                    if floor != 0 {
                         not_built += 1;
                     }
                 }
             }
             println!(
-                "BUILT AT REST scene {scene}: {seen} pixels inside the window, {not_built} on texels not built; {all} of {} finest texels built; pending {}",
-                c.len() / 16,
+                "BUILT AT REST scene {scene}: {seen} pixels inside the window, {not_built} not on the finest level built; their floors, finest first {floors:?}; pending {}",
                 terra.appearance_pending()
             );
             assert!(seen >= 1000, "the picture lies inside the window: {seen}");
