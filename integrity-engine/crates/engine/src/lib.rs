@@ -9054,11 +9054,6 @@ mod app {
         worst_ms: f64,
         /// Sampling, the coarser levels and the writes to the device, ms in all.
         parts_ms: [f64; 3],
-        /// The texels of the body's level whose dry share was taken from their centre and
-        /// is owed by the count of their own ground (`Terra::dry_share_of_texel`), and
-        /// whether the far field has been shown whole and those are being refined.
-        owed: Vec<(u32, u32)>,
-        refining: bool,
     }
 
     /// A coarser level of a far field being made ready to show while the body's own is
@@ -9530,11 +9525,6 @@ mod app {
         first_frame_s: Option<f64>,
         /// When the far field on the body's own grid was first whole.
         far_whole_s: Option<f64>,
-        /// When that far field's part-mapped texels had their own ground counted.
-        far_refined_s: Option<f64>,
-        /// A gate's reference: a part-mapped far texel's own ground counted as it is
-        /// sampled, and no refinement after.
-        far_points_at_once: bool,
         /// The marks a browser's frames carry to say when they are finished: where the
         /// eight bytes come from, and the marks not in use.
         #[cfg(target_arch = "wasm32")]
@@ -10034,11 +10024,6 @@ mod app {
                 || self.landed_and_not_adopted()
                 // And a far field on its way in: the picture is still going over to it.
                 || self.far_field_arriving.is_some()
-                // And one shown whole whose part-mapped texels are still owed their count.
-                || self
-                    .appearance_globe_build
-                    .as_ref()
-                    .is_some_and(|b| b.refining)
                 || ((self.appearance_frame_target_ms.is_some() || self.appearance_slice_ms > 0.0)
                     && (self.body_data_owed() || self.far_field_lacks_body_data()))
             {
@@ -10868,8 +10853,6 @@ mod app {
                 frames_called: 0,
                 first_frame_s: None,
                 far_whole_s: None,
-                far_refined_s: None,
-                far_points_at_once: false,
                 #[cfg(target_arch = "wasm32")]
                 device_mark_from: None,
                 #[cfg(target_arch = "wasm32")]
@@ -11930,11 +11913,7 @@ mod app {
             if behind && self.appearance_globe_look.is_some() {
                 self.appearance_globe_coarse = true;
             }
-            let refining = self
-                .appearance_globe_build
-                .as_ref()
-                .is_some_and(|b| b.refining);
-            if self.appearance_globe_key != Some(day) || refining {
+            if self.appearance_globe_key != Some(day) {
                 let whole = slice <= 0.0;
                 // A window that waits for this far field has no work to share the slice
                 // with (docs/46 row 115): given half, the body's first far field took twice
@@ -13078,7 +13057,6 @@ mod app {
                                     (la, lo),
                                     texel_deg[p.level as usize],
                                     true,
-                                    true,
                                 )
                             }),
                             height_m: s.height_m + s.lit_offset_m,
@@ -13562,7 +13540,6 @@ mod app {
                 (la, lo),
                 window.deg_per_texel(),
                 true,
-                true,
             )[3]
         }
 
@@ -13930,8 +13907,6 @@ mod app {
                         frames: 0,
                         worst_ms: 0.0,
                         parts_ms: [0.0; 3],
-                        owed: Vec::new(),
-                        refining: false,
                     }
                 }
             };
@@ -13943,39 +13918,6 @@ mod app {
             let footprint = window.texel_m(self.planet_radius, 0)[1];
             let mut parts = [0.0f64; 3];
             let whole = loop {
-                // R. Shown whole, its part-mapped texels' own ground is counted; then its
-                // coarser levels are raised again and it is written and shown again (C).
-                if b.refining && b.at < b.owed.len() {
-                    let t = crate::clock::now_seconds();
-                    let mut took = 0usize;
-                    while b.at < b.owed.len() {
-                        let (fx, fy) = b.owed[b.at];
-                        b.at += 1;
-                        let (lat, lon) = window.centre(fx, fy);
-                        let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
-                        if let Some(g) = b.gather.as_ref() {
-                            let c = self.placed_by_the_heights(
-                                self.cover_means_at(lat, lon, Some(footprint), g),
-                                &s,
-                                (lat, lon),
-                                window.deg_per_texel(),
-                                false,
-                                true,
-                            );
-                            b.raising.place_cover(fx, fy, &c);
-                        }
-                        took += 1;
-                        if took % 8 == 0 && spent() {
-                            break;
-                        }
-                    }
-                    parts[0] += (crate::clock::now_seconds() - t) * 1000.0;
-                    if b.at < b.owed.len() {
-                        break false;
-                    }
-                    b.raising.raise_again();
-                    continue;
-                }
                 // A. A coarser level being made ready to show.
                 if let Some(mut r) = b.rung.take() {
                     let t = crate::clock::now_seconds();
@@ -14044,26 +13986,15 @@ mod app {
                         // row 115).
                         let s = self.surface_over(lat, lon, Some(footprint), Some(footprint));
                         let (albedo, material) = by_row(&s, lat, lon);
-                        let mut part = false;
                         let cover = b.gather.as_ref().map(|g| {
-                            let means = self.cover_means_at(lat, lon, Some(footprint), g);
-                            // (The rule's own test of a texel the cover maps in part.)
-                            part = !self.far_points_at_once
-                                && s.level_m.is_some()
-                                && means[3][1] > 0.0
-                                && means[3][1] < 0.999;
                             self.placed_by_the_heights(
-                                means,
+                                self.cover_means_at(lat, lon, Some(footprint), g),
                                 &s,
                                 (lat, lon),
                                 window.deg_per_texel(),
                                 false,
-                                self.far_points_at_once,
                             )
                         });
-                        if part {
-                            b.owed.push((fx, fy));
-                        }
                         b.raising.place(
                             fx,
                             fy,
@@ -14137,27 +14068,6 @@ mod app {
                 self.far_whole_s
                     .get_or_insert_with(crate::clock::now_seconds);
             }
-            if b.refining {
-                // Shown whole before; this is the same far field with the owed counts in.
-                if self.appearance_grid() == Some(b.grid) {
-                    self.far_refined_s
-                        .get_or_insert_with(crate::clock::now_seconds);
-                }
-                log::info!(
-                    "appearance: far field {}x{} refined, {} texels' own ground counted, {:.0} ms over {} frame(s) in all",
-                    b.grid.0,
-                    b.grid.1,
-                    b.owed.len(),
-                    b.spent_ms,
-                    b.frames
-                );
-                let gpu = b.gpu.take().expect("written above");
-                let p =
-                    std::mem::replace(&mut b.raising, Raising::new(Window::globe(1, 1))).pyramid;
-                let frames = b.frames;
-                self.show_far_field(p, gpu, true, &b, frames);
-                return;
-            }
             self.appearance_globe_cost = (b.spent_ms, b.frames, b.worst_ms);
             self.appearance_globe_parts = b.parts_ms;
             log::info!(
@@ -14178,24 +14088,9 @@ mod app {
             );
             let levels = b.raising.pyramid.levels.len();
             let gpu = b.gpu.take().expect("written above");
+            let p = std::mem::replace(&mut b.raising, Raising::new(Window::globe(1, 1))).pyramid;
             let frames = b.frames;
-            if b.owed.is_empty() {
-                let p =
-                    std::mem::replace(&mut b.raising, Raising::new(Window::globe(1, 1))).pyramid;
-                self.show_far_field(p, gpu, true, &b, frames);
-                if self.appearance_grid() == Some(b.grid) {
-                    self.far_refined_s
-                        .get_or_insert_with(crate::clock::now_seconds);
-                }
-            } else {
-                // ★ Shown whole now, on its centres' answers; the build is kept and goes on
-                // to count the owed texels' own ground (R), and is shown again with them.
-                self.show_far_field(b.raising.pyramid.clone(), gpu, true, &b, frames);
-                b.refining = true;
-                b.at = 0;
-                b.write_at = (0, 0);
-                self.appearance_globe_build = Some(b);
-            }
+            self.show_far_field(p, gpu, true, &b, frames);
             self.appearance_cost.2 = ms;
             self.appearance_globe_cost.2 = self
                 .appearance_globe_cost
@@ -14410,28 +14305,12 @@ mod app {
             }
         }
 
-        /// Seconds from the first frame called for to that far field's part-mapped texels
-        /// having their own ground counted (the far field as it rests); negative until then.
-        pub fn far_field_refined_s(&self) -> f64 {
-            match (self.first_frame_s, self.far_refined_s) {
-                (Some(first), Some(refined)) => refined - first,
-                _ => -1.0,
-            }
-        }
-
-        /// A gate's reference: count a part-mapped far texel's own ground as it is sampled
-        /// (the rule before the count was put after the far field is whole).
-        #[cfg(not(target_arch = "wasm32"))]
-        pub fn set_far_points_at_once(&mut self, on: bool) {
-            self.far_points_at_once = on;
-        }
-
         /// The loading of the page in one line: frames called for, withheld and given,
-        /// and when the far field was whole and when refined.
+        /// and when the far field was whole.
         pub fn load_reading(&self) -> String {
-            let (whole, refined) = (self.far_field_whole_s(), self.far_field_refined_s());
+            let whole = self.far_field_whole_s();
             format!(
-                "frames called for {}, withheld {}, given {}; the far field {}{}",
+                "frames called for {}, withheld {}, given {}; the far field {}",
                 self.frames_called,
                 self.frames_withheld,
                 self.frames_called - self.frames_withheld,
@@ -14439,11 +14318,6 @@ mod app {
                     "is not whole yet".to_string()
                 } else {
                     format!("was whole {whole:.2} s after the first frame called for")
-                },
-                if refined < 0.0 {
-                    String::new()
-                } else {
-                    format!(", refined {refined:.2} s after it")
                 }
             )
         }
@@ -19829,7 +19703,6 @@ mod app {
             (lat, lon): (f64, f64),
             texel_deg: [f64; 2],
             in_window: bool,
-            counted: bool,
         ) -> crate::terra::pyramid::CoverMeans {
             /// "Far above": no shore within any footprint, and inside a half float.
             const NO_LEVEL_M: f32 = 3.0e4;
@@ -19854,16 +19727,7 @@ mod app {
                 // texel's dry share is the heights' share of it, less the liquid the cover
                 // maps beyond what the heights already put under the level (the window's
                 // own rule); held so that the picture's sum is that share.
-                // ★ Its own ground is counted at 25 points, or, while the far field is
-                // first being made whole, its centre answers for it and the count is owed
-                // (docs/46 row 118, first paint: the counts were 1.8 s of the 5.5 s a page's
-                // far field was later than main's; `build_appearance_globe` refines them
-                // once the far field is shown).
-                let whole = if counted {
-                    self.dry_share_of_texel(lat, lon, texel_deg)
-                } else {
-                    own
-                };
+                let whole = self.dry_share_of_texel(lat, lon, texel_deg);
                 let (x, y) = (means[3][0], means[3][1]);
                 let dry = whole.min(1.0 - x);
                 (1.0 - (1.0 - x - dry) / y).clamp(0.0, 1.0)
@@ -30981,121 +30845,6 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         terra.render().expect("a frame");
         assert_eq!(terra.far_field_whole_s(), whole, "kept from the first time");
         println!("LOAD READING: {}", terra.load_reading());
-    }
-
-    /// ★ **A FAR FIELD REFINED AFTER IT IS WHOLE IS THE FAR FIELD COUNTED AS IT IS SAMPLED**
-    /// (docs/46 row 118; ordered by the Claude on Robin's Mac, 2027-01-01). A far texel the
-    /// cover maps in part has its own ground counted at 25 points; that count was 1.8 s of
-    /// a page's first paint. It is now owed: the texel takes its centre's answer while the
-    /// far field is made whole, and the count is made after. Held, at a coast, two worlds,
-    /// one counting as it samples (the rule before) and one refining after: at rest the
-    /// liquid's layer of the far field is the same number for number, every coarser level
-    /// is the same, and the picture at 10 km, 1 km and 100 m is the same picture, pixel
-    /// for pixel (no plants drawn: their set is sized by a clock). And the control: the
-    /// refining world did owe texels, and was whole before it was refined. And the bound,
-    /// stated before it was run: from whole to refined is no longer than from the first
-    /// frame to whole (its work is part of that work). Needs a GPU. `#[ignore]`.
-    #[test]
-    #[ignore = "needs a GPU: two worlds at a coast"]
-    fn a_far_field_refined_after_it_is_whole_is_the_one_counted_as_sampled() {
-        let (json, lm, ev, lc) = shipped_earth();
-        let (lat, lon) = (53.35f64, -6.08f64);
-        let fnv = |px: &[u8]| {
-            px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| {
-                (h ^ u64::from(v)).wrapping_mul(0x0000_0100_0000_01b3)
-            })
-        };
-        let mut said = Vec::new();
-        for at_once in [true, false] {
-            let mut terra =
-                pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
-            terra.set_far_points_at_once(at_once);
-            terra
-                .load_world(
-                    &json,
-                    &lm.data,
-                    lm.w as u32,
-                    lm.h as u32,
-                    &ev.data,
-                    ev.w as u32,
-                    ev.h as u32,
-                    &lc.data,
-                    lc.w as u32,
-                    lc.h as u32,
-                )
-                .expect("loads");
-            terra.set_alt_bounds(0.05, 8.0e10);
-            // One instant for both worlds: the Sun and the season are of the clock.
-            terra.set_epoch_sun_over_lon(lon);
-            let mut pictures = Vec::new();
-            let mut far = Vec::new();
-            for (name, alt, pitch) in [
-                ("10 km", 1.0e4f64, -1.2f64),
-                ("1 km", 1.0e3, -0.5),
-                ("100 m", 100.0, -0.3),
-            ] {
-                terra.place_camera(lat, lon, alt, 0.0, pitch);
-                come_to_rest(&mut terra);
-                let px = terra.frame_pixels().expect("pixels");
-                println!(
-                    "FAR REFINED (counted at once {at_once}) at {name}: picture {:016x}; {}",
-                    fnv(&px),
-                    terra.load_reading()
-                );
-                pictures.push(px);
-                if far.is_empty() {
-                    far.push(terra.far_liquid_means());
-                    let shown = terra.far_field_shown();
-                    far.push(shown.iter().map(|&v| v as f32).collect());
-                    for l in 1..16 {
-                        let c = terra.far_field_coarser(l);
-                        if c.is_empty() {
-                            break;
-                        }
-                        far.push(c.iter().map(|&v| v as f32).collect());
-                    }
-                    println!("FAR REFINED: {} levels read", far.len());
-                }
-            }
-            said.push((
-                pictures,
-                far,
-                terra.far_field_whole_s(),
-                terra.far_field_refined_s(),
-            ));
-        }
-        let (once, refined) = (&said[0], &said[1]);
-        assert!(
-            once.1[0].len() > 2,
-            "a far field with the liquid's layer was read"
-        );
-        for (l, (a, b)) in once.1.iter().zip(&refined.1).enumerate() {
-            let n = a.iter().zip(b).filter(|(a, b)| a != b).count();
-            assert!(
-                a.len() == b.len() && n == 0,
-                "the far field's level {l} differs in {n} of {} numbers",
-                a.len()
-            );
-        }
-        for (i, (a, b)) in once.0.iter().zip(&refined.0).enumerate() {
-            let n = a
-                .chunks_exact(4)
-                .zip(b.chunks_exact(4))
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(n, 0, "picture {i} differs in {n} pixels");
-        }
-        let (whole, done) = (refined.2, refined.3);
-        println!("FAR REFINED: whole {whole:.2} s after the first frame, refined {done:.2} s; counted at once: whole {:.2} s", once.2);
-        assert!(
-            whole >= 0.0 && done > whole,
-            "the far field was whole, then refined: {whole}, {done}"
-        );
-        assert!(
-            done - whole <= whole,
-            "refined {:.2} s after whole, which took {whole:.2} s",
-            done - whole
-        );
     }
 
     /// ★ **SIX RUNS OF ONE POSE REST AT ONE SET** (docs/46 row 118; ordered by the Claude on
