@@ -1523,8 +1523,22 @@ mod app {
                 yb * self.w + xb,
             ];
             let mut out = [[0.0f32; 4]; crate::terra::pyramid::COVER_LAYERS];
-            for (layer, to) in cover.iter().zip(out.iter_mut()) {
-                let t = i.map(|i| layer[i]);
+            for (n, (layer, to)) in cover.iter().zip(out.iter_mut()).enumerate() {
+                let mut t = i.map(|i| layer[i]);
+                // ★ A window's texel not yet built says what the far field says (docs/46
+                // row 118). A window reads the third number as the share dry by the
+                // heights; where the cover maps part of a far texel the far field holds
+                // there the dry share of the unmapped ground alone (`placed_by_the_heights`),
+                // so each such texel is handed over as its whole dry share, with no cover
+                // liquid left to take from it again.
+                if n == 3 {
+                    for v in &mut t {
+                        if v[1] > 0.0 && v[1] < 0.999 {
+                            v[2] = (1.0 - v[0] - v[1] * (1.0 - v[2])).clamp(0.0, 1.0);
+                            v[0] = 0.0;
+                        }
+                    }
+                }
                 for c in 0..4 {
                     let (top, bot) = (
                         t[0][c] + (t[1][c] - t[0][c]) * tx,
@@ -19574,9 +19588,10 @@ mod app {
         ///   along a coast was drawn as liquid under the plants standing beside it.
         ///
         /// A far texel is coarser than the heights' samples: it keeps the cover's own
-        /// means, and its share by the heights is how much of its own ground the rule
-        /// calls dry (`dry_share_of_texel`: all a texel that coarse can say of the shore
-        /// beneath it), which answers there for what the cover does not map.
+        /// means, and its share by the heights answers for what the cover does not map:
+        /// where the cover maps part of it, the dry share of the unmapped ground, from
+        /// how much of the texel's own ground the rule calls dry (`dry_share_of_texel`);
+        /// where it maps none, its centre's yes or no (DECLARED).
         fn placed_by_the_heights(
             &self,
             mut means: crate::terra::pyramid::CoverMeans,
@@ -19598,7 +19613,20 @@ mod app {
             let share = if in_window || s.level_m.is_none() {
                 own
             } else if means[3][1] > 0.0 && means[3][1] < 0.999 {
-                self.dry_share_of_texel(lat, lon, texel_deg)
+                // ★ What is held is the dry share of the ground the cover does NOT map
+                // (docs/46 row 118; ruled by the Claude on Robin's Mac, 2026-12-31). The
+                // whole texel's share by the heights was held, and the picture's
+                // `1 - x - y(1 - z)` then counted the unmapped ground dry in the whole
+                // texel's proportion: beside a coast the unmapped ground is mostly the
+                // liquid, and a texel half under the level said 0.75 dry (the ring of the
+                // nest beneath it, 0.5: 194 of 333 such texels over the level law). The
+                // texel's dry share is the heights' share of it, less the liquid the cover
+                // maps beyond what the heights already put under the level (the window's
+                // own rule); held so that the picture's sum is that share.
+                let whole = self.dry_share_of_texel(lat, lon, texel_deg);
+                let (x, y) = (means[3][0], means[3][1]);
+                let dry = whole.min(1.0 - x);
+                (1.0 - (1.0 - x - dry) / y).clamp(0.0, 1.0)
             } else {
                 own
             };
