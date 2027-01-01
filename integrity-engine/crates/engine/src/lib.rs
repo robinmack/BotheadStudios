@@ -1142,6 +1142,13 @@ mod app {
         /// x = the relief exaggeration the mesh is drawn with, so the pyramid's slope shades the
         /// shape that is drawn; the rest spare.
         scale: [f32; 4],
+        /// The nest's ring (`terra::nest`), as the window is told: x = its western edge
+        /// (deg), y = its northern edge (deg), z = texels per degree of longitude, w = per
+        /// degree of latitude.
+        ring: [f32; 4],
+        /// x = the ring's width (texels), y = its height, z = its level count, w = 1 while
+        /// a ring is drawn.
+        ring2: [f32; 4],
     }
 
     /// **One appearance pyramid on the device** (`terra::pyramid`): its look — sRGB albedo with the
@@ -2026,6 +2033,10 @@ mod app {
         canopy: wgpu::Buffer,
         /// The looks, both ends of the season (read-only storage; `CANOPY_END`).
         canopy_table: wgpu::Buffer,
+        /// The nest's ring: the liquid's layer, a level a mip (`terra::nest::Ring`); one
+        /// empty texel where none stands.
+        ring: wgpu::TextureView,
+        ring_bytes: u64,
         bind: wgpu::BindGroup,
     }
 
@@ -2085,6 +2096,16 @@ mod app {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 16,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 17,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -2161,6 +2182,7 @@ mod app {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let (ring, ring_bytes) = Self::ring_texture(device, queue, None);
             let bind = Self::make_bind(
                 device,
                 &layout,
@@ -2172,8 +2194,11 @@ mod app {
                 &samp_patch,
                 &canopy,
                 &canopy_table,
+                &ring,
             );
             AppearanceGpu {
+                ring,
+                ring_bytes,
                 layout,
                 samp_globe,
                 samp_patch,
@@ -2198,6 +2223,7 @@ mod app {
             samp_patch: &wgpu::Sampler,
             canopy: &wgpu::Buffer,
             canopy_table: &wgpu::Buffer,
+            ring: &wgpu::TextureView,
         ) -> wgpu::BindGroup {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("appearance-bind"),
@@ -2271,8 +2297,78 @@ mod app {
                         binding: 15,
                         resource: canopy_table.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: wgpu::BindingResource::TextureView(ring),
+                    },
                 ],
             })
+        }
+
+        /// **A ring on the device**: its layer in half floats, a level a mip, and how many
+        /// bytes that is. One empty texel for none.
+        fn ring_texture(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            ring: Option<&crate::terra::nest::Ring>,
+        ) -> (wgpu::TextureView, u64) {
+            let (w, h, levels) = ring.map_or((1, 1, 1), |r| {
+                (r.window.w, r.window.h, r.levels.len() as u32)
+            });
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("appearance-ring"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut held = 0u64;
+            let empty = [[0.0f32, 1.0, 1.0, 0.0]];
+            for l in 0..levels {
+                let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
+                let texels: &[[f32; 4]] = match ring {
+                    Some(r) => &r.levels[l as usize],
+                    None => &empty,
+                };
+                let mut bytes = Vec::with_capacity(texels.len() * 8);
+                for t in texels {
+                    for v in t {
+                        bytes.extend_from_slice(&crate::terra::pyramid::f16_bits(*v).to_le_bytes());
+                    }
+                }
+                held += bytes.len() as u64;
+                queue.write_texture_t(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: l,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(8 * lw),
+                        rows_per_image: Some(lh),
+                    },
+                    wgpu::Extent3d {
+                        width: lw,
+                        height: lh,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            (view, held)
         }
 
         /// Rebuild the bind group after either pyramid was replaced.
@@ -2288,6 +2384,7 @@ mod app {
                 &self.samp_patch,
                 &self.canopy,
                 &self.canopy_table,
+                &self.ring,
             );
         }
     }
@@ -2356,13 +2453,22 @@ mod app {
 
         #[test]
         fn the_appearance_uniform_matches_its_shader() {
-            let rust = offsets!(AppearUniforms, eye, globe, window, window2, scale);
+            let rust = offsets!(
+                AppearUniforms,
+                eye,
+                globe,
+                window,
+                window2,
+                scale,
+                ring,
+                ring2
+            );
             let shader = wgsl_offsets(&wgsl_typed(SHADER, "Appear"));
             assert_eq!(
                 rust, shader,
                 "AppearUniforms has drifted from globe.wgsl's `Appear`"
             );
-            assert_eq!(std::mem::size_of::<AppearUniforms>(), 80);
+            assert_eq!(std::mem::size_of::<AppearUniforms>(), 112);
         }
 
         /// The season is held every degree and read between: how far that is from the
@@ -9682,6 +9788,17 @@ mod app {
         /// The list above was held back while the host's answer about its height field was
         /// awaited (`queue_landed_tiles`).
         appearance_field_todo_held_back: bool,
+        /// ★ **The nest's first ring** (`terra::nest`, docs/73 §8.11): the liquid's layer at
+        /// the step of the heights the body holds whole, about the eye, between the detail
+        /// window and the far field. The one drawn, and the one being sampled to replace
+        /// it. None for a body with no liquid.
+        nest_ring: Option<crate::terra::nest::Ring>,
+        nest_ring_making: Option<crate::terra::nest::Ring>,
+        /// What sampling the ring in hand has cost so far, and what the last one whole cost, ms.
+        nest_ring_ms: f64,
+        nest_ring_last_ms: f64,
+        /// `nest_ring_stamp` as the ring drawn, and the ring in hand, were begun.
+        nest_ring_stamps: [u64; 2],
         /// The share that is dry by the heights of each box of ground the size of the
         /// cover's finest texel, as asked for (`dry_by_heights_about`); emptied when the
         /// heights or the cover change.
@@ -9880,6 +9997,7 @@ mod app {
             // and so is the body's first far field on its own grid, which every window waits
             // for (docs/46 row 115).
             if self.appearance_filling.is_some()
+                || self.nest_ring_owed()
                 || self.appearance_window_wanted
                 || self.appearance_just_opened
                 || self.appearance_globe_coarse
@@ -10023,6 +10141,7 @@ mod app {
             {
                 self.advance_appearance_patch(0.0);
             }
+            self.advance_nest(0.0);
             // And a far field on its way in has arrived: the next frame shows it alone. (A
             // rig compares pictures a moment apart; an arrival counted on the wall clock
             // would stand at a different point in each.)
@@ -10548,6 +10667,11 @@ mod app {
                 appearance_tiles_built: std::collections::HashSet::new(),
                 appearance_field_todo: Vec::new(),
                 appearance_field_todo_held_back: false,
+                nest_ring: None,
+                nest_ring_making: None,
+                nest_ring_ms: 0.0,
+                nest_ring_last_ms: 0.0,
+                nest_ring_stamps: [0; 2],
                 dry_about: Default::default(),
                 appearance_build_stats: PatchBuildStats::default(),
                 appearance_opening: None,
@@ -11863,6 +11987,17 @@ mod app {
             self.appearance_trace = [0.0; 4];
             if let (true, Some(ms)) = (self.appearance_build.is_some(), build_ms) {
                 self.advance_appearance_patch(ms);
+            }
+            // The nest's ring takes what the window left of the slice (never nothing: a
+            // row's worth at least, or a ring would wait for ever behind a window that is
+            // always at work).
+            if let Some(ms) = build_ms {
+                let left = if ms > 0.0 {
+                    (ms - (crate::clock::now_seconds() - t_filled) * 1000.0).max(0.25)
+                } else {
+                    0.0
+                };
+                self.advance_nest(left);
             }
             // ★ A frame whose window work ran past twice its slice says what it was doing
             // (docs/46 rows 104, 115): every step it passed, sized and timed
@@ -13224,6 +13359,151 @@ mod app {
             self.appearance_build = Some(build);
         }
 
+        /// ★ **WHERE THE NEST'S RING IS WANTED** (`terra::nest`, docs/73 §8.11; ordered by the
+        /// Claude on Robin's Mac, 2026-12-31): about the eye's ground point, on the far
+        /// field's own grid, at the step of the heights the body holds whole, by the
+        /// window's own rule (`nest::place`). The ring standing is kept while the eye is
+        /// in its middle half. None for a body with no liquid, or none of whose cover is
+        /// held, and none until the far field shown is the body's own: a ring holds the
+        /// liquid's layer, and is read between the window and that far field.
+        fn nest_ring_wanted(&self) -> Option<crate::terra::pyramid::Window> {
+            if !self.has_liquid
+                || self.cover.is_none()
+                || self.appearance_globe_coarse
+                || self.far_field_lacks_body_data()
+                || self.appearance_globe_look.is_none()
+            {
+                return None;
+            }
+            let (w, h) = self.appearance_grid()?;
+            let base = crate::terra::pyramid::BaseGrid { w, h };
+            // The step of the finest heights the body has: its height field's finest
+            // level, which the store holds wherever a texel of it covers a pixel
+            // (`heights::TEXEL_PIXELS`), or the body's raster where it has no height
+            // field. What a ring texel holds is the heights held at its place, over its
+            // footprint. (The raster's step alone was taken at first: on Earth that is
+            // 19.5 km, and the ring's texel came out 10.6 km, half a far texel.)
+            let target_m = match self.heights.as_ref() {
+                Some(h) if h.is_whole() => h.finest_texel_m(),
+                _ => self.raster_step_m()?,
+            };
+            let (lat, lon) = (self.fly.lat, self.fly.lon);
+            let standing = self
+                .nest_ring_making
+                .as_ref()
+                .or(self.nest_ring.as_ref())
+                .map(|r| r.window)
+                .filter(|w| w.base == base && crate::terra::nest::in_the_middle(w, lat, lon));
+            Some(standing.unwrap_or_else(|| {
+                crate::terra::nest::place(
+                    base,
+                    lat,
+                    lon,
+                    target_m,
+                    self.planet_radius,
+                    crate::terra::nest::RING_TEXELS,
+                )
+            }))
+        }
+
+        /// What a ring was sampled from: the height store's count of arrivals and
+        /// departures. A ring sampled before the heights under it changed is owed again.
+        fn nest_ring_stamp(&self) -> u64 {
+            self.heights.as_ref().map_or(0, |h| h.generation())
+        }
+
+        /// Whether the ring wanted is not yet the ring drawn.
+        fn nest_ring_owed(&self) -> bool {
+            match (self.nest_ring_wanted(), self.nest_ring.as_ref()) {
+                (Some(w), Some(r)) => {
+                    r.window != w || self.nest_ring_stamps[0] != self.nest_ring_stamp()
+                }
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        }
+
+        /// **The ring's work for a frame**: rows of the ring wanted, each texel by the
+        /// window's own texel rule (`placed_by_the_heights` of the cover's means over the
+        /// texel's footprint, its liquid layer kept), until the slice is spent (`0` is no
+        /// bound); when it is whole it goes to the device and is the ring drawn. The ring
+        /// drawn before stays drawn until then.
+        fn advance_nest(&mut self, slice_ms: f64) {
+            let Some(wanted) = self.nest_ring_wanted() else {
+                if self.nest_ring.is_some() || self.nest_ring_making.is_some() {
+                    self.nest_ring = None;
+                    self.nest_ring_making = None;
+                    let (view, bytes) =
+                        AppearanceGpu::ring_texture(&self.device, &self.queue, None);
+                    self.appearance.ring = view;
+                    self.appearance.ring_bytes = bytes;
+                    self.appearance.rebind(&self.device);
+                }
+                return;
+            };
+            let stamp = self.nest_ring_stamp();
+            if self.nest_ring.as_ref().is_some_and(|r| r.window == wanted)
+                && self.nest_ring_stamps[0] == stamp
+            {
+                self.nest_ring_making = None;
+                return;
+            }
+            let t0 = crate::clock::now_seconds();
+            // A ring in hand over the ground wanted is finished as begun, whatever has
+            // landed since: it is then drawn, and owed again from what is held by then.
+            let mut ring = match self.nest_ring_making.take() {
+                Some(r) if r.window == wanted => r,
+                _ => {
+                    self.nest_ring_stamps[1] = stamp;
+                    crate::terra::nest::Ring::new(wanted)
+                }
+            };
+            let ask = self.cover_ask();
+            let d = wanted.deg_per_texel();
+            let mut row = Vec::with_capacity(wanted.w as usize);
+            while !ring.whole() {
+                let y = ring.rows();
+                let foot = wanted.texel_m(self.planet_radius, y)[1];
+                row.clear();
+                for x in 0..wanted.w {
+                    let (la, lo) = wanted.centre(x, y);
+                    let s = self.surface_over(la, lo, Some(foot), Some(foot));
+                    let means = self.placed_by_the_heights(
+                        self.cover_means_at(la, lo, Some(foot), &ask),
+                        &s,
+                        (la, lo),
+                        d,
+                        true,
+                    );
+                    row.push(means[3]);
+                }
+                ring.add_row(&row);
+                if slice_ms > 0.0 && (crate::clock::now_seconds() - t0) * 1000.0 >= slice_ms {
+                    break;
+                }
+            }
+            self.nest_ring_ms += (crate::clock::now_seconds() - t0) * 1000.0;
+            if !ring.whole() {
+                self.nest_ring_making = Some(ring);
+                return;
+            }
+            let (view, bytes) = AppearanceGpu::ring_texture(&self.device, &self.queue, Some(&ring));
+            self.appearance.ring = view;
+            self.appearance.ring_bytes = bytes;
+            self.appearance.rebind(&self.device);
+            log::info!(
+                "appearance: ring {}x{} ({} levels, sub {}) whole after {:.0} ms of sampling",
+                wanted.w,
+                wanted.h,
+                wanted.levels(),
+                wanted.sub,
+                self.nest_ring_ms
+            );
+            self.nest_ring_last_ms = std::mem::take(&mut self.nest_ring_ms);
+            self.nest_ring_stamps[0] = self.nest_ring_stamps[1];
+            self.nest_ring = Some(ring);
+        }
+
         /// The patch pyramid's window: the ground the asked-for tile patch covers, on the land-cover
         /// raster's grid subdivided to the tiles' own pixel, under the texel ceiling. `None` until a
         /// patch has been asked for.
@@ -13347,6 +13627,43 @@ mod app {
             let mut out = vec![g.w as f32, g.h as f32];
             out.extend(cover[3].iter().flatten());
             out
+        }
+
+        /// A gate's reading of the nest's ring as drawn: `[width, height, levels, its
+        /// north-west texel x and y on its own grid, the subdivision of the far field's
+        /// grid, west edge deg, north edge deg, degrees a texel east and north, bytes
+        /// held, bytes on the device, what sampling it cost in ms]`. Empty where none stands.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn nest_ring(&self) -> Vec<f64> {
+            self.nest_ring.as_ref().map_or(Vec::new(), |r| {
+                let w = r.window;
+                let d = w.deg_per_texel();
+                vec![
+                    f64::from(w.w),
+                    f64::from(w.h),
+                    f64::from(w.levels()),
+                    w.x0 as f64,
+                    w.y0 as f64,
+                    f64::from(w.sub),
+                    w.west_deg(),
+                    w.north_deg(),
+                    d[0],
+                    d[1],
+                    r.bytes() as f64,
+                    self.appearance.ring_bytes as f64,
+                    self.nest_ring_last_ms,
+                ]
+            })
+        }
+
+        /// A level of the ring drawn, row by row: four numbers a texel (the liquid's
+        /// layer). Empty where none stands or the level is not one of its own.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn nest_ring_level(&self, level: u32) -> Vec<f32> {
+            self.nest_ring
+                .as_ref()
+                .and_then(|r| r.levels.get(level as usize))
+                .map_or(Vec::new(), |l| l.iter().flatten().copied().collect())
         }
 
         /// The far field's texel as shown, degrees `[lon, lat]`; none where none is shown.
@@ -13871,6 +14188,23 @@ mod app {
                 window,
                 window2,
                 scale,
+                ring: self.nest_ring.as_ref().map_or([0.0; 4], |r| {
+                    let d = r.window.deg_per_texel();
+                    [
+                        r.window.west_deg() as f32,
+                        r.window.north_deg() as f32,
+                        (1.0 / d[0]) as f32,
+                        (1.0 / d[1]) as f32,
+                    ]
+                }),
+                ring2: self.nest_ring.as_ref().map_or([0.0; 4], |r| {
+                    [
+                        r.window.w as f32,
+                        r.window.h as f32,
+                        r.window.levels() as f32,
+                        1.0,
+                    ]
+                }),
             };
             self.appear_written.set(told);
             self.queue
@@ -29550,6 +29884,294 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(
             differ, 0,
             "the same scene made twice is one picture at rest"
+        );
+    }
+
+    /// ★ **THE RING'S COARSEST LEVEL AND THE FAR TEXEL BENEATH IT SAY ONE DRY SHARE** (docs/73
+    /// §8 rule 3, §8.11; docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31).
+    /// The nest's first ring holds the liquid's layer at the step of the heights the body
+    /// holds whole, on the far field's own grid subdivided, so its coarsest texel IS a far
+    /// texel. Held, from 1 km over a coast at rest: a ring stands; and for every far texel
+    /// under it, the mean by area of the dry shares of the ring's finest texels beneath
+    /// (`share dry by the heights, less the liquid the cover maps on that dry ground`, as
+    /// the picture reads a ring texel) is the far texel's own dry share
+    /// (`app::far_dry_share`) within the level law (0.0472, twice `canopy::patch_to_patch`). Printed:
+    /// how many far texels were judged, how many hold a shore, the worst and the mean
+    /// difference. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn the_rings_coarsest_level_and_the_far_texel_beneath_it_say_one_dry_share() {
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.place_camera(lat, lon, 1.0e3, 0.0, -0.5);
+        come_to_rest(&mut terra);
+        let ring = terra.nest_ring();
+        assert!(!ring.is_empty(), "a ring stands about the eye at rest");
+        let (w, h, levels) = (ring[0] as usize, ring[1] as usize, ring[2] as u32);
+        let fine = terra.nest_ring_level(0);
+        assert_eq!(fine.len(), w * h * 4, "the ring's finest level is whole");
+        let side = 1usize << (levels - 1);
+        assert_eq!(
+            ring[5] as usize, side,
+            "its coarsest texel is the far field's"
+        );
+        let far = terra.far_liquid_means();
+        let (fw, fh) = (far[0] as usize, far[1] as usize);
+        let (fx0, fy0) = (
+            (ring[3] as i64) / side as i64,
+            (ring[4] as i64) / side as i64,
+        );
+        let bound = 2.0 * crate::terra::canopy::patch_to_patch();
+        let (mut kinds, mut worst_by) = ([[0usize; 2]; 3], [0.0f64; 3]);
+        let (mut judged, mut shores, mut over, mut worst, mut sum) =
+            (0usize, 0usize, 0usize, 0.0f64, 0.0f64);
+        for ty in 0..h / side {
+            for tx in 0..w / side {
+                let (mut dry, mut area) = (0.0f64, 0.0f64);
+                for j in 0..side {
+                    let y = ty * side + j;
+                    let a = (ring[7] - (y as f64 + 0.5) * ring[9]).to_radians().cos();
+                    for i in 0..side {
+                        let t = &fine[((y * w) + tx * side + i) * 4..][..4];
+                        let (x, z) = (f64::from(t[0]), f64::from(t[2]));
+                        dry += a * z * (1.0 - (x / z.max(1.0e-3)).clamp(0.0, 1.0));
+                        area += a;
+                    }
+                }
+                let dry = dry / area;
+                let fx = (fx0 + tx as i64).rem_euclid(fw as i64) as usize;
+                let fy = fy0 as usize + ty;
+                assert!(fy < fh);
+                let c = &far[2 + (fy * fw + fx) * 4..][..4];
+                let said = app::far_dry_share([c[0], c[1], c[2], c[3]].map(f64::from));
+                let off = (dry - said).abs();
+                judged += 1;
+                if dry > 0.002 && dry < 0.998 {
+                    shores += 1;
+                }
+                sum += off;
+                worst = worst.max(off);
+                // By what the far texel's share was made of: the cover maps all of it (its
+                // own mean), part (the heights' share of 25 points for the rest), or none
+                // (its centre's yes or no: DECLARED in `placed_by_the_heights`).
+                let kind = if c[1] <= 0.0 {
+                    0
+                } else if c[1] < 0.999 {
+                    1
+                } else {
+                    2
+                };
+                kinds[kind][0] += 1;
+                kinds[kind][1] += usize::from(off > bound);
+                worst_by[kind] = worst_by[kind].max(off);
+                if off > bound {
+                    over += 1;
+                }
+            }
+        }
+        println!(
+            "RING LEVEL LAW by what the far texel's cover maps (all of it, part, none): texels and those over the bound {kinds:?}, the worst of each {worst_by:.3?}"
+        );
+        println!(
+            "RING LEVEL LAW: {judged} far texels under the ring, {shores} holding a shore by the ring; {over} over the bound {bound:.4}; worst {worst:.4}, mean {:.5}",
+            sum / judged.max(1) as f64
+        );
+        assert!(
+            judged >= 400 && shores >= 20,
+            "a ring over a coast: {judged} texels, {shores} shores"
+        );
+        assert_eq!(
+            over, 0,
+            "{over} of {judged} far texels differ from the ring beneath them by more than {bound:.4} (worst {worst:.4})"
+        );
+    }
+
+    /// ★ **A BODY WITH NO LIQUID BUILDS NO RING** (docs/73 §8.11; docs/46 row 118). The
+    /// ring holds the liquid's layer and nothing else yet: over the Moon, from 100 km and
+    /// from 1 km at rest, none stands. Needs a GPU and the Moon's heights. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn a_body_with_no_liquid_builds_no_ring() {
+        own_host();
+        let dir = std::env::var("MOON_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/moon/height".into());
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json = std::fs::read_to_string(root.join("web/public/worlds/moon/world.json"))
+            .expect("the shipped Moon world");
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(&json, &[], 0, 0, &[], 0, 0, &[], 0, 0)
+            .expect("a body with no rasters loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        for alt in [1.0e5f64, 1.0e3] {
+            terra.place_camera(-43.3, -11.4, alt, 0.0, -1.2);
+            feed_body_heights(&mut terra, &dir);
+            terra.finish_appearance();
+            terra.render().expect("a frame");
+            assert!(
+                terra.nest_ring().is_empty(),
+                "from {alt} m the Moon holds a ring"
+            );
+        }
+    }
+
+    /// ★ **BEYOND THE WINDOW AND INSIDE THE RING, LIQUID A RING TEXEL FROM DRY GROUND IS SHOWN
+    /// AS LIQUID** (docs/73 §8.11; docs/46 row 118; ordered by the Claude on Robin's Mac,
+    /// 2026-12-31). The far field alone read liquid part dry within a far texel (21 km) of
+    /// any dry ground: 2,538 and 5,282 pixels of these two views. The ring places the
+    /// shore there by the heights, as the window does. Held, from 1 km over a coast looking
+    /// north and east, the plants' counted look on, at rest: a pixel beyond the window and
+    /// inside the ring, drawn larger than half a ring texel, on liquid by the surface rule,
+    /// with every ring texel of the three by three about it wholly under the level, shows
+    /// a dry share of nothing. At least 1,000 such pixels are judged. Printed beside it:
+    /// of the pixels the far field alone read part dry (liquid within a far texel of dry
+    /// ground), how many still are. Needs a GPU. `#[ignore]`.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn inside_the_ring_liquid_a_ring_texel_from_dry_ground_is_shown_as_liquid() {
+        const W: usize = 320;
+        const H: usize = 200;
+        let (json, lm, ev, lc) = shipped_earth();
+        let (lat, lon) = (53.35f64, -6.08f64);
+        let mut terra =
+            pollster::block_on(app::Terra::headless(W as u32, H as u32)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_epoch_sun_over_lon(lon);
+        let (key, table) = app::canopy_table_file();
+        terra.add_data(&format!("canopy/{key}"), &table, 0);
+        terra.set_draw_flora(true);
+        terra.set_far_ground_counted(true);
+        let radius_m = terra.planet_radius_m();
+        let metres = |a: &[f64], b: &[f64]| -> f64 {
+            let (dlat, dlon) = ((a[0] - b[0]).to_radians(), (a[1] - b[1]).to_radians());
+            radius_m * dlat.hypot(dlon * a[0].to_radians().cos())
+        };
+        let (mut held, mut failed, mut worst) = (0usize, 0usize, 0u8);
+        for (heading, pitch) in [(0.0f64, -0.5f64), (std::f64::consts::FRAC_PI_2, -0.1)] {
+            terra.place_camera(lat, lon, 1.0e3, heading, pitch);
+            come_to_rest(&mut terra);
+            terra.set_ground_shows_dry(true);
+            come_to_rest(&mut terra);
+            let dry = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_dry(false);
+            terra.set_ground_shows_read(true);
+            come_to_rest(&mut terra);
+            let read = terra.frame_pixels().expect("pixels");
+            terra.set_ground_shows_read(false);
+            let ring = terra.nest_ring();
+            assert!(!ring.is_empty(), "a ring stands about the eye at rest");
+            let (rw, rh) = (ring[0] as usize, ring[1] as usize);
+            let fine = terra.nest_ring_level(0);
+            let texel_m = (ring[8] * lat.to_radians().cos()).min(ring[9]).to_radians() * radius_m;
+            let (mut here, mut bad, mut part) = (0usize, 0usize, 0usize);
+            let (mut beyond, mut inside, mut wet) = (0usize, 0usize, 0usize);
+            let (mut where_bad, mut foot_bad) = ([[0usize; 2]; 2], 0.0f64);
+            for y in (2..H).step_by(2) {
+                for x in (0..W - 2).step_by(2) {
+                    let i = y * W + x;
+                    if read[i * 4 + 2] != 0 {
+                        continue;
+                    }
+                    let at = terra.pixel_ground_lat_lon(x, y, W, H);
+                    let up = terra.pixel_ground_lat_lon(x, y - 1, W, H);
+                    let by = terra.pixel_ground_lat_lon(x + 1, y, W, H);
+                    if at.len() < 2 || up.len() < 2 || by.len() < 2 {
+                        continue;
+                    }
+                    beyond += 1;
+                    let tx = ((at[1] - ring[6]).rem_euclid(360.0) / ring[8]).floor() as i64;
+                    let ty = ((ring[7] - at[0]) / ring[9]).floor() as i64;
+                    if tx < 1 || ty < 1 || tx + 1 >= rw as i64 || ty + 1 >= rh as i64 {
+                        continue;
+                    }
+                    if metres(&at, &up).max(metres(&at, &by)) >= 0.5 * texel_m {
+                        continue;
+                    }
+                    inside += 1;
+                    if !terra.surface_probe(at[0], at[1]).2 {
+                        continue;
+                    }
+                    wet += 1;
+                    if dry[i * 4] != 0 {
+                        part += 1;
+                    }
+                    let all_wet = (-1..=1).all(|j| {
+                        (-1..=1).all(|k| {
+                            fine[(((ty + j) as usize) * rw + (tx + k) as usize) * 4 + 2] <= 0.0
+                        })
+                    });
+                    if !all_wet {
+                        continue;
+                    }
+                    here += 1;
+                    if dry[i * 4] != 0 {
+                        bad += 1;
+                        worst = worst.max(dry[i * 4]);
+                        // Where: how many ring texels from the ring's edge, and whether
+                        // any texel of the five by five about it holds dry ground.
+                        let edge = tx.min(ty).min(rw as i64 - 1 - tx).min(rh as i64 - 1 - ty);
+                        let near = (-2..=2i64).any(|j| {
+                            (-2..=2i64).any(|k| {
+                                let (u, v) = (tx + k, ty + j);
+                                u >= 0
+                                    && v >= 0
+                                    && u < rw as i64
+                                    && v < rh as i64
+                                    && fine[((v as usize) * rw + u as usize) * 4 + 2] > 0.0
+                            })
+                        });
+                        let foot = metres(&at, &up).max(metres(&at, &by)) / texel_m;
+                        where_bad[usize::from(edge < 16)][usize::from(near)] += 1;
+                        foot_bad = foot_bad.max(foot);
+                    }
+                }
+            }
+            println!(
+                "RING SHORE the part-dry pixels [away from the ring's edge: no dry ground two texels about, some; within a far texel of the edge: the same] {where_bad:?}; their largest footprint {foot_bad:.2} of a ring texel"
+            );
+            println!(
+                "RING SHORE heading {heading:.2} pitch {pitch:.2}: {beyond} pixels beyond the window, {inside} inside the ring and drawn larger than half its texel, {wet} on liquid, {part} of them read part dry; {here} a ring texel from dry ground, {bad} of them part dry"
+            );
+            held += here;
+            failed += bad;
+        }
+        assert!(
+            held >= 1000,
+            "the scene holds such pixels to judge by: {held}"
+        );
+        assert_eq!(
+            failed, 0,
+            "{failed} of {held} pixels on liquid, a ring texel from any dry ground, are read part dry (the driest code {worst} of 255)"
         );
     }
 

@@ -70,6 +70,8 @@ struct Appear {
     window : vec4<f32>,  // x = west edge (deg), y = north edge (deg), z = texels per degree lon, w = per degree lat
     window2: vec4<f32>,  // x = width (texels), y = height, z = levels, w = 1 when a patch is held
     scale  : vec4<f32>,  // x = the relief exaggeration the mesh is drawn with, y = the finest patch level that may be read, z = how far the picture has gone over from the far field before (1: all the way)
+    ring   : vec4<f32>,  // the nest's ring: x = west edge (deg), y = north edge (deg), z = texels per degree lon, w = per degree lat
+    ring2  : vec4<f32>,  // x = width (texels), y = height, z = levels, w = 1 when a ring is drawn
 };
 @group(1) @binding(0) var<uniform> ap : Appear;
 @group(1) @binding(1) var g_look : texture_2d<f32>;
@@ -110,6 +112,9 @@ struct Appear {
 // the share the cover does not map (y). A pyramid with none holds a single empty texel.
 @group(1) @binding(13) var g_cover : texture_2d_array<f32>;
 @group(1) @binding(16) var p_cover : texture_2d_array<f32>;
+// ★ The nest's ring (`terra::nest`, docs/73 §8.11): the liquid's layer alone, at the step of
+// the heights the body holds whole, about the eye; a level a mip. One texel where none stands.
+@group(1) @binding(17) var r_cover : texture_2d_array<f32>;
 struct Canopy {
     dims    : vec4<f32>,             // x = kinds of plant (0 until their looks are counted), y = the land cover's width (samples), z = its height, w = the liquid's material + 1
     height  : vec4<f32>,             // each kind's height (m)
@@ -448,18 +453,25 @@ fn smooth_read_layer(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, lay
 // cover maps nothing.
 fn cover_liquid(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, level : f32,
                 larger : bool) -> vec4<f32> {
+    return liquid_layer(t, s, uv, 3, level, larger);
+}
+
+// The liquid's layer of a pyramid, wherever it is held (the fourth layer of a window's and
+// the far field's cover; the only layer of a ring of the nest).
+fn liquid_layer(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, layer : i32,
+                level : f32, larger : bool) -> vec4<f32> {
     if (textureDimensions(t).x < 2u) { return vec4<f32>(0.0, 1.0, 1.0, 0.0); }
     if (larger) {
         let top = f32(textureNumLevels(t)) - 1.0;
         let l0 = min(floor(level), top);
         let part = level - floor(level);
-        var c = smooth_read_layer(t, s, uv, 3, l0);
+        var c = smooth_read_layer(t, s, uv, layer, l0);
         if (part > 0.0) {
-            c = mix(c, smooth_read_layer(t, s, uv, 3, min(l0 + 1.0, top)), part);
+            c = mix(c, smooth_read_layer(t, s, uv, layer, min(l0 + 1.0, top)), part);
         }
         return c;
     }
-    return textureSampleLevel(t, s, uv, 3, level);
+    return textureSampleLevel(t, s, uv, layer, level);
 }
 
 // ★★ **THE SHORE IS WHERE THE GROUND MEETS THE LIQUID'S LEVEL** (docs/73 §8.11, docs/46 row
@@ -473,16 +485,17 @@ fn cover_liquid(t : texture_2d_array<f32>, s : sampler, uv : vec2<f32>, level : 
 // how far the ground stands from the level over how much the ground's height changes across
 // the pixel: the level met on the smooth ground. The height's change is read from the same
 // smooth read a texel to each side.
-fn dry_by_heights(c : vec4<f32>, uv : vec2<f32>, level : f32, larger : bool,
+fn dry_by_heights(t : texture_2d_array<f32>, layer : i32,
+                  c : vec4<f32>, uv : vec2<f32>, level : f32, larger : bool,
                   texel_m : vec2<f32>, fp : f32) -> f32 {
     if (!larger || c.z <= 0.002 || c.z >= 0.998) { return c.z; }
-    let top = f32(textureNumLevels(p_cover)) - 1.0;
+    let top = f32(textureNumLevels(t)) - 1.0;
     let l0 = min(floor(level), top);
-    let step = vec2<f32>(1.0) / vec2<f32>(textureDimensions(p_cover, i32(l0)));
-    let east = smooth_read_layer(p_cover, samp_p, uv + vec2<f32>(step.x, 0.0), 3, l0).w
-             - smooth_read_layer(p_cover, samp_p, uv - vec2<f32>(step.x, 0.0), 3, l0).w;
-    let south = smooth_read_layer(p_cover, samp_p, uv + vec2<f32>(0.0, step.y), 3, l0).w
-              - smooth_read_layer(p_cover, samp_p, uv - vec2<f32>(0.0, step.y), 3, l0).w;
+    let step = vec2<f32>(1.0) / vec2<f32>(textureDimensions(t, i32(l0)));
+    let east = smooth_read_layer(t, samp_p, uv + vec2<f32>(step.x, 0.0), layer, l0).w
+             - smooth_read_layer(t, samp_p, uv - vec2<f32>(step.x, 0.0), layer, l0).w;
+    let south = smooth_read_layer(t, samp_p, uv + vec2<f32>(0.0, step.y), layer, l0).w
+              - smooth_read_layer(t, samp_p, uv - vec2<f32>(0.0, step.y), layer, l0).w;
     let run = 2.0 * texel_m * exp2(l0);
     let across = length(vec2<f32>(east / run.x, south / run.y)) * fp;
     return clamp(0.5 + c.w / max(across, 1.0e-6), 0.0, 1.0);
@@ -735,7 +748,7 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
                     // ★ The heights place the shore (docs/73 §8.11): the share that is dry by
                     // them, less the liquid the cover maps above the level on that dry ground
                     // (a lake: a share, with no place). The name is not asked.
-                    let h = dry_by_heights(cover_p, uv, l, lod < l, vec2<f32>(texel_e, texel_n), fp);
+                    let h = dry_by_heights(p_cover, 3, cover_p, uv, l, lod < l, vec2<f32>(texel_e, texel_n), fp);
                     dry_p = h * (1.0 - clamp(cover_p.x / max(cover_p.z, 1.0e-3), 0.0, 1.0));
                     out.placed = w;
                 } else if (liquid) {
@@ -764,6 +777,36 @@ fn ground_look_at(wpos : vec3<f32>, fp : f32, liquid : bool) -> GroundLook {
             dry_far = dry_of(cover_far, cover_far.z);
             if (lod_g_raw < 0.0) {
                 dry_far = dry_far_between(g_cover, uv_g, lod_g);
+            }
+            // ★ **THE NEST'S RING, BETWEEN THE WINDOW AND THE FAR FIELD** (docs/73 §8.11,
+            // docs/46 row 118; ordered by the Claude on Robin's Mac, 2026-12-31). A far
+            // texel holds how much of itself is dry, not where; the ring holds the liquid's
+            // layer at the step of the heights the body holds whole, and is read as the
+            // window's is: the level met on the smooth ground where it is drawn larger than
+            // its texels, the stored mean otherwise. It gives way to the far field over one
+            // far texel at its edge, and over its last level, where its texel is the far
+            // field's own and the two say one share (the level law).
+            if (ap.ring2.w > 0.5) {
+                let re = lon - ap.ring.x;
+                let rx = (re - 360.0 * floor(re / 360.0)) * ap.ring.z;
+                let ry = (ap.ring.y - lat) * ap.ring.w;
+                if (rx >= 0.0 && rx < ap.ring2.x && ry >= 0.0 && ry < ap.ring2.y) {
+                    let r_texel = vec2<f32>(m_per_deg_e / ap.ring.z, m_per_deg_n / ap.ring.w);
+                    let r_raw = log2(max(fp / r_texel.x, fp / r_texel.y));
+                    let r_top = ap.ring2.z - 1.0;
+                    if (r_raw < r_top) {
+                        let r_l = max(r_raw, 0.0);
+                        let r_uv = vec2<f32>(rx / ap.ring2.x, ry / ap.ring2.y);
+                        let c = liquid_layer(r_cover, samp_p, r_uv, 0, r_l, r_raw < 0.0);
+                        let h = dry_by_heights(r_cover, 0, c, r_uv, r_l, r_raw < 0.0, r_texel, fp);
+                        let dry_r = h * (1.0 - clamp(c.x / max(c.z, 1.0e-3), 0.0, 1.0));
+                        let margin = min(exp2(r_top), 0.25 * min(ap.ring2.x, ap.ring2.y));
+                        let edge = min(min(rx, ap.ring2.x - rx), min(ry, ap.ring2.y - ry));
+                        let r_w = smoothstep(0.0, 1.0, edge / margin)
+                                * (1.0 - smoothstep(r_top - 1.0, r_top, r_raw));
+                        dry_far = mix(dry_far, dry_r, r_w);
+                    }
+                }
             }
         } else {
             if (cover_far.y > 0.0) {

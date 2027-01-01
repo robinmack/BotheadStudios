@@ -3,6 +3,16 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2026-12-31 — the ring judged the far field, not the other way
+
+The ring was built to hold a shore the far field cannot. Its level gate, ring against the
+far texel beneath, fails in one case only: where the cover maps part of a far texel.
+There the far rule takes the unmapped ground as dry in the whole texel's proportion, and
+beside a coast the unmapped ground is the sea. Where the cover maps all of a texel the
+two agree to 0.4 %. A gate written to check the new thing found the old one.
+And twice I took the ring's texel from the wrong "heights": the raster, then the level
+held whole. The finest level is held only where a texel covers a pixel.
+
 ## 2026-12-31 — the test that said "built" where nothing was
 
 I wrote that the plane rising eastward was built whole. The test was a share of exactly
