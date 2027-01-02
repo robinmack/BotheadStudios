@@ -9,6 +9,7 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- A body's shipped height raster is now read where it was measured. Heights were interpolated with each sample at its texel's corner while the land mask and the land cover, on the same grid, were read at texel centres, so shipped heights stood half a texel north-west of them (9.8 km at Earth's equator) wherever no finer height field answers. On the Earth page nothing visible changes at the coast site, because Earth's own height field answers there; a body drawn from its shipped raster alone moves by that half texel (docs/46 row 118).
 - The detail window at rest no longer depends on which of its pieces were late: a piece answered from the tile store while the GPU's answer was on its way is sampled again from the GPU before the window rests (docs/74 §10, docs/46 row 118).
 
 - The page can say whether the detail window still has work in hand and who answered for its pieces: `__terra.window_pending()` and `__terra.window_pieces()`, read-only (docs/46 row 118).

@@ -3,6 +3,37 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2027-01-01 — half a texel, and two pictures that were my own rig
+
+**What.** The shipped heights of every body were interpolated with a sample at its texel's
+corner; the land mask and the cover, baked onto the same grid, were read at texel centres.
+Found while placing why a gate's tilted plane stood 975 m and 2,992 m up where it was
+written 2,000 m. Gate first (`a_sample_is_read_where_it_was_measured_by_heights_mask_and_cover`:
+a lone spike and a step edge, three reads, a fiftieth of a texel), seen to fail on the
+heights by exactly half a texel, then mended in one function every interpolating read
+starts from (`Raster::cell_coords`), on the CPU and for the device's axes.
+
+**Why.** Measured data sits where it was measured. Main has the same read.
+
+**Verified.** Every device gate once on each read (118; 98 then 99 pass). The one gate the
+read moved is the Galway eye gate, which now fails rightly: the raster puts that point under
+the bay, as the finer heights do. Far shore, ring and liquid figures move by a few pixels;
+the Moon's digest not at all. On the page, a control build against the mended one differs by
+73 pixels of one code at 10 km and nothing lower.
+
+**What I got wrong, and how it showed.**
+- I published a pair of stills with grey-blue land as "the mend's" before building a control.
+  The control showed the same grey-blue: I had started two servers without the setting that
+  serves the body's tiles. A pair is only a pair when one thing differs, and I had not
+  checked that one thing did.
+- The stills rig waited on one flag and photographed a view before its plants came. Waiting
+  on both flags did not mend that: the page's set of plants grows a step at a time for
+  three minutes with both flags false. The rig now names each still for the flags it found
+  and says in the name that the plants' rest is not known.
+- I guessed the variance gate's figure rose at shores. It is one texel half a body wide:
+  the gate reads the far field one frame after load, when it is two texels. A probe whose
+  first line prints the grid's size would have said so before any guessing.
+
 ## 2027-01-01 — the answer that rests, and three things I read instead of measuring
 
 **What.** Three pieces, on `plants-to-a-pixel` (draft PR #209), all ordered by the Claude on

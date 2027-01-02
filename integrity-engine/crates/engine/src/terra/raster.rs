@@ -67,10 +67,22 @@ impl Raster {
         self.at(x, y, ch)
     }
 
-    /// The 4 surrounding texels + bilinear weights (lon-wrapping in x, clamping in y).
+    /// **Where a point falls among the samples**: [`coords`](Self::coords) less half a texel,
+    /// so that a whole number is a texel's CENTRE, which is where its sample was measured
+    /// (the bake resamples its source onto the grid: `tools/bake-earth/bake.py`). The one
+    /// place every interpolating read starts from, on the CPU and for the device's axes
+    /// (docs/46 row 118, 2027-01-01: the heights were read with a sample at its texel's
+    /// corner, half a texel north-west of the mask and the cover read beside them).
+    #[inline]
+    pub fn cell_coords(&self, lat: f64, lon: f64) -> (f64, f64) {
+        let (fx, fy) = self.coords(lat, lon);
+        (fx - 0.5, fy - 0.5)
+    }
+
+    /// The 4 samples around a point + bilinear weights (lon-wrapping in x, clamping in y).
     #[inline]
     fn bilin(&self, lat: f64, lon: f64) -> ([usize; 2], [usize; 2], f64, f64) {
-        let (fx, fy) = self.coords(lat, lon);
+        let (fx, fy) = self.cell_coords(lat, lon);
         let (x0, y0) = (fx.floor() as isize, fy.floor() as isize);
         (
             [self.wrap_x(x0), self.wrap_x(x0 + 1)],
@@ -98,9 +110,8 @@ impl Raster {
     /// claims least: at a centre the sample alone, between centres a mixture in proportion to
     /// nearness.
     pub fn samples_around(&self, lat: f64, lon: f64, ch: usize) -> [(u8, f64); 4] {
-        let (fx, fy) = self.coords(lat, lon);
         // Texel `i` spans `[i, i + 1)`; its centre is at `i + 0.5`.
-        let (cx, cy) = (fx - 0.5, fy - 0.5);
+        let (cx, cy) = self.cell_coords(lat, lon);
         let (x0, y0) = (cx.floor() as isize, cy.floor() as isize);
         let (tx, ty) = (cx - x0 as f64, cy - y0 as f64);
         let (xa, xb) = (self.wrap_x(x0), self.wrap_x(x0 + 1));
@@ -188,16 +199,139 @@ pub(crate) mod shipped {
         assert_eq!(metres.len(), w * h);
         for y in 0..h {
             for x in 0..w {
-                let lat = 90.0 - y as f64 / h as f64 * 180.0;
-                let lon = x as f64 / w as f64 * 360.0 - 180.0;
-                assert_eq!(r.coords(lat, lon), (x as f64, y as f64));
+                // At a texel's centre, where its sample was measured.
+                let lat = 90.0 - (y as f64 + 0.5) / h as f64 * 180.0;
+                let lon = (x as f64 + 0.5) / w as f64 * 360.0 - 180.0;
+                let (cx, cy) = r.cell_coords(lat, lon);
+                assert!((cx - x as f64).abs() < 1e-9 && (cy - y as f64).abs() < 1e-9);
                 let read = r.elevation_m_at(lat, lon, lo, hi);
-                assert_eq!(metres[y * w + x], read as f32, "texel {x},{y}");
+                assert!(
+                    (metres[y * w + x] - read as f32).abs() < 0.01,
+                    "texel {x},{y}: {} against {read}",
+                    metres[y * w + x]
+                );
             }
         }
     }
 
     use super::Raster;
+
+    /// ★ **MEASURED DATA SITS WHERE IT WAS MEASURED, WHICHEVER READ IS ASKED** (docs/46 row
+    /// 118; asked for by the Claude on Robin's Mac, 2027-01-01). A sample of a shipped raster
+    /// is its texel's centre: the bake resamples the source onto the grid, heights, land mask
+    /// and cover alike. One lone spike and one step edge, written into a height raster, a mask
+    /// and a cover at one texel and one column: each read must put the spike at that texel's
+    /// centre and the edge on the line between the two columns, to a fiftieth of a texel
+    /// (the scan steps a hundredth). The heights were read with a sample at its texel's
+    /// corner, half a texel north-west of the mask and the cover read beside them; found
+    /// when a gate's plane stood a kilometre from where it was written.
+    #[test]
+    fn a_sample_is_read_where_it_was_measured_by_heights_mask_and_cover() {
+        const W: usize = 64;
+        const H: usize = 32;
+        const STEP: f64 = 0.01;
+        const BOUND: f64 = 0.02;
+        let (lo, hi) = (-11_000.0, 9_000.0);
+        let (xs, ys, xe) = (40usize, 11usize, 20usize);
+        // The three rasters: channel 0 (and 1, for heights) high at the spike and from the
+        // edge's column eastward in the southern rows, low elsewhere.
+        let marked =
+            |x: usize, y: usize| (x == xs && y == ys) || (x >= xe && x < xe + 8 && y >= 20);
+        let make = |high: [u8; 2], low: [u8; 2]| {
+            let mut data = Vec::new();
+            for y in 0..H {
+                for x in 0..W {
+                    let v = if marked(x, y) { high } else { low };
+                    data.extend_from_slice(&[v[0], v[1], 0, 255]);
+                }
+            }
+            Raster::new(W, H, 4, data).expect("a raster")
+        };
+        let heights = make([200, 0], [100, 0]);
+        let mask = make([255, 0], [0, 0]);
+        let cover = make([7, 0], [2, 0]);
+        let lon_of = |t: f64| t / W as f64 * 360.0 - 180.0;
+        let lat_of = |t: f64| 90.0 - t / H as f64 * 180.0;
+        let of_cover = |lat: f64, lon: f64| -> f64 {
+            cover
+                .samples_around(lat, lon, 0)
+                .iter()
+                .filter(|(v, _)| *v == 7)
+                .map(|(_, w)| w)
+                .sum()
+        };
+        // What each read says at a place, as "how much of the mark is here" (0 to 1).
+        type Read<'a> = (&'a str, Box<dyn Fn(f64, f64) -> f64 + 'a>);
+        let reads: Vec<Read> = vec![
+            (
+                "heights",
+                Box::new(|lat, lon| heights.elevation_m_at(lat, lon, lo, hi)),
+            ),
+            (
+                "land mask",
+                Box::new(|lat, lon| f64::from(u8::from(mask.land_at(lat, lon)))),
+            ),
+            ("cover", Box::new(of_cover)),
+        ];
+        let mut off = Vec::new();
+        for (name, read) in &reads {
+            // The spike: the middle of where the read is over half its own peak, along the
+            // row and along the column through the texel's centre.
+            let mid_of = |along_lon: bool| {
+                let centre = if along_lon { xs } else { ys } as f64 + 0.5;
+                let at = |t: f64| {
+                    if along_lon {
+                        read(lat_of(ys as f64 + 0.5), lon_of(t))
+                    } else {
+                        read(lat_of(t), lon_of(xs as f64 + 0.5))
+                    }
+                };
+                let n = (4.0 / STEP) as usize;
+                let vals: Vec<(f64, f64)> = (0..=n)
+                    .map(|k| {
+                        let t = centre - 2.0 + k as f64 * STEP;
+                        (t, at(t))
+                    })
+                    .collect();
+                let (least, most) = vals.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, v)| {
+                    (a.min(*v), b.max(*v))
+                });
+                let over: Vec<f64> = vals
+                    .iter()
+                    .filter(|(_, v)| *v > (least + most) / 2.0)
+                    .map(|(t, _)| *t)
+                    .collect();
+                let mid = (over[0] + over[over.len() - 1]) / 2.0;
+                mid - centre
+            };
+            // The edge: where the read first passes half way, scanning east along a row
+            // well inside the marked rows.
+            let edge = {
+                let row = lat_of(25.5);
+                let (west, east) = (
+                    read(row, lon_of(xe as f64 - 3.0)),
+                    read(row, lon_of(xe as f64 + 3.0)),
+                );
+                let n = (4.0 / STEP) as usize;
+                let first = (0..=n)
+                    .map(|k| xe as f64 - 2.0 + k as f64 * STEP)
+                    .find(|&t| read(row, lon_of(t)) >= (west + east) / 2.0)
+                    .expect("the edge is passed");
+                first - xe as f64
+            };
+            let (east, south) = (mid_of(true), mid_of(false));
+            println!(
+                "WHERE A SAMPLE IS READ, {name}: the spike {east:+.3} texels east and {south:+.3} south of its texel's centre; the edge {edge:+.3} texels east of the line between its columns"
+            );
+            off.push((*name, east.abs().max(south.abs()).max(edge.abs())));
+        }
+        for (name, worst) in off {
+            assert!(
+                worst <= BOUND,
+                "the {name} are read {worst:.3} of a texel from where they were written (bound {BOUND})"
+            );
+        }
+    }
     use std::path::PathBuf;
 
     /// `web/public` + a body definition's asset URL. The URLs in `assets/bodies/*.json` are absolute web
@@ -504,11 +638,11 @@ mod tests {
             255, 255, 0, // right: (255<<8|255)=65535
         ];
         let r = Raster::new(2, 1, 3, data).unwrap();
-        // lon −180 → texel-x 0.0 (col 0) → lo; lon 0 → texel-x 1.0 (col 1) → hi.
-        assert!((r.elevation_m_at(0.0, -180.0, lo, hi) - lo).abs() < 1.0);
-        assert!((r.elevation_m_at(0.0, 0.0, lo, hi) - hi).abs() < 1.0);
-        // lon −90 → texel-x 0.5 (halfway between the two columns) → ~mid range (bilinear).
-        let mid = r.elevation_m_at(0.0, -90.0, lo, hi);
+        // A sample is its texel's centre: lon −90 is column 0's → lo; lon +90 is column 1's → hi.
+        assert!((r.elevation_m_at(0.0, -90.0, lo, hi) - lo).abs() < 1.0);
+        assert!((r.elevation_m_at(0.0, 90.0, lo, hi) - hi).abs() < 1.0);
+        // lon 0 is the line between the two columns → ~mid range (bilinear).
+        let mid = r.elevation_m_at(0.0, 0.0, lo, hi);
         assert!(
             mid > lo + 0.4 * (hi - lo) && mid < lo + 0.6 * (hi - lo),
             "mid was {mid}"

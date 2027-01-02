@@ -8416,7 +8416,8 @@ mod app {
             let range = [-A_M, A_M];
             let mut data = Vec::with_capacity(w * h * 4);
             for y in 0..h {
-                let lat = 90.0 - y as f64 / h as f64 * 180.0;
+                // A sample is its texel's centre (`Raster::cell_coords`).
+                let lat = 90.0 - (y as f64 + 0.5) / h as f64 * 180.0;
                 let code = ((A_M * lat.to_radians().sin() - range[0]) / (range[1] - range[0])
                     * 65_535.0)
                     .round() as u16;
@@ -18019,9 +18020,9 @@ mod app {
                 let cos_lat = lat.to_radians().cos().abs().max(1e-6);
                 match raster {
                     Some(raster) => {
-                        let [nc, nf] = place(raster.coords(lat + dlat, 0.0).1);
-                        let [sc, sf] = place(raster.coords(lat - dlat, 0.0).1);
-                        let [mc, mf] = place(raster.coords(lat, 0.0).1);
+                        let [nc, nf] = place(raster.cell_coords(lat + dlat, 0.0).1);
+                        let [sc, sf] = place(raster.cell_coords(lat - dlat, 0.0).1);
+                        let [mc, mf] = place(raster.cell_coords(lat, 0.0).1);
                         ask.raster_rows.push([nc, nf, sc, sf]);
                         ask.raster_rows.push([
                             mc,
@@ -18049,7 +18050,7 @@ mod app {
             }
             for &lon in lons {
                 ask.raster_cols
-                    .push(raster.map_or([0.0; 2], |r| place(r.coords(0.0, lon).0)));
+                    .push(raster.map_or([0.0; 2], |r| place(r.cell_coords(0.0, lon).0)));
             }
             // ★ The grid's place in each level of the body's height field (docs/74 §11),
             // where the device holds the field as it is now and the field answers
