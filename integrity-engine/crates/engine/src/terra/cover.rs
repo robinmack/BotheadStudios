@@ -525,6 +525,25 @@ impl Store {
         Some((south.max(-90.0), north.min(90.0), west, east))
     }
 
+    /// The ground whose reading changes when a tile arrives or is let go: its own
+    /// ([`bounds_deg`](Self::bounds_deg)) and its neighbours' edges, which fade to the
+    /// level above while nothing is held beyond them ([`EDGE_FADE_TEXELS`]), as the
+    /// heights' do (`heights::Store::changed_deg`).
+    pub fn changed_deg(&self, key: TileKey) -> Option<(f64, f64, f64, f64)> {
+        let g = &self.level(key.level)?.info.grid;
+        let (dlat, dlon) = (
+            EDGE_FADE_TEXELS * 180.0 / g.h as f64,
+            EDGE_FADE_TEXELS * 360.0 / g.w as f64,
+        );
+        let (s, n, w, e) = self.bounds_deg(key)?;
+        Some((
+            (s - dlat).max(-90.0),
+            (n + dlat).min(90.0),
+            w - dlon,
+            e + dlon,
+        ))
+    }
+
     /// The tiles of `needed` not yet held, in its order.
     pub fn missing(&self, needed: &[TileKey]) -> Vec<TileKey> {
         needed
@@ -536,6 +555,12 @@ impl Store {
 
     /// Let go of what `keep` does not name. Returns how many went.
     pub fn keep_only(&mut self, keep: &[TileKey]) -> usize {
+        self.keep_only_told(keep).len()
+    }
+
+    /// [`keep_only`](Self::keep_only), saying which went: what was read from them is
+    /// answered by a coarser level from here on, and what holds such a reading is told.
+    pub fn keep_only_told(&mut self, keep: &[TileKey]) -> Vec<TileKey> {
         let keep: std::collections::HashSet<TileKey> = keep.iter().copied().collect();
         let gone: Vec<TileKey> = self
             .tiles
@@ -554,7 +579,7 @@ impl Store {
         if !gone.is_empty() {
             self.generation += 1;
         }
-        gone.len()
+        gone
     }
 
     /// One level's reading at a point: the tile and the four samples around the point with

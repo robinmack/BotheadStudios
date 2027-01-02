@@ -986,6 +986,26 @@ impl Store {
         Some((south.max(-90.0), north.min(90.0), west, east))
     }
 
+    /// The ground whose reading changes when a tile arrives or is let go, `(south, north,
+    /// west, east)` degrees: its own ([`bounds_deg`](Self::bounds_deg)) and, past each
+    /// edge, the band of its neighbour that fades to the level above while nothing is
+    /// held beyond that edge ([`EDGE_FADE_TEXELS`]): the tile's coming or going is that
+    /// "nothing held beyond".
+    pub fn changed_deg(&self, key: TileKey) -> Option<(f64, f64, f64, f64)> {
+        let g = &self.info(key.level)?.grid;
+        let (dlat, dlon) = (
+            EDGE_FADE_TEXELS * 180.0 / g.h as f64,
+            EDGE_FADE_TEXELS * 360.0 / g.w as f64,
+        );
+        let (s, n, w, e) = self.bounds_deg(key)?;
+        Some((
+            (s - dlat).max(-90.0),
+            (n + dlat).min(90.0),
+            w - dlon,
+            e + dlon,
+        ))
+    }
+
     /// A level's texel, metres north to south.
     pub fn texel_m(&self, level: i32) -> Option<f64> {
         self.info(level).map(|l| l.grid.texel_m(l.grid.h / 2)[1])
@@ -1002,6 +1022,12 @@ impl Store {
 
     /// Let go of what `keep` does not name. Returns how many went.
     pub fn keep_only(&mut self, keep: &[TileKey]) -> usize {
+        self.keep_only_told(keep).len()
+    }
+
+    /// [`keep_only`](Self::keep_only), saying which went: the ground they spoke for is
+    /// answered by a coarser level from here on, and what was built on them is told.
+    pub fn keep_only_told(&mut self, keep: &[TileKey]) -> Vec<TileKey> {
         let keep: std::collections::HashSet<TileKey> = keep.iter().copied().collect();
         let gone: Vec<TileKey> = self
             .tiles
@@ -1013,7 +1039,7 @@ impl Store {
             self.remove(*k);
         }
         self.landed.retain(|k, _| keep.contains(k));
-        gone.len()
+        gone
     }
 }
 

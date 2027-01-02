@@ -15,7 +15,7 @@
 //!
 //! Pure: what is sampled at a texel is the caller's.
 
-use super::pyramid::{BaseGrid, Window};
+use super::pyramid::{BaseGrid, Rect, Window};
 
 /// **How many texels a ring may hold** (DECLARED: a budget, as the window's ceiling is).
 pub const RING_TEXELS: usize = 512 * 512;
@@ -110,28 +110,84 @@ impl Ring {
     /// latitudes.)
     fn close(&mut self) {
         for l in 1..self.window.levels() {
-            let fine = self.window.at_level(l - 1);
             let coarse = self.window.at_level(l);
-            let below = &self.levels[l as usize - 1];
             let mut out = Vec::with_capacity(coarse.w as usize * coarse.h as usize);
             for y in 0..coarse.h {
-                let area = [0u32, 1].map(|k| fine.centre(0, 2 * y + k).0.to_radians().cos());
                 for x in 0..coarse.w {
-                    let mut sum = [0.0f64; 4];
-                    for (k, a) in area.iter().enumerate() {
-                        for i in 0..2u32 {
-                            let t = below[((2 * y + k as u32) * fine.w + 2 * x + i) as usize];
-                            for c in 0..4 {
-                                sum[c] += a * f64::from(t[c]);
-                            }
-                        }
-                    }
-                    let whole = 2.0 * (area[0] + area[1]);
-                    out.push(sum.map(|v| (v / whole) as f32));
+                    out.push(self.mean_of(l, x, y));
                 }
             }
             self.levels.push(out);
         }
+    }
+
+    /// A texel of level `l` (one or more) as the mean, by area, of its four in the level
+    /// below: the one rule, for a ring made whole and for one mended.
+    fn mean_of(&self, l: u32, x: u32, y: u32) -> [f32; 4] {
+        let fine = self.window.at_level(l - 1);
+        let below = &self.levels[l as usize - 1];
+        let area = [0u32, 1].map(|k| fine.centre(0, 2 * y + k).0.to_radians().cos());
+        let mut sum = [0.0f64; 4];
+        for (k, a) in area.iter().enumerate() {
+            for i in 0..2u32 {
+                let t = below[((2 * y + k as u32) * fine.w + 2 * x + i) as usize];
+                for c in 0..4 {
+                    sum[c] += a * f64::from(t[c]);
+                }
+            }
+        }
+        let whole = 2.0 * (area[0] + area[1]);
+        sum.map(|v| (v / whole) as f32)
+    }
+
+    /// **Sample again the texels of a rectangle, and only what stands on them** (docs/46
+    /// row 118; ordered by the Claude on Robin's Mac, 2027-01-01): the finest level's
+    /// texels in `rect` from `texel`, then, level by level, the texels whose four hold
+    /// any of them, by the rule that made them. Returned: what changed, a rectangle a
+    /// level, for whoever holds a copy. A ring mended so is the ring made whole from the
+    /// same `texel`, texel for texel. Only a whole ring is mended.
+    pub fn mend(
+        &mut self,
+        rect: Rect,
+        mut texel: impl FnMut(u32, u32) -> [f32; 4],
+    ) -> Vec<(u32, Rect)> {
+        assert!(self.whole(), "only a whole ring is mended");
+        let w = self.window;
+        let (x1, y1) = ((rect.x + rect.w).min(w.w), (rect.y + rect.h).min(w.h));
+        if rect.x >= x1 || rect.y >= y1 {
+            return Vec::new();
+        }
+        for y in rect.y..y1 {
+            for x in rect.x..x1 {
+                self.levels[0][(y * w.w + x) as usize] = texel(x, y);
+            }
+        }
+        let mut at = Rect {
+            x: rect.x,
+            y: rect.y,
+            w: x1 - rect.x,
+            h: y1 - rect.y,
+        };
+        let mut changed = vec![(0, at)];
+        for l in 1..w.levels() {
+            let (x0, y0) = (at.x / 2, at.y / 2);
+            let (xe, ye) = ((at.x + at.w).div_ceil(2), (at.y + at.h).div_ceil(2));
+            let lw = w.at_level(l).w;
+            for y in y0..ye {
+                for x in x0..xe {
+                    let v = self.mean_of(l, x, y);
+                    self.levels[l as usize][(y * lw + x) as usize] = v;
+                }
+            }
+            at = Rect {
+                x: x0,
+                y: y0,
+                w: xe - x0,
+                h: ye - y0,
+            };
+            changed.push((l, at));
+        }
+        changed
     }
 
     /// The texel of `level` under a point, or none outside the ring.
@@ -156,6 +212,65 @@ mod tests {
 
     const EARTH_M: f64 = 6_371_000.0;
     const FAR: BaseGrid = BaseGrid { w: 1890, h: 945 };
+
+    /// A ring mended over a rectangle from a changed surface is the ring made whole
+    /// from that surface, at every level; and the rectangles it says changed hold every
+    /// texel that did.
+    #[test]
+    fn a_ring_mended_is_the_ring_made_whole() {
+        let w = place(FAR, 53.35, -6.08, 1_853.0 * 8.0, EARTH_M, 64 * 64);
+        assert!(w.levels() >= 2 && w.w >= 8 && w.h >= 8);
+        let before = |x: u32, y: u32| {
+            [
+                (x * 7 + y * 13) as f32 % 5.0,
+                0.25,
+                (x % 3) as f32,
+                y as f32,
+            ]
+        };
+        let rect = Rect {
+            x: 3,
+            y: 5,
+            w: 6,
+            h: 2,
+        };
+        let after = |x: u32, y: u32| {
+            let inside = x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
+            let mut t = before(x, y);
+            if inside {
+                t[0] += 11.0;
+                t[2] = 0.5;
+            }
+            t
+        };
+        let make = |f: &dyn Fn(u32, u32) -> [f32; 4]| {
+            let mut r = Ring::new(w);
+            for y in 0..w.h {
+                let row: Vec<[f32; 4]> = (0..w.w).map(|x| f(x, y)).collect();
+                r.add_row(&row);
+            }
+            r
+        };
+        let mut mended = make(&before);
+        let was = mended.levels.clone();
+        let changed = mended.mend(rect, after);
+        let whole = make(&after);
+        assert_eq!(mended.levels, whole.levels, "mended is made whole");
+        assert_eq!(changed.len(), w.levels() as usize, "a rectangle a level");
+        for (l, lv) in whole.levels.iter().enumerate() {
+            let lw = w.at_level(l as u32).w;
+            let r = changed[l].1;
+            for (i, t) in lv.iter().enumerate() {
+                let (x, y) = (i as u32 % lw, i as u32 / lw);
+                let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+                assert!(
+                    inside || *t == was[l][i],
+                    "level {l} texel ({x},{y}) changed outside what was said"
+                );
+            }
+        }
+        assert!(changed[1].1.w < w.at_level(1).w, "and not the whole level");
+    }
 
     #[test]
     fn a_ring_is_placed_by_the_windows_rule_and_fills_the_ceiling() {

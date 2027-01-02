@@ -2196,7 +2196,7 @@ mod app {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let (ring, ring_bytes) = Self::ring_texture(device, queue, None);
+            let (_, ring, ring_bytes) = Self::ring_texture(device, queue, None);
             let bind = Self::make_bind(
                 device,
                 &layout,
@@ -2325,7 +2325,7 @@ mod app {
             device: &wgpu::Device,
             queue: &wgpu::Queue,
             ring: Option<&crate::terra::nest::Ring>,
-        ) -> (wgpu::TextureView, u64) {
+        ) -> (wgpu::Texture, wgpu::TextureView, u64) {
             let (w, h, levels) = ring.map_or((1, 1, 1), |r| {
                 (r.window.w, r.window.h, r.levels.len() as u32)
             });
@@ -2382,7 +2382,7 @@ mod app {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             });
-            (view, held)
+            (tex, view, held)
         }
 
         /// Rebuild the bind group after either pyramid was replaced.
@@ -9633,6 +9633,9 @@ mod app {
         /// The ground cover tiles have landed over and the picture has not caught up with,
         /// and the frames since the last landed and since the first.
         cover_landed: Vec<(f64, f64, f64, f64)>,
+        /// The same tiles' ground with their neighbours' fading edges
+        /// (`cover::Store::changed_deg`): what the ring of the nest is told.
+        cover_landed_changed: Vec<(f64, f64, f64, f64)>,
         cover_quiet_frames: u32,
         cover_waiting_frames: u32,
         /// Whether the far field was built with the cover's whole level in hand.
@@ -9837,8 +9840,12 @@ mod app {
         /// What sampling the ring in hand has cost so far, and what the last one whole cost, ms.
         nest_ring_ms: f64,
         nest_ring_last_ms: f64,
-        /// `nest_ring_stamp` as the ring drawn, and the ring in hand, were begun.
-        nest_ring_stamps: [u64; 2],
+        /// Rectangles of the ring drawn (or in hand) whose heights changed since they were
+        /// sampled (`nest_ring_under`), the ring's texture on the device, and `(texels
+        /// sampled again by rectangles, the ms that took)`.
+        nest_ring_todo: Vec<crate::terra::pyramid::Rect>,
+        nest_ring_tex: Option<wgpu::Texture>,
+        nest_ring_mended: (u64, f64),
         /// The share that is dry by the heights of each box of ground the size of the
         /// cover's finest texel, as asked for (`dry_by_heights_about`); emptied when the
         /// heights or the cover change.
@@ -10691,7 +10698,9 @@ mod app {
                 nest_ring_making: None,
                 nest_ring_ms: 0.0,
                 nest_ring_last_ms: 0.0,
-                nest_ring_stamps: [0; 2],
+                nest_ring_todo: Vec::new(),
+                nest_ring_tex: None,
+                nest_ring_mended: (0, 0.0),
                 dry_about: Default::default(),
                 appearance_build_stats: PatchBuildStats::default(),
                 appearance_opening: None,
@@ -10904,6 +10913,7 @@ mod app {
                 cover_mix: Default::default(),
                 cover_kinds: Vec::new(),
                 cover_landed: Vec::new(),
+                cover_landed_changed: Vec::new(),
                 cover_quiet_frames: 0,
                 cover_waiting_frames: 0,
                 cover_in_far_field: false,
@@ -13495,24 +13505,10 @@ mod app {
             }))
         }
 
-        /// What a ring was sampled from: the height store's and the cover store's counts
-        /// of arrivals and departures, as one number. A ring sampled before what is held
-        /// under it changed is owed again. (The heights' count alone at first: a ring
-        /// texel reads the cover too, and the gate's statement is "what is held". In
-        /// every run so far the cover's count has moved only when the heights' did, so
-        /// the gate did not catch it; ruled to be watched all the same, 2027-01-01.)
-        fn nest_ring_stamp(&self) -> u64 {
-            let heights = self.heights.as_ref().map_or(0, |h| h.generation());
-            let cover = self.cover.as_ref().map_or(0, |c| c.generation());
-            heights.wrapping_mul(0x1_0000_0001).wrapping_add(cover)
-        }
-
         /// Whether the ring wanted is not yet the ring drawn.
         fn nest_ring_owed(&self) -> bool {
             match (self.nest_ring_wanted(), self.nest_ring.as_ref()) {
-                (Some(w), Some(r)) => {
-                    r.window != w || self.nest_ring_stamps[0] != self.nest_ring_stamp()
-                }
+                (Some(w), Some(r)) => r.window != w || !self.nest_ring_todo.is_empty(),
                 (Some(_), None) => true,
                 (None, _) => false,
             }
@@ -13528,28 +13524,29 @@ mod app {
                 if self.nest_ring.is_some() || self.nest_ring_making.is_some() {
                     self.nest_ring = None;
                     self.nest_ring_making = None;
-                    let (view, bytes) =
+                    let (_, view, bytes) =
                         AppearanceGpu::ring_texture(&self.device, &self.queue, None);
+                    self.nest_ring_tex = None;
+                    self.nest_ring_todo.clear();
                     self.appearance.ring = view;
                     self.appearance.ring_bytes = bytes;
                     self.appearance.rebind(&self.device);
                 }
                 return;
             };
-            let stamp = self.nest_ring_stamp();
-            if self.nest_ring.as_ref().is_some_and(|r| r.window == wanted)
-                && self.nest_ring_stamps[0] == stamp
-            {
+            if self.nest_ring.as_ref().is_some_and(|r| r.window == wanted) {
                 self.nest_ring_making = None;
+                self.mend_nest(slice_ms);
                 return;
             }
             let t0 = crate::clock::now_seconds();
             // A ring in hand over the ground wanted is finished as begun, whatever has
-            // landed since: it is then drawn, and owed again from what is held by then.
+            // landed since: it is then drawn, and the ground whose heights changed
+            // meanwhile is sampled again, and only that (`nest_ring_under`).
             let mut ring = match self.nest_ring_making.take() {
                 Some(r) if r.window == wanted => r,
                 _ => {
-                    self.nest_ring_stamps[1] = stamp;
+                    self.nest_ring_todo.clear();
                     crate::terra::nest::Ring::new(wanted)
                 }
             };
@@ -13571,7 +13568,9 @@ mod app {
                 self.nest_ring_making = Some(ring);
                 return;
             }
-            let (view, bytes) = AppearanceGpu::ring_texture(&self.device, &self.queue, Some(&ring));
+            let (tex, view, bytes) =
+                AppearanceGpu::ring_texture(&self.device, &self.queue, Some(&ring));
+            self.nest_ring_tex = Some(tex);
             self.appearance.ring = view;
             self.appearance.ring_bytes = bytes;
             self.appearance.rebind(&self.device);
@@ -13584,13 +13583,12 @@ mod app {
                 self.nest_ring_ms
             );
             self.nest_ring_last_ms = std::mem::take(&mut self.nest_ring_ms);
-            self.nest_ring_stamps[0] = self.nest_ring_stamps[1];
             self.nest_ring = Some(ring);
         }
 
         /// A texel of a ring: the liquid's layer by the window's own texel rule
         /// (`placed_by_the_heights` of the cover's means over the texel's footprint). The
-        /// one rule, for the ring drawn and for a gate's sampled whole.
+        /// one rule, for a ring made whole and for one mended.
         fn nest_ring_texel(
             &self,
             window: &crate::terra::pyramid::Window,
@@ -13620,6 +13618,139 @@ mod app {
             ]
         }
 
+        /// ★ **The ring's texels under ground whose heights changed are owed again, and
+        /// only those** (docs/46 row 118; ordered by the Claude on Robin's Mac,
+        /// 2027-01-01). A ring was owed again whole whenever the height store changed:
+        /// measured, it was sampled whole at every height of a descent (1.9 to 2.7 s
+        /// natively, 3.6 to 6.7 s on a page). The window's own rule is
+        /// `rebuild_window_under`: the boxes of the tiles that landed, as rectangles of its
+        /// texels. The ring is handed the same boxes, `(a tile's texel in metres, (south,
+        /// north, west, east))`, those whose texel is no finer than its own (a finer level
+        /// is not read at its footprint), AND the boxes of tiles the store let go, which
+        /// the window is not rebuilt for: a ring would otherwise hold what was read from
+        /// where the eye has been, and depend on the way to it.
+        fn nest_ring_under(&mut self, boxes: &[(f64, (f64, f64, f64, f64))]) {
+            let Some(w) = self
+                .nest_ring_making
+                .as_ref()
+                .or(self.nest_ring.as_ref())
+                .map(|r| r.window)
+            else {
+                return;
+            };
+            /// A rectangle queued is sampled in one go, so it is no more than half of what a
+            /// ring made whole samples in one go (a row): 32 by 8 texels.
+            const BLOCK: u32 = 32;
+            const BLOCK_ROWS: u32 = 8;
+            let foot = w.texel_m(self.planet_radius, 0)[1];
+            let lon = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
+            for &(texel_m, (s, n, west, east)) in boxes {
+                if texel_m < foot {
+                    continue;
+                }
+                let (west, east) = if east - west >= 360.0 {
+                    (-180.0, 180.0)
+                } else {
+                    (lon(west), lon(east))
+                };
+                let Some(r) = w.rect_covering_deg(s, n, west, east) else {
+                    continue;
+                };
+                // One texel wider west and south, as the window's.
+                let x0 = r.x.saturating_sub(1);
+                let (x1, y1) = ((r.x + r.w).min(w.w), (r.y + r.h + 1).min(w.h));
+                let mut y = r.y;
+                while y < y1 {
+                    let h = BLOCK_ROWS.min(y1 - y);
+                    let mut x = x0;
+                    while x < x1 {
+                        let bw = BLOCK.min(x1 - x);
+                        let block = crate::terra::pyramid::Rect { x, y, w: bw, h };
+                        if !self.nest_ring_todo.contains(&block) {
+                            self.nest_ring_todo.push(block);
+                        }
+                        x += bw;
+                    }
+                    y += h;
+                }
+            }
+        }
+
+        /// The ring drawn, mended: rectangles owed (`nest_ring_under`) are sampled again
+        /// until the slice is spent (`0` is no bound), and what changed goes to the device,
+        /// a rectangle a level.
+        fn mend_nest(&mut self, slice_ms: f64) {
+            if self.nest_ring_todo.is_empty() {
+                return;
+            }
+            // ★ Once per settle (ruled by the Claude on Robin's Mac, 2027-01-01): the
+            // rectangles are held until nothing more has landed or is on its way, as the
+            // window waits for its stream. One tile's coming changes its neighbours'
+            // fading edges, so tiles landing in turn owe much the same ground again and
+            // again: spent as they came, a descent sampled 1,118,736 texels of a ring of
+            // 262,144 over four changes of height, no fewer than sampling it whole each time.
+            if self.landed_and_not_adopted() || self.body_data_owed() {
+                return;
+            }
+            let Some(mut ring) = self.nest_ring.take() else {
+                self.nest_ring_todo.clear();
+                return;
+            };
+            let t0 = crate::clock::now_seconds();
+            let ask = self.cover_ask();
+            let w = ring.window;
+            let mut texels = 0u64;
+            while let Some(rect) = self.nest_ring_todo.pop() {
+                let changed = ring.mend(rect, |x, y| self.nest_ring_texel(&w, &ask, x, y));
+                texels += u64::from(rect.w) * u64::from(rect.h);
+                if let Some(tex) = self.nest_ring_tex.as_ref() {
+                    for (l, r) in changed {
+                        let lw = w.at_level(l).w;
+                        let level = &ring.levels[l as usize];
+                        let mut bytes = Vec::with_capacity((r.w * r.h) as usize * 8);
+                        for y in r.y..r.y + r.h {
+                            for x in r.x..r.x + r.w {
+                                for v in level[(y * lw + x) as usize] {
+                                    bytes.extend_from_slice(
+                                        &crate::terra::pyramid::f16_bits(v).to_le_bytes(),
+                                    );
+                                }
+                            }
+                        }
+                        self.queue.write_texture_t(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: tex,
+                                mip_level: l,
+                                origin: wgpu::Origin3d {
+                                    x: r.x,
+                                    y: r.y,
+                                    z: 0,
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &bytes,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(8 * r.w),
+                                rows_per_image: Some(r.h),
+                            },
+                            wgpu::Extent3d {
+                                width: r.w,
+                                height: r.h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+                if slice_ms > 0.0 && (crate::clock::now_seconds() - t0) * 1000.0 >= slice_ms {
+                    break;
+                }
+            }
+            self.nest_ring_mended.0 += texels;
+            self.nest_ring_mended.1 += (crate::clock::now_seconds() - t0) * 1000.0;
+            self.nest_ring = Some(ring);
+        }
+
         /// A gate's: the ring drawn, sampled whole now from what is held, a level of it
         /// (`nest_ring_level`'s shape). Empty where none stands.
         #[cfg(not(target_arch = "wasm32"))]
@@ -13638,6 +13769,17 @@ mod app {
             ring.levels
                 .get(level as usize)
                 .map_or(Vec::new(), |l| l.iter().flatten().copied().collect())
+        }
+
+        /// A gate's: `[texels of the ring sampled again by rectangles since the world
+        /// loaded, the ms that took, rectangles still owed]`.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn nest_ring_mended(&self) -> Vec<f64> {
+            vec![
+                self.nest_ring_mended.0 as f64,
+                self.nest_ring_mended.1,
+                self.nest_ring_todo.len() as f64,
+            ]
         }
 
         /// The patch pyramid's window: the ground the asked-for tile patch covers, on the land-cover
@@ -15304,7 +15446,15 @@ mod app {
                     // pixel: the level above already answers there to within one, and the picture
                     // is not rebuilt for it.
                     let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
-                    store.keep_only(&keep);
+                    // The ring of the nest is told what went (`nest_ring_under`): it holds
+                    // what is read at ITS texel wherever it stands, near the eye or not.
+                    let gone = store.keep_only_told(&keep);
+                    let gone: Vec<(f64, (f64, f64, f64, f64))> = gone
+                        .iter()
+                        .filter_map(|&k| Some((store.texel_m(k.level)?, store.changed_deg(k)?)))
+                        .collect();
+                    self.nest_ring_under(&gone);
+                    let store = self.heights.as_mut().expect("held above");
                     for k in store
                         .missing(&needed)
                         .iter()
@@ -15329,7 +15479,14 @@ mod app {
                     let (lat, lon, alt_m, pixel_rad) = self.heights_eye;
                     let needed = store.needed(lat, lon, alt_m, pixel_rad);
                     let keep = store.needed(lat, lon, alt_m, pixel_rad / 1.5);
-                    store.keep_only(&keep);
+                    // The ring of the nest is told what went, as it is for the heights.
+                    let gone = store.keep_only_told(&keep);
+                    let gone: Vec<(f64, (f64, f64, f64, f64))> = gone
+                        .iter()
+                        .filter_map(|&k| Some((f64::INFINITY, store.changed_deg(k)?)))
+                        .collect();
+                    self.nest_ring_under(&gone);
+                    let store = self.cover.as_mut().expect("held above");
                     for k in store
                         .missing(&needed)
                         .iter()
@@ -15517,6 +15674,7 @@ mod app {
             }
             if let Some(bounds) = store.bounds_deg(key) {
                 // The picture follows once the stream pauses (`advance_cover`).
+                self.cover_landed_changed.extend(store.changed_deg(key));
                 self.cover_landed.push(bounds);
                 self.cover_quiet_frames = 0;
             }
@@ -15601,6 +15759,13 @@ mod app {
             {
                 self.appearance_globe_key = None;
             }
+            // The ring of the nest reads the cover over its texels too (`nest_ring_texel`).
+            let under: Vec<(f64, (f64, f64, f64, f64))> =
+                std::mem::take(&mut self.cover_landed_changed)
+                    .into_iter()
+                    .map(|b| (f64::INFINITY, b))
+                    .collect();
+            self.nest_ring_under(&under);
             self.rebuild_window_under(landed);
         }
 
@@ -15704,9 +15869,16 @@ mod app {
                 .iter()
                 .filter_map(|&k| Some((store.texel_m(k.level)?, store.bounds_deg(k)?)))
                 .collect();
+            // The ring is told all the ground whose reading changed: the tiles' own and
+            // their neighbours' fading edges (`heights::Store::changed_deg`).
+            let changed: Vec<(f64, (f64, f64, f64, f64))> = keys
+                .iter()
+                .filter_map(|&k| Some((store.texel_m(k.level)?, store.changed_deg(k)?)))
+                .collect();
             self.heights_waiting_frames = 0;
             self.invalidate_segment();
             self.flora_stale = true;
+            self.nest_ring_under(&changed);
             if !self.heights_in_far_field
                 && self.heights.as_ref().is_some_and(|h| h.covers_the_body())
             {
@@ -30563,22 +30735,20 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     }
 
     /// ★ **THE RING DRAWN IS THE RING SAMPLED WHOLE FROM WHAT IS HELD** (docs/46 row 118;
-    /// ordered by the Claude on Robin's Mac, 2027-01-01). What a ring texel holds is read
-    /// from the height and cover tiles held at its place, and those come and go with the
-    /// eye: a ring is owed again when they change, whichever store changed and whether
-    /// tiles came or were let go, so it does not hold what was read from where the eye
-    /// has been.
+    /// ordered by the Claude on Robin's Mac, 2027-01-01; the ring mended by rectangles
+    /// ruled 2027-01-02). What a ring texel holds is read from the height and cover tiles
+    /// held at its place, and those come and go with the eye. The ring is handed the
+    /// ground whose reading changed, arrived or let go, and samples that again and no more
+    /// (`nest_ring_under`, `terra::nest::Ring::mend`): a tile's coming or going changes
+    /// its neighbours' reading 64 texels in from the shared edge too
+    /// (`heights::EDGE_FADE_TEXELS`), and that band is handed with it.
     ///
     /// Held, on the shipped Earth at the coast, at rest at each of 10 km, 1 km, 100 m, 1 km
-    /// again, 10 km again and 100 km: every level of the ring drawn is, texel for texel,
-    /// the same ring sampled whole there and then. Printed: how many texels differ, level
-    /// by level, where they lie and in which of the four numbers.
-    ///
-    /// (Written as the gate for a ring MENDED by rectangles under the tiles that changed.
-    /// That was built, passed this, and saved nothing, and was taken out: see the ledger.
-    /// What it found stays true of any mend: a tile's coming or going changes its
-    /// neighbours' reading 64 texels in from the shared edge, `heights::EDGE_FADE_TEXELS`.)
-    /// Needs a GPU. `#[ignore]`.
+    /// again, 10 km again and 100 km, and at steps aside at 1 km: every level of the ring
+    /// drawn is, texel for texel, the same ring sampled whole there and then from what is
+    /// held; nothing of it is owed at rest; and texels were sampled again by rectangles,
+    /// fewer than one whole ring's a step. Printed: the texels sampled again and what
+    /// that took. Needs a GPU. `#[ignore]`.
     #[test]
     #[ignore = "needs a GPU: the ring about the eye through a descent and a climb"]
     fn the_ring_drawn_is_the_ring_sampled_whole_from_what_is_held() {
@@ -30619,6 +30789,8 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             ("1 km, back", 1.0e3, -0.5, 0.0),
         ];
         let mut failed = Vec::new();
+        let mut whole_ring = 0.0;
+        let steps = poses.len() + aside.len();
         for (name, alt, pitch, east) in poses.into_iter().chain(aside) {
             terra.place_camera(lat, lon + east, alt, 0.0, pitch);
             come_to_rest(&mut terra);
@@ -30630,6 +30802,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             println!(
                 "RING WHOLE at {name}: the stores' counts [heights, cover] {:?}",
                 terra.store_counts()
+            );
+            whole_ring = ring[0] * ring[1];
+            let mended = terra.nest_ring_mended();
+            assert_eq!(
+                mended[2], 0.0,
+                "nothing of the ring is owed at rest at {name}"
             );
             let mut differ = Vec::new();
             for l in 0..ring[2] as u32 {
@@ -30643,8 +30821,9 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 differ.push(n);
                 if l == 0 && n > 0 {
                     let w = ring[0] as usize;
-                    let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, usize::MAX, 0usize);
-                    let (mut by, mut most) = ([0usize; 4], [0.0f32; 4]);
+                    let (mut x0, mut x1, mut y0, mut y1, mut by) =
+                        (w, 0usize, usize::MAX, 0usize, [0usize; 4]);
+                    let mut most = [0.0f32; 4];
                     for (i, (a, b)) in drawn.chunks_exact(4).zip(whole.chunks_exact(4)).enumerate()
                     {
                         if a != b {
@@ -30661,12 +30840,12 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                             }
                         }
                     }
-                    println!("RING WHOLE at {name}: the finest level's differing texels lie in x {x0}..={x1}, y {y0}..={y1}; by number [cover liquid, unmapped, dry by heights, height] {by:?}, the most apart {most:?}");
+                    println!("RING MENDED at {name}: the finest level's differing texels lie in x {x0}..={x1}, y {y0}..={y1}; by number [cover liquid, unmapped, dry by heights, height] {by:?}, the most apart {most:?}");
                 }
             }
             println!(
-                "RING WHOLE at {name}: texels differing from the ring sampled whole, level by level {differ:?}; the ring drawn took {:.0} ms to sample",
-                ring[12]
+                "RING MENDED at {name}: texels differing from the ring sampled whole, level by level {differ:?}; sampled again by rectangles so far {:.0} texels in {:.0} ms; the ring whole took {:.0} ms",
+                mended[0], mended[1], ring[12]
             );
             if differ.iter().any(|n| *n > 0) {
                 failed.push(format!("{name} {differ:?}"));
@@ -30675,6 +30854,13 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(
             failed.is_empty(),
             "the ring drawn is not the ring sampled whole: {failed:?}"
+        );
+        let mended = terra.nest_ring_mended();
+        assert!(mended[0] > 0.0, "texels were sampled again by rectangles");
+        assert!(
+            mended[0] < whole_ring * (steps - 1) as f64,
+            "and fewer than a whole ring's for each step: {} of {whole_ring} a ring",
+            mended[0]
         );
     }
 
