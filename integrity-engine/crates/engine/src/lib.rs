@@ -32978,6 +32978,41 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         );
     }
 
+    /// **The sources a streamed tile says it was made from**: the set's files carry them in a
+    /// header (`x-amz-meta-x-imagery-sources`, one path a source file), and this is the first
+    /// part of each path, lower case, sorted, once each (`srtm`, `gmted`, `etopo1`, ...).
+    /// Kept beside the tile in `cache` as `z-x-y.sources`. Empty where the header is absent.
+    fn terrarium_tile_sources(cache: &str, z: u32, x: u32, y: u32) -> Vec<String> {
+        let path = std::path::PathBuf::from(cache).join(format!("{z}-{x}-{y}.sources"));
+        let line = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            let url =
+                format!("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png");
+            let head = std::process::Command::new("curl")
+                .args(["-fsSI", "--max-time", "30", &url])
+                .output()
+                .unwrap_or_else(|e| panic!("curl {url}: {e}"));
+            assert!(head.status.success(), "no header for {url}");
+            let head = String::from_utf8_lossy(&head.stdout).to_lowercase();
+            let line = head
+                .lines()
+                .find_map(|l| l.strip_prefix("x-amz-meta-x-imagery-sources:"))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            std::fs::write(&path, &line).expect("the sources kept");
+            line
+        });
+        let mut kinds: Vec<String> = line
+            .split(',')
+            .filter_map(|p| p.trim().split('/').next())
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
+    }
+
     /// The terrarium tile the browser would fetch for `(z, x, y)` — the same AWS set, cached under
     /// `cache` as `z-x-y.png` — decoded the way `Raster::decode_png` does: `(RGB(A) bytes, px)`.
     /// `None` where the set has no tile or the file is not an 8-bit square PNG.
@@ -36616,6 +36651,16 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// texel, and half the field's code step (the field is stored to 1 m). Nothing here
     /// says which source is right: choosing between measured sources is Robin's.
     ///
+    /// ★ **A FILL IS NOT A HEIGHT** (restated 2027-01-02, ruled by the Claude on Robin's
+    /// Mac; the law and its bound unchanged). The tiles' source documents that SRTM and
+    /// GMTED write water as zero, "to indicate mean sea level". So a pixel of exactly 0 m,
+    /// in a tile whose own header names SRTM or GMTED and no source of the floor beneath a
+    /// liquid (ETOPO1, NED's topobathy), says "liquid here, depth not measured": it is left
+    /// out of the tiles' mean, and a texel with no measured pixel left makes no claim.
+    /// Sources the documentation names, and no others: EU-DEM's zeros over the lagoon at
+    /// Venice are seen and are NOT treated as a fill. The engine's picture is untouched:
+    /// it draws a liquid at the level over such a pixel, which is all the pixel says.
+    ///
     /// The places: twenty of land and shore, the declared scene sites among them; five in
     /// the bay; and thirty over open liquid off three coasts, ten each, which tell a datum
     /// (an offset everywhere) from a fill (an offset near a shore). COMMITTED FAILING.
@@ -36700,6 +36745,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         terra.set_draw_flora(false);
         let n = f64::from(1u32 << ZOOM);
         let mut failed = Vec::new();
+        let mut no_claim = 0;
         for (name, lat, lon) in &places {
             // The field's finest texel that holds the place, and its centre.
             let (tx, ty) = (
@@ -36729,7 +36775,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 )
             };
             let ((x0, y0), (x1, y1)) = (px_of(north, west), px_of(south, east));
-            let (mut sum, mut count, mut void) = (0.0f64, 0u32, 0u32);
+            let (mut sum, mut count, mut void, mut fill) = (0.0f64, 0u32, 0u32, 0u32);
             let (mut low, mut high) = (f64::MAX, f64::MIN);
             for tyy in y0.floor() as u32..=y1.floor() as u32 {
                 for txx in x0.floor() as u32..=x1.floor() as u32 {
@@ -36737,6 +36783,11 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                         continue;
                     };
                     let chans = data.len() / (px * px) as usize;
+                    // Does this tile's zero mean "liquid, depth not measured"?
+                    let sources = terrarium_tile_sources(&cache, ZOOM, txx, tyy);
+                    let named = |k: &str| sources.iter().any(|s| s == k);
+                    let zero_is_fill = (named("srtm") || named("gmted"))
+                        && !(named("etopo1") || named("ned_topobathy"));
                     for j in 0..px {
                         for i in 0..px {
                             let (fx, fy) = (
@@ -36753,6 +36804,10 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                                 continue;
                             }
                             let h = crate::terra::tiles::terrarium_elevation_m(r, g, b);
+                            if zero_is_fill && h == 0.0 {
+                                fill += 1;
+                                continue;
+                            }
                             sum += h;
                             count += 1;
                             low = low.min(h);
@@ -36762,23 +36817,31 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 }
             }
             if count == 0 {
-                println!("SOURCES {name} ({lat}, {lon}): the tiles hold no measurement in the texel ({void} void)");
-                failed.push(format!("{name}: no streamed measurement"));
+                println!("SOURCES {name} ({lat}, {lon}): the tiles make no claim in the texel ({fill} fill, {void} void); the field's texel {field:.2} m");
+                assert!(
+                    fill > 0,
+                    "{name}: the tiles hold nothing in the texel, fill or measured"
+                );
+                no_claim += 1;
                 continue;
             }
             let mean = sum / f64::from(count);
             let (off, bound) = (mean - field, LEVEL_LAW * (high - low) + 0.5 * step_m);
             println!(
-                "SOURCES {name} ({lat}, {lon}): tiles' mean {mean:.2} m over {count} pixels ({void} void; {low:.1} to {high:.1}); the field's texel {field:.2} m; the raster {raster:.2} m; tiles less field {off:+.2} m against {bound:.2} m{}",
+                "SOURCES {name} ({lat}, {lon}): tiles' mean {mean:.2} m over {count} pixels ({fill} fill, {void} void; {low:.1} to {high:.1}); the field's texel {field:.2} m; the raster {raster:.2} m; tiles less field {off:+.2} m against {bound:.2} m{}",
                 if off.abs() > bound { "  OVER" } else { "" }
             );
             if off.abs() > bound {
                 failed.push(format!("{name}: {off:+.2} m against {bound:.2} m"));
             }
         }
+        println!(
+            "SOURCES: {no_claim} of {} places where the tiles make no claim",
+            places.len()
+        );
         assert!(
             failed.is_empty(),
-            "{} of {} places: the streamed tiles' mean over the field's texel is not that texel:\n{}",
+            "{} of {} places ({no_claim} more make no claim): the streamed tiles' mean over the field's texel is not that texel:\n{}",
             failed.len(),
             places.len(),
             failed.join("\n")
