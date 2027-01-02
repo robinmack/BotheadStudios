@@ -21669,6 +21669,37 @@ mod app {
             out
         }
 
+        /// **The highest row of the last frame that a held plant's top reaches** (a gate's
+        /// control, docs/46 row 118): each plant of the set kept (`set_flora_keep`) stands
+        /// its kind's height up from its foot along the vertical there, and that point is
+        /// put through the frame's own view; the smallest row of a picture `h` rows tall
+        /// over every plant in front of the eye. Rows above it hold no plant, whichever of
+        /// the set is drawn. `None` with no set kept or no frame drawn; below 0 where a top
+        /// stands above the picture.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn flora_top_row(&self, h: usize) -> Option<f64> {
+            let (anchor_m, places) = self.flora_kept.as_ref()?;
+            let (vp, eye) = self.look_view?;
+            let anchor = *anchor_m * display_scale();
+            let mut top: Option<f64> = None;
+            for p in places {
+                let foot =
+                    anchor + glam::DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+                let tall_m = self
+                    .flora_kinds
+                    .get(p[5] as usize)
+                    .map_or(0.0, |k| k.height_m);
+                let head = foot + foot.normalize_or_zero() * (f64::from(p[3]) * tall_m);
+                let clip = vp * (head - eye).as_vec3().extend(1.0);
+                if clip.w <= 0.0 {
+                    continue;
+                }
+                let row = (1.0 - f64::from(clip.y / clip.w)) * 0.5 * h as f64;
+                top = Some(top.map_or(row, |t| t.min(row)));
+            }
+            top
+        }
+
         /// An instrument's control: which of its reports the plants' pixels carry.
         #[cfg(not(target_arch = "wasm32"))]
         pub fn set_flora_reports(&mut self, what: u8) {
@@ -23287,7 +23318,38 @@ first undrawable member at {:?}",
         the_grass_at_galway_is_in_the_picture_at(53.5, -8.5, "the pasture");
     }
 
+    /// ★ **THE GATE READS ITS TWO PICTURES AT REST, FROM TWO POSES, AND ITS CONTROL'S ROWS
+    /// ARE WORKED OUT FROM THE SET** (restated 2027-01-02, docs/46 row 118; ruled by the
+    /// Claude on Robin's Mac).
+    ///
+    /// *The old premise.* The control was "the top quarter of the frame, where no plant
+    /// can be", read four frames in. It was assumed, and it is false wherever trees stand:
+    /// at the pasture oaks and spruce fill 58 % of the top quarter from an eye 0.4 m up.
+    /// The gate passed there until `2512195` only because the plants and the eye stood on
+    /// two grounds, 3.6 m apart.
+    ///
+    /// *Now.* A gate that compares two pictures reads them at rest (`come_to_rest`): four
+    /// frames in, the set is still growing and the picture changes by itself. The control
+    /// is the rows above every held plant's top as the frame's own view puts it
+    /// (`Terra::flora_top_row`). From the meadow (0.4 m, looking 0.10 rad down) a top may
+    /// stand above the picture; then no row is free, the gate SAYS SO and claims the ground
+    /// half alone. So it also stands 60 m up looking 0.20 rad down, where the sky is in
+    /// the frame above every plant, and there a free row is required: the control is
+    /// exercised on every run.
     fn the_grass_at_galway_is_in_the_picture_at(lat: f64, lon: f64, place: &str) {
+        for (alt_m, pitch, rows_required) in [(0.4f64, -0.10f64, false), (60.0, -0.20, true)] {
+            the_grass_is_in_the_picture_from(lat, lon, place, alt_m, pitch, rows_required);
+        }
+    }
+
+    fn the_grass_is_in_the_picture_from(
+        lat: f64,
+        lon: f64,
+        place: &str,
+        alt_m: f64,
+        pitch: f64,
+        rows_required: bool,
+    ) {
         const W: u32 = 480;
         const H: u32 = 320;
         let (json, lm, ev, lc) = shipped_earth();
@@ -23309,11 +23371,12 @@ first undrawable member at {:?}",
         terra.set_alt_bounds(0.05, 8.0e10);
         terra.set_epoch_sun_over_lon(lon); // daylight at Galway
                                            // Crouched in the meadow, looking just below the horizon — where the plants are.
-        terra.place_camera(lat, lon, 0.4, 0.0, -0.10);
+        terra.place_camera(lat, lon, alt_m, 0.0, pitch);
+        // The set is kept, so the control can be worked out from it (`flora_top_row`).
+        terra.set_flora_keep(true);
         // A few frames: the segment mesh and the flora both build on the frame that needs them.
-        for _ in 0..4 {
-            terra.render().expect("a frame");
-        }
+        // At rest: the set is whole and nothing of the appearance is owed.
+        come_to_rest(&mut terra);
 
         assert!(
             terra.flora_count() > 0,
@@ -23330,6 +23393,10 @@ first undrawable member at {:?}",
         for _ in 0..2 {
             terra.render().expect("a control frame");
         }
+        assert!(
+            !terra.appearance_pending(),
+            "the control frame is read with the appearance still pending"
+        );
         let without = terra.frame_pixels().expect("the control frame is readable");
 
         let changed = |y0: u32, y1: u32| -> f64 {
@@ -23351,14 +23418,32 @@ first undrawable member at {:?}",
             d as f64 / n.max(1) as f64
         };
         let near = changed(H / 2, H); // the ground half of the frame
-        let sky = changed(0, H / 4); // where no plant can be, so it must be ~0
+                                      // The control's rows: those above every held plant's top (see the gate's text).
+        let top_row = terra
+            .flora_top_row(H as usize)
+            .expect("a set kept and a frame drawn");
+        // An instrument's check that the control can fail: rows a plant does reach.
+        let top_row = match std::env::var("GRASS_GATE_CONTROL_ROWS") {
+            Ok(v) => v.parse::<f64>().expect("a row"),
+            Err(_) => top_row,
+        };
+        let free_rows = top_row.floor().clamp(0.0, f64::from(H)) as u32;
+        assert!(
+            free_rows > 0 || !rows_required,
+            "{place} from {alt_m} m: no row of the picture is above every plant (the highest top is at row {top_row:.1}); this pose is here to exercise the control"
+        );
+        let sky = (free_rows > 0).then(|| changed(0, free_rows));
         println!(
-            "{place}: sun {:.1}° up · {} plants · plants changed {:.0}% of the ground half and {:.1}% of the sky",
+            "{place} from {alt_m} m: sun {:.1}° up · {} plants · plants changed {:.0}% of the ground half · the highest plant's top is at row {top_row:.1} of {H} · {}",
             terra.sun_elevation_deg(lat, lon),
             terra.flora_count(),
             near * 100.0,
-            sky * 100.0
+            match sky {
+                Some(s) => format!("{:.1}% of the {free_rows} rows above every plant changed", s * 100.0),
+                None => "NO ROW OF THE PICTURE IS ABOVE EVERY PLANT: the control makes no claim".into(),
+            }
         );
+        let sky = sky.unwrap_or(0.0);
         assert!(
             near > 0.20,
             "drawing {} plants changed only {:.1}% of the ground half of the frame — they are \
