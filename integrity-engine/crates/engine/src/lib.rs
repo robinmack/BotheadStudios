@@ -10281,6 +10281,26 @@ mod app {
         /// field's own part added, the texels where the law generates nothing, the largest
         /// generated variance the surface rule gave at one of those, the largest variance
         /// MEASURED beneath a texel (the height field's)]`.
+        /// **What the body's shipped raster and its own height field each say at a point**
+        /// (native; docs/46 row 118): `[the raster's height m, the field's height m, the
+        /// texel of the field's level that answered, m]`, NaN where a source does not answer.
+        /// Each source alone, before the surface rule chooses between them.
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn height_sources_at(&self, lat: f64, lon: f64) -> [f64; 3] {
+            let raster = self.elevation.as_ref().map_or(f64::NAN, |r| {
+                r.elevation_m_at(lat, lon, self.elev_range[0], self.elev_range[1])
+            });
+            let field = self
+                .heights
+                .as_ref()
+                .and_then(|h| h.answer_at(lat, lon, None));
+            [
+                raster,
+                field.as_ref().map_or(f64::NAN, |a| a.height_m),
+                field.as_ref().map_or(f64::NAN, |a| a.datums[0].0),
+            ]
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         pub fn far_field_against_the_law(&self) -> [f64; 5] {
             let Some(g) = self.appearance_globe_look.as_ref() else {
@@ -36581,6 +36601,190 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     ///   below it, the measured heights being those of the 1.85 km level, to its encoding's step.
     ///
     /// Needs a GPU and the tiles: `BODY_HEIGHTS_DIR` (default the server's folder). `#[ignore]`.
+    /// ★★ **A FINER SOURCE OF HEIGHT, MEANED OVER A COARSER SOURCE'S TEXEL, IS THAT TEXEL**
+    /// (docs/46 row 118; docs/73 §8 rule 3 held between sources as it is between levels;
+    /// ordered by the Claude on Robin's Mac, 2027-01-02). Earth's ground has three measured
+    /// sources: the shipped raster, the body's own height field (finest texel 1,853 m) and
+    /// the streamed elevation tiles. Found at the coast by Howth: the tiles stand a smooth
+    /// 2 to 5 m ABOVE the liquid's level across a bay the field puts below it, and meet
+    /// their own detailed land along a stepped seam with risers to 35 m; the surface rule
+    /// trusts the finest source, so the page draws the seam and no sea.
+    ///
+    /// Held, at each place: the streamed tiles at zoom 12, decoded as the engine decodes
+    /// them, meaned over the field's finest texel that holds the place, against that texel.
+    /// The bound is the level law's 0.0472 as a part of the tiles' own relief inside the
+    /// texel, and half the field's code step (the field is stored to 1 m). Nothing here
+    /// says which source is right: choosing between measured sources is Robin's.
+    ///
+    /// The places: twenty of land and shore, the declared scene sites among them; five in
+    /// the bay; and thirty over open liquid off three coasts, ten each, which tell a datum
+    /// (an offset everywhere) from a fill (an offset near a shore). COMMITTED FAILING.
+    /// Needs a GPU, the body's tiles and the streamed tiles. `#[ignore]`.
+    #[test]
+    #[ignore]
+    fn a_finer_source_of_height_meaned_over_a_coarser_texel_is_that_texel() {
+        const LEVEL_LAW: f64 = 0.0472;
+        const ZOOM: u32 = 12;
+        let cache = std::env::var("TILE_CACHE").unwrap_or_else(|_| "/tmp/terrarium-tiles".into());
+        std::fs::create_dir_all(&cache).expect("a tile cache directory");
+        let dir = std::env::var("EARTH_HEIGHTS_DIR")
+            .unwrap_or_else(|_| "/var/www/integrity/bodies/earth/height".into());
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}/manifest.json")).expect("the manifest"),
+        )
+        .expect("a manifest");
+        let finest = manifest["levels"]
+            .as_array()
+            .expect("levels")
+            .iter()
+            .max_by_key(|l| l["width"].as_u64())
+            .expect("a level");
+        let (gw, gh) = (
+            finest["width"].as_f64().expect("a width"),
+            finest["height"].as_f64().expect("a height"),
+        );
+        let step_m = 1.0;
+        let mut places: Vec<(String, f64, f64)> = [
+            ("shore: Howth, the eye", 53.35, -6.08),
+            ("shore: Howth, a riser", 53.3605, -6.0714),
+            ("site: Ireland", 53.868, -9.829),
+            ("site: Chile", -51.0, -75.0),
+            ("site: Mumbai", 19.05, 72.80),
+            ("site: Sydney", -33.80, 151.30),
+            ("site: Kamchatka", 54.34, 158.23),
+            ("site: the pasture", 53.5, -8.5),
+            ("site: Galway", 53.10, -9.45),
+            ("site: the slope", -10.0, -60.0),
+            ("land: Lough Ree", 53.5, -7.97),
+            ("shore: Manhattan", 40.70, -74.02),
+            ("shore: San Francisco", 37.81, -122.48),
+            ("shore: Cape Town", -33.91, 18.42),
+            ("shore: Tokyo Bay", 35.62, 139.78),
+            ("shore: Venice", 45.43, 12.34),
+            ("shore: Reykjavik", 64.15, -21.95),
+            ("shore: Rio", -22.95, -43.16),
+            ("shore: Dover", 51.13, 1.33),
+            ("shore: Honolulu", 21.27, -157.82),
+            ("bay: Dublin 1", 53.34, -6.14),
+            ("bay: Dublin 2", 53.33, -6.10),
+            ("bay: Dublin 3", 53.32, -6.12),
+            ("bay: Dublin 4", 53.35, -6.12),
+            ("bay: Dublin 5", 53.36, -6.14),
+        ]
+        .into_iter()
+        .map(|(n, la, lo)| (n.to_string(), la, lo))
+        .collect();
+        for k in 0..10 {
+            let d = 0.1 * f64::from(k);
+            places.push((format!("open: off Dublin {k}"), 53.35, -5.9 + d));
+            places.push((format!("open: off Sydney {k}"), -33.80, 151.5 + d));
+            places.push((format!("open: off Mumbai {k}"), 19.05, 72.6 - d));
+        }
+        let (json, lm, ev, lc) = shipped_earth();
+        let mut terra = pollster::block_on(app::Terra::headless(320, 200)).expect("headless Terra");
+        terra
+            .load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+        terra.set_alt_bounds(0.05, 8.0e10);
+        terra.set_draw_flora(false);
+        let n = f64::from(1u32 << ZOOM);
+        let mut failed = Vec::new();
+        for (name, lat, lon) in &places {
+            // The field's finest texel that holds the place, and its centre.
+            let (tx, ty) = (
+                ((lon + 180.0) / 360.0 * gw).floor(),
+                ((90.0 - lat) / 180.0 * gh).floor(),
+            );
+            let (west, east) = (tx / gw * 360.0 - 180.0, (tx + 1.0) / gw * 360.0 - 180.0);
+            let (north, south) = (90.0 - ty / gh * 180.0, 90.0 - (ty + 1.0) / gh * 180.0);
+            let (clat, clon) = (0.5 * (north + south), 0.5 * (west + east));
+            terra.place_camera(clat, clon, 2_000.0, 0.0, -1.5);
+            for _ in 0..400 {
+                terra.render().expect("a frame");
+                if terra.data_wanted() == "[]" && !terra.appearance_pending() {
+                    break;
+                }
+            }
+            let [raster, field, texel] = terra.height_sources_at(clat, clon);
+            assert!(
+                texel < 2_000.0,
+                "{name}: the field's finest level does not answer (texel {texel} m)"
+            );
+            // The streamed tiles' pixels whose centres lie in the texel.
+            let px_of = |la: f64, lo: f64| {
+                (
+                    (lo + 180.0) / 360.0 * n,
+                    (1.0 - la.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n,
+                )
+            };
+            let ((x0, y0), (x1, y1)) = (px_of(north, west), px_of(south, east));
+            let (mut sum, mut count, mut void) = (0.0f64, 0u32, 0u32);
+            let (mut low, mut high) = (f64::MAX, f64::MIN);
+            for tyy in y0.floor() as u32..=y1.floor() as u32 {
+                for txx in x0.floor() as u32..=x1.floor() as u32 {
+                    let Some((data, px)) = fetch_terrarium_tile(&cache, ZOOM, txx, tyy) else {
+                        continue;
+                    };
+                    let chans = data.len() / (px * px) as usize;
+                    for j in 0..px {
+                        for i in 0..px {
+                            let (fx, fy) = (
+                                f64::from(txx) + (f64::from(i) + 0.5) / f64::from(px),
+                                f64::from(tyy) + (f64::from(j) + 0.5) / f64::from(px),
+                            );
+                            if fx < x0 || fx >= x1 || fy < y0 || fy >= y1 {
+                                continue;
+                            }
+                            let at = (j * px + i) as usize * chans;
+                            let (r, g, b) = (data[at], data[at + 1], data[at + 2]);
+                            if (r, g, b) == (0, 0, 0) {
+                                void += 1;
+                                continue;
+                            }
+                            let h = crate::terra::tiles::terrarium_elevation_m(r, g, b);
+                            sum += h;
+                            count += 1;
+                            low = low.min(h);
+                            high = high.max(h);
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                println!("SOURCES {name} ({lat}, {lon}): the tiles hold no measurement in the texel ({void} void)");
+                failed.push(format!("{name}: no streamed measurement"));
+                continue;
+            }
+            let mean = sum / f64::from(count);
+            let (off, bound) = (mean - field, LEVEL_LAW * (high - low) + 0.5 * step_m);
+            println!(
+                "SOURCES {name} ({lat}, {lon}): tiles' mean {mean:.2} m over {count} pixels ({void} void; {low:.1} to {high:.1}); the field's texel {field:.2} m; the raster {raster:.2} m; tiles less field {off:+.2} m against {bound:.2} m{}",
+                if off.abs() > bound { "  OVER" } else { "" }
+            );
+            if off.abs() > bound {
+                failed.push(format!("{name}: {off:+.2} m against {bound:.2} m"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} of {} places: the streamed tiles' mean over the field's texel is not that texel:\n{}",
+            failed.len(),
+            places.len(),
+            failed.join("\n")
+        );
+    }
+
     #[test]
     #[ignore]
     fn a_bodys_height_field_is_the_ground_beneath_the_rings() {
