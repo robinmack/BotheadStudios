@@ -9,6 +9,66 @@ because **we are our own first customers** and pin exact engine versions in our 
 
 ## [Unreleased]
 
+- The ring of liquid about the eye is sampled again only where the heights or the cover under it changed, not whole; the ring drawn is unchanged, texel for texel.
+- Gate (committed failing, no mend): a finer source of height, meaned over a coarser source's texel, is that texel. The streamed elevation tiles against the body's own height field fail at 45 of 55 places; the stepped shore by Howth is in the tiles' own data, and off some coasts the fine tiles write the sea as a flat zero (docs/46 row 118).
+- A body's shipped height raster is now read where it was measured. Heights were interpolated with each sample at its texel's corner while the land mask and the land cover, on the same grid, were read at texel centres, so shipped heights stood half a texel north-west of them (9.8 km at Earth's equator) wherever no finer height field answers. On the Earth page nothing visible changes at the coast site, because Earth's own height field answers there; a body drawn from its shipped raster alone moves by that half texel (docs/46 row 118).
+- The detail window at rest no longer depends on which of its pieces were late: a piece answered from the tile store while the GPU's answer was on its way is sampled again from the GPU before the window rests (docs/74 §10, docs/46 row 118).
+
+- The page can say whether the detail window still has work in hand and who answered for its pieces: `__terra.window_pending()` and `__terra.window_pieces()`, read-only (docs/46 row 118).
+
+- Terra: a ring of finer information about the eye, between the detail window and the far field, holds where the liquid is at the step of the body's finest heights; beyond the window a shore is placed by the heights as it is inside it. A far texel the cover maps part of no longer counts its unmapped ground dry in the whole texel's proportion.
+- Terra: over a body whose host holds no height field, the detail window is now built from the body's own surface. It stood on the far field's first answer for good, with nothing pending.
+- Terra: beyond the detail window, open liquid more than a far texel from dry ground is no longer read part dry (each far texel's own dry share is read between the four texels about a point, in place of a product of smoothed means). Not a sharp far shore: beside the land the far field still cannot place it.
+- Terra: inside the detail window a shore is drawn where the body's heights meet its liquid's level, sharp at any height of eye; what is under the level shows the liquid alone, and the cover's mapped ground no longer reaches into the sea in straight-sided blocks. A lake the cover maps above the level is still a soft share. Beyond the window the far field's coast is as it was.
+
+- Rigs: `Terra::finish_appearance` leaves nothing owed (landed cover is taken in at once and the pass repeats while the host answers), and `Terra::appearance_pending` no longer reads true for ever in a world whose host answers no ring tile. No picture changes.
+
+- The first picture of a body is whole at the same time every load (a ground mesh no longer waits on the device to be filled).
+- A plant build no longer holds a frame past its slice while siting (the list of plants has its room from the start; the clock is asked at each cell). A preview exposure exists as a look for rigs, off by default.
+- A level's cover means have their room set aside once (the window's build no longer copies them at each doubling), and the browser gate waits out the whole build it asks for (docs/46 row 118, 4e).
+- The window's rebuild under landed tiles keeps its slice (a built piece is given in strips of the new window's rows), and a line of the plants' count is lit alone instead of the whole table (docs/46 row 118, 4e).
+- **Liquid along a coast and over lakes follows the body's measured cover** (docs/46 row 118, 4d):
+  the share of each pixel that is dry is one less the cover's liquid share, a fraction, where the
+  cover maps the ground. It was the class map's name, and showed as squares about 20 km across from
+  400 km and 63 km over Ireland. A texel's material name is now the cover's largest non-liquid share.
+
+### Changed (work in progress, branch `plants-to-a-pixel`)
+- The far field arrives coarse to fine on a page, each level shown when whole; a frame withheld from the device still builds. A first-paint gate times the page against main's (docs/46 row 118).
+- The far field's coarser levels shown on the way are made of the body's own texels, sampled once in a spread order; when the body's level is whole the levels above are its reduction (docs/73 §8.10).
+- A landed height tile becomes the ground in one step with everything built on it (mesh, window, plants), at a frame's start; no mesh is part one ground and part another (docs/46 row 118, 4a).
+- A set of plants at its frame bound comes to rest: a closed step's wait doubles for as long as the set stands (docs/46 row 118, 4b).
+
+- Changed (work in progress, docs/46 row 118): plants stand by the finest cover level held at
+  their place and wait for a finer one that is on its way; the detail window's levels carry
+  the body's cover as the far field's do.
+
+- **Changed:** a body's far field has coarser levels on any grid (the Moon's gains five below 90 by 45), each texel the mean by area of those beneath it.
+- **Fixed:** the page shows the picture the native renderer draws: its canvas is drawn with the display's (sRGB) curve. Every scene is brighter with gentler contrast than before.
+- **Added:** `Terra::detail_window()` says whether a detail window stands, where, and whether the far field is whole.
+- **Changed:** the plants' appearance table is counted when the site is built and shipped with it; the page no longer waits (a minute or more on some devices) before grass and trees appear. A table from another build is refused and the page counts for itself.
+- **Fixed:** from an eye inside a stand of plants (under trees), the far ground was taken to be hidden by the whole stand, crowns included; it is now hidden only by the part of the stand below the eye.
+- **Fixed:** thin stands seen along a flat line were taken to hide 3 to 28 points more of the ground than they do; the cover between counted points is now read in -ln(1 - hidden).
+- **Fixed:** on this branch a browser refused the ground's shader (a native device did not): an instrument's frame returned from inside a branch on per-pixel data, leaving the texture samples after it in non-uniform control flow.
+- **Fixed:** where plants thin out toward the rim, the ground asked how many were drawn at the ground point itself; on a flat line of sight the plants in front of a point stand nearer the eye than it. The ground now sums the plants' weight along the stretch of the line of sight that lies inside the stand's height.
+- **Fixed:** the plants' counted table stopped at 78.5 degrees from straight down and was held beyond, so from standing height (lines of 75 to 88 degrees) a thin stand was taken to hide far less ground than it does. Its lines of sight are now placed by the same derived criterion as its Sun heights, fifteen of them out to 89 degrees.
+- **Fixed:** a band of grass a few metres from the eye, where drawn plants give way to the ground's own picture of them, was up to 5% too bright; the ground now asks the counted stand how much the plants still drawn hide. About half of that excess is gone; the rest is recorded as open.
+
+- **Fixed:** grass a few metres off was up to 9% too bright where it changes from one level of detail to the next, because which level a plant took was decided by which way it was turned.
+
+- **Fixed:** every surface was drawn slightly too dark, most on dark materials (grass about 4%, deep foliage more), because the texture levels were rounded upward one after another. The levels now keep their true mean. Near views brighten a little; views from high up do not change.
+
+- **Fixed:** the light on distant grass and forest seen at a slant was counted from the wrong surfaces (blade and crown tops that crossed the edge of the counted patch lost to lower ones). The counted light was up to 16% off at steep slants; pictures change by a few display steps.
+
+- **Fixed:** standing under trees, the ground beneath distant crowns is no longer drawn black.
+
+- **Changed:** grass blades lean as measured in a real sward (Shibayama 2001) where they stood near upright, and a clump stands for the ground its leaf area covers at the measured leaf area index. Seen from above, a full stand of grass now hides about two thirds of the soil where it hid a sixth. A clump costs four times the triangles, so fewer are drawn at a given frame time.
+
+- **Fixed:** along coasts and lakes seen from hundreds of kilometres up, the plants' look ended in squares one terrain sample wide. Whether ground is under the liquid is now read smoothly at the pixel's footprint, like the colour beside it.
+
+- **Changed:** plants no longer end in a disc around the camera. Each is drawn as geometry while it spans about a pixel on screen and fades over one octave of size into the ground, which beyond that shows the stand's own counted average look (lit the way its crowns are, including on mountain slopes) instead of a flat tint. How many are drawn comes from the device's measured frame time, not a fixed number. Forests are no longer lit by a Sun that is below the horizon. A plant whose blades are thinner than a pixel is drawn as fewer, broader blades and then as one solid, so grass no longer shimmers or thins with distance. The stand's average look follows the Sun's height and the season at each place rather than at the camera, and is read over the ground each pixel covers. Inside the detailed area around the camera the ground now shows grass as separate tufts with soil between them where it was a uniform green; seen from high above this reads greyer than before (a known disagreement between the cover data and the tuft's leaf area, recorded in docs/46 row 118).
+
+- **Fixed:** near the ground a new set of plants reached the graphics device in one 27-72 ms write, a visible hitch. A plant is now 24 bytes instead of 64 and a set is written across frames and swapped in when complete; the worst frame under 5 km in recorded descents went from 37-85 ms to 34 ms.
+
 - **Fixed:** on the Moon a straight-edged patch of craters no longer appears over a featureless sphere in the first seconds; detail waits until the whole-body picture made from the measured ground is ready (docs/46 row 115).
 
 - **Changed:** the season that colours vegetation now follows the Sun's geometry continuously with latitude (how much of a place's peak daily sunlight is missing today) instead of flipping at the equator. The hard orange-and-green arc across Africa in the opening view is gone. Mid-latitude winters read as less fully turned than before (docs/46 row 117).

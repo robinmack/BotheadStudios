@@ -222,6 +222,11 @@ rows within 0.5° of the Mercator edge stay the CPU's.
   (`pyramid::Build::upcoming`), each is asked of the device ahead of time, and a piece whose
   answer is not back is sampled from the store, which is the reference. An unbounded native
   build waits, so a gate's window is the device's throughout.
+  **The store's answer is what is shown while waiting, never what rests** (2027-01-01,
+  docs/46 row 118): a piece the store answered is owed to the device, queued again once the
+  build has nothing else in hand, and then taken only with the device's answer. The two
+  answers differ by a step of a 32-bit float, inside the bound derived here, and which one a
+  piece got was a matter of the moment; the picture at rest may not be.
 
 **Measured (RTX 5060 Ti).** Native, sliced, Kamchatka at 7 km: 3.72 µs a texel with 811 of
 857 pieces from the device, against 7.2–7.4 from the store alone. Browser, Earth descent, last

@@ -929,6 +929,34 @@ impl AirField {
 /// atmosphere, and two gains would make one planet look like two.
 pub const SUN_GAIN: f32 = 22.0;
 
+/// ★ **A PREVIEW, NOT THE DEFAULT** (docs/46 row 118; asked for by the Claude on Robin's
+/// Mac, 2026-12-31, so that pictures can be judged while the exposure is Robin's open
+/// choice). The exposure by the photographic rule: a card of 18 % reflectance, flat under
+/// an overhead Sun, is shown at 18 % of display white. With the tone curve `L / (1 + L)`
+/// that is light `0.18 / 0.82` from the card, so the gain is `1 / (0.82 k)`, `k` the light
+/// a surface sends per unit of its albedo and of the gain.
+///
+/// `light_per_albedo` is that light at the gain `at_gain`, as luminance.
+pub fn photographic_gain(light_per_albedo: f64, at_gain: f64) -> f64 {
+    const CARD: f64 = 0.18;
+    at_gain / ((1.0 - CARD) * light_per_albedo)
+}
+
+/// The light a flat surface under an overhead Sun sends per unit of its albedo, Sun and
+/// sky together, by band, at `SUN_GAIN`: MEASURED on Earth's air (docs/46 row 118, the
+/// derived exposure, 2026-12-28). ★ DECLARED: a measurement of one body's air written
+/// down, for the preview only; the built form asks the body's own air.
+pub const LIGHT_PER_ALBEDO_AT_SUN_GAIN: [f64; 3] = [23.8, 25.2, 27.5];
+
+/// The preview's gain (`photographic_gain` of the measured light, as Rec. 709 luminance).
+pub fn preview_sun_gain() -> f32 {
+    let l = LIGHT_PER_ALBEDO_AT_SUN_GAIN;
+    photographic_gain(
+        0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2],
+        SUN_GAIN as f64,
+    ) as f32
+}
+
 pub fn rayleigh_tau(pressure_ratio: f64) -> [f64; 3] {
     let t = |um: f64| 0.0088 * pressure_ratio * um.powf(-4.05);
     [t(0.650), t(0.550), t(0.450)]
@@ -2568,6 +2596,7 @@ mod sky_tests {
         let h = scale_height(air, 288.0, g);
         let w = twilight_half_angle(h, e.radius());
 
+        // (see also `the_preview_exposure_shows_a_grey_card_at_its_own_reflectance`)
         // Earth's twilight wedge is a few degrees — set by sqrt(2H/R), nothing else.
         let deg = w.to_degrees();
         assert!(
@@ -3282,5 +3311,18 @@ mod green_sky_investigation {
                 );
             }
         }
+    }
+
+    /// The preview exposure shows an 18 % card under an overhead Sun at 18 % of display
+    /// white, through the tone curve the shaders use (docs/46 row 118).
+    #[test]
+    fn the_preview_exposure_shows_a_grey_card_at_its_own_reflectance() {
+        let g = preview_sun_gain() as f64;
+        let l = LIGHT_PER_ALBEDO_AT_SUN_GAIN;
+        let k = (0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]) / SUN_GAIN as f64;
+        let light = 0.18 * k * g;
+        let shown = light / (1.0 + light);
+        assert!((shown - 0.18).abs() < 1e-6, "the card is shown at {shown}");
+        assert!((g - 1.07).abs() < 0.005, "the preview gain is {g}");
     }
 }

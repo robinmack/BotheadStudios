@@ -3,6 +3,1230 @@
 A running log of major milestones for the Integrity engine. Newest entries at the top.
 Each entry records *what* changed, *why*, and *how it was verified*.
 
+## 2027-01-01 — half a texel, and two pictures that were my own rig
+
+**What.** The shipped heights of every body were interpolated with a sample at its texel's
+corner; the land mask and the cover, baked onto the same grid, were read at texel centres.
+Found while placing why a gate's tilted plane stood 975 m and 2,992 m up where it was
+written 2,000 m. Gate first (`a_sample_is_read_where_it_was_measured_by_heights_mask_and_cover`:
+a lone spike and a step edge, three reads, a fiftieth of a texel), seen to fail on the
+heights by exactly half a texel, then mended in one function every interpolating read
+starts from (`Raster::cell_coords`), on the CPU and for the device's axes.
+
+**Why.** Measured data sits where it was measured. Main has the same read.
+
+**Verified.** Every device gate once on each read (118; 98 then 99 pass). The one gate the
+read moved is the Galway eye gate, which now fails rightly: the raster puts that point under
+the bay, as the finer heights do. Far shore, ring and liquid figures move by a few pixels;
+the Moon's digest not at all. On the page, a control build against the mended one differs by
+73 pixels of one code at 10 km and nothing lower.
+
+**What I got wrong, and how it showed.**
+- I published a pair of stills with grey-blue land as "the mend's" before building a control.
+  The control showed the same grey-blue: I had started two servers without the setting that
+  serves the body's tiles. A pair is only a pair when one thing differs, and I had not
+  checked that one thing did.
+- The stills rig waited on one flag and photographed a view before its plants came. Waiting
+  on both flags did not mend that: the page's set of plants grows a step at a time for
+  three minutes with both flags false. The rig now names each still for the flags it found
+  and says in the name that the plants' rest is not known.
+- I guessed the variance gate's figure rose at shores. It is one texel half a body wide:
+  the gate reads the far field one frame after load, when it is two texels. A probe whose
+  first line prints the grid's size would have said so before any guessing.
+
+## 2027-01-01 — the answer that rests, and three things I read instead of measuring
+
+**What.** Three pieces, on `plants-to-a-pixel` (draft PR #209), all ordered by the Claude on
+Robin's Mac under her delegation.
+
+1. *The 25 points, put after the far field is whole: built, measured, taken out.* A far texel
+   the cover maps in part took its centre's answer first and its own ground's count after.
+   Its gate passed (the far field number for number, the picture pixel for pixel at three
+   heights). On the page it bought 1.0 s of first paint and made the far field rest 12 s
+   later, because the refinement raised and wrote the whole far field a second time. Ruled
+   out and reverted; the ledger keeps the figures.
+2. *First paint's lateness placed: it is the cover.* Each thing the branch asks per far texel
+   that main does not was timed alone, on the page: the cover's 25 points 1.73 s, its means
+   0.68 s, its layers in the coarser levels about 0.4 s, and 97.6 MB to the device against
+   main's 25 MB (our encoding 0.59 s, the browser's copy about 0.2 s). Ruled: nothing is
+   removed; the gate stays failing and honest. Against that, the page shows a far field
+   sixteen times finer each way than main's from 2.2 s until main is whole at 9.3 s.
+3. *The six flipping window texels: one piece answered by the store, and a rule so it does
+   not rest there.* docs/74 §10 now says the store's answer is what is shown while waiting,
+   never what rests: a piece the store answered, at its ground's last level and where the
+   device is the route, is queued again and taken only with the device's answer.
+
+**Why.** The standing criterion is that the picture at rest does not depend on the moment.
+Two answers a float step apart, chosen by which piece's answer was late, broke it even with
+each inside the bound docs/74 derives.
+
+**What I got wrong, each time by reading where a count was to be had.**
+- I ledgered that a piece's points are *named to the device by the piece*. Nothing in the
+  shader knows the piece. One count of pieces by who answered showed it: 547 from the device
+  and one from the store in the build that differed, 548 and none in every build after.
+- I reported that 95 % of a window's pieces on the page were the store's. That was a reading
+  twelve seconds into a build of 108; my rig had no flag to wait on. With the window's own
+  pending flag read on the page it is about a fifth.
+- The first owed-again rule queued every owed piece again whatever its level. The build
+  samples ground coarse first and finer after, so each late coarse piece became a fine
+  rebuild: 2,405 pieces for 1,042 and no rest in 150 s. The native gates all passed with it
+  in; only the page showed it. And a page's unbounded build, which asks the device nothing,
+  owed every piece for ever: the browser gate found that by timing out.
+
+**Verified.** `the_window_drawn_is_the_window_built_whole_from_what_is_held` passes with no
+texel differing at five poses and none owed at rest (it failed on six before); the Moon's
+sixteen are one picture, the store's pieces printed beside each (3 to 6 of about 1,200,
+differing by the moment). On the page, two runs: rest at 10 km 114.2 and 105.9 s (107 to 109
+before), 1 km 23.7 and 24.7 s (26 to 27), 100 m 23.4 and 22.8 s (22); pieces 1,112 and 1,085
+for 1,042. The browser gate is back to its known ground-before-window 21.7 %; first paint
+22.777 s against main's 17.108 s, as before. Far-shore, ring and liquid gates re-run at the
+head read as they did. Not measured: how much later rest comes natively. docs/46 row 118 has
+every figure.
+
+## 2027-01-01 — four expectations, three of them wrong
+
+**What.** A night of probes on `plants-to-a-pixel`, each with its outcome stated first.
+The plant set's two-valued size did not come again (24 fresh worlds of 24 within 1.2 %),
+nor did the Moon's odd picture at 100 km (48 of 48); both are now gates that pass and
+print what the machine was doing, and every timing run carries those lines. The detail
+window is not stale in a neighbour's fading edge, as I had written from the code: it
+equals the window built whole at every pose but for six texels that flip by one float
+step, and those are the device's relief. First paint's allowance was taken from this
+branch's own slow frame; restated at main's, the check fails by 5.5 s. The slope gate's
+high-Sun misfit is not the slope and not, as I then supposed, the read between held Sun
+heights.
+
+**Why.** Each of these had a cause written beside it that nobody had tested. Three of the
+four causes were mine and were wrong; the gates and the ledger now say what was measured
+instead.
+
+**Verified.** `six_runs_of_one_pose_rest_at_one_set`, `sixteen_moons_at_100_km_are_one_picture`
+and `the_frame_at_three_heights_with_its_circumstances` pass; 
+`the_window_drawn_is_the_window_built_whole_from_what_is_held` fails on six texels and
+passes whole with the relief from the store alone; `web/rig/first_paint.mjs` fails
+(22.6 s against main's 17.1 s, 0.28 s allowed). Native suite 849 pass. Figures in
+docs/46 row 118.
+
+## 2027-01-01 — a mend that mended, and was not worth it
+
+The ring mended by rectangles passed its gate and I took it out. The gate earned its keep
+first: a tile's coming changes its neighbours, sixty-four texels in, and a mend that
+sampled only under the tile was wrong by a hundred and fifty metres. Then the count: most
+of a ring changes when the eye comes down. And I compared it with the wrong whole, the
+cheap one at 10 km, and said eight per cent; it is a third. The figure I reported decided
+the fall-back. That goes back to be ruled on the right number.
+
+## 2026-12-31 — the ring judged the far field, not the other way
+
+The ring was built to hold a shore the far field cannot. Its level gate, ring against the
+far texel beneath, fails in one case only: where the cover maps part of a far texel.
+There the far rule takes the unmapped ground as dry in the whole texel's proportion, and
+beside a coast the unmapped ground is the sea. Where the cover maps all of a texel the
+two agree to 0.4 %. A gate written to check the new thing found the old one.
+And twice I took the ring's texel from the wrong "heights": the raster, then the level
+held whole. The finest level is held only where a texel covers a pixel.
+
+## 2026-12-31 — the test that said "built" where nothing was
+
+I wrote that the plane rising eastward was built whole. The test was a share of exactly
+0 or 1, and far from liquid the far field's own share is exactly 1. Counted directly the
+window had sampled nothing in either plane. A one-sided test may say "not built"; it may
+never say "built". The floor the window keeps for itself was there to be read all along.
+And a mend that kept one list a little longer made the page build every window twice:
+the browser gate, run whole, is what said so.
+
+## 2026-12-31 — a gate that passed on ground nobody had built
+
+The slope gate's first two rows pass at 2.2 %. In that scene the window builds none of
+the ground in view, nothing is pending, and the engine says it is at rest. The picture is
+the far field's means. Only the row that fails was measured on built ground. A rest that
+says nothing of whether the ground in view is built is not yet a rest for a picture gate.
+
+## 2026-12-31 — "nothing reads it" was not checked
+
+I stored the far texel's product where its height over the level had been, and wrote
+that nothing read that height. A window's unbuilt texels do. The level gate passed and
+the slope gate went from 2.7 % to 13 %. Withdrawn the same evening; the gate stays,
+failing, with its count. Before taking a slot, grep for every reader of it.
+
+I had also recommended the piece as a cure for the cream beside the land. It could not
+be one, and I said so only after the order to build it had come.
+
+## 2026-12-31 — a product of two smoothed means
+
+Open sea a texel and a half from Ireland read a fifth dry. The far texel there stores a
+dry share of nought. The shader smoothed the cover's means over sixteen texels and then
+multiplied two of them, and a product of means is not the mean of the products. Each
+texel's own share is now read between the four about the point.
+
+The gate's first run passed nothing and failed nothing: its view never reached such a
+pixel. It failed on its own count of what it had judged, which is why that count is in it.
+
+## 2026-12-31 — the mean was redder in the picture, and mostly not in the light
+
+The mean alone read 19 % redder than the plants drawn. I expected a crown counted wrongly.
+In light each tall kind alone agrees with its own plants to 1 %, share and look both. Two
+things remain. Between kinds, the mixture gives the first kind all of the ground that both
+hide, and the picture shares it: 5.4 % in red, over the level law. And the displayed
+picture takes its curve pixel by pixel, so bright crowns beside darker ground do not
+display as their mean does: that is most of the 19 %, and it is not the count's.
+
+The first probe hung for an hour waiting on a rest that never came. A wait in a probe
+gets a bound and prints what it was waiting for.
+
+## 2026-12-31 — a set cut away whole was never opened again
+
+**What.** The re-cut takes a frame that drew none of a set that holds plants as a reading. Gate `a_set_with_a_step_cut_away_and_time_unspent_is_opened`.
+
+**Why.** From 10 km over a coast every plant of a set stands in one step. A new set is opened as far as the last was drawn, which cut that step, so no plant was drawn; readings were taken only of frames that drew plants, so the step stayed cut with 23 ms unspent (docs/46 row 118). Earlier 10 km coast frames with plants on showed that state.
+
+**Verified.** Gate seen failing at the coast at 640 x 400 and 1280 x 800 (pasture rests at both), passing after; rest gate and shore gate pass; browser gate whole, one known failure (21.7 %), first paint no later than main; fast suite 844 pass; laws 31. Frame cost not measured. Open: the set rests at 1,200 where the budget says 4,800 (under one re-cut step).
+
+## 2026-12-31 — the plants' rest is a state the engine names
+
+**What.** `Terra::flora_at_rest` and one rig helper, `come_to_rest`; the slope gate and the shore gate wait on it. New gate `a_pose_at_rest_holds_the_plants_it_will_hold`.
+
+**Why.** A rig's rest was "no build under way". The set is made 1,200 strong and grows four times a build as the device times it; natively a build ends in its frame, so the old rest was met between every two sets. Sheets and gates read sets on their way (docs/46 row 118).
+
+**Verified.** Gate seen failing on the old rest (coast 1 km: 1,200 plants, then 76,800 and 116,948 bytes changed); passing on the new (76,800 at 1 km, 93,640 at 100 m; six hundred frames and a finish change nothing). Shore, hand-over, level-rule and Moon gates pass on it. The slope gate still fails at 0.0274 against 0.0236 at true rest: not the growth. The four older gates (ground's colour from its cover, the land's name, a finished window, the instrument) pass at this head. Laws 31.
+
+## 2026-12-31 — the liquid: the hand-over's step was the height held, not the share
+
+**What.** The height held for the contour is now the one whose sign the surface rule
+reads. The far texel's share is of its own ground, where the cover maps part of it.
+New gate for the hand-over. Three things placed (Lough Ree's stripes, the 100 m steps,
+the plants at coast 1 km).
+
+**Why.** Ordered by the Claude on Robin's Mac: store the contour's share at each sample.
+Built that way first it made the gate worse (0.104 from 0.078) at four times the build
+cost; the contour was the estimate that was off, because relief is not laid under a
+liquid and the height stepped at the shore.
+
+**Verified.** Gate seen failing (0.418 against 0.497), passing after (0.418 against
+0.437; ladder 0.098, 0.048, 0.022, 0.009). Seven liquid gates pass. Browser gate whole:
+first paint failed with the far share asked everywhere (45.2 s), passes as built
+(23.6 s, main 17.1 s); the one known failure stands (21.7 %). Laws 31.
+
+## 2026-12-31 — the liquid: the hand-over measured, the cost, the sheets
+
+**What.** Measurements only. The hand-over between the contour and the stored share
+steps: 0.24 apart on average in the shore's cells, 0.67 dry against 0.50. Frame cost
+before and after. Sheets with Lough Ree rows.
+
+**Why.** Ordered by the Claude on Robin's Mac: measure the hand-over, do not smooth it.
+
+**Verified.** Hand-over by the shader's arithmetic on the finest window level, 47,312
+points. Frame cost native 1280x800, 7 reps of 200: 4.06 -> 3.71, 22.4 -> 23.1,
+18.8 -> 21.3 ms. Frames read in both orders: 0 bytes apart except coast 1 km (2,195)
+and 100 m (9,921; counted 21,818). Fast suite 844 pass; browser gate's known failure.
+
+## 2026-12-31 — the liquid, step two: the heights place the shore inside the window
+
+**What.** The shader's dry share is the heights' (the level met on the smooth ground
+where a level is drawn larger than its texels; the stored mean otherwise), less the
+cover's liquid above the level. A window sample under the level is the liquid alone.
+The name is asked only on a body with no cover. The far field declared.
+
+**Why.** docs/73 §8.11; ordered by the Claude on Robin's Mac.
+
+**Verified.** `the_shore_is_where_the_heights_meet_the_level` failed on every count
+before and passes: 10 km, 983 px of shore each way, none apart by more than 4 px. Moon
+digests at five heights identical before and after. Nine older gates pass (liquid's
+edge, window levels, far texel, ground's colour, land's name, crowns, instrument,
+finished window, level gate). Browser gate whole: the one known failure. Laws pass.
+Beyond the window: 3,910 of 36,933 px at 1 km on the wrong side, declared.
+
+## 2026-12-31 — the liquid, step one: the heights' share held beside the cover's means
+
+**What.** Each texel's cover means now hold the share that is dry by the heights and the
+ground's height over the liquid's level (`placed_by_the_heights`). Nothing reads them
+yet: no picture changes. The window-levels gate restated for the one mean that is a
+height (its own commit).
+
+**Why.** docs/73 §8.11, second form, confirmed by the Claude on Robin's Mac.
+
+**Verified.** `the_liquids_share_is_placed_by_the_heights_and_keeps_the_level_rule`
+failed before (no texel dry by the heights; 228 of 576 centres not the heights' answer
+at the coast) and passes after: worst 0.00012 from the mean beneath at the coast.
+`a_far_texel_is_the_covers_own_texel` and `a_window_a_rig_has_finished_is_finished` pass.
+Laws tests pass.
+
+## 2026-12-31 — the cover's straight runs are in the read; instruments with the plants off
+
+**What.** The rectangle's straight sides are the store reading straight lines between
+four samples. The dry-share and where-read instruments now answer with the plants off.
+The liquid's rule written in its second form (docs/73 §8.11), not built.
+
+**Why.** Ordered by the Claude on Robin's Mac, before any build.
+
+**Verified.** Store read on a 33 m grid: no step, slope breaks on sample lines only. Gate
+`an_instrument_answers_with_the_plants_off` failed before, passes after; browser gate
+whole shows the one known failure. Disagreement counted over 1,472 coast texels and 256
+at Lough Ree. Laws tests pass.
+
+## 2026-12-31 — the liquid: two reads before building, and my correction refuted
+
+**What.** The 10 km rectangle is the cover store's own mapped dry share, not a centre's
+name. The quarter at 100 m was a display code; the share is 0.07 to 0.08.
+
+**Why.** Ordered before building: "if they are something else, stop and tell me."
+
+**Verified.** Dry share shown against the store's numbers and the heights at 16,000
+points; frames read twice, 0 bytes apart. A first run with the plants off read the
+ordinary picture and was thrown away. Nothing built. Laws tests pass.
+
+## 2026-12-31 — where the liquid is: a proposal (docs/73 §8.11)
+
+**What.** A written proposal, nothing built: one liquid share, the cover where it maps
+and the heights' level under what it does not, each level the mean of the one beneath; the
+shore met on the smoothly reconstructed height. The descent rows re-read at rest.
+
+**Why.** Asked for by the Claude on Robin's Mac; the liquid is the largest regression
+against main.
+
+**Verified.** One transect at the coast: cover unmapped 0.85 to 1.00 over the sea, heights
+1 m to 26 m under the level. Rows read twice: identical down to 10 km; 100 m differs
+between reads (not placed). Laws tests pass.
+
+## 2026-12-31 — a rig's finish is finished, and the engine says so
+
+**What.** `finish_appearance` takes landed cover in at once, as it did heights, and is
+made again until nothing is owed; `appearance_pending` is truthful. New gate
+`a_window_a_rig_has_finished_is_finished`. The slope gate waits on named states. The edges
+on the way down placed against main (entry in row 118).
+
+**Why.** Ordered by the Claude on Robin's Mac: mend the reporting, no convergence wait.
+
+**Verified.** The new gate failed before (pending after a finish; 303 texels built two
+frames later) and passes after. Slope gate: 2.23 %, 2.18 % pass; away from a high Sun
+2.74 % fails (bound 2.36 %), not placed. Level gate passes. Browser gate whole: the one
+known failure (21.7 %). The pasture's 45.3 % and 15.4 % stand in both orders. Laws tests
+pass.
+
+## 2026-12-31 — the slope gate reads a window part-built, and no state says settled
+
+**What.** Five reads at the slope gate's pose, nothing changed. Descent sheets (native,
+default against the counted look, two sites, five heights) kept in the scratchpad.
+
+**Why.** Ordered by the Claude on Robin's Mac: name what the first plants frame lacks.
+
+**Verified.** Not the plants' cut, arrival, re-cut, stale flag or count; not the stands'
+count; not the far field's arrival. After the second `finish_appearance` the window is
+built again over four frames (618 to 2,962 texels a frame), each a different picture; the
+gate reads the first. `appearance_pending` is true on every frame of that world, so
+nothing readable means settled. The gate is not restated. The counted look changes
+nothing above 10 km and most of the picture at 1 km. Laws tests 31 pass.
+
+## 2026-12-31 — CORRECTION: the slope gate fails on its first plants frame, not by the far ground
+
+**What.** The entry below placed the slope gate's failure in the sheet-lit far ground.
+That was wrong. Two more reads, nothing changed.
+
+**Why.** The Claude on Robin's Mac asked why frames with no plant drawn did not move with
+the switch while the plants' frame did. They do not differ by the switch at all.
+
+**Verified.** The window's weight is one on every ground pixel, so the switch mixes
+nothing. Read sheet-lit, sheet-lit, counted, sheet-lit, counted, the plants' frame differs
+only the FIRST time (2.3251 against 2.2962 red), on 95 % of its pixels. Settled, the
+plants are 2.04, 1.73, 1.45 % above their mean, inside the bound: the rig's settling
+again. The edge in the ground-between's colour is refuted at the pasture (every window
+texel holds non-foliage ground, of the far texel's colour). Corrections written beside the
+earlier claims in row 118. Laws tests 31 pass.
+
+## 2026-12-31 — the slope gate fails by the sheet-lit far ground; the cover's numbers keep the level rule
+
+**What.** Two reads, nothing changed: the slope gate's pose with the far ground sheet-lit
+and counted; the cover's own means over one far texel against 256 footprints under it.
+
+**Why.** Ordered by the Claude on Robin's Mac: place the two colours, then test the level
+rule with no picture.
+
+**Verified.** With the counted look the plants are 2.04, 1.73, 1.45 % above their mean
+(bound 2.36 %; sheet-lit 3.32, 0.25, 2.56 %) and the plants' frame no longer moves with
+the trees left out of the mean: the default far ground, not a term of the sum. The far
+texel's kinds, non-foliage share and its colour are within 4.72 % of the mean beneath it,
+one source. The picture's 14 to 21 % is elsewhere, not placed. Laws tests 31 pass.
+
+## 2026-12-31 — the slope gate's grass among trees is a colour, not a share
+
+**What.** One read of the slope gate's failing pose as light. Nothing changed.
+
+**Why.** Ordered by the Claude on Robin's Mac, after the browser gate's remainder.
+
+**Verified.** Drawn trees cover 0.6526 of the picture, their mean hides 0.6611: not
+hiding, by the criterion stated first. The grass moves red and green opposite ways between
+the two frames (plants over mean 2.0, 1.7, 1.4 % without it; 3.3, 0.25, 2.6 % with it).
+Not the browser gate's cause: one window stands in both frames. Not placed further. Laws
+tests 31 pass.
+
+## 2026-12-31 — the remainder is the ground between the plants; one texel against nine windows is unclear
+
+**What.** Each kind alone in the mean, before and after a window stands; then one far
+texel against nine windows standing inside it. `set_far_ground_counted` can be asked for
+on a page (a stray attribute removed, a commit of its own). Nothing else changed.
+
+**Why.** Ordered by the Claude on Robin's Mac: place the 15 % left when the counted look
+is on outside the window, then one read of the level rule, no series.
+
+**Verified.** The grass alone carries the remainder at equal hiding; a tree kind alone
+shows the ground between at 0.67 to 0.73 of its standing light at the pasture, which by
+the open share is the whole 15 % near and 3.6 % far. Across the texel the sign does not
+hold: the far texel is 14 to 21 % above the mean of nine windows, which scatter by 17 %.
+Unclear by the criterion stated first; not placed. Browser gate whole on the attribute
+mend: the one known failure only. Laws tests 31 pass.
+
+## 2026-12-31 — the ground before its window: the light by decision, and 15 % not placed
+
+**What.** Three native probes of the browser gate's two frames as light, nothing changed.
+The gate's rig keeps every run's held frame. Row 125 carries a reading and an open
+question on whether a thin leaf passes light.
+
+**Why.** Ordered by the Claude on Robin's Mac: say whether the 21.8 % is the light, the
+cover, or a reading before something landed.
+
+**Verified.** Sheet-lit far ground 45.3 % from the ground with its window; counted look
+outside the window 15.4 %. Not early (unchanged 200 frames on), not the cover (what plants
+hide agrees within 2 %). Left at equal cover: bare ground 7.7 %, the stand's counted light
+5 to 18 %. The slope was tried and refuted. Laws tests 31 pass.
+
+## 2026-12-31 — the page is native's frame when both hold the same set; the redder stand placed
+
+**What.** Two placements, nothing changed. The page's frame against native holding no
+plant in view; the slope gate's plants against their mean, split by kind.
+
+**Why.** Rulings 3 and 4 of the Claude on Robin's Mac on the report at 5a63aac.
+
+**Verified.** Page against native, neither holding a plant in view: 0 of 256,000 pixels
+over one code. The 44,453 pixels that once differed on three trees are not placed: this
+rig's page held the trees on one run and none on the next. Slope gate: the trees alone are
+within the bound of their mean (+1.4 % red); with the grass's counted look in both frames
+the drawn trees are 3.2 % redder. The gate stays failing.
+
+## 2026-12-31 — the grain parked: the mesh makes the stand's geometry, not its texture
+
+**What.** A third look that prints: the pasture's stand drawn, and the same stand made with
+no device from the kind's mesh and the plants' places, sizes and turns, read the same way.
+The page check's sky is marked from what is drawn. Row 125 holds the grain; nothing built.
+
+**Why.** Ordered by the Claude on Robin's Mac as the last measurement of the grain: a
+design must rest on what the engine can derive, and a refuted or unclear result parks it.
+
+**Verified.** Made over drawn: 0.97 plant to plant, 0.97, 0.65, 0.47 at 1, 4, 16 cells
+across; by the criterion stated before the run, refuted. The made picture matches the drawn
+pixels relit by the plain law to 1 to 8 %, so what it lacks is the material's relief and
+grain. The dark side of the one-sided facet law explains 63 to 68 % of the plant-to-plant
+variation; size and what lies on top explain none. CORRECTED: the earlier looks sized
+footprints on the datum, 70 m under the ground; from 12 m they were 0.146 of the width
+named. Browser gate whole: sky 0 pixels over; the ground before its window fails 21.8 %.
+
+## 2026-12-31 — the variation that did not fall is one picture holding many directions
+
+**What.** The footprint look extended: plant pixels, ground between and their share apart;
+the same patch as the counted look and with no plants; the cover's share and tilt under
+each footprint; half the pixels; the June Sun; 256 tufts. Nothing in the engine changed.
+
+**Why.** Ordered by the Claude on Robin's Mac before any design: place the variation that
+hardly fell over 4,096 times the ground.
+
+**Verified.** It is a smooth change across the picture (98.6 % of the variance at 64 tufts),
+the counted look has the same change, and the bare ground does not carry it. With it taken
+out the drawn stand is left varying 0.150, 0.069, 0.0155 at 4, 16, 64 tufts across, the
+counted look 0.030, 0.028, 0.0084, the bare ground 0.065, 0.059, 0.0113. The counted look
+already keeps the ground between's look at its open share; it lacks the plants' own part
+(about 0.147, 0.05, 0.013), which is facing, not number. A third of the 2 m figure is the
+picture's own sampling.
+
+## 2026-12-31 — the grain measured: counting does not predict the drawn stand
+
+**What.** A look that prints, `a_look_at_how_a_drawn_stand_varies_between_footprints`: the
+pasture's grass as geometry, the frame of light reduced to ground footprints of 1, 4, 16
+and 64 tufts across, straight down and at a slant, beside what counting says. Nothing in
+the engine changed. The slope gate now reads a settled picture.
+
+**Why.** Asked for by the Claude on Robin's Mac before any design of the counted look's
+variation, with an order to stop if counting is far from the drawn stand.
+
+**Verified.** It is far. Straight down the light varies 0.268, 0.205, 0.153, 0.140 where
+counting says 0.011, 0.003, 0.0007, 0.0001; at a slant 0.232, 0.151, 0.083, 0.031 against
+0.192, 0.048, 0.012, 0.003. The variation hardly falls with the footprint. Not placed.
+The slope gate, settled, fails by 3.2 % in red (bound 2.36 %); its 0.338 was the rig's.
+The page's frame against native: the sky agrees within one code, every pixel over is on a
+plant.
+
+## 2026-12-31 — the slope gate's 0.338 is the order of its frames
+
+**What.** In the preview exposure the stars take the preview's exposure. A page console
+line, `__terra.flora_budget_reading()`, says what the plant budget reads on that display.
+
+**Why.** Rulings by the Claude on Robin's Mac on df0225a; this rig's display pins the
+page's budget at its floor, so plants on a page are not evidence from here.
+
+**Verified.** The slope's light is x1.023 on plants and x1.008 on the ground between, inside
+the bound. The gate's 0.338 came from the first plants picture of a world (ground between
+at 1.93) against later ones (2.71), whichever way the switch is set. Which state is true is
+not placed. Browser gate whole: the same two checks fail; first paint 21.0 s.
+
+## 2026-12-31 — first paint's slow clump was a mesh waiting on the device
+
+**What.** A frame withheld from the device now fills a ground mesh in flight.
+
+**Why.** In about half the loads the far field was whole 6 to 7 s late. Landed heights wait
+for a mesh being filled; the mesh was filled only in frames given; this display's device
+acknowledges about one frame a second; and the far field waits on the heights.
+
+**Verified.** A probe page showed the chain (heights landed 32, mesh filling, device owing
+2, for six seconds). After the mend the browser gate's five loads are 20.6 to 21.9 s and
+first paint passes with its allowance untouched. The gate's other two checks fail as before.
+
+## 2026-12-31 — one slice for a plant piece; the pale ground is the display curve; no blades, no grain
+
+**What.** The plant-piece gate's bound became one slice and failed on siting. Three
+uninterruptible lumps were found by timing and cut: the clock asked once a row, the kinds'
+meshes made all at once, and the sited list doubling (27 to 31 MB copied in one push). A
+preview exposure by the 18 % card rule was added as a look, off by default.
+
+**Why.** Rulings by the Claude on Robin's Mac on the report at 2ad71fd.
+
+**Verified.** The gate passes three of three (longest piece 7 to 9 ms on 16). Light before
+the curve at 100 m: the bare ground is 1.2 times main's with the same hue, so the pale
+picture is the display curve over the shipped gain. On the page the plant set sits at its
+floor of 1,200, so blades are sited and then cut in favour of trees; the ground's grain is
+absent (0.013 against main's 0.044 at 100 m, measured in light), not washed out. Browser
+gate whole, twice: only its three known checks fail.
+
+## 2026-12-31 — 4c: the census passes, the level gate passes, and what the pale ground is not
+
+The census Mac-Claude asked for, with nothing drawn: each kind's crowns against the cover's
+share over ground big enough for chance to be small. Oak +4.3 %, spruce +2.5 %, grass
++3.3 %, all inside 4.72 %. Placing is sound; five spruce in a 30 m disc were chance. All
+three run 2 % over because a crown goes as the square of a plant's size.
+
+The level gate now leaves a kind out of the picture when it leaves it out of the mean, and
+holds a kind only where three standard deviations of its chance fit inside the level law
+(written in docs/73 first). It passes: the pasture's grass is 0.022 from its mean.
+
+The pale ground at 100 m is not the counted look and not the plants: the bare ground with
+neither is already the pale picture, 2.6 times main's light, and the trees are pale with it.
+That points at the display curve and exposure, which wait for Robin. Not yet separated by
+measuring the light before the curve.
+
+Found failing and not placed: the slope gate's own control.
+
+## 2026-12-30 — 4e closed out natively; the browser gate comes up again
+
+Mac-Claude's rulings on bc561d2, carried out.
+
+- The plants' step has its own measure: the longest piece of a build between two looks at
+  the clock, against the slice of its frame. Natively the worst is 20 ms on 16, in siting.
+  At the bound ruled (twice the slice) the gate passes with nothing cut. The page's 20 to
+  43 ms is the same pieces at the browser's speed.
+- The timing gates are served the build-time plant table as a page is. The count has its
+  own gate, committed failing.
+- The 92 ms first frame after a pose was the rig: 97 ms of host file reading inside the
+  frame's call. The engine's share was 25.
+- The one frame left over the bound was a buffer growing by doubling: the cover's means
+  were copied whole at rows 128, 256, 512. Reserved once now. The timing gate: 0, 0, 1 over
+  in three runs, where it began at 14, 14, 13.
+- "The page did not come up" was the gate asking for a whole window build in one frame
+  (110 s on the page) and photographing with 30 s of patience. It reaches its checks now.
+- First paint's two clumps: same files, same work; the far field is begun three times, and
+  in slow loads the page spends about 5 s with every frame withheld. Not fully placed.
+
+docs/46 row 118; new row 124 (a texel's material name speaks for 72 % of its land).
+
+## 2026-12-30 — 4e: the window's rebuild keeps its slice; the late "mesh" frames were the plants' table
+
+The timing gate (4,000 frames at 100 m over the pasture, native, plants and mesh sliced as a
+page slices them) stood at 14, 14, 13 frames over 33.3 ms.
+
+The window. One cause: the pieces the drawn window had built were handed to the new window by
+the drawn piece's rows. From orbit one drawn texel is 0.19°; the window at 100 m fits inside
+it, so a piece holding it re-read the whole new window in one frame (54 to 90 ms, four
+times). Now a piece is given in strips of the new window's own rows. 8, 10, 8 over after.
+
+The mesh that was not. Mac-Claude asked what asks for a mesh 78 s after the pose. Nothing
+does: no mesh is begun after the second frame. The 65 ms once every 1.3 s was the plants'
+table being lit whole again each time the count finished a line; the count's first patches
+take 79 s. A page served the build-time table never counts, so for a page this was the rig;
+for a build without its table it is ours, and a line is now lit alone, to the bit the same
+table. 3, 2, 4 over after.
+
+Left: the first frame after a pose (92 ms, unplaced), the table's first whole lighting once
+a count, and now and then a 28 to 34 ms step of the window's own making ready. The gate
+stays failing. docs/46 row 118.
+
+## 2026-12-30 — 4d: the liquid's share is the cover's, a fraction; the squares along the coast
+
+**What.** From 400 km and 63 km over Ireland the wet ground was whole squares about 20 km across,
+along the coast and over every lake. A window texel's colour came from the body's measured cover
+and its material NAME from the class map's nearest sample (one every 19.5 km); the shader took the
+dry share from the name. Now, where the cover maps a footprint, the dry share is one less the
+cover's liquid share, carried as a fraction and read as the colour is (`cover_liquid`, `dry_of` in
+`globe.wgsl`); the name answers only for the share the cover does not map. The name itself is the
+material vote, declared (`Terra::cover_vote`): the largest share among materials that are not the
+liquid. Contact and footing are untouched.
+
+**Why.** Decided by the Claude on Robin's Mac under Robin's delegation: no threshold and no majority
+for what is shown, since a threshold would only move the squares from 19.5 km to the cover's texel.
+
+**Verified.**
+- The gate's bound restated alone (by the samples each pixel reads). It then PASSED on the squares:
+  they were not in how a level is read but in what the texels held. A third clause was added, alone
+  and seen failing (33 of 1,130 pixels from 400 km; 393 of 3,965 from 63 km): the share shown lies
+  within the cover's own range nearby. After the mend: 0 and 0.
+- The vote's error over Ireland (4,492 points): of the land spoken for, 0.279 in the mean and 0.648
+  at most is not the named material. Its gate was seen failing with the old name.
+- 839 native tests pass. Three neighbouring device gates fail and fail the same before the mend.
+  The browser gate still fails as before (the page did not come up). First paint flaps between two
+  clumps on this display, before the mend and after; not placed.
+
+## 2026-12-30 — 4b: a set at its bound comes to rest; the gate counts one thing
+
+**What.** The step rule (`clock::Recut`) forgot a step's failures whenever one timing said it fits, so a set whose smallest step straddles the frame's time for plants was cut and opened without end. The wait now doubles for as long as the set stands. Separately, by Mac-Claude's decision, the gate `a_set_cut_small_finds_its_way_back` compares the plants handed to geometry, not the plants drawn (two unlike counts).
+
+**Why.** Mac-Claude's item 4b. After 4a the other two 4b gates passed with no change: the plants had never been told of landed ground.
+
+**Verified.** Unit test: 34 changes in the last 6,000 frames before, at most 2 now. Gate seen failing for not settling, then settling three runs in a row, then passing three runs in a row restated (29,442; 24,857; 31,760 against 29,442). Open: rows 118 (the same device time for unlike sets) and 123 (a set never remade smaller).
+
+## 2026-12-30 — 4a: the ground changed before what was built on it was told
+
+**What.** A landed tile of the body's height field was the ground at once; the mesh and the window were told 6 to 30 frames later, the plants never, and the eye stood on the new ground under a mesh of the old. Now a landed tile is held until one step, at a frame's start, makes every landed tile the ground and tells the mesh, the far field, the window and the plants; the step waits for a mesh being filled.
+
+**Why.** Mac-Claude's item 4a: a part-built mesh on screen is what Robin sees as fragmenting. One cause served the mesh across frames, the plants not on the ground as it is, and the pasture eye 3.607 m off.
+
+**Verified.** Seen failing on `7118b86`, passing now: `a_mesh_built_across_frames_is_the_mesh_built_in_one`, `ground_that_lands_during_a_build_is_under_the_plants_after_one_more`, `the_eye_stands_on_the_ground_it_sees_at_the_pasture`, `plants_built_across_frames_are_the_plants_built_in_one`. The raster spikes gate met measured Alps (0.599 is ground) and is back on the raster alone. The Galway eye gate passes only because it judges before the finer tiles are the ground: that pass counts for nothing. Detail: docs/46 row 118.
+
+## 2026-12-30 — the far field in a spread order: no sample thrown away
+
+**What.** The far field's coarser levels shown on the way were each sampled on their own grid by the surface rule, and a quarter to two thirds of their texels were outside the level law's bound from the mean of the body's own. Now the body's own grid is sampled once, a pass a level from the coarsest, and each level shown on the way is made of the body's texels sampled so far. The far field goes to the device in ten larger writes. The window's wait was asked to be relaxed and was not: by the window's arithmetic the relaxing asked for is the present rule.
+
+**Why.** Mac-Claude's decision on the failing gate: the picture must not shift as levels land, and no level may cost twice.
+
+**Verified.** `a_coarser_far_field_shown_on_the_way_is_the_mean_of_the_bodys_own` passes: whole, every level is the mean of the one below (error 0.000000); on the way the error is printed and falls (0.169 at 59x29 to 0.025 at 945x472). Built in slices the far field is bit for bit the one built whole, in 831 frames where the ladder took 1,017. On the page: whole 20.9 s in (main 17.3 s), first-paint gate passes on five runs. Found and not mended: the reducer on an unevenly halving grid is level to level, not to the body's own. Detail: docs/46 row 118, docs/73 §8.10.
+
+## 2026-12-30 — the page's far field: withheld frames did no work
+
+**What.** On the branch's page the body's far field took 390 s to be shown. A frame is withheld while the device owes more than one; the finished sign is a read-back that takes most of a second on this workstation's display; and the frame's sliced work was done only in frames given. Now a withheld frame still does its sliced work, the far field is shown coarse to fine with each level whole, and the cover's four layers are one device write.
+
+**Why.** A visitor waited six and a half minutes for a globe. The withholding rule is this branch's own; main never had it.
+
+**Verified.** On the page (this rig, one run each): whole at 390 s before, 30.9 s after; main 17 to 19 s; 945x472 is shown 3.5 s after the first frame. `web/rig/first_paint.mjs` was seen failing before and still fails its first part by about a second; its second part (a window at 100 m) passes. Seven native far-field and window gates pass. What is left is the last level's device writes (10 to 13 s against main's 1.2 s), not placed between the cover's bytes and this display. Detail: docs/46 row 118.
+
+## 2026-12-29 — one cover, stage 2: the finest level held, and the window's own levels
+
+**What.** A plant's place asks the cover store at the finest level held there, and no plant
+is stood on a coarser answer while a finer one for the eye's place is on its way. Every
+pyramid level, the far field's and the detail window's, carries the cover's means, reduced by
+the one rule the colour is; the shader reads the window's own inside the window. The second
+reducer in `canopy` is removed. The browser gate's page is served the body's tiles.
+
+**Why.** Stage 1 stood a 21 km texel's 17 % forest evenly on a pasture (docs/46 row 118;
+decisions 2 to 4 of the Claude on Robin's Mac, 2026-12-29 12:15).
+
+**Verified.** `no_plant_stands_on_a_coarser_cover_while_a_finer_is_on_its_way`,
+`the_windows_levels_carry_the_cover` (finest texel and plants' shares agree; coarsest of 8
+levels 2.4e-7 from the mean of the finest) and unit
+`the_coarsest_cover_is_the_mean_of_the_finest`, each seen failing first. 835 unit tests pass.
+NOT green: the thirteen device gates that stage 1 broke all still fail, and the browser gate
+fails both checks (44,435 px over one code; ground 21.5 %, placed as drawn plants against
+their mean). Work in progress.
+
+## 2026-12-29 — one cover, stage 1 built; thirteen gates newly fail
+
+**What.** The far field's texels carry the body's measured cover (kind shares, liquid, unmapped, between-plants colour); the plants are scattered from the cover itself; the rig has one host that answers every gate's world with the body's whole levels.
+
+**Why.** One question, one answer (docs/73 §8.10).
+
+**Verified.** `a_far_texel_is_the_covers_own_texel` passes to 2e-8 after failing. Full chain: 68 of 83 pass; hand-over and rim fail as before and thirteen that passed now fail. Stopped for a decision; nothing merged. docs/46 row 118.
+
+## 2026-12-29 — a far field's levels halve unevenly
+
+**What.** A far field has levels down to one texel a side on any grid; a coarser texel is the area-weighted mean, on the sphere, of the two or three a side beneath it. On a grid that halves evenly it is the rule as it was.
+
+**Why.** Earth's coarsest cover level is 1890 by 945, which gave a far field one level. Decided A by the Claude on Robin's Mac.
+
+**Verified.** Two unit gates seen failing first; eight device gates pass. docs/46 row 118.
+
+## 2026-12-28 — stage 1 of one cover: the order, and the open items
+
+**What.** The reader's far-field figure mended. Stage 1 stopped before building: what a page holds whole could not make a far texel the mean beneath it on the class raster's grid. The 22:25 order then set the far field on the body's own coarsest grid, the liquid a texel SHOWS from the measured cover where mapped (contact stays with the heights), and coasts from the cover's own mapped-share plane.
+
+**Why.** One question, one answer: what covers a piece of ground.
+
+**Verified.** docs/46 row 118 holds the order and every open item in full. From the tiles: the coarsest cover level keeps the mapped share (0.290 at the coast texel).
+
+## 2026-12-28 — far ground off again; a derived exposure; the gates' hosts
+
+**What.** The counted look outside the window is off by default again and the browser gate's ground check fails by design. Reports: a photographic rule gives exposure 1.07 against the shipped 22; the eight window-forcing gates do not judge a coarse far field.
+
+**Why.** Decisions of 2026-12-28, 21:05.
+
+**Verified.** docs/46 row 118. Nothing in the engine changed for the reports.
+
+## 2026-12-28 — the patches at 400 km are two covers
+
+**What.** Report only. The rectangles and salmon blotches at 400 km are the plants' look reading cover from the 19.5 km class raster while the window's colour is made from the 100 m cover fractions. The far field's texel is one sample, not the mean of what is under it (the stepped coast). Pairs show the counted look outside the window spreads the blotches.
+
+**Why.** Robin's first complaint, still on screen.
+
+**Verified.** docs/46 row 118: levels read beside the level below, the plants-off control, the step scan, nine pairs. Nothing changed in the engine.
+
+## 2026-12-28 — the counted look outside the window; the page's ground gated
+
+**What.** The ground outside the detail window shows its plants' counted look by default. The browser gate waits for the window and the far field, and holds the ground before its window to the ground with it (committed failing at 23.4 %, passing at 0.4 %).
+
+**Why.** A page whose window had not stood showed bright blades ending in a line on a dark sheet, and no native gate saw it.
+
+**Verified.** docs/46 row 118: browser gate, twelve device gates (hand-over and rim fail as before). The exposure (22) has no derivation on record.
+
+## 2026-12-28 — a page's canvas is drawn with the display's curve
+
+**What.** The page showed tone-mapped light as codes (its canvas offers no sRGB format); natively the target encodes. A canvas is now drawn through an sRGB view. `Terra::detail_window()` says whether a detail window stands and whether the far field is whole.
+
+**Why.** One renderer gave two pictures and every gate judged the native one.
+
+**Verified.** Page with against page without: the sRGB curve to one code at 400 km, 63 km, 10 km. Browser gate: the page's sky is the native sky within one code at every pixel; seen failing with the curve out (worst 74). Suite and gate in docs/46 row 118.
+
+## 2026-12-28 — the bright blades are the missing detail window; two-swell parked
+
+**What.** Two-swell rule parked on `not-for-merge/two-swell-wip` (`e9fa733`). Browser against native placed: the ground beyond the blades was the far field's sheet because no detail window stood (the previews never served the body's tiles; this rig withholds its frames); a native frame with no window matches the browser's light to 0.4 %. The page's canvas has no sRGB curve, natively it has. The frame clock's 5 ms is not placed (card in P1 at 1,550 MHz under the instrument). A coarse level's light under a low Sun is off by -19 to +42 % under either swell rule.
+
+**Verified.** Stills and counts in docs/46 row 118. Nothing built on the candidate line.
+
+## 2026-12-28 — checks on ca4cba2; the round-part stand-in reported
+
+Thin-cover gate whole: passes, worst -1.67 %, 210 s. Rim gate: 12 bands, 7 old and 5 new marginal ones in the same near region. Eye-height read: +0.26 to +0.56 ms a frame natively; today the frame clock reads about 5 ms high on old commits too, cause unknown. How coarser round levels are made (one swell, for the plan outline) and what they would have to conserve (the side as well) is in docs/46 row 118, for decision.
+
+## 2026-12-28 — the plants' table is counted at build time and shipped
+
+**What:** the build counts the table (26 s native) and writes it under the hash of what it is counted from; the engine asks for it by that key through `data_wanted`, takes it if it is this build's and refuses it otherwise, counting as before. Decided by the Claude on Robin's Mac.
+
+**Verified:** refusal test in the suite; device gate (the build's table gives the same table and picture as a count, a wrong file is refused); the browser gate fails if the built page did not take its table (seen failing with the file withheld). Suite 833 passed. Not built: the fallback's arrival order and its first-paint gate.
+
+## 2026-12-28 — an eye inside a stand, as geometry; the brown band was the cover read
+
+**What:** one count per line gives what a stand hides from every eye height (the lowest surface of each plant over each sample); the table holds it at twelve derived shares of the stand's top (705,600 bytes) and the ground reads it with the eye's height over the pixel's ground. Decisions of 12:25 by the Claude on Robin's Mac; the bound for a share is stated in docs/73 §2b.
+
+**Verified:** the gate against rays failed without the axis (worst +96 points) and passes with it (worst +1.81). Suite 832 passed, browser gate passed. The stills do not change: the brown band had already gone with the cover read (834fee7), and my earlier attribution of it to the eye being inside the oaks was wrong (docs/46 row 118). The slab's light is far from the whole stand's (-67 to -97 % at a tenth of the top): declared, owed.
+
+## 2026-12-28 — thin covers read in -ln(1 - hidden); an eye inside a stand measured
+
+**What:** the table's cover axis is read in -ln(1 - hidden) a unit of cover, in `canopy::hidden_at` and the shader alike, with a gate over grass, oak and spruce on every line at covers 0.05 to 0.2. `Counting::below` and an instrument measure what a stand hides from an eye inside it; nothing is built on that yet.
+
+**Verified:** the gate failed on the straight read (57 reads) and holds on the new one except 12 reads straight down that were the ray helper's own fault (mended; 0, 9 and 52 degrees rerun and pass; the whole run not repeated). Hand-over on the flat grass line -13.9..-0.5 points before, -3.2..+0.5 after; it and the rim gate still fail (docs/46 row 118 has every figure). Fast suite and browser gate pass.
+
+## 2026-12-28 — a browser's verdict on the shaders is part of the suite
+
+`scripts/browser-gate.sh`, run by `scripts/test.sh` on every whole run: the built page in a real browser; any shader or validation message, or a frame of one colour, fails. Seen failing on the shader that drew nothing (116 messages, a black frame); its first empty-frame test was fooled by the page's status panel and was corrected by looking at the frame.
+
+## 2026-12-28 — the order from here (08:35, head 5b4160d)
+
+The Mac's look confirmed both regressions (a minute of bladeless ground; a hard brown band under the horizon). Order: 5 a browser shader gate in the suite's script (any WGSL message or an empty frame fails) -> 1 the eye inside a stand as geometry (hiding counted through the slab below the eye; report before building) -> 2 ship the counted table as data, refused by hash, counting as the fallback, lines to 73 degrees first -> 3 the cover axis under a quarter read in -ln(1 - hidden) if the widened gate passes for grass, oak and spruce -> preview, stills, report -> 4 the round-part stand-in, report first. Full text in docs/46 row 118.
+
+## 2026-12-28 — the page drew nothing in a browser; the flat lines' cost
+
+Photographing the 5206 preview found that a browser had refused the shader since cb05748: an instrument's frame returned from inside a branch on the pixel's own data, after which a browser's WGSL forbids texture samples. Native devices accept it and no gate saw it. Repaired (the return moved after the branch); a gate that parses the shader by a browser's rules before a push is owed. The same look found the count now takes fourteen times the work (28.3 s natively against about 2), nearly all of it the six lines past 78.5 degrees, spent 2.5 ms a frame: minutes of dark ground in a browser before the table lands. Not repaired; the Mac decides.
+
+## 2026-12-28 — own blades whole on the new table; a band at the horizon
+
+Own blades drawn whole now read -0.6 to +2.0 % over the mean (were up to +4.1): the hides half is closed by the table's lines, the light half is halved (+1.0 to +1.4 % a plant pixel, about 0.5 of it the grain). Looking at the stills found a band of bare ground along the horizon at eye height that the old picture does not have: at 89 degrees and flatter the table says the grassland's few oaks hide all the far ground, the summed weight finds drawn oaks in front, and the ground gives everything up. The eye stands inside the oak stand's height, where the line of sight passes trunks and not crowns; the table has no answer for an eye within a stand. Not repaired; the Mac decides. Every open item is in docs/46 row 118 under this date.
+
+## 2026-12-28 — the ground sums the plants' weight along the line of sight
+
+The weight that thins the stand is now the mean along the stretch of the line of sight inside the stand's height, at two steps (two, four and eight agree within 0.3 points; one does not). No measurable frame cost. The hand-over's gate now holds one kind a scene and an oak scene from 1,500 m, where a tree's hand-over is in the picture. It still fails: grass -4.7 to -1.6 points steep and -13.9 to -0.5 flat (it was +13 and -22), oak +1.1 to +3.8. What is left on grass has the sign and shape of the cover axis under a quarter; on oak, of the coarse rungs drawn at the hand-over. The rim's single bands fall to 8 and one for 16 to +0.4 %.
+
+## 2026-12-28 — the count stands on the kind's finest mesh
+
+One rule for every kind (it was the coarsest rung). Derived again on it: fourteen lines of sight (0, 9, 15, 23, 30, 41, 52, 63, 73, 80, 84, 87, 88, 89) and eight Sun heights (0, 3.4, 12.1, 20.0, 32.8, 57.6, 82.5, 90). The commit before this one had not rerun the Sun heights' derivation, which the flat lines alone had already moved to eight; corrected here. Table 564 KB; counting 4.1 / 8.9 / 15.3 s (oak, grass, spruce); frame 13.03 and 16.78 ms. Whole drawn oaks beside the count: -0.8 / -4.9 / -4.7 points where they were -3.7 / -11.1 / -16.9. Coarser oak rungs hide up to 7 points more than the finest from a slant (rung 3), 3 (rung 2), nothing (rung 1): reported, not repaired.
+
+## 2026-12-28 — the table's lines of sight are derived, out to 89 degrees
+
+Fifteen lines (0, 8, 12, 18, 23, 30, 41, 52, 63, 74, 80, 84, 87, 88, 89 degrees from straight down) where there were nine to 78.5, by the criterion that gave the Sun heights, for hiding and light, over three kinds; the clamp is gone from shader and count, and from 89 degrees to the horizon the table is held, where a quarter cover already hides everything. The table is 554 KB; counting it natively takes 4.4 s (oak), 8.0 s (grass), 23.8 s (spruce); the frame costs 0.1 to 0.2 ms more. The new gate (table against the count at every degree to 88) failed 235 reads on the old lines and none on the new. The rim's single bands fall from 36 to 19. The hand-over's gate still fails, and its flat line has turned from +34 to -22 points: the cover axis under a quarter reads a thin stand as hiding up to 17 points (grass) or 28 (oak) too much at 84 to 87 degrees. Reading that axis in -ln(1 - hidden) fits the rays to three places; not built, the Mac decides.
+
+## 2026-12-28 — the order from here (04:05, head c07d294)
+
+A: the table's lines by the derived criterion out to the horizon, the clamp removed in shader and count together (report, then build if under 2 MB and a minute; gate: table within 2.36 % of the exact count from straight down to 88 degrees). B: the count stands on the finest mesh; then report how far coarser oak levels hide more. C: the ground sums the weight along the line of sight inside the stand's height; the hand-over's gate weighs by kind and stands higher. D: the light half of own blades over the mean, rerun after A. Then gates, the 5206 preview on the head, stills, report; then the cut set's size, the sweep, the three-part blade, the set gate, the shadow count. Every open item is listed in docs/46 row 118 under this date.
+
+## 2026-12-28 — the table beside the count at the exact line and cover
+
+Report only. Past 78.5 degrees from straight down the table is held (and the count itself turns flatter lines up to its last): a whole stand loses under 2 points of what it hides, a thin one 10 to 28, and thin stands are what the hand-over asks for. Between 65.4 and 78.5 degrees the read between lines is 1 to 3.6 points under the exact count, which is the hides half of own blades reading over the mean. The cover axis under a quarter is within half a point except at the last line. The oak's count stands on the coarsest rung, which hides 3 to 7 points more from a slant than the finer rungs drawn near. The hand-over gate's oak scenes held no hand-over (a weight summed over kinds); owed.
+
+## 2026-12-28 — the instance carries the plant's own draw
+
+`PlantPlace` is seven numbers (28 bytes): the shader's two chances (who stands across the hand-over, which fragments of a solid are kept) are made of the plant's own draw, not of its turn. A gate holds the shader's text to that and the chances to independence of turn, size, place, the level's draw and each other. Native cost by the wall clock: +0.04 ms at 299,829 plants (16.68 to 16.72 ms), nothing separable at 90,000. The rim gate and the hand-over's gate fail as before.
+
+## 2026-12-28 — own blades drawn whole over the mean farther off: two halves
+
+Report only. At 3.8 to 6.2 m (lines 67 to 74 degrees from straight down) own blades hide 1.6 to 2.2 points more of the band than the count says (+1.4 to +2.0 % of light) and a plant pixel's own light is 2.0 to 2.2 % over the counted look's; the two sum to the +3.3 to +4.1 %. It goes with the line's angle, not the place in the picture. The ground's mean is not it (one blade for 4, lit by the table, agrees). The grain's level is at most half of the light's part. Also ledgered: the set's cut goes by size, so a cut set's mean size is over the stand's; not measured.
+
+## 2026-12-28 — the ground asks the count what the plants drawn hide; its gate still fails
+
+`fs_ground` reads what a stand thinned to the hand-over's weight hides from the table's share axis and carries the difference from the whole stand's. A new gate compares the pixels showing a drawn plant with what the mixture allows for, by fifths of the weight: grass on a steep line was up to +39.5 %, now up to +14.3 %; on a flat line +63.2 %, now +33.4 %. The rim gate's bands outside their bounds went 93 to 35 and the hand-over's excess of light about halved. Left, not repaired: the weight is asked at the ground point while the plants that hide it stand up to a fifth nearer (a scratch at mid-height overshoots: -7.4 %); the flat line looks past the table's 78.5 degrees; drawn oaks show on 4 to 11 % fewer pixels than counted.
+
+## 2026-12-28 — the excess inside the rim placed: thinned plants hide more than their weight
+
+Report only. Across the hand-over's octave the ground's pixel takes the drawn plants to hide their weight `w` of what the whole stand hides; along a slanted line they hide `1 - (1 - h)^w` (measured 0.840 of the band at w = 0.687 where the rule takes 0.641; the law gives 0.843). More plant pixels, fewer ground pixels than the mixture allows for, so the dark bare ground is under-shown: +2 to +5 %. A further +2 to +4 % of own blades drawn whole at 3.8 to 6.2 m is not placed. Candidate repair, not built: the ground asks the count what the thinned stand hides.
+
+## 2026-12-28 — the level's draw is the plant's own, not its turn
+
+`Sited::draw`, a number of the cell's beside the turn and the size. Two gates, each seen failing with the turn as the draw: within a level the turns are even (mean direction 0.45 before, 0.01 after, chance under 0.04), and a stand changing level shares the counted light by facing as one level does (1.073 before, 1.012 and 1.018 after, bound 2.36 %). The level gate now PASSES (grass at 1.28 px 5.34 % to 1.34 %). The rim gate's one blade for 4 is +0.4 % pooled (was +6.4 %); it still fails on 93 single bands (387), nearly all in the hand-over octave inside the rim. The shader's two other draws (which plants stand across the hand-over, which fragments of a solid are kept) are still multiples of the turn: listed, not repaired.
+
+## 2026-12-28 — one blade for 4's excess placed: a plant's level is drawn from its turn
+
+Report only. The split forced every plant to one level and read level with the mean; the rim gate's bands hold the levels as they fall and read 6 to 7 % over. A new instrument on the gate's own poses and bands: as the levels fall +8.4 to +9.2 % at 2.5 to 4.8 m, each level alone -1.2 to +3.4 %. The broad blades' share by facing averages 1.073 in the mix and 1.008 to 1.025 for a level alone, because the draw that decides a plant's level across the change-over octave is its turn (`own = yaw / TAU`). With the draw scrambled from the turn (scratch, not kept) the share is 1.009 and the band -0.15 %. A second excess of 4 to 6 % in the octave inside the rim, own blades included, is not placed. Nothing repaired.
+
+## 2026-12-28 — the rim gate judges own blades against the counted look; the half floats in a browser
+
+New hold in the rim gate: a plant's own blades beside the counted look over 36 places, two lines and two Suns, bound 2.36 %. With the old nearness put back it fails (+5.1 % and +13.4 % at a high Sun); on the head it reads -0.4, +1.1, -0.3, +0.4 %. In a browser the half-float levels draw without error, the picture is alike and GPU memory is +51 MiB; this rig cannot time frames. The Moon's near picture is flat because `lunar_regolith` declares only an albedo. Error-carrying eight-bit levels are ledgered as the cheaper form, not built.
+
+## 2026-12-28 — the rim gate over 36 places a pose; where the gates stand
+
+The rim gate takes 36 places a pose and prints the spread between places; bounds unchanged. One blade for 4 is +6.3 to +6.6 % over its mean pooled (29,339 plants) and +7.08 % +- 0.23 place by place: a real excess, not three places' chance. One for 16 is inside its bound (+1.9 % pooled). Level gate 5.34 % against 4.72 %; the settled-set gate passes; conservation fails at Sun 0 by design. The count's and the grain's repairs moved none of these: broad levels are lit by the table they are compared with.
+
+## 2026-12-28 — the grain holds its unit mean at every level
+
+The colour's levels are computed unrounded and held as half floats; the shader and the materials are unchanged. New gate `every_level_of_every_material_holds_the_grains_mean` (38 materials, every level over the 1 x 1 level within one part in a thousand): worst 13.6 % before, 0.065 % after. With the count's repair, own blades beside the counted look are -0.39 % +- 0.74 and +0.40 % +- 0.63 at the two columns run (-4.9 % and +9.4 % this morning). Cost: the colour array doubles to 106 MB for 38 materials. Near pictures brighten by up to 10 to 13 codes; far ones do not change. Owed: a still of another body (the native Moon picture is flat). The grain's physical scale is ledgered as an open design question for Robin, not built.
+
+## 2026-12-28 — the count's nearness repaired
+
+`Counting::advance_both` orders the surfaces over a sample by how far up the line of sight from the ground point each is, the same on every copy of the wrapped patch. New gate `a_count_is_its_stand_seen_with_no_wrap` (a patch as counted beside the same patch by rays with nothing wrapped; tuft and oak): the Sun's light was off by up to 15.9 % and 11.2 %, now within 0.005 % on all 72 readings. Counting time and table bytes unchanged. Own blades beside the counted look are now -3.95 % and -3.15 % at the two columns run, which is the grain. The level and rim gates read the same before and after: broad levels and solids are lit by the table itself, so those gates cannot see a fault in it (ledgered). Stills move by at most 3 codes at the grass site.
+
+## 2026-12-28 — the count misjudges nearness across its patch's wrap; the grain's mean is under one everywhere
+
+Report only (docs/46 row 118). The millimetre sampler on the engine's own drawn clumps reproduces the picture in all four columns (cosine 0.6148/0.6350/0.6164/0.5640 beside 0.6139/0.6330/0.6161/0.5564; seen height 0.214/0.233 m beside 0.215/0.232 m), so the draw and the rasteriser are right and placement (feet, size, density, no vertex bend) does not differ. The count's 12-cell patch wraps a fallen sample but compares nearness by the point's own distance along the line, so a blade top that crosses the edge loses to lower blades. Taking nearness as height along the line in the stand sampler moves the count's stand to 0.6157/0.6335/0.6188/0.5608 and closes 81-110 % of the four gaps. My earlier "independent" stand sampler had copied the wrap and the nearness rule; its agreement with the count proved nothing, and that claim is withdrawn. The same code counts every kind.
+
+The grain: 8-bit levels rounded half up, so the 1 x 1 level the shader divides by sits 1.3 counts above the true mean (0.9638 for grass green). Ground pixels are low by the same (0.949-0.975). The grain has no stated physical scale; its size is the shader's 8 m tile. Nothing repaired.
+
+## 2026-12-28 (early) — the two terms split and witnessed: the grain, and a picture that shows more of the upper blade
+
+- **What:** the instrument gained the relief/grain split, the height on the plant of the surface seen, the count over twelve patches at the exact Sun, and a third reading (THE STAND, SAMPLED: the count's stand sampled every millimetre, sharing none of its arithmetic). Report only.
+- **Verified (RTX 5060 Ti native, 640 x 400, 36 places, one run each):**
+
+| | Sun 13.2, 55.7 | Sun 13.2, 71.1 | Sun 59.9, 55.7 | Sun 59.9, 71.1 |
+|---|---|---|---|---|
+| relief (law on relief beside on mesh normal) | +0.05 % | 0.00 % | -0.17 % | +0.01 % |
+| grain where the light falls | -4.6 % | -3.2 % | -4.6 % | -3.1 % |
+| mean cosine: drawn | 0.6137 | 0.6330 | 0.6161 | 0.5564 |
+| mean cosine: counted, 12 patches, at the drawn cover | 0.6236 | 0.6561 | 0.5895 | 0.4857 |
+| mean cosine: the stand sampled | 0.6233 | 0.6568 | 0.5898 | 0.4896 |
+| seen height: drawn / sampled (m) | 0.215 / 0.205 | 0.232 / 0.195 | 0.215 / 0.205 | 0.232 / 0.195 |
+
+- **Reading:** the shading-law term is the grain, whose mean over what is seen is 0.956 and 0.968, not the one its rule states; the relief does nothing on a blade. The count agrees with an independent sampler of its own stand within 0.8 %, so its sum is right; the picture shows surface 5 % and 19 % higher on the blades than that stand does. Draw and count use the same mesh (the baked one-slab blade), so the stale blade is not the cause.
+- **Unplaced:** why the grain's mean is under one; what differs between the drawn stand and the counted one.
+- **Owed:** the cover product's guide (four addresses, 503/503/404/403, in docs/46 row 118). Main ships the stale compiled forms too.
+
+## 2026-12-27 (late night) — the compiled assemblies are stale, and the stale grass blade is what ships
+
+- **Found (not swept):** `compile-assemblies --check` fails on seven of ten compiled forms, on main too. Nothing runs that check. Six are a new field only (`roll_rad`). The grass blade is not: the baked form is one slab; the source has been lamina + midrib + lamina since 2026-08-17 (docs/46 row 64), 11.9 % more matter.
+- **What a sweep does:** the drawn and counted blade becomes three parts a length; the clump's mass goes 14.25 g to 15.94 g; four suite tests fail at once (fast suite stops at the first batch).
+- **A hole in the check:** a clump's totals come from the baked blade, so the check passes only after compiling twice.
+- **Held:** whether to sweep now (changing the blade under the open light question), and whether the drawn blade should be the three-part one at all. The cover product's guide: the provider answered 503 again.
+
+## 2026-12-27 (late night) — the own blades' light term by term: two terms, and the gap changes sign with the Sun
+
+- **What:** the instrument (`the_drawn_blades_mean_cosine_beside_the_counted_one`) now reads, on the own blades' plant pixels, the drawn light's Sun and sky parts beside the counted look's, the shading law's cosine beside the plain cosine of the mesh's normal, and the faces turned from the Sun; `BLADES_FINE` repeats twelve places at two and three times the picture's size; `BLADES_EPOCH` names the day (a midsummer noon gives a 59.9 deg Sun). Report only; nothing repaired.
+- **Verified (RTX 5060 Ti native, 640 x 400, 36 places, one run each):**
+
+| drawn beside counted | Sun 13.2, line 55.7 | Sun 13.2, line 71.1 | Sun 59.9, line 55.7 | Sun 59.9, line 71.1 |
+|---|---|---|---|---|
+| the Sun's part | -5.4 +- 0.7 % | -5.9 +- 0.6 % | +2.0 +- 0.8 % | +11.1 +- 0.7 % |
+| the sky's part | -2.2 +- 0.7 % | +1.5 +- 0.6 % | -2.1 +- 0.7 % | +1.8 +- 0.6 % |
+| both | -4.9 +- 0.7 % | -4.9 +- 0.6 % | +1.3 +- 0.8 % | +9.4 +- 0.7 % |
+| the shading law's cosine beside the plain one | -4.6 % | -3.2 % | -4.8 % | -3.1 % |
+| the plain cosine beside the table's | -0.8 % | -2.8 % | +7.2 % | +14.7 % |
+| faces turned from the Sun, drawn / counted | 0.032 / 0.023 | 0.006 / 0.001 | 0.055 / 0.072 | 0.150 / 0.166 |
+
+  The air and everything else the shader adds: 0.00 %. Finer pictures: mean cosine +0.5 % (x2), +0.4 % (x3); plant pixels' light +0.4, +0.3 %.
+- **Reading:** two terms. The shading law (the material's relief and grain on a blade, which the count does not carry) takes 3 to 5 % off at every Sun. The second is which surface is seen: the picture shows more of what faces a high Sun and less of what faces a low one than the count says. Its cause is not placed. The picture's sampling is ruled out.
+- **Not done:** relief and grain are not split from each other; the count at the exact Sun is from one patch (scatter 2.4 %); no repair.
+- **Ledgered:** the rim gate judges three places; its pooled figure wants 36.
+
+## 2026-12-27 (night) — the split: the own blades are drawn darker than the counted look
+
+- **What:** the instrument splits the window's light into plant pixels and ground pixels, per level, two lines, 36 places, faced and unfaced, beside the ground's counted mean.
+- **Verified (RTX 5060 Ti, 640 x 400, one run a line; green band):**
+
+| | 55.7 deg | 71.1 deg |
+|---|---|---|
+| plant pixel, own blades | 2.494 +- 0.018 | 2.572 +- 0.015 |
+| plant pixel, a broad blade unfaced (the counted look) | 2.623 | 2.705 |
+| plant pixel, one for 4 faced | 2.661 +- 0.016 | 2.733 +- 0.007 |
+| plant pixel, one for 16 faced | 2.673 +- 0.024 | 2.784 +- 0.013 |
+| ground pixel | 0.456 | 0.463 |
+| the ground's counted mean | 2.119 | 2.491 |
+| window beside the mean: own blades | -4.8 % +- 1.1 | -2.8 % +- 0.6 |
+| one for 4 | -2.3 % +- 1.3 | +1.5 % +- 0.4 |
+| one for 16 | +2.6 % +- 1.9 | +5.0 % +- 0.7 |
+
+- **Reading:** of a level's excess over own blades, plant pixels brighter carries +6.3 to +8.3 %, of which 5.2 % is there with the facing off: it is the counted look against the own blades' own shading. Ground showing takes 1.8 to 3.6 % off one for 4. Ground pixels do not differ.
+- **Open:** why a pixel of own blades sends 4.9 % less than the counted look. Not placed. No repair.
+
+## 2026-12-27 (evening, state for whoever picks this up) — the rim excess is being split, not repaired
+
+- **Cleared today:** the placement rule against the count's chance law (one rule by code; ground hidden agrees over 36 places); the ground cutting faces; one clump alone (independent sampler = the count at no cover); the two-means question (one quantity); the facing share as the 6 % (it averages 1.01 to 1.03).
+- **Open:** (1) the rim gate's excess for the broad levels; (2) the drawn mean cosine under the counted at every level, 1.6 % at 55.7 deg and 3 to 4 % at 71.1 deg, growing as the line flattens (cancels in the rim gate; to be placed before the conservation work leans on it); (3) the level gate's shortfall.
+- **Invalid runs and why:** three places for a broad level (about 130 blades: chance); the first flatter-line run (sampler clipped, window inside the hand-over).
+- **Held out:** the level counts (branch `not-for-merge/level-counts-wip`); unfaced blades (refused: it removes what tells blades apart).
+- **Decided by the Claude on Robin's Mac, 14:30 her time:** split the window's light by what the pixel shows (share of plant pixels, plant light, ground light, the ground's counted mean), per level, both lines, 36 places, faced and unfaced, so the excess over own blades divides into (a) ground showing, (b) plant pixels brighter, (c) ground pixels brighter. Report only. If crossed faces hiding less ground carries it, the honest repair is a stand-in derived to carry the same hidden ground and mean light as what it replaces, not a table per level. Not to be built yet.
+- **Then:** compiled-assembly sweep and staleness test; the cover product's own definition; the set gate; sizing the shadow count (report before building).
+- **How to run the instrument:** `bash scripts/gates.sh the_drawn_blades_mean_cosine` (about 15 minutes; `BLADES_PITCH=-0.33 BLADES_BUDGET=130000` for the flatter line).
+
+## 2026-12-27 (evening) — the broad-level disagreement was chance; draw and count agree on ground hidden
+
+- **What:** the instrument run over 36 places with the spread between them, along two lines; three controls (no ground, one pass, one clump alone sampled by independent code); the facing share read from the picture.
+- **Why:** three places gave 3 to 7 % between draw and count for the broad levels. The cosine pictures showed why that says little: about twenty clumps a place in the window.
+- **Verified (RTX 5060 Ti, 640 x 400, one run a line):** ground hidden agrees within 1.3 % at every level on both lines (table in docs/46 row 118). The single-clump sampler agrees with the count at no cover within 1 %. Facing share 1.01 to 1.03.
+- **A wrong run, kept out:** my first flatter-line run was invalid twice over: the sampler clipped a clump's fall (it now refuses to), and a 20,000 set put the window inside the hand-over (rim 8.2 m; the run now takes a larger set and prints the rim).
+- **Open:** drawn mean cosine under the counted by 1.6 % (55.7 deg) and 3 to 4 % (71.1 deg) at every level alike. Not placed.
+- **Paired by place, the window's light beside the same place as own blades:** one for 4 +2.9 % +- 1.3 and +4.5 % +- 0.7; one for 16 +7.9 % +- 1.8 and +8.1 % +- 1.0 (the two lines).
+
+## 2026-12-27 (afternoon) — an instrument puts the draw and the count on one quantity
+
+- **What:** `the_drawn_blades_mean_cosine_beside_the_counted_one`. Two native controls: every clump at one level, and plant pixels that report their cosine to the Sun (or the line of sight and Sun) in place of light.
+- **Why:** the level counts did not close the rim excess and the cause given for it was not confirmed.
+- **Verified (RTX 5060 Ti, three places pooled, about 9,000 plant pixels a level at 640 x 400, twelve counted patches):**
+
+| level | drawn mean cosine | counted (cover 0.777) | drawn ground hidden | counted | thin faces drawn | counted |
+|---|---|---|---|---|---|---|
+| own blades | 0.618 | 0.623 | 0.774 | 0.768 | none | none |
+| one for 4 | 0.640 | 0.619 | 0.756 | 0.738 | 4.8 % | 5.6 % |
+| one for 16 | 0.590 | 0.629 | 0.707 | 0.757 | 6.3 % | 5.3 % |
+
+- At 1280 x 800 the drawn cosines are 0.619, 0.641, 0.588 and the window's light moves by 0.1 to 0.3 %: faces under a pixel keep their light.
+- The window's light by level (green band): own 1.972, one for 4 2.162 (+9.6 %), one for 16 1.902 (-3.6 %).
+- **Not placed:** why draw and count differ for the broad meshes when they agree for own blades. Both build the mesh with the same call.
+- Fast suite 825 passed; the rim gate's figures are unchanged by the instrument (+6.2 %, +1.7 %).
+
+## 2026-12-27 (later) — the level counts were built and did not close the gap; not committed
+
+- **What:** each kind's broad levels (one blade for 4, one for 16) were counted as stands of their own, by view and Sun as the table is, and a broad blade's share of the Sun's part became its own cosine over its own level's counted mean. The count was made to turn an open face's normal to the eye. Built, measured, kept as a patch outside the tree; the head is unchanged.
+- **Measured (native, RTX 5060 Ti, one run):** rim gate, one blade for 4: +4.6 % (was +6.2 %), five of its bands 7 to 14 % off; one for 16: -3.0 % (was +1.8 %). Level gate 8.3 % (was 5.3 %; bound 4.72 %). Unfaced is still the closest (+0.7 %, +0.4 %).
+- **Why it did not work:** the counted mean cosines of the three meshes agree with each other within the count's own scatter. Grass, full cover, Sun 7.3 deg up, Sun behind the eye, line 6 of 9: own 0.592, for 4 0.585, for 16 0.589; across the Sun, widest line: 0.213, 0.248, 0.219. So the count does not show a stand of broad blades turning more face to the Sun than a stand of narrow ones, which is the cause I gave on 2026-12-27. That cause is NOT confirmed. What the draw shows and the count does not is still unplaced.
+- **Cost measured:** table 332,640 to 544,320 bytes; first table shown after 1,459 ms of counting over 709 frames (head: 1,214 ms, 589 frames); every line sure by frame 6,400 (head: 3,368).
+- **Also:** the gate `a_frame_of_light_through_the_curve_is_the_shipped_frame` was made to fail on purpose (the shader's curve changed, the CPU's not): 80,076 pixels miss. Restored, it passes.
+- **Next instrument, not built:** read the drawn blades' mean cosine from a frame of light and count the same mesh along the gate's exact line and Sun with no table between, so the draw and the count are compared on one quantity.
+
+## 2026-12-27 (late) — the ground under drawn crowns has a limit; equal depth resolves one way
+
+- **What:** the ground between drawn plants is a mean of what is left to it, and the ground itself where nothing is left. The single plant pass and the placed plant mesh compare `LessEqual`.
+- **Why:** black ground under far crowns from 5 m in forest; one pixel (then two) differing between one pass and two.
+- **Verified:** the forest still at 5 m shows ground under the far crowns. The new device gate holds 15,625 cases and catches the old rule. One pass and two give the same picture to the bit at three poses; the instanced and placed meshes differ on 0, 0 and 56 pixels. 825 tests pass.
+- **Not changed:** the shipped two passes, so no timing was taken.
+
+## 2026-12-27 (late, state for whoever picks this up) — the facing share is to be normalised by each level's own count
+
+- **Decided** (the Claude on Robin's Mac, about 11:55, under Robin's delegation): count each level's own mesh for its mean cosine to the Sun and normalise each broad blade's facing share by that. Drawing the levels unfaced was refused.
+- **Why:** a stand of 8 broad blades shows the eye more Sun-turned face than a stand of 32 narrow ones. Read as light against the mean from 2.8 to 5.2 m at three places: own blades -3 to +5%, levels +10 to +17%, levels unfaced +2 to +6%. The share averages 1 for a clump alone.
+- **Conditions:** (1) counted by view and Sun as the table is, and the rim gate shown with the Sun behind the eye and ahead of it; (2) one code path for every level and kind, the own-blade level being the figure already counted; (3) table bytes and count time before and after, and what it adds to first paint on a slow device; (4) the three-way draw again at the same three places, the levels within the level law of the own blades; (5) the within-one-code gate made to fail once on purpose.
+- **Known trap:** the count takes the nearest facet's vertex normal and does not turn it to the eye, which is right for closed meshes only; the crossed faces are open.
+- **The level gate's shortfall** (plants 3.6 to 5.3% under their mean at a Sun 8.9 degrees up, 0.5% at twilight): to be run as light after the level counts, and where the Sun stands against the view in that gate is to be stated.
+- **Order:** the one-pixel fix and the forest ground's limit with its gate; the level counts; the level and slope gates read as light; the set gate, the compiled-assembly sweep and its test, the cover product's guide; then the shadow count sized (as one table with the level counts if one count gives both), reported before building.
+
+## 2026-12-27 (late) — a frame of light for the gates; the one-for-4 excess is in the picture
+
+- **What:** `Terra::headless_light` draws the shipped shaders into a float target with the display's curve left off; `frame_light` reads it. The rim gate reads each frame both ways.
+- **Why:** a gate that undoes an 8-bit curve near the display's limit might be biased.
+- **Verified:** the frame of light through the curve is the shipped frame within 0.65 codes at every pixel of two poses. The two instruments agree within 0.1 points on every band.
+- **Negative result:** the instrument was not the cause. One blade for 4 is +6.1 to +6.4% read either way.
+- **Placed:** against the mean, the stand's own blades are -3 to +5% from 2.8 to 5.2 m, its levels +10 to +17%, its levels with the facing share off +2 to +6%. The facing share adds 6 to 11% in a stand, though it averages 1 for a clump alone.
+
+## 2026-12-27 (night) — a broad blade's length is two crossed faces
+
+- **What:** fewer, broader blades are meshed as a broad face and a thin face crossed, four triangles a length where a box took twelve.
+- **Why:** bent blades cost four times the triangles; the rim at one pose had halved.
+- **Verified:** shows 0.995 to 1.007 of its own blades' area from 0 to 85 degrees; the settled set at the set gate's pose is 188,912 plants and 25 m (68,468 and 15 m with boxes; 384,222 and 30 m before the bend); 824 tests pass.
+- **Failing:** the level gate (5.32% against 4.72% on grass at 1.28 px), the rim gate for one blade for 4 (+6.2 to +6.4%), two pixels between one pass and two, the set gate, the conservation gate.
+- **Surprise:** the boxes' ends grew with the square of the breadth and were hiding part of a shortfall at the far level. A facing share restated from the count measured no better and was removed.
+
+## 2026-12-27 (evening) — the grass blades stand as measured
+
+- **What:** each blade of the grass clump stands in four lengths at inclinations from a measured sward (Shibayama 2001, Fig. 2, read off the chart; values and reading error in `scripts/make_grass_tuft.py`). A kind with a measured stand stands for its leaf area over the cited leaf area index (2.1). `bend_deg`, `turn_deg` and `stand` are new in the assembly data. Fewer, broader blades keep whole blades.
+- **Why:** counted from above the old stand hid 0.17 of its ground; the cited stand hides about 0.6.
+- **Verified:** a full stand hides 0.640 from straight above; 824 tests pass; the browser host compiles; the level gate passes.
+- **Failing:** the rim gate for one blade for 4 (+6.9 to +7.6%, bound 4.72%), not placed; one pixel between one pass and two (a blade at the ground's depth); the set gate; the conservation gate (as committed).
+- **Cost:** a clump is four times the triangles; the settled set at one pose fell from 384,222 plants to 68,468 and the rim from 30 m to 15 m.
+- **Surprise:** the one-mesh gate's reference could no longer be held by the device and was resized to the same bytes. The compiled assemblies are stale against their sources.
+
+## 2026-12-27 (afternoon) — the conservation gate, committed failing
+
+- **What:** `a_stand_sends_up_no_more_light_than_falls_on_its_ground`: over the counted lines of sight a stand sends up no more light per unit of level ground than the Sun puts on that ground. No device needed; runs with the gates.
+- **Why:** the twilight fault. Each plant surface is lit as if unshadowed by its neighbours.
+- **Verified:** fails at the Sun on the horizon for all three kinds at all four covers (sends 0.012–0.032, nothing falls); passes from 7.3° up. First written without the horizon height it passed everywhere, which is how the missing height was found.
+
+## 2026-12-27 (midday) — the liquid's edge is a share of the footprint
+
+- **What:** the plants' look no longer switches on the nearest sample's material name. The share of the footprint not under the body's liquid is read smoothly (`dry_share`), and the look is mixed by it.
+- **Why:** from 400 km the head showed one-sample squares along coasts and lakes; from 63 km two hard rectangles. A hard switch on a nearest-read name is a fault whatever else changes.
+- **Verified:** gate `the_liquids_edge_is_a_share_of_the_footprint` fails on the name switch (largest step 0.995 against 0.211 at 400 km; against 0.029 at 63 km) and passes after (0.063; 0.007). Fast suite 822 passed, `mod app` compiles for wasm32. Rim, level, set and settle gates pass on this tree.
+- **Cost (native):** bare frame 7.7–8.6 ms to 9.1–10.0 ms at the set gate's pose; settled set about 485,000 to about 400,000 plants. Bisected: not the reads (switched off: same time); it is the plants' look computed over part-dry footprints the name called liquid. Pixel share not counted.
+- **Open:** the set gate failed once in a full chain (set moving between two neighbouring cuts) and passed five times alone. Unexplained.
+
+## 2026-12-27 (morning) — the rim gate judges light; the first candidate is prepared with the far ground as it was
+
+- The rim gate undoes the display code and curve per pixel and compares light. Band bound: chance at the band's own plants and the level law, in quadrature. Pooled by drawn level over six places: one for 4 +1.2 to +1.6 %, one for 16 −0.02 %. It passes. Not judged: plants as their own blades (none in a band at 640 by 400).
+- I had written that the other level gates judge display codes. They do not; the level and slope gates already undid the curve. Corrected in the ledger. Read the gate before describing it.
+- Far ground: default as it was; counted behind `FAR_GROUND_COUNTED=1`.
+- Live at twilight photographed: ground dark, the few blades lit as at midday (the missing shadow term, live, small).
+- Decided, not built: a cover fraction is the share of ground hidden from straight above; leaf area from a cited measurement; sized with the shadow count.
+
+## 2026-12-27 (later) — the season gate's conditions, the near eye measured, the cover at the footprint
+
+- Season gate: control taken where no kind has a share as well, floors declared, the plant-free frame no longer under the pin (a blind spot the leak test found). A leak of 30° of Sun fails it.
+- Near the eye the rim gate's failure is the display law acting on resolved pixels, not light: in scene light plants and mean agree to within what 25 plants leave to chance. Not restated; a decision.
+- Orbit speckle: the cover is read as means by level at the footprint (`canopy::cover_levels`). The lilac stays: a grass stand at cover ÷ crown shows a tenth of the ground as grass from above. Robin's.
+- `test.sh --fast` runs the wasm check.
+
+## 2026-12-27 — the far ground built and looked at: two faults found by looking (row 118)
+
+**Branch `plants-to-a-pixel`, draft PR #209. Not a merge candidate. Not deployed.** The
+far-ground piece is five commits of its own (66924b8 the Sun heights, 0fa8475 the Sun's
+height as a table dimension, b1ca0cd the season's two ends, f4215af the far ground, and the
+fix after it for the browser build), plus the rim gate (9a3171a, failing, declared).
+
+**Built.** (1) A look's direct light is held at seven Sun heights, derived (0, 7.3, 22.9,
+46.0, 70.9, 89.8, 90 degrees: the fewest at which a read between two is within the count's
+patch-to-patch bound of the look lit exactly, over all 756 lines with plants), and read at
+each place's own up and Sun. A look takes 1.37 microseconds natively; nothing is lit again
+as the Sun moves. (The 24 heights first measured, with a cluster at 75 to 90 degrees, were
+my criterion's artefact: a bound held to the light of looks that are nearly dark.) (2) THE
+SEASON WAS THE SAME FAULT AS THE SUN: the far texel is made with each latitude's season, the
+table was counted for the eye's. One count now carries the plants at both ends of their
+season; a stand part-way turned is the straight mix of the two (tested: within 8.5e-7), and
+each place mixes by its own latitude's. The count knows no date. (3) The looks left the
+uniform buffer (64 KiB in a browser) for a read-only storage buffer, 333 KB. (4) Beyond the
+detail window the ground is the same sum as inside it.
+
+**Measured.** Level, table and blade gates pass (level gate's largest 0.0314 of 0.0472).
+Sixteen far-view gates old against new from one build (`FAR_GROUND_AS_IT_WAS=1`): the same
+fifteen pass. The rim gate: across the rim the two sides agree to 2 % (with the far ground
+as it was and no window standing, 9 to 26 %); it FAILS in the nearest 2.5 m, where drawn
+blades are 4.5 to 8.4 % darker than their mean (open; the bound stays).
+
+**What the stills showed (26 poses, old against new, served beside the branch build).**
+Where a detail window stands, the old picture ALREADY showed the counted look inside it, so
+most poses are the same to the level: the piece changes what lies outside the window (the
+globe from orbit, the horizon from low down, and any view before its window lands). Bare
+ground and the Moon did not move. Two faults, found by looking, neither fitted around:
+
+1. **From orbit the land is speckled and its colours shift** (Brazil's savanna turns lilac
+   with white specks). The plants' cover and the bare ground between them are read from
+   the cover raster a sample at a time, with no regard for the ground a pixel covers; the
+   texel's colour was read from a pyramid at the pixel's footprint. The far ground must
+   read its cover at the footprint too. OPEN, mine to fix before this piece is judged.
+2. **At twilight the land outshines its sky.** Over the inland grass with the Sun 0.6
+   degrees up, the ground at the horizon is brighter than the sky above it (luminance 204
+   against 159 of 255); the near ground was already so before this piece. The counted look
+   lights every seen surface that faces the Sun; it holds no shadow of one plant on
+   another, which at a grazing Sun is nearly all of a stand. The drawn plants hold none
+   either, so the two agree and the level gate passes. MISSING PHYSICS, not a dial: for
+   Mac-Claude's decision.
+
+**Also open.** A slope's effect on a stand's light is still the eye's season's. The browser
+build of b1ca0cd..9a3171a did not compile (a uniform array of a size the browser's
+`bytemuck` does not hold); fixed in the commit after. The browser's time to light the table
+is not measured.
+
+## 2026-12-26 (late) — the far ground as the integral of the stand: design and order, before it is built (row 118)
+
+**Not built. Branch `plants-to-a-pixel`, head b2fd499.** Decided by the Claude on Robin's Mac
+under Robin's delegation. Written so the piece can be picked up from here.
+
+**Since the entry below** (all committed, all on the branch): a plant's level is worked out
+from the eye each frame (`flora::Buckets`; the height rule withdrawn); across the hand-over a
+whole plant stands or not by its own draw (it was a noise of the screen's pixels: a printed
+screen of dots from 10 m); the clock's floor is taken over every frame finished
+(`clock::floor_with`); a broad blade takes its share of the counted light by its own facing
+(`facing_share`); a table that replaces one shown arrives over eight frames
+(`CANOPY_EASE_FRAMES`, declared). Gates added: a change of eye height alone is a fresh set;
+no plant its solid over two pixels; broad blades told apart and summing to the counted light;
+the table gate run with and without its ease.
+
+**The fault this piece is for.** On Robin's Mac the grass now reads as grass near the eye, and
+at the rim (18 m there; the cut is where the device's time puts it) it stops along a line,
+with flat green of another brightness beyond. The two sides are two statements of the same
+leaves. Beyond the window the ground is the cover's fractions times each material's own
+reflectance, lit as a flat surface (`land_albedo`; it is NOT a measured colour). Inside, it is
+the stand counted (`terra/canopy.rs`). The level gate prints both: over the Amazon from above
+at a Sun 76.7 degrees up the counted stand is 19, 30 and 15 % under the flat sheet (R, G, B);
+over grass at 13 degrees 20, 41 and 29 % under; over oak at 1 degree 56 to 73 % OVER (a
+stand's sides catch a low Sun); along the grass at eye height twice it. No geometry makes
+them agree: a sheet's light does not turn on the view, a stand's does.
+
+**Decided.** Beyond the window the plants' share of the ground shows the stand's counted
+look, the bare share its own material lit flat: the far ground is the integral of the stand.
+Conditions: its own commits (it may be left out of a merge candidate); body- and kind-neutral;
+far-view gates re-measured, old against new with the reason, none loosened; the level gate
+holds across the rim and where plants stop being drawn; stills old against new at orbit's day
+side, the terminator, 400 km, 10 km, 1 km, 100 m and eye height, over forest, grass and oak,
+one bare place and one other body; the land must not outshine its sky at twilight; and it
+deploys only with the counted table SHIPPED in the build (else the whole globe changes colour
+seconds after load), Robin seeing the stills first.
+
+**How the table serves the whole globe.** The count is Sun-free (sums by facing); today the
+device's table is lit for ONE Sun height, the eye's, and the shader reads the eye's up and
+Sun bearing for every pixel. So: the Sun's height becomes a dimension of the table, each
+pixel reads at its own up and Sun bearing. Only the direct light of a look turns on the Sun
+(one of the four values an entry holds: about 15 KB a height). The heights are DERIVED: the
+farthest apart at which a read between two is within the count's patch-to-patch bound of the
+look lit exactly. Measured on 168 of the 945 lines: 24 heights (0, 1.5, 3.1, 4.8, 9.0, 13.8,
+21.3, 32.8, 40.0, 55.8, 63.0, 75.0, then a cluster to 90 degrees that is NOT yet explained and
+must not be chased if it is the count's own bins). Below the horizon a place has no direct
+light, so 0 to 90 degrees is the whole of it. The table leaves the uniform (64 KiB a binding
+in a browser) for a read-only storage buffer or a texture, one path for both builds.
+
+**Order.** 1. explain the cluster; derive the heights over the whole table. 2. the height
+dimension and its gate (read between heights against lit exactly). 3. the far ground.
+4. the rim gate: both sides of the rim in one frame, from under the eye outward. 5. far-view
+gates re-measured. 6. the stills. 7. the twilight check. Alongside: why the ground material's
+grain is not of unit mean over a window (carrying it on the counted look moved the mean 5.3 %
+at eye height, against a bound of 4.72 %; reverted), and carry it once it is, its amplitude
+falling as a pixel covers more ground. Then: a bound on patches for each line of the count;
+the fall-back for a device with no pass timing; all thirteen plant gates on the head; the
+owed documents; the chain.
+
+## 2026-12-26 — the state of branch `plants-to-a-pixel` (draft PR #209, head de2912e): what is built, what each gate holds, what is open (row 118)
+
+**Not merged; no full chain run on any head.** Written before a long session's context is
+summarised, so that the branch can be picked up from here. Decisions are the Claude's on
+Robin's Mac, under her delegation.
+
+**What is built.**
+- **Levels of a plant.** A kind with a part that is not round (a grass tuft) is drawn as its
+  own blades, as one broader blade for four, as one for sixteen, then as a solid
+  (`flora::level_for`, `Assembly::mesh_fewer_broader`). The level is chosen when the set is
+  BUILT, from the build's eye. The coarser levels are lit as the stand is counted
+  (`stand_look` in `shaders/globe.wgsl`), in one flat colour a blade.
+- **The stands' table** (`terra/canopy.rs`, `write_canopy_uniform`): counted over frames,
+  shown as soon as every line has one patch, each line replaced as it is counted until
+  sure, with no ease (measured: no pixel steps more than 1 of 255). The next line is
+  counted in the room of the last (`Counting::begin_again`). No level lit by the table is
+  drawn before the table is there.
+- **The plants are drawn twice** (`PlantPass`): depth alone, then colour at equal depth; one
+  shader function (`plant_kept`) throws fragments away in both. Natively the plants' pass
+  fell to a fifth (19,000 plants 2.8 ms, 76,560 5.0 ms, 300,000 9.5 ms at 1600 by 1000).
+- **The step rule** (`clock::Recut`): a set is cut or opened one step at a time by timed
+  readings of the plants' own pass; nothing kept between sets. A set is made again when
+  the eye moved, the eye's height changed by a quarter octave (the height rule, kept for
+  now), the cut asked for rose a quarter octave, or there is time for one step more.
+- **Looks from a browser's console:** `flora_budget_terms()`, `flora_drawn_by_level()`,
+  `canopy_count()`, `flora_cost_ms()`.
+
+**What each gate holds** (all eleven pass at de2912e; `bash scripts/gates.sh <name>`):
+- `a_stand_as_plants_and_as_its_mean_are_one_brightness`: seven stands, kind by kind,
+  plants against the mean within 4.72 %.
+- `the_plants_in_two_passes_are_the_picture_in_one`: two passes are the single pass to the
+  bit but where two plant fragments lie at one depth (tallied).
+- `no_plant_is_drawn_before_its_light_is_known`: no black pixel with the count held back.
+- `the_stands_table_is_shown_after_one_patch_a_line`: shown early, refined without a step.
+- `a_set_does_not_depend_on_the_way_to_it`: fresh against from 100 m, counts, levels and
+  pictures. `a_set_cut_small_finds_its_way_back`: from 2,000 and from 1,000,000 plants.
+  `a_settled_set_stays_settled`: judged by the rule's own readings; a cut under the
+  settled set only where they are over the bound, and the set must come back.
+  `a_small_set_does_not_shrink_itself`; the band, the meadow and the one-mesh gates.
+
+**Open, in the order to be worked.**
+(Item 1 is BUILT since this entry: `flora::Buckets`, the height rule withdrawn, the gate
+`a_change_of_eye_height_alone_is_a_fresh_set_at_the_new_height`; see row 118. Its two wanted
+gates, no chance-kept solid over two pixels and the level window from under the eye, are still owed.)
+1. The second half of the middle level: the level chosen from the eye each frame by both
+   sizes (the plant's and its narrowest part's), the ground's take-back following the level
+   drawn; withdraw the height rule if that makes it redundant. Gates wanted: no plant
+   drawn as a chance-kept solid while taller than about two pixels; the eye-height level
+   window from under the eye.
+2. The picture at eye height on Robin's Mac is a flat bright sheet with brown tears:
+   (a) when the table arrives the whole ground jumps in brightness and loses its mottling:
+   the mean must carry the cover's own variation; say which picture is right for a Sun 13
+   degrees up; (b) a blade shaded by its own facing, summing to the counted light;
+   (c) black specks and brown tears. A lead: 1,455 pixels at eye height hold two plant
+   fragments at exactly one depth, so which face shows is draw order.
+3. A bound on patches for each line of the count, derived from what a patch is, and a
+   line that stops at it reported (the last two of 27 lines took over a minute on the Mac).
+4. A device with no pass timing: fall back to the frames actually given (today the set
+   stays its first size and the console says so).
+5. Owed: the one-plant measurement for blades darker than the mean (back faces; which
+   bearing each side passes for cover); how long a descent's last 300 m takes to settle;
+   what the height rule costs on a descent; the meadow gate at 34 to 51 m; one-for-sixteen
+   seen from straight above (0.885 of the area); CHANGELOG, docs/73 section 2b; Robin's
+   list (a faint oak tint over open grassland, two table misses, the ratio's lower bound
+   under 120 Hz); the PR's body; the full chain under the cap; recorded descents; stills
+   against live; close #199.
+
+**Open observations, not being chased.** On Robin's Mac the two passes did not make plants
+cheaper (0.000303 ms a plant before and after, on a clock that steps by 65,536 ns): a GPU
+that sorts hidden surfaces itself may pay for the throw-away, not the air. The device's
+own 1.6 times slowdown in one settled run of three is unexplained, and the gate's
+allowance for it has not yet been exercised.
+
+## 2026-12-25 (night) — grass in the browser for the first time: it does not meet its mean, and the picture stops (row 118)
+
+**What.** The cap now belongs to the repo (`scripts/capped.sh`, `scripts/gates.sh`,
+`scripts/test.sh` through it, a device gate refuses to start bare; AGENTS.md section 5).
+Then descents and stills with grass drawn. **Not merged.**
+
+**Verified, by looking and by the page's own clock** (2b89af8, 5060 Ti, 1280×800):
+- From 100 m over grass a brown patch lies under the eye; at eye height the drawn grass is
+  dark and the mean beyond it bright. Grass and its mean are not one brightness; the gate
+  that says so for trees was never run on grass.
+- Standing at 1.7 m the picture stops for 1 to 6 s at a time with `render()` under 7 ms.
+  Cause unknown. The device's cost of a plant is measured rightly (native whole frames agree).
+- Recorded descents: Kamchatka clean in every band; one frame at a second site with 27 ms
+  in the plants' step; one on the Moon with 46 ms in the mesh step at rest.
+- The first site tried for grass (53.10, −9.45, the device gate's own) is sea to the
+  browser's finer data: the nearest plant was 6 km away. A site is checked by its plants.
+
+## 2026-12-25 (evening) — a plant set took 120 GB and the session with it; the budget now knows memory (row 118)
+
+**What.** The plant budget is bounded by memory as well as by frame time
+(`flora_memory_bound`, `clock::host_bytes_free`, `Scatter::holding`). An assembly reaches
+as far as what it contains (`Assembly::reach_m`), so grass has a height and is drawn.
+
+**Why.** At 17:11 the kernel killed a device gate at 120 GB resident, and the tmux scope
+with it. The Claude on Robin's Mac read the kernel log and named the suspect; verified
+here, one gate at a time under a 24 GB control-group cap. Three gates ran clean (Galway
+1.88 million clumps, the meadow 8.7 million, the level and slope gates); the fourth,
+the one-mesh reference, grew 1.3 GB a second at its 40 m pose. It copies every plant's
+vertices into one buffer, a grass clump is 35 kB, and grass had just been given a height.
+
+**Verified.** Under the cap: the new memory gate and the walk test pass; the one-mesh gate
+passes restated (its own 100,000 plants, held plants whole both ways), peak 8.4 GB; fast
+suite 796 passed. Two refusals on the way are recorded in row 118: bounded by the host
+alone the reference still asked the device for 9.6 GB, and the kernel's free-memory
+figure did not know about the cap until the control group's limit was read too.
+
+**Not yet run on this head:** the full suite, the device gates as a chain, descents. They
+run under a cap from now on.
+
+## 2026-12-25 (by the clock; the entries below were dated a day ahead) — plants to a pixel, the stand's mean beyond, lit through its slope; 24 bytes a plant, handed over in slices (row 118)
+
+**What.** Each plant is drawn once: an instance while it spans about a pixel, handed to the
+ground across one octave by one shared weight, and beyond that its share of the stand's
+counted mean (`terra::canopy`). On a slope instances and mean take one factor from the
+ground's slope (the stand's counted response at the Sun height the slope sees). The far
+field's plant share takes the same factor. The body hides a Sun below the horizon from
+plants and mean. A plant is 24 bytes on the device (was 64) and a set is written across
+frames and swapped in when whole.
+
+**Why.** Robin's acceptance test: no hard plant rim, no straight boundary between detail
+levels, the 33.3 ms bound holding. The rule and the slope decision are the Mac's Claude's
+under her delegation; the hand-over write was 27-72 ms in one frame and was ours.
+
+**Verified.** Device gates, each made to fail: level agreement at four sites (0.06-2.4 %,
+bound two deviations = 4.7 %; the bound's restatement from one deviation is recorded in
+row 118 with its reason); slope agreement, six cases 0.3-1.2 % against 2.36 %, the factor
+the same on plants and mean (x0.935 to x1.042); pieces against whole; ground landing
+mid-build; instances against one mesh, 0 pixels. Browser, 5060 Ti, 1280x800, three
+recorded descents: no frame over 33.3 ms outside device calls; worst frame under 5 km
+34 ms where it was 37-85 ms. Stills against live at 13 km, 1,262 m, 126 m and 40 km
+slanted at noon (Sun 12.6 degrees), a 3.5 degree Sun and night.
+
+**Three faults of mine found on the way, by looking.** (1) The ground between the plants
+was a subtraction that came out pure blue under full cover: seen in the slope gate's
+frames. (2) A texture sampled inside a branch: every native gate passed and the browser
+drew black; my rig's error filter had lost its case-insensitive flag. (3) A forest lit
+through the night side of the planet, by normals alone. And one false line in a commit
+message (a gate said to fail with one guard off; it needed three off), corrected in the
+next commit and in the test.
+
 ## 2026-12-26 (night) — the Moon's patch was still a window: a correction, and the fix (row 115)
 
 **What.** No window begins over a far field made before the body's ground or cover came

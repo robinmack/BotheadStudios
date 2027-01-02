@@ -12,12 +12,17 @@ use crate::materials::Material;
 
 pub const TEX_SIZE: usize = 512;
 
-/// An RGBA8 (linear) texture with a full mip chain: `mips[0]` is `size × size`, halving to 1×1.
+/// A linear RGBA texture with a full mip chain: `mips[0]` is `size × size`, halving to 1×1.
+///
+/// ★ The colour's levels are kept as they are computed, not as codes of 255: each level is the
+/// mean of the level below, so every level has level 0's mean and the 1 × 1 level IS that mean
+/// (`every_level_of_every_material_holds_the_grains_mean`). The device holds them as half
+/// floats ([`Texture::level_f16`]), which keep a value to one part in 2,048 whatever its size.
 pub struct Texture {
     /// Edge length of mip 0. Read by tests; the uploader uses the `TEX_SIZE` constant.
     #[allow(dead_code)]
     pub size: u32,
-    pub mips: Vec<Vec<u8>>,
+    pub mips: Vec<Vec<f32>>,
     /// **Tangent-space normal map**, same size and mip chain, RGBA8 with xyz in [0,1] and a=height.
     ///
     /// This is the CHEAP half of surface detail, and the half the engine never had. Relief drawn as
@@ -36,15 +41,15 @@ pub struct Texture {
 pub fn generate(material: &Material) -> Texture {
     let size = TEX_SIZE;
     let seed = material_seed(material);
-    let mut level0 = vec![0u8; size * size * 4];
+    let mut level0 = vec![0f32; size * size * 4];
     for y in 0..size {
         for x in 0..size {
             let rgb = sample(material, x, y, size, seed);
             let i = (y * size + x) * 4;
-            level0[i] = to_u8(rgb[0]);
-            level0[i + 1] = to_u8(rgb[1]);
-            level0[i + 2] = to_u8(rgb[2]);
-            level0[i + 3] = 255;
+            level0[i] = rgb[0].clamp(0.0, 1.0);
+            level0[i + 1] = rgb[1].clamp(0.0, 1.0);
+            level0[i + 2] = rgb[2].clamp(0.0, 1.0);
+            level0[i + 3] = 1.0;
         }
     }
     // Height field from the same noise as the colour, then its gradient -> a tangent-space normal.
@@ -80,7 +85,7 @@ pub fn generate(material: &Material) -> Texture {
     }
     Texture {
         size: size as u32,
-        mips: build_mips(level0, size),
+        mips: build_means(level0, size),
         normal_mips: build_mips(nrm, size),
     }
 }
@@ -103,6 +108,35 @@ pub fn generate(material: &Material) -> Texture {
 fn height_at(material: &Material, x: usize, y: usize, size: usize, seed: u32) -> f32 {
     let (u, v) = (x as f32 / size as f32, y as f32 / size as f32);
     fbm(u, v, seed) * material.roughness.clamp(0.0, 1.0)
+}
+
+impl Texture {
+    /// Each level's mean colour as the device holds it, from the finest level to the 1 x 1
+    /// level that `globe.wgsl` divides a sample by to get the grain.
+    pub fn level_means(&self) -> Vec<[f64; 3]> {
+        (0..self.mips.len())
+            .map(|level| {
+                let held = self.level_f16(level);
+                let n = (held.len() / 8) as f64;
+                let mut sum = [0.0f64; 3];
+                for px in held.chunks_exact(8) {
+                    for c in 0..3 {
+                        sum[c] +=
+                            f64::from(f16_value(u16::from_le_bytes([px[c * 2], px[c * 2 + 1]])));
+                    }
+                }
+                sum.map(|s| s / n)
+            })
+            .collect()
+    }
+
+    /// One level of the colour as the device takes it: `Rgba16Float`, little-endian.
+    pub fn level_f16(&self, level: usize) -> Vec<u8> {
+        self.mips[level]
+            .iter()
+            .flat_map(|&v| f16_bits(v).to_le_bytes())
+            .collect()
+    }
 }
 
 /// Generate one texture per material (used to fill a GPU texture array).
@@ -209,16 +243,88 @@ fn material_seed(m: &Material) -> u32 {
     })
 }
 
+/// A value as a half float's bits, rounded to the nearest (ties to even).
+fn f16_bits(v: f32) -> u16 {
+    let x = v.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let exp = ((x >> 23) & 0xff) as i32;
+    let man = x & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let (kept, rest, mid) = (m >> shift, m & ((1 << shift) - 1), 1 << (shift - 1));
+        let up = rest > mid || (rest == mid && kept & 1 == 1);
+        return sign | (kept + u32::from(up)) as u16;
+    }
+    let (kept, rest) = (((e as u32) << 10) | (man >> 13), man & 0x1fff);
+    let up = rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1);
+    sign | (kept + u32::from(up)) as u16
+}
+
+/// The value of a half float's bits.
+fn f16_value(bits: u16) -> f32 {
+    let (sign, exp, man) = (bits >> 15, (bits >> 10) & 0x1f, f32::from(bits & 0x3ff));
+    let v = match exp {
+        0 => man * 2f32.powi(-24),
+        31 => {
+            if man == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        e => (1.0 + man / 1024.0) * 2f32.powi(i32::from(e) - 15),
+    };
+    if sign == 1 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// The colour's levels down to 1 × 1, each texel the mean of the four below it, unrounded.
+fn build_means(level0: Vec<f32>, size: usize) -> Vec<Vec<f32>> {
+    let mut mips = vec![level0];
+    let mut cur = size;
+    while cur > 1 {
+        let src = mips.last().unwrap();
+        let next = cur / 2;
+        let mut dst = vec![0f32; next * next * 4];
+        for y in 0..next {
+            for x in 0..next {
+                for c in 0..4 {
+                    let at = |dx: usize, dy: usize| src[((y * 2 + dy) * cur + x * 2 + dx) * 4 + c];
+                    dst[(y * next + x) * 4 + c] =
+                        (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25;
+                }
+            }
+        }
+        mips.push(dst);
+        cur = next;
+    }
+    mips
+}
+
 fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
 /// Box-filter mip chain down to 1×1. `size` must be a power of two.
 ///
-/// Each level rounds to NEAREST, so the 1×1 level is the unbiased mean of level 0 — `globe.wgsl`
-/// reads it as the material's mean albedo and divides the sampled grain by it (docs/46 row 90).
-/// Truncation (`sum / 4`) lost up to ¾ of a code per level, which over an eight-level chain is a
-/// ~2% dark bias in exactly the number that normalises the texture.
+/// For the normal map's codes. Each level rounds half up, which is a bias of an eighth of a
+/// code a level: the colour's levels were made so until 2026-12-28 and their 1 × 1 level,
+/// which `globe.wgsl` divides the grain by, stood 1.3 codes over the true mean
+/// ([`build_means`] now; docs/46 rows 90 and 118).
 fn build_mips(level0: Vec<u8>, size: usize) -> Vec<Vec<u8>> {
     let mut mips = vec![level0];
     let mut cur = size;
@@ -376,12 +482,12 @@ mod tests {
         let mean: f32 = {
             let px = &t.mips[0];
             let n = px.len() / 4;
-            (0..n).map(|i| px[i * 4] as f32).sum::<f32>() / n as f32
+            (0..n).map(|i| px[i * 4] * 255.0).sum::<f32>() / n as f32
         };
         let (mut n, mut agree) = (0, 0);
         for i in (0..sz * sz).step_by(101) {
             let h = t.normal_mips[0][i * 4 + 3] as f32 - 128.0;
-            let c = t.mips[0][i * 4] as f32 - mean;
+            let c = t.mips[0][i * 4] * 255.0 - mean;
             if h.abs() > 4.0 && c.abs() > 4.0 {
                 n += 1;
                 if (h > 0.0) == (c > 0.0) {
@@ -405,11 +511,78 @@ mod tests {
         let n = (px.len() / 4) as f32;
         let mut s = [0.0f32; 3];
         for chunk in px.chunks_exact(4) {
-            s[0] += chunk[0] as f32;
-            s[1] += chunk[1] as f32;
-            s[2] += chunk[2] as f32;
+            s[0] += chunk[0];
+            s[1] += chunk[1];
+            s[2] += chunk[2];
         }
-        [s[0] / n / 255.0, s[1] / n / 255.0, s[2] / n / 255.0]
+        [s[0] / n, s[1] / n, s[2] / n]
+    }
+
+    /// ★ **THE GRAIN HAS A UNIT MEAN AT EVERY LEVEL, FOR EVERY MATERIAL** (docs/46 row 118,
+    /// 2026-12-28). The shader shows a surface as its material's colour times the grain: a
+    /// sample of the texture over the 1 x 1 level. So the grain's mean over a tile is each
+    /// level's mean over the 1 x 1 level, and it is one only if every level holds the mean
+    /// of the level below. Eight-bit levels each rounded half up did not: grass green's
+    /// finest level was 0.9638 of its 1 x 1 level, and every dark surface on every body was
+    /// shaded low by about a count and a third of its own value.
+    #[test]
+    fn every_level_of_every_material_holds_the_grains_mean() {
+        let mats = materials::load();
+        let mut worst = (0.0f64, String::new());
+        for m in &mats {
+            let means = generate(m).level_means();
+            let top = *means.last().expect("a 1 x 1 level");
+            for (level, mean) in means.iter().enumerate() {
+                for c in 0..3 {
+                    // The shader's own floor under the divisor.
+                    let over = top[c].max(1.0 / 255.0);
+                    if mean[c] <= 0.0 && top[c] <= 0.0 {
+                        continue;
+                    }
+                    let off = (mean[c] / over - 1.0).abs();
+                    if off > worst.0 {
+                        worst = (
+                            off,
+                            format!(
+                                "{} level {level} band {c}: mean {:.6} over the 1 x 1 level's {:.6}",
+                                m.id, mean[c], over
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        println!("worst: {} ({:.4} % off one)", worst.1, worst.0 * 100.0);
+        assert!(
+            worst.0 <= 1.0e-3,
+            "{} ({:.3} % off one)",
+            worst.1,
+            worst.0 * 100.0
+        );
+    }
+
+    /// A half float's bits are the nearest half float, and read back as it.
+    #[test]
+    fn a_half_float_is_the_nearest_one() {
+        for (v, bits) in [
+            (0.0f32, 0x0000u16),
+            (1.0, 0x3c00),
+            (0.5, 0x3800),
+            (-2.0, 0xc000),
+            (65504.0, 0x7bff),
+            (1.0e-5, 0x00a8),
+            (0.1, 0x2e66),
+        ] {
+            assert_eq!(f16_bits(v), bits, "{v}");
+        }
+        for i in 1..4000 {
+            let v = i as f32 / 4000.0;
+            let back = f16_value(f16_bits(v));
+            assert!(
+                (back / v - 1.0).abs() <= 1.0 / 2048.0,
+                "{v} read back {back}"
+            );
+        }
     }
 
     #[test]
@@ -454,7 +627,7 @@ mod tests {
         let mats = materials::load();
         let tex = generate(&mats[materials::index_of(&mats, "granite")]);
         let px = &tex.mips[0];
-        let lum = |c: &[u8]| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+        let lum = |c: &[f32]| 255.0 * (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]);
         let vals: Vec<f32> = px.chunks_exact(4).map(lum).collect();
         let mean = vals.iter().sum::<f32>() / vals.len() as f32;
         let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32;

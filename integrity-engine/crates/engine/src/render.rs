@@ -339,11 +339,14 @@ impl StarField {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stars"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/stars.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/stars.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -430,10 +433,17 @@ impl StarField {
         exposure: f32,
         // Where the eye is inside this body's air, and what that air is. `None` = the camera is not
         // standing in an atmosphere (the space band), and the stars are drawn against vacuum.
-        sky: Option<(glam::Vec3, f32, glam::Vec3, &crate::atmosphere::AirColumn)>,
+        sky: Option<(
+            glam::Vec3,
+            f32,
+            glam::Vec3,
+            &crate::atmosphere::AirColumn,
+            f32,
+        )>,
     ) {
-        let (up, alt_m, sun, air) = match sky {
-            Some((up, alt, sun, air)) if air.exists() => (up, alt, sun, *air),
+        // The last of `sky` is the exposure the air is shown at (the scene's one gain).
+        let (up, alt_m, sun, air, gain) = match sky {
+            Some((up, alt, sun, air, gain)) if air.exists() => (up, alt, sun, *air, gain),
             _ => (
                 glam::Vec3::Y,
                 0.0,
@@ -443,6 +453,7 @@ impl StarField {
                     scale_height: 0.0,
                     radius: 0.0,
                 },
+                crate::atmosphere::SUN_GAIN,
             ),
         };
         let u = StarUniforms {
@@ -457,7 +468,7 @@ impl StarField {
             ],
             params: [radius, 2.2, viewport_h.max(1.0), exposure],
             up: [up.x, up.y, up.z, alt_m],
-            sun: [sun.x, sun.y, sun.z, crate::atmosphere::SUN_GAIN],
+            sun: [sun.x, sun.y, sun.z, gain],
             air: [
                 air.tau[0] as f32,
                 air.tau[1] as f32,
@@ -531,11 +542,14 @@ impl SkyVeil {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../../../shaders/tonemap.wgsl"),
-                    include_str!("../../../shaders/atmos.wgsl"),
-                    include_str!("../../../shaders/sky.wgsl")
-                )
+                [
+                    crate::renderer::display_law(format),
+                    concat!(
+                        include_str!("../../../shaders/atmos.wgsl"),
+                        include_str!("../../../shaders/sky.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -599,6 +613,7 @@ impl SkyVeil {
         alt_m: f32,
         sun: glam::Vec3,
         air: &crate::atmosphere::AirColumn,
+        gain: f32,
     ) {
         if !air.exists() {
             return;
@@ -606,7 +621,7 @@ impl SkyVeil {
         let u = SkyUniforms {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             up: [up.x, up.y, up.z, alt_m],
-            sun: [sun.x, sun.y, sun.z, crate::atmosphere::SUN_GAIN],
+            sun: [sun.x, sun.y, sun.z, gain],
             air: [
                 air.tau[0] as f32,
                 air.tau[1] as f32,

@@ -24,6 +24,11 @@
 set -uo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Inside the memory-capped scope, always (scripts/capped.sh says why and states the cap).
+if [ -z "${INTEGRITY_CAPPED:-}" ]; then
+  exec bash scripts/capped.sh bash scripts/test.sh "$@"
+fi
+
 # The long-running integration tests. `terminal_velocity` joined them 2026-09-15 (docs/46 row 85): a
 # single blade falling for 0.3 s of sim time is ~700,000 steps at this member's timestep and costs ~12 s.
 # It is here rather than `#[ignore]`d on purpose — an ignored test is an orphan (row 82), and this one
@@ -71,7 +76,10 @@ echo "--- test exit ${status} · full log: /tmp/gf-test.log ---"
 # `cargo check` (not `build`) against wasm32 is the cheap form — it type-checks every scene without
 # emitting or running wasm-bindgen, so it costs seconds after the first run. Skipped under --fast to keep
 # the edit→test loop tight; the full run IS the deploy gate, so it never ships unchecked.
-if [[ $status -eq 0 && $fast -eq 0 ]]; then
+# ★ It runs under --fast too (2026-12-27). It was skipped there "to keep the inner loop short",
+# and three commits that did not compile for the browser were pushed on fast runs alone (a
+# uniform array of a size the browser build's `bytemuck` holds no array of).
+if [[ $status -eq 0 ]]; then
   echo "--- compiling mod app (wasm32) — the browser HOST a native check cannot see ---"
   # Run it BARE and read $? directly. The first version piped straight into `grep` inside an `if !`,
   # which reads the status of the *grep*, not of cargo — so it printed the compiler errors and then
@@ -86,6 +94,24 @@ if [[ $status -eq 0 && $fast -eq 0 ]]; then
     status="$wstatus"
   else
     echo "--- mod app compiles ---"
+  fi
+fi
+
+# ★ THE BROWSER'S VERDICT (2026-12-28, docs/46 row 118). A native device accepts WGSL a browser
+# refuses, and neither the tests nor the wasm compile above parse a shader by a browser's rules:
+# the page drew nothing for five commits and every check here was green. Whenever the whole
+# suite is run (full or --fast, no filter) the built page is loaded in a real browser and any
+# shader or validation message, or an empty frame, fails the run. CI has no device and no
+# display; there, and only there, it is skipped and says so.
+if [[ $status -eq 0 && ${#args[@]} -eq 0 ]]; then
+  if [[ -n "${CI:-}" ]]; then
+    echo "--- browser gate: SKIPPED (CI has no device); it must have run where this was pushed from ---"
+  else
+    bash scripts/browser-gate.sh 2>&1 | grep -E "browser gate" | tail -12
+    bstatus="${PIPESTATUS[0]}"
+    if [[ $bstatus -ne 0 ]]; then
+      status="$bstatus"
+    fi
   fi
 fi
 

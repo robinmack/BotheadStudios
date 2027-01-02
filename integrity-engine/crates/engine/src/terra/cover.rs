@@ -366,6 +366,13 @@ impl Store {
         }
     }
 
+    /// The grid of the level held whole (the coarsest), `(width, height)`; `None` where the
+    /// store holds no level whole.
+    pub fn whole_grid(&self) -> Option<(u32, u32)> {
+        let l = self.manifest.levels.last().filter(|_| self.hold_whole)?;
+        Some((l.info.grid.w, l.info.grid.h))
+    }
+
     /// Whether the coarsest level is held whole: every tile of it that was written.
     pub fn covers_the_body(&self) -> bool {
         let Some(l) = self.manifest.levels.last().filter(|_| self.hold_whole) else {
@@ -379,6 +386,39 @@ impl Store {
                 col: i as u32 % across,
             })
         })
+    }
+
+    /// Which levels hold a tile over a point, a bit a level (the coarsest level bit 0 of
+    /// its index): what changes when a finer tile lands under a place, or is let go.
+    pub fn held_over(&self, lat: f64, lon: f64) -> u64 {
+        let mut held = 0u64;
+        for (k, info) in self.infos.iter().enumerate().take(64) {
+            let (row, col, ..) = HeightStore::cell(&info.grid, lat, lon);
+            if self.tiles.contains_key(&TileKey {
+                level: info.level,
+                row,
+                col,
+            }) {
+                held |= 1 << k;
+            }
+        }
+        held
+    }
+
+    /// Whether any of `needed` that lies over a point is not held: a finer answer for that
+    /// place has been asked for and has not come.
+    pub fn awaited_over(&self, lat: f64, lon: f64, needed: &[TileKey]) -> Vec<TileKey> {
+        needed
+            .iter()
+            .filter(|k| !self.tiles.contains_key(k) && self.present(**k))
+            .filter(|k| {
+                self.level(k.level).is_some_and(|l| {
+                    let (row, col, ..) = HeightStore::cell(&l.info.grid, lat, lon);
+                    (row, col) == (k.row, k.col)
+                })
+            })
+            .copied()
+            .collect()
     }
 
     /// Counts every change to what is held.
@@ -485,6 +525,25 @@ impl Store {
         Some((south.max(-90.0), north.min(90.0), west, east))
     }
 
+    /// The ground whose reading changes when a tile arrives or is let go: its own
+    /// ([`bounds_deg`](Self::bounds_deg)) and its neighbours' edges, which fade to the
+    /// level above while nothing is held beyond them ([`EDGE_FADE_TEXELS`]), as the
+    /// heights' do (`heights::Store::changed_deg`).
+    pub fn changed_deg(&self, key: TileKey) -> Option<(f64, f64, f64, f64)> {
+        let g = &self.level(key.level)?.info.grid;
+        let (dlat, dlon) = (
+            EDGE_FADE_TEXELS * 180.0 / g.h as f64,
+            EDGE_FADE_TEXELS * 360.0 / g.w as f64,
+        );
+        let (s, n, w, e) = self.bounds_deg(key)?;
+        Some((
+            (s - dlat).max(-90.0),
+            (n + dlat).min(90.0),
+            w - dlon,
+            e + dlon,
+        ))
+    }
+
     /// The tiles of `needed` not yet held, in its order.
     pub fn missing(&self, needed: &[TileKey]) -> Vec<TileKey> {
         needed
@@ -496,6 +555,12 @@ impl Store {
 
     /// Let go of what `keep` does not name. Returns how many went.
     pub fn keep_only(&mut self, keep: &[TileKey]) -> usize {
+        self.keep_only_told(keep).len()
+    }
+
+    /// [`keep_only`](Self::keep_only), saying which went: what was read from them is
+    /// answered by a coarser level from here on, and what holds such a reading is told.
+    pub fn keep_only_told(&mut self, keep: &[TileKey]) -> Vec<TileKey> {
         let keep: std::collections::HashSet<TileKey> = keep.iter().copied().collect();
         let gone: Vec<TileKey> = self
             .tiles
@@ -514,7 +579,7 @@ impl Store {
         if !gone.is_empty() {
             self.generation += 1;
         }
-        gone.len()
+        gone
     }
 
     /// One level's reading at a point: the tile and the four samples around the point with
@@ -576,6 +641,11 @@ impl Store {
             mapped,
             say,
         })
+    }
+
+    /// The finest level's texel, metres north to south; none where no level was written.
+    pub fn finest_texel_m(&self) -> Option<f64> {
+        self.texels.first().copied()
     }
 
     /// **What covers the ground at a point**, from the finest level held there, each level

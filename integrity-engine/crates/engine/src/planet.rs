@@ -238,6 +238,7 @@ impl LayeredBody {
             });
         }
         Assembly {
+            stand: None,
             contains: Vec::new(),
             id: self.name.to_lowercase().replace(' ', "-"),
             name: self.name.clone(),

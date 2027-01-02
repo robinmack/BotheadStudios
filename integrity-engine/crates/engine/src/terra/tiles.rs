@@ -1194,6 +1194,13 @@ impl TileStore {
         self.pending_smoothing.is_empty() && self.missing().is_empty()
     }
 
+    /// Whether no smoothing waits: what is left of [`settled`](Self::settled) once nothing
+    /// more is coming (a rig's stream that has ended holds tiles asked for and never to be
+    /// answered, and they are not work).
+    pub fn smoothed(&self) -> bool {
+        self.pending_smoothing.is_empty()
+    }
+
     /// Returns whether the tile's own smoothing was queued (its surface is its raw heights until
     /// the next frame's [`advance_smoothing`](Self::advance_smoothing) reaches it).
     pub fn insert(&mut self, tile: Tile) -> bool {
