@@ -36616,8 +36616,50 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         let pitch = -std::f64::consts::FRAC_PI_2;
         terra.place_camera(gun_lat, gun_lon, 20_000_000.0, 0.0, pitch);
         terra.render().expect("a frame");
-        let before = terra.far_field_relief();
-        let law = terra.far_field_against_the_law();
+        // ★ RESTATED 2027-01-01 (docs/46 row 118; ruled by the Claude on Robin's Mac; the
+        // law and its bound unchanged). The far field on one raster is read on its FINEST
+        // grid. It was read on this world one frame after it loads, which since the far
+        // field arrives coarse to fine is a grid of 2 x 1 texels: the whole of the gate's
+        // figure was one texel half a body wide held to the law at its centre, under the
+        // liquid. And on this world the finest grid never comes while the body's own data
+        // is asked for and not answered (1024 x 512 shown after 20,000 frames, the next
+        // grid begun and waiting). So the one raster is a world of its own, answered that
+        // there is no body data, as `the_far_field_stands_on_the_bodys_coarsest_whole_grid`
+        // makes its bare Earth.
+        let (before, law) = {
+            let mut bare =
+                pollster::block_on(app::Terra::headless(1024, 768)).expect("headless Terra");
+            bare.load_world(
+                &json,
+                &lm.data,
+                lm.w as u32,
+                lm.h as u32,
+                &ev.data,
+                ev.w as u32,
+                ev.h as u32,
+                &lc.data,
+                lc.w as u32,
+                lc.h as u32,
+            )
+            .expect("the shipped Earth loads");
+            bare.set_alt_bounds(0.05, 8.0e10);
+            bare.set_draw_flora(false);
+            bare.place_camera(gun_lat, gun_lon, 20_000_000.0, 0.0, pitch);
+            bare.render().expect("a frame");
+            answer_no_body_data(&mut bare);
+            bare.finish_appearance();
+            bare.render().expect("a frame");
+            let grid = bare.far_field_state();
+            println!(
+                "one raster: the far field read is {} x {} texels; being built {} x {}; the coarser {}",
+                grid[0], grid[1], grid[2], grid[3], grid[15]
+            );
+            assert!(
+                grid[2] == 0.0 && grid[15] == 0.0,
+                "the far field on one raster is not on its finest grid: {grid:?}"
+            );
+            (bare.far_field_relief(), bare.far_field_against_the_law())
+        };
         let raster = terra.surface_probe(gun_lat, gun_lon);
         let high = feed_body_heights(&mut terra, &dir);
         let after = terra.far_field_relief();
