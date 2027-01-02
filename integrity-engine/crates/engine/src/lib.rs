@@ -34728,6 +34728,52 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         terra.rings_feed_pieces()
     }
 
+    /// [`fly_a_descent`] flown whole, and then the eye held where the descent ends for as
+    /// long as the device has not yet answered `fed` pieces (no longer than `most` frames
+    /// in all). Returns the feed's pieces at the end, and the frame on which the device's
+    /// `fed`-th piece came: `None` where it never did.
+    #[allow(clippy::too_many_arguments)]
+    fn fly_a_descent_until_fed(
+        terra: &mut app::Terra,
+        cache: &str,
+        (lat, lon): (f64, f64),
+        (from_m, to_m): (f64, f64),
+        frames: u32,
+        per_frame: usize,
+        fed: f64,
+        most: u32,
+    ) -> (Vec<f64>, Option<u32>) {
+        let mut waiting: std::collections::VecDeque<(u32, u32, u32)> = Default::default();
+        let mut asked = std::collections::HashSet::new();
+        let mut fed_at = None;
+        let mut i = 0;
+        while i < frames || (fed_at.is_none() && i < most) {
+            let t = f64::from(i.min(frames - 1)) / f64::from(frames - 1);
+            let alt = from_m * (to_m / from_m).powf(t);
+            terra.place_camera(lat, lon, alt, 0.0, -1.5);
+            terra.render().expect("a frame");
+            for t in tiles_wanted_of(terra) {
+                if asked.insert(t) {
+                    waiting.push_back(t);
+                }
+            }
+            for _ in 0..per_frame {
+                let Some((z, x, y)) = waiting.pop_front() else {
+                    break;
+                };
+                match fetch_terrarium_tile(cache, z, x, y) {
+                    Some((data, px)) => terra.add_tile(z, x, y, &data, px),
+                    None => terra.add_tile(z, x, y, &[0, 0, 0], 1),
+                }
+            }
+            if fed_at.is_none() && terra.rings_feed_pieces()[0] >= fed {
+                fed_at = Some(i);
+            }
+            i += 1;
+        }
+        (terra.rings_feed_pieces(), fed_at)
+    }
+
     /// A probe, not a gate yet (docs/74 §10): a descent over Kamchatka with tiles landing
     /// mid-build and windows opening mid-build, and what the feed did with its asks.
     #[test]
@@ -34794,6 +34840,20 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
     /// The pieces with NO reason are printed and not bounded: no derived bound is known
     /// for them (a price that is a mean, an order that follows the view), and the figure
     /// goes in the ledger row for the build so a regression is seen in review.
+    ///
+    /// ★ **THE CONTROL: THE DESCENT IS FED, AND NO LATER THAN IT WAS** (restated 2027-01-02,
+    /// docs/46 row 118; ruled by the Claude on Robin's Mac). The control was "over 100
+    /// pieces from the device in the descent's 1,980 frames". Since `6dd4632` a window's
+    /// samples cost the build about twelve times the time, the floor slice feeds 20 to 35
+    /// pieces in those frames, and the gate stopped at its control without reaching what
+    /// it holds. Now the descent is flown whole and the eye then held where it ends until
+    /// the device's hundredth piece has come, and the frame it came on is printed and
+    /// BOUNDED, so a build grown dearer fails and does not only print. The bound is the
+    /// frame it came on at `b41b117`, the last commit the old control passed at, the
+    /// largest of three runs there (881, 940, 887 at the floor slice; 282, 277, 274 at the
+    /// frame's target, 25 ms there): the slice is wall-clock time, so the count is not the
+    /// same to the frame. What the gate holds is then checked and reported whether or not
+    /// the control passes.
     #[test]
     #[ignore]
     fn the_store_answers_only_what_its_events_allow() {
@@ -34803,6 +34863,7 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
         // ★ At both ends of what the engine can ever give a build (docs/74 §13): its
         // slice's floor and its frame target. A build fed at the Mac's rate (10 pieces a
         // frame) lies between them; a slice fitted to that machine would be a tuned number.
+        let mut failed: Vec<String> = Vec::new();
         for slice_ms in [app::APPEARANCE_SLICE_FLOOR_MS, app::FRAME_TARGET_MS] {
             let (json, lm, ev, lc) = shipped_earth();
             let mut terra =
@@ -34831,7 +34892,22 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
             terra.render().expect("a frame");
             terra.set_appearance_slice_ms(slice_ms);
             terra.set_rings_answer_delay(2);
-            let pieces = fly_a_descent(&mut terra, &cache, (lat, lon), (2.0e7, 5.0), 1980, 1);
+            // Held at the bottom for ten descents' frames at most; past that it was never fed.
+            let (pieces, fed_at) = fly_a_descent_until_fed(
+                &mut terra,
+                &cache,
+                (lat, lon),
+                (2.0e7, 5.0),
+                1980,
+                1,
+                100.0,
+                19_800,
+            );
+            let fed_by = if slice_ms == app::APPEARANCE_SLICE_FLOOR_MS {
+                940
+            } else {
+                282
+            };
             let g = terra.rings_feed_gate();
             let (store, excuse, events, most) = (g[0], &g[1..7], &g[7..12], g[12]);
             let (extra_s, allowed_s, unmeasured, worst_s) = (g[13], g[14], g[15], g[16]);
@@ -34845,31 +34921,46 @@ fn fs(@builtin(position) p : vec4<f32>) -> @location(0) vec4<f32> {{
                 extra_s * 1e3,
                 allowed_s * 1e3,
             );
-            assert!(
-                pieces[0] > 100.0 && store > 0.0,
-                "the descent was fed: {pieces:?}"
+            println!(
+                "the feed gate at a {slice_ms} ms slice: the device's hundredth piece came on frame {fed_at:?} (no later than {fed_by} is held)"
             );
-            assert_eq!(
-                excuse.iter().sum::<f64>(),
-                store,
-                "every piece the store answered has one reason"
-            );
+            match fed_at {
+                Some(f) if f <= fed_by => {}
+                Some(f) => failed.push(format!(
+                    "at a {slice_ms} ms slice the device's hundredth piece came on frame {f}, later than {fed_by}"
+                )),
+                None => failed.push(format!(
+                    "at a {slice_ms} ms slice the descent was never fed a hundred pieces: {pieces:?}"
+                )),
+            }
+            if store == 0.0 {
+                failed.push(format!(
+                    "at a {slice_ms} ms slice the store answered no piece"
+                ));
+            }
+            if excuse.iter().sum::<f64>() != store {
+                failed.push(format!(
+                    "at a {slice_ms} ms slice not every piece the store answered has one reason: {excuse:?} of {store}"
+                ));
+            }
             for (name, (pieces, events)) in
                 ["a window", "the zooms", "a tile", "the share", "forgetting"]
                     .iter()
                     .zip(excuse.iter().zip(events))
             {
-                assert!(
-                    *pieces <= events * most,
-                    "{name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
-                );
+                if *pieces > events * most {
+                    failed.push(format!(
+                        "at a {slice_ms} ms slice {name} excused {pieces} pieces; {events} events reach {most} pieces each at most"
+                    ));
+                }
             }
-            assert!(
-                worst_s <= 0.0,
-                "a piece taken from the store with its ask in flight cost {worst_s} s more than \
-                 the wait rule set against it"
-            );
+            if worst_s > 0.0 {
+                failed.push(format!(
+                    "at a {slice_ms} ms slice a piece taken from the store with its ask in flight cost {worst_s} s more than the wait rule set against it"
+                ));
+            }
         }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     /// ★ **A descent's frames by altitude band, natively** (docs/74 §11): `render()` as the
